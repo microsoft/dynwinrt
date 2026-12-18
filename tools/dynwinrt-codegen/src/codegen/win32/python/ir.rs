@@ -243,6 +243,7 @@ pub struct PyProjectedApis {
     pub pod_structs: BTreeMap<String, PyPodStruct>,
     pub native_builders: Vec<PyNativeBuilder>,
     pub opaque_layouts: BTreeMap<String, PyOpaqueLayout>,
+    pub enumerations: Vec<super::super::shared::ir::Enumeration>,
     pub async_functions: Vec<PyAsyncFunction>,
 }
 
@@ -254,6 +255,8 @@ pub struct PyProjectionResult {
 
 impl PyProjectionResult {
     pub fn complete_count(&self) -> usize {
-        self.projected.functions.len() + self.projected.async_functions.len()
+        self.projected.functions.len()
+            + self.projected.async_functions.len()
+            + self.projected.enumerations.len()
     }
 }

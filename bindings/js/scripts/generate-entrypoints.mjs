@@ -769,6 +769,10 @@ const unsafeOnlyWin32Methods = [
   'prepareNativeStructCall',
 ]
 const abiOnlyWin32Methods = [
+  'enumWindows',
+  'enumChildWindows',
+  'enumThreadWindows',
+  'enumDisplayMonitors',
   'createNativeStruct',
   'assertNativeStructLayout',
   'getNativeStructField',

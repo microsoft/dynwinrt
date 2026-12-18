@@ -756,6 +756,7 @@ assert.equal(rb.nativeStruct.descriptor.x64.size, 16)
         pod_structs: std::collections::BTreeMap::new(),
         native_builders: Vec::new(),
         async_functions: Vec::new(),
+        enumerations: Vec::new(),
     };
     let err = super::render::collect_native_layouts(&conflicting)
         .err()

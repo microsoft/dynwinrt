@@ -9,8 +9,8 @@ use crate::win32_metadata::{RawApis, RawConstant, RawConstantValue, RawHandleCon
 
 use super::super::shared::{
     ir::{
-        Direction, EnumDefinition, EnumUnderlying, FunctionContract, LoweredFunction, LoweredInput,
-        LoweredParameter, LoweredResultDelivery, NativeLayout, NativeOutputFieldKind,
+        Direction, EnumDefinition, EnumUnderlying, Enumeration, FunctionContract, LoweredFunction,
+        LoweredInput, LoweredParameter, LoweredResultDelivery, NativeLayout, NativeOutputFieldKind,
         OmittedFunction, ParameterContract, Scalar, StringEncoding, ValueType,
     },
     lower,
@@ -34,6 +34,10 @@ use super::naming::{
 
 pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
     let lowered = lower::lower_apis(raw);
+    let mut enumerations = lowered.enumerations;
+    for f in &mut enumerations {
+        f.name = py_function_name(&f.name);
+    }
     let mut async_functions = lowered
         .async_functions
         .into_iter()
@@ -54,7 +58,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
         .collect::<Vec<_>>();
 
     let (mut functions, surviving_enums, native_layouts, layout_symbols, layout_omissions) =
-        disambiguate_native_layouts(raw, candidate_functions, &async_functions);
+        disambiguate_native_layouts(raw, candidate_functions, &async_functions, &enumerations);
     omitted.extend(layout_omissions);
     functions.sort_by(|left, right| {
         left.py_name
@@ -63,7 +67,10 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
     });
     // Ensure distinct Python function names if two distinct Win32 functions ever
     // normalize to the same snake_case identifier.
-    let mut used_fn_names = BTreeSet::new();
+    let mut used_fn_names = enumerations
+        .iter()
+        .map(|f| f.name.clone())
+        .collect::<BTreeSet<_>>();
     for f in &async_functions {
         used_fn_names.insert(f.py_name.clone());
     }
@@ -81,7 +88,10 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
         .map(|b| (b.layout_namespace.clone(), b.layout_name.clone()))
         .collect::<BTreeSet<_>>();
 
-    let mut reserved_alias_names = BTreeSet::new();
+    let mut reserved_alias_names = enumerations
+        .iter()
+        .map(|f| f.name.clone())
+        .collect::<BTreeSet<_>>();
     for (symbol, layout) in &native_layouts {
         if !builder_keys.contains(&(layout.namespace.clone(), layout.name.clone())) {
             reserved_alias_names.insert(symbol.clone());
@@ -104,6 +114,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
         &native_builders,
     );
 
+    claimed_exports.extend(enumerations.iter().map(|f| f.name.clone()));
     // Assign collision-free result dataclass names for structured return shapes.
     for function in &mut functions {
         if let PyReturnShape::Structured { class_name, .. } = &mut function.return_shape {
@@ -167,6 +178,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
             native_builders,
             opaque_layouts,
             async_functions,
+            enumerations,
         },
         omitted: omitted
             .into_iter()
@@ -340,6 +352,7 @@ fn disambiguate_native_layouts(
     raw: &RawApis,
     candidates: Vec<(FunctionContract, PyFunction)>,
     async_functions: &[PyAsyncFunction],
+    enumerations: &[Enumeration],
 ) -> (
     Vec<PyFunction>,
     BTreeMap<(String, String), EnumDefinition>,
@@ -353,6 +366,7 @@ fn disambiguate_native_layouts(
 
     let (final_entries, final_symbols) = loop {
         let mut higher_priority = BTreeSet::new();
+        higher_priority.extend(enumerations.iter().map(|f| f.name.clone()));
         for f in async_functions {
             higher_priority.insert(f.py_name.clone());
         }
@@ -371,6 +385,9 @@ fn disambiguate_native_layouts(
 
         let mut by_key = BTreeMap::<(String, String), NativeLayout>::new();
         let mut unresolvable = BTreeSet::<(String, String)>::new();
+        for rect in enumerations.iter().filter_map(|f| f.rect.as_ref()) {
+            record_layout_with_nested(rect, &mut by_key, &mut unresolvable);
+        }
         for (_, function) in &active {
             for layout in function_native_layouts(function) {
                 record_layout_with_nested(layout, &mut by_key, &mut unresolvable);

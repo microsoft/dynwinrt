@@ -6,6 +6,8 @@ import { NOTIFY_ICON_DATA_FLAGS as NIF, NOTIFY_ICON_INFOTIP_FLAGS as NIIF, NOTIF
 import {
   copyIcon, createPopupMenu, createWindowEx, createWindowExA, createWindowExW,
   destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
+  enumWindows, enumChildWindows, enumThreadWindows, getWindowTextW, getWindowRect,
+  RECT as WindowRect, type HWND,
   type HMENU,
 } from "../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import {
@@ -34,6 +36,7 @@ import {
   createMONITORINFO,
   createPOINT,
   createRECT,
+  createCompatibleDC, enumDisplayMonitors, getMonitorInfoW, type HMONITOR, type HDC,
   ptInRect,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import {
@@ -52,7 +55,34 @@ import {
   createNamedPipeW,
   disconnectNamedPipe,
 } from "../e2e_generated/win32/win32/windows/win32/system/pipes/Apis.js";
-import { createStartupInfoW } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+import { createStartupInfoW, getCurrentThreadId } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+
+function checkEnumeration(key: HKEY, dc: HDC, parent: DynWin32Resource<'HWND'>) {
+  const hwnd: HWND = enumWindows()[0];
+  getWindowTextW(hwnd, Buffer.alloc(128));
+  getWindowRect(enumChildWindows(hwnd)[0], new WindowRect());
+  const thread: HWND[] = enumThreadWindows(getCurrentThreadId());
+  const { monitor, rect } = enumDisplayMonitors(null, null)[0];
+  const handle: HMONITOR = monitor;
+  getMonitorInfoW(handle, new MONITORINFO({ cbSize: MONITORINFO.byteSize }));
+  enumDisplayMonitors(dc, rect);
+  enumChildWindows(parent);
+  const managedDC = createCompatibleDC(null);
+  enumDisplayMonitors(managedDC, null);
+  // @ts-expect-error Managed device contexts cannot be used as windows.
+  enumChildWindows(managedDC);
+  // @ts-expect-error Managed windows cannot be used as device contexts.
+  enumDisplayMonitors(parent, null);
+  // @ts-expect-error Registry keys are not window handles.
+  enumChildWindows(key);
+  // @ts-expect-error Registry keys are not display device contexts.
+  enumDisplayMonitors(key, null);
+  // @ts-expect-error Monitor handles are not HWNDs.
+  enumChildWindows(monitor);
+  // @ts-expect-error No host callback or context slot.
+  enumWindows(() => true, 0);
+  return thread;
+}
 import {
   createCryptIntegerBlob,
   cryptProtectData,

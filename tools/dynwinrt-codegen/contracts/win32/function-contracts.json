@@ -524,6 +524,33 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.gdi.apis.enumdisplaymonitors.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "EnumDisplayMonitors",
+        "name": "EnumDisplayMonitors",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "C21EAD4FD52698E800B94BB4EA3ADF4A55AEC211432CB4FAB035D11676994544"
+      },
+      "contracts": [
+        {
+          "kind": "synchronous-enumeration",
+          "operation": "display-monitors",
+          "callback": 2,
+          "context": 3
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-enumdisplaymonitors"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.graphics.gdiplus.apis.gdipaddpatharc.v1",
       "selector": {
         "architectures": 7,
@@ -11969,6 +11996,87 @@
         {
           "kind": "sdk-header",
           "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.enumchildwindows.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "EnumChildWindows",
+        "name": "EnumChildWindows",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "481BB0C5742822AACF0F51F34D0F3146C4245E536FB73D36F7A1F6EA450D2CA6"
+      },
+      "contracts": [
+        {
+          "kind": "synchronous-enumeration",
+          "operation": "child-windows",
+          "callback": 1,
+          "context": 2
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-enumchildwindows"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.enumthreadwindows.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "EnumThreadWindows",
+        "name": "EnumThreadWindows",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "4EA482352A8F27D238B01A964A37677492B6E832FBB35C5BAFAC04F01332E9A1"
+      },
+      "contracts": [
+        {
+          "kind": "synchronous-enumeration",
+          "operation": "thread-windows",
+          "callback": 1,
+          "context": 2
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-enumthreadwindows"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.enumwindows.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "EnumWindows",
+        "name": "EnumWindows",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "58201979148C289BCF8FE573ED0E57E94A994D05AAA6BAE58E2849F5E419179B"
+      },
+      "contracts": [
+        {
+          "kind": "synchronous-enumeration",
+          "operation": "windows",
+          "callback": 0,
+          "context": 1
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-enumwindows"
         }
       ]
     },
