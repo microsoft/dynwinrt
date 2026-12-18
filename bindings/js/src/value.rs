@@ -547,13 +547,16 @@ impl DynWinRTValue {
     &self,
     iid: &WinGUID,
   ) -> napi::Result<Result<DynWinRTValue, windows::core::Error>> {
+    let retention = self.subsystem_retention();
     let object = self.checked_as_object()?.ok_or_else(|| {
       napi::Error::from_reason("castBase() requires a non-null WinRT Object value")
     })?;
     Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
       // Aggregated inner base pointers must remain unverified (`GUID::zeroed()`,
       // `is_inspectable: false`) so passing them to parameters delegates QI to outer.
-      self.wrap_cast(dynwinrt::WinRTValue::object(base))
+      self.wrap_cast(dynwinrt::WinRTValue::Object(
+        dynwinrt::ComObject::new(base).with_subsystem_retention(retention),
+      ))
     }))
   }
 

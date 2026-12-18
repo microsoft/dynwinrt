@@ -5,6 +5,7 @@
 
 from contextlib import ExitStack
 import sys
+from unittest import TestCase
 from uuid import uuid4
 
 from _helpers import setup_generated_imports
@@ -19,14 +20,20 @@ def main() -> None:
     root = setup_generated_imports()
     sys.path.insert(0, str(root.parent / "com_py"))
 
-    from com import IStream, STREAM_SEEK
-    from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, project_as
+    from com import IBindCtx, IMFSample, IStream, STREAM_SEEK
+    from dynwinrt.com import (
+        COINIT_MULTITHREADED, ComApartment, DynComSafeArray, DynComVariant, from_winrt, project_as, to_winrt,
+    )
     from dynwinrt.com.abi import DynComValue
+    from dynwinrt.com.unsafe import DynComRawOwnedComPointer, DynComRawPointer
+    from dynwinrt.win32 import DynWin32CallError
+    from dynwinrt.win32.abi import DynWin32
     from win32.windows.win32.media.media_foundation import (
         init_media_foundation,
         mf_create_media_type,
         mf_create_sample,
     )
+    from win32.windows.win32.media.media_foundation.apis import _bind_MFCreateSample_plan
     from win32.windows.win32.system.com import (
         co_is_handler_connected,
         create_anti_moniker,
@@ -44,6 +51,52 @@ def main() -> None:
         assert isinstance(co_is_handler_connected(value), bool)
         with value.query_interface(iid) as queried:
             assert not queried.is_released()
+
+    def probe() -> None:
+        # Use the generated owned-output contract without opening a new MF context.
+        call = _bind_MFCreateSample_plan().invoke([])
+        assert DynWin32.to_int(call.return_value) == 0
+        DynWin32.to_com_object(call.outputs[0]).release()
+
+    def check_last_alias(alias: DynComValue, iid: str) -> None:
+        raises = TestCase().assertRaisesRegex
+        with alias:
+            probe()
+            check_interface(alias, iid)
+            guarded = "cannot detach a subsystem-dependent COM reference"
+            with raises(ValueError, guarded):
+                DynComRawOwnedComPointer.add_ref(alias)
+            with raises(ValueError, guarded):
+                DynComRawOwnedComPointer.query_interface(alias, iid)
+            with raises(ValueError, guarded):
+                DynComRawPointer.from_managed_borrowed(alias)
+        with raises(DynWin32CallError, "Media Foundation subsystem is not initialized"):
+            probe()
+
+    def check_sample_attribute() -> None:
+        key = str(uuid4())
+        with ExitStack() as owners:
+            with init_media_foundation() as mf:
+                a = owners.enter_context(mf_create_sample(mf).sample)
+                projection = owners.enter_context(project_as(a, IMFSample))
+                with mf_create_sample(mf).sample as b:
+                    with create_bind_ctx().bind_ctx as raw, project_as(raw, IBindCtx) as ctx:
+                        with TestCase().assertRaisesRegex(ValueError, "receiver without subsystem retention"):
+                            ctx.register_object_param("k", b)
+                    projection.set_unknown(key, b)
+                alias = projection.get_unknown(key, IID_IMFSAMPLE)
+                projection.delete_item(key)
+        check_last_alias(alias, IID_IMFSAMPLE)
+
+    def nested_variant(value: DynComValue) -> DynComVariant:
+        with DynComVariant.from_unknown(value) as item, DynComSafeArray.from_variant([item]) as array:
+            return DynComVariant.from_safe_array(array)
+
+    def nested_interface(variant: DynComVariant) -> DynComValue:
+        with variant.to_safe_array() as array, array.to_variants()[0] as item:
+            alias = item.to_interface()
+            assert alias is not None
+            return alias
 
     def check_media_foundation() -> None:
         try:
@@ -67,6 +120,30 @@ def main() -> None:
             check_interface(sample.sample, IID_IMFSAMPLE)
             check_interface(media_type.media_type, IID_IMFMEDIATYPE)
         assert sample.sample.is_released() and media_type.media_type.is_released()
+        check_sample_attribute()
+        for create, iid in (
+            (lambda ctx: mf_create_sample(ctx).sample, IID_IMFSAMPLE),
+            (lambda ctx: mf_create_media_type(ctx).media_type, IID_IMFMEDIATYPE),
+        ):
+            with init_media_foundation() as ctx, create(ctx) as source:
+                bridge = to_winrt(source)
+            try:
+                probe()
+                alias = from_winrt(bridge)
+            finally:
+                bridge.release()
+            check_last_alias(alias, iid)
+            for wrap, extract in (
+                (DynComVariant.from_unknown, lambda variant: variant.to_interface()),
+                (lambda value: DynComSafeArray.from_unknown([value]), lambda array: array.to_interfaces()[0]),
+                (nested_variant, nested_interface),
+            ):
+                with ExitStack() as owners:
+                    with init_media_foundation() as ctx, create(ctx) as source:
+                        container = owners.enter_context(wrap(source))
+                    probe()
+                    alias = extract(container)
+                check_last_alias(alias, iid)
 
     path = root / f"stream-流-{uuid4().hex}.bin"
     payload = "Flat Win32 → IStream\0Python".encode()

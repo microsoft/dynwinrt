@@ -1862,8 +1862,9 @@ Use `dynwinrt.com.project_as` to obtain a generated interface wrapper or pass
 the value to a borrowed COM input. Use `with` or `.release()` before leaving
 the apartment. For `MFCreateSample` and `MFCreateMediaType`, closing the Media
 Foundation context defers shutdown until the object and its managed
-`QueryInterface` aliases are released. Raw COM pointer extraction is not
-supported for these subsystem-dependent objects.
+`QueryInterface` aliases are released. `as_raw()` only observes a borrowed
+address. Detaching an independently owned raw COM reference (for example
+with `add_ref` or `from_managed_borrowed`) is rejected for these objects.
 
 When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple

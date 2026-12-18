@@ -417,7 +417,7 @@ fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result
   if value
     .com_binding()
     .is_some_and(|binding| binding.retains_subsystem())
-    || matches!(&*value.winrt(), dynwinrt::WinRTValue::Object(object) if object.subsystem_retention().is_some())
+    || value.subsystem_retention().is_some()
   {
     return Err(napi::Error::from_reason(format!(
       "{context}: cannot detach a subsystem-dependent COM reference"

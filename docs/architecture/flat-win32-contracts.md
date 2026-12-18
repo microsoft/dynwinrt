@@ -182,6 +182,12 @@ references. `CallResult::take_com_object` transfers it once by output index;
 the sendable `Value::ComObject` marker carries no address. COM references
 remain apartment-local and release before their subsystem guard.
 
+Managed queries, interface results from an MF-backed receiver, and supported
+Automation copies retain the MF lifetime independently of the original wrapper.
+A non-retaining receiver (for example `IBindCtx`) cannot safely store such an
+input for later retrieval, so its COM methods reject the transfer before dispatch.
+Borrowed address inspection does not transfer ownership or extend the lifetime.
+
 ### Synchronous enumeration snapshots
 
 `enumWindows()`, `enumChildWindows(parent)` and `enumThreadWindows(threadId)`

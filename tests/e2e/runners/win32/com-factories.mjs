@@ -6,8 +6,13 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isMissingMediaFoundation } from "../../../../bindings/js/__test__/helpers/optional-media-foundation.mjs";
-import { enterComApartment, WinGuid } from "../../../../bindings/js/dist/com.js";
+import { DynComSafeArray, DynComVariant, enterComApartment, WinGuid } from "../../../../bindings/js/dist/com.js";
+import { DynCom } from "../../../../bindings/js/dist/com-abi.js";
+import { DynComRawOwnedComPointer, DynComRawPointer } from "../../../../bindings/js/dist/com-unsafe.js";
+import { DynWin32, DynWin32Function } from "../../../../bindings/js/dist/win32-abi.js";
 import { DynWinRtValue } from "../../../../bindings/js/dist/winrt.js";
+import { IMFSample } from "../../e2e_generated/com/stream/com/windows/win32/media/media-foundation/IMFSample.js";
+import { IBindCtx } from "../../e2e_generated/com/stream/com/windows/win32/system/com/IBindCtx.js";
 import { IStream } from "../../e2e_generated/com/stream/com/windows/win32/system/com/IStream.js";
 import {
   initializeMediaFoundation, mfCreateMediaType, mfCreateSample,
@@ -86,6 +91,105 @@ function checkStreams(path) {
   }
 }
 
+// Invoke the same owned-output contract without opening a new MF context.
+function bindSampleProbe() {
+  const value = { kind: "defined", ownership: { kind: "value" }, delivery: "deliver" };
+  const iid = [...Buffer.from(IID_IMFSample.replaceAll("-", ""), "hex")];
+  const plan = DynWin32Function.bind({
+    dll: "MFPlat.dll",
+    entryPoint: "MFCreateSample",
+    parameters: [{ type: "pointer", direction: "out" }],
+    returnType: "i32",
+    successRule: "nonnegative",
+    callContractDescriptor: JSON.stringify({
+      version: 3,
+      results: [
+        { target: { kind: "return" }, onSuccess: value, onFailure: value, overrides: [] },
+        {
+          target: { kind: "parameter", index: 0 },
+          onSuccess: { ...value, ownership: { kind: "owned-com", iid } },
+          onFailure: { kind: "undefined" },
+          overrides: [],
+        },
+      ],
+      resourceEffects: [],
+    }),
+  });
+  return () => {
+    const call = plan.invoke([]);
+    assert.equal(DynWin32.toNumber(call.returnValue), 0);
+    DynWin32.toComObject(call.outputs[0]).release();
+  };
+}
+
+function checkLastAlias(alias, iid, probe) {
+  try {
+    probe();
+    checkInterface(alias, iid);
+    const guarded = /cannot detach a subsystem-dependent COM reference/;
+    assert.throws(() => DynComRawOwnedComPointer.addRef(alias), guarded);
+    assert.throws(() => DynComRawOwnedComPointer.queryInterface(alias, WinGuid.parse(iid)), guarded);
+    assert.throws(() => DynComRawPointer.fromManagedBorrowed(alias), guarded);
+  } finally {
+    alias?.release();
+  }
+  assert.throws(probe, /Media Foundation subsystem is not initialized/);
+}
+
+function checkSampleAttribute(probe) {
+  const mf = initializeMediaFoundation();
+  const key = randomUUID();
+  let a, b, projection, alias;
+  try {
+    a = mfCreateSample(mf).sample;
+    projection = IMFSample._fromNative(a);
+    b = mfCreateSample(mf).sample;
+    const raw = createBindCtx().bindCtx;
+    const ctx = IBindCtx._fromNative(raw);
+    try {
+      assert.throws(() => ctx.registerObjectParam("k", b), /receiver without subsystem retention/);
+    } finally {
+      ctx.release();
+      raw.release();
+    }
+    projection.setUnknown(key, b);
+    b.release();
+    b = null;
+    alias = projection.getUnknown(key, IID_IMFSample);
+    projection.deleteItem(key);
+  } finally {
+    mf.close();
+    b?.release();
+    a?.release();
+    projection?.release();
+  }
+  checkLastAlias(alias, IID_IMFSample, probe);
+}
+
+function nestedVariant(value) {
+  const item = DynComVariant.unknown(value);
+  let array;
+  try {
+    array = DynComSafeArray.variant([item]);
+    return DynComVariant.safeArray(array);
+  } finally {
+    array?.release();
+    item.release();
+  }
+}
+
+function nestedInterface(variant) {
+  const array = variant.toSafeArray();
+  let item;
+  try {
+    [item] = array.toVariants();
+    return item.toInterface();
+  } finally {
+    item?.release();
+    array.release();
+  }
+}
+
 function checkMediaFoundation() {
   let mf;
   try {
@@ -111,6 +215,38 @@ function checkMediaFoundation() {
   } finally {
     mediaType?.mediaType?.release();
     sample?.sample?.release();
+  }
+
+  const probe = bindSampleProbe();
+  checkSampleAttribute(probe);
+  for (const [create, iid] of [
+    [ctx => mfCreateSample(ctx).sample, IID_IMFSample],
+    [ctx => mfCreateMediaType(ctx).mediaType, IID_IMFMediaType],
+  ]) {
+    const guid = WinGuid.parse(iid);
+    for (const [wrap, extract] of [
+      [value => value.castBase(guid), base => DynCom.tryCast(base, guid)],
+      [value => DynComVariant.unknown(value), variant => variant.toInterface()],
+      [value => DynComSafeArray.unknown([value]), array => array.toInterfaces()[0]],
+      [nestedVariant, nestedInterface],
+    ]) {
+      const ctx = initializeMediaFoundation();
+      let source, container, alias;
+      try {
+        try {
+          source = create(ctx);
+          container = wrap(source);
+        } finally {
+          ctx.close();
+          source?.release();
+        }
+        probe();
+        alias = extract(container);
+      } finally {
+        container?.release();
+      }
+      checkLastAlias(alias, iid, probe);
+    }
   }
 }
 

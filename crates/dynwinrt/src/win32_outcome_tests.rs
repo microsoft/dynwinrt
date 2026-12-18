@@ -275,13 +275,18 @@ fn media_foundation_com_factories_retain_until_last_view_drops() {
         .unwrap();
     context.close().unwrap();
     assert_eq!(lease_count(MediaFoundation), 2);
+    let queried = crate::com::query_interface(&sample, &IUnknown::IID).unwrap();
+    let direct = crate::ComObject::query_interface(&media_type, &IUnknown::IID).unwrap();
     let sample = crate::WinRTValue::Object(sample);
     let view = sample.cast(&IUnknown::IID).unwrap();
     drop(sample);
     assert_eq!(lease_count(MediaFoundation), 2);
     drop(view);
-    assert_eq!(lease_count(MediaFoundation), 1);
     drop(media_type);
+    assert_eq!(lease_count(MediaFoundation), 2);
+    drop(queried);
+    assert_eq!(lease_count(MediaFoundation), 1);
+    drop(direct);
     assert_eq!(lease_count(MediaFoundation), 0);
 }
 

@@ -812,8 +812,9 @@ is a managed `DynWinRtValue` or `null`, not a handle. Pass it to generated COM
 wrappers or borrowed COM inputs and call `.release()` before leaving the
 apartment. For `MFCreateSample` and `MFCreateMediaType`, closing the Media
 Foundation context defers shutdown until the object and its managed
-`QueryInterface` aliases are released. Raw COM pointer extraction is not
-supported for these subsystem-dependent objects.
+`QueryInterface` aliases are released. `asRaw()` only observes a borrowed
+address. Detaching an independently owned raw COM reference (for example
+with `addRef` or `fromManagedBorrowed`) is rejected for these objects.
 
 When a failed call cannot close an owned result, both Win32 entrypoints throw
 `DynWin32CallError`, an `Error` with the original invocation message.

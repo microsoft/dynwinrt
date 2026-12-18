@@ -322,16 +322,16 @@ foreach ($l in @($Lang | Where-Object { $_ -in @("py", "ts") })) {
     Generate $l $outDir
 }
 
-# The flat Win32 factory tests also consume a generated Classic COM stream.
+# The flat Win32 factory tests also consume generated Classic COM projections.
+$factoryInterfaces = "Windows.Win32.System.Com.IStream,Windows.Win32.System.Com.IBindCtx,Windows.Win32.Media.MediaFoundation.IMFSample"
 if ("com" -in $Lang -or "win32" -in $Lang) {
     $comRuntimeImport = "../../../../../../bindings/js/dist/com.js"
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --namespace Windows.Win32.System.Com `
-        --class-name IStream `
+        --class-name $factoryInterfaces `
         --output $comStreamDir `
         --import-name $comRuntimeImport
-    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM stream generation failed"; exit 1 }
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM factory interface generation failed"; exit 1 }
 }
 
 if ("com" -in $Lang) {
@@ -453,6 +453,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Media.Audio.IAudioRenderClient",
         "Windows.Win32.Media.Audio.IAudioCaptureClient",
         "Windows.Win32.Media.MediaFoundation.IMFMediaBuffer",
+        "Windows.Win32.Media.MediaFoundation.IMFSample",
         "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync"
     )
     & $codegenCommand @codegenArguments generate `
@@ -471,11 +472,10 @@ if ("com-py" -in $Lang) {
 } elseif ("win32-py" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --namespace Windows.Win32.System.Com `
-        --class-name IStream `
+        --class-name $factoryInterfaces `
         --lang py `
         --output $comPyBindingsDir
-    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python stream generation failed"; exit 1 }
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python factory interface generation failed"; exit 1 }
 }
 
 # --------------------------------------------------------------------------

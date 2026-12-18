@@ -98,6 +98,25 @@ pub(crate) fn borrowed_invalid_argument(message: impl Into<String>) -> dynwinrt:
 }
 
 impl OwnedContextSlot {
+    pub(crate) fn inherit_subsystem(&mut self, parents: &[Self]) {
+        // Re-capturing a container element via canonical IUnknown recovers its
+        // shared identity, but not the lifetime carried by the original slot.
+        let matching = parents.iter().find(|parent| {
+            !self.slot_raw.is_null()
+                && self.slot_raw == parent.slot_raw
+                && parent.subsystem.is_some()
+        });
+        self.subsystem = matching
+            .or_else(|| {
+                // If identity is unavailable, keep the subsystem alive conservatively.
+                parents.iter().find(|parent| {
+                    parent.subsystem.is_some()
+                        && (self.slot_raw.is_null() || parent.slot_raw.is_null())
+                })
+            })
+            .and_then(|parent| parent.subsystem.clone());
+    }
+
     pub(crate) fn owner(&self) -> ComOwner {
         self.owner
     }

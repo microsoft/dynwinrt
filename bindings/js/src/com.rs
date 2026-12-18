@@ -283,6 +283,11 @@ fn callback_com_value(
 ) -> napi::Result<dynwinrt::com::Value> {
   unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, value, |value| {
+      if value.subsystem_retention().is_some() {
+        return Err(napi::Error::from_reason(
+          "Cannot transfer a subsystem-dependent COM reference to a callback output",
+        ));
+      }
       Ok(match value.to_com_value()? {
         dynwinrt::com::Value::Buffer(buffer) => {
           let count = buffer.count();
@@ -713,6 +718,11 @@ fn create_error_info_impl(env: Option<Env>) -> napi::Result<DynWinRTValue> {
 fn set_error_info_impl(env: Option<Env>, value: Option<&DynWinRTValue>) -> napi::Result<()> {
   if let Some(value) = value {
     value.ensure_existing_com_apartment()?;
+    if value.subsystem_retention().is_some() {
+      return Err(napi::Error::from_reason(
+        "Cannot transfer a subsystem-dependent COM reference to SetErrorInfo",
+      ));
+    }
   }
   let cloned = value.map(DynWinRTValue::clone_winrt);
   dynwinrt::com::set_error_info(cloned.as_ref()).map_err(|error| com_error_opt(env, error))
@@ -764,14 +774,17 @@ pub(super) fn try_cast(
 
 #[cfg(feature = "test-hooks")]
 pub(crate) fn apartment_bound_com_object(value: IUnknown) -> napi::Result<DynWinRTValue> {
-  apartment_bound_com_object_opt(None, value)
+  apartment_bound_com_object_opt(None, value, None)
 }
 
 fn apartment_bound_com_object_opt(
   env: Option<Env>,
   value: IUnknown,
+  retention: AutomationRetention,
 ) -> napi::Result<DynWinRTValue> {
-  let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(value));
+  let value = DynWinRTValue::classic(dynwinrt::WinRTValue::Object(
+    dynwinrt::ComObject::from(value).with_subsystem_retention(retention),
+  ));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -947,7 +960,10 @@ fn take_array_bytes(
       "COM array result has an invalid scalar element width",
     ));
   }
-  drop(value.take_com_buffer());
+  if let Some(buffer) = value.take_com_buffer() {
+    drop(buffer);
+    drop(value.take_output_subsystem());
+  }
   Ok(bytes)
 }
 
@@ -1285,13 +1301,17 @@ fn adopt_com_pointer(
 ) -> napi::Result<DynWinRTValue> {
   value.ensure_existing_com_apartment()?;
   let ptr = take_native_output_pointer(value, PointerProvenance::ComOutput, "COM interface")?;
+  let retention = value.take_output_subsystem();
   let binding = value.take_com_binding();
   if ptr.is_null() {
     return Err(napi::Error::from_reason(
       "Owned COM interface output was null",
     ));
   }
-  let adopted = unsafe { dynwinrt::com::adopt_com_pointer(ptr) };
+  let adopted = dynwinrt::WinRTValue::Object(
+    dynwinrt::ComObject::new(unsafe { IUnknown::from_raw(ptr) })
+      .with_subsystem_retention(retention),
+  );
   match iid {
     Some(iid) => adopted
       .cast(&iid.0)
@@ -1320,6 +1340,11 @@ fn project_winrt_async(
   value: &DynWinRTValue,
   async_type: &DynWinRTType,
 ) -> napi::Result<DynWinRTValue> {
+  if value.subsystem_retention().is_some() {
+    return Err(napi::Error::from_reason(
+      "Cannot transfer a subsystem-dependent COM reference to a WinRT async operation",
+    ));
+  }
   let cloned = value.clone_winrt();
   dynwinrt::com::project_winrt_async(&cloned, async_type.type_handle())
     .map(DynWinRTValue::classic)
@@ -1564,6 +1589,10 @@ pub(super) fn with_win32_input_leases<T>(
   invoke: impl FnOnce(&dyn Fn() -> napi::Result<()>) -> napi::Result<T>,
 ) -> napi::Result<T> {
   let guard = admit_com_inputs(None, args)?;
+  let _borrows = args
+    .iter()
+    .map(|arg| arg.acquire_borrow_guard())
+    .collect::<napi::Result<Vec<_>>>()?;
   let _leases = crate::com_value::collect_invocation_leases(args)?;
   guard.check(None)?;
   invoke(&|| guard.check(None))
@@ -2285,6 +2314,49 @@ impl DynComDispatchInvokeResult {
   }
 }
 
+type MethodRetention = Option<Arc<dynwinrt::win32::subsystem::SubsystemRetention>>;
+
+fn method_retention(obj: &DynWinRTValue, args: &[&DynWinRTValue]) -> napi::Result<MethodRetention> {
+  let retention = obj.subsystem_retention();
+  // A native container may retain the input past this call and return it via
+  // another wrapper. Only a receiver with its own MF lease can cover that gap.
+  if retention.is_none() && args.iter().any(|arg| arg.subsystem_retention().is_some()) {
+    return Err(napi::Error::from_reason(
+      "Cannot pass a subsystem-dependent COM input to a receiver without subsystem retention",
+    ));
+  }
+  Ok(retention)
+}
+
+fn method_output(
+  value: dynwinrt::com::Value,
+  kind: dynwinrt::com::PointerOutputKind,
+  retention: &MethodRetention,
+) -> DynWinRTValue {
+  use dynwinrt::com::Value;
+  let value = match value {
+    Value::WinRt(dynwinrt::WinRTValue::Object(object)) => Value::WinRt(
+      dynwinrt::WinRTValue::Object(object.with_subsystem_retention(retention.clone())),
+    ),
+    other => other,
+  };
+  let carries_interfaces = matches!(
+    value,
+    Value::WinRt(dynwinrt::WinRTValue::Object(_))
+      | Value::Buffer(_)
+      | Value::Variant(_)
+      | Value::SafeArray(_)
+      | Value::PropVariant(_)
+      | Value::StgMedium(_)
+      | Value::DispatchParams(_)
+  ) || matches!(kind, dynwinrt::com::PointerOutputKind::Com);
+  let output = DynWinRTValue::from_com_value(value, kind);
+  if carries_interfaces {
+    output.retain_subsystem(retention.clone());
+  }
+  output
+}
+
 #[napi]
 impl DynComMethodHandle {
   fn invoke_managed(
@@ -2293,6 +2365,7 @@ impl DynComMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let retention = method_retention(obj, &args)?;
     if !self.0.has_context_effect() {
       match env {
         Some(env) => obj.ensure_tracked_com_idle_in(env)?,
@@ -2316,7 +2389,7 @@ impl DynComMethodHandle {
         .map(|values| {
           values
             .into_iter()
-            .map(|(value, kind)| DynWinRTValue::from_com_value(value, kind))
+            .map(|(value, kind)| method_output(value, kind, &retention))
             .collect()
         })
       });
@@ -2337,7 +2410,7 @@ impl DynComMethodHandle {
         .values
         .into_iter()
         .map(|(value, kind)| {
-          let value = DynWinRTValue::from_com_value(value, kind);
+          let value = method_output(value, kind, &retention);
           if let Some(context) = result.output_context.as_ref() {
             value.retain_com_context(context.clone())?;
           }
@@ -2410,6 +2483,7 @@ impl DynComMethodHandle {
   ) -> napi::Result<ClassInstance<'env, DynComDispatchInvokeResult>> {
     obj.ensure_com_apartment()?;
     obj.ensure_tracked_com_idle_in(*env)?;
+    let retention = method_retention(obj, &args)?;
     let receiver_guard = ComInputGuard::pin(Some(*env), &[obj])?;
     let view = obj
       .winrt_as_object()
@@ -2430,9 +2504,10 @@ impl DynComMethodHandle {
         state: std::cell::RefCell::new(DispatchInvokeResultState {
           released: false,
           result: result.map(|value| {
-            DynWinRTValue::from_com_value(
+            method_output(
               dynwinrt::com::Value::Variant(value),
               dynwinrt::com::PointerOutputKind::None,
+              &retention,
             )
           }),
           excep_info: excep_info.map(|value| {
@@ -2496,6 +2571,7 @@ impl DynComRaw {
   ) -> napi::Result<Vec<DynWinRTValue>> {
     dispatch.entered.set(false);
     obj.ensure_com_apartment()?;
+    let retention = method_retention(obj, &args)?;
     match env {
       Some(env) => obj.ensure_tracked_com_idle_in(env)?,
       None => obj.ensure_tracked_com_idle_opt_for_test()?,
@@ -2520,7 +2596,7 @@ impl DynComRaw {
       .map(|results| {
         results
           .into_iter()
-          .map(|(value, kind)| DynWinRTValue::from_com_value(value, kind))
+          .map(|(value, kind)| method_output(value, kind, &retention))
           .collect()
       })
     })
@@ -3958,10 +4034,39 @@ impl DynComNativeUnion {
   }
 }
 
+// Automation copies own bare interface pointers. All subsystem-backed COM
+// objects currently share one process-wide MF lifetime, so one pin suffices
+// for a compound value. Keep it after native storage in drop order.
+type AutomationRetention = MethodRetention;
+
+fn retained_com_value(
+  value: dynwinrt::com::Value,
+  retention: AutomationRetention,
+) -> DynWinRTValue {
+  let result = DynWinRTValue::from_com_value(value, dynwinrt::com::PointerOutputKind::None);
+  result.retain_subsystem(retention);
+  result
+}
+
+fn take_retained_buffer(
+  value: &DynWinRTValue,
+  error: &'static str,
+  accepts: impl FnOnce(&dynwinrt::com::ComBufferValue) -> bool,
+) -> napi::Result<(dynwinrt::com::ComBufferValue, AutomationRetention)> {
+  if value.subsystem_retention().is_some() && !value.inspect_com_buffer(error, accepts)? {
+    return Err(napi::Error::from_reason(error));
+  }
+  let buffer = value
+    .take_com_buffer()
+    .ok_or_else(|| napi::Error::from_reason(error))?;
+  Ok((buffer, value.take_output_subsystem()))
+}
+
 native_class! {
   pub struct DynComVariant {
     value: Option<dynwinrt::com::VariantValue>,
     inputs: super::com_input::InputBindings,
+    retention: AutomationRetention,
   }
 }
 
@@ -3972,7 +4077,15 @@ impl DynComVariant {
     Self {
       value: Some(value),
       inputs,
+      retention: None,
     }
+  }
+
+  fn with_retention(mut self, retention: AutomationRetention) -> Self {
+    if self.inputs.contains_interfaces() {
+      self.retention = retention;
+    }
+    self
   }
 
   fn value(&self) -> napi::Result<&dynwinrt::com::VariantValue> {
@@ -3989,6 +4102,7 @@ impl Drop for DynComVariant {
     if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
+        std::mem::forget(self.retention.take());
       }
     }
   }
@@ -4094,24 +4208,25 @@ impl DynComVariant {
 
   #[napi]
   pub fn unknown(value: Option<&DynWinRTValue>) -> napi::Result<Self> {
+    let retention = value.and_then(|v| v.subsystem_retention());
     let value = optional_com_object(value, "VARIANT VT_UNKNOWN")?;
-    Ok(Self::new(dynwinrt::com::VariantValue::from_unknown(
-      value.as_ref(),
-    )))
+    let variant = dynwinrt::com::VariantValue::from_unknown(value.as_ref());
+    Ok(Self::new(variant).with_retention(retention))
   }
 
   #[napi]
   pub fn dispatch(env: Env, value: Option<&DynWinRTValue>) -> napi::Result<Self> {
+    let retention = value.and_then(|v| v.subsystem_retention());
     let value = optional_com_object(value, "VARIANT VT_DISPATCH")?;
-    dynwinrt::com::VariantValue::from_dispatch(value.as_ref())
-      .map(Self::new)
-      .map_err(|error| com_error_in(env, error))
+    let variant = dynwinrt::com::VariantValue::from_dispatch(value.as_ref())
+      .map_err(|error| com_error_in(env, error))?;
+    Ok(Self::new(variant).with_retention(retention))
   }
 
   #[napi(js_name = "safeArray")]
   pub fn safe_array_js(env: Env, value: &DynComSafeArray) -> napi::Result<Self> {
     dynwinrt::com::VariantValue::from_safe_array(value.value()?)
-      .map(Self::new)
+      .map(|array| Self::new(array).with_retention(value.retention.clone()))
       .map_err(|error| com_error_in(env, error))
   }
 
@@ -4206,7 +4321,7 @@ impl DynComVariant {
     {
       dynwinrt::com::VariantData::Unknown(value) | dynwinrt::com::VariantData::Dispatch(value) => {
         value
-          .map(|v| apartment_bound_com_object_opt(Some(env), v))
+          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.clone()))
           .transpose()
       }
       _ => Err(napi::Error::from_reason(
@@ -4222,7 +4337,9 @@ impl DynComVariant {
       .data()
       .map_err(|error| com_error_in(env, error))?
     {
-      dynwinrt::com::VariantData::SafeArray(value) => Ok(DynComSafeArray::new(value)),
+      dynwinrt::com::VariantData::SafeArray(value) => {
+        Ok(DynComSafeArray::new(value).with_retention(self.retention.clone()))
+      }
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain a SAFEARRAY",
       )),
@@ -4234,6 +4351,7 @@ impl DynComVariant {
     self.inputs.ensure_owner()?;
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
+    self.retention = None;
     Ok(())
   }
 
@@ -4253,7 +4371,7 @@ impl DynComVariant {
 
   fn safe_array(value: &DynComSafeArray) -> napi::Result<Self> {
     dynwinrt::com::VariantValue::from_safe_array(value.value()?)
-      .map(Self::new)
+      .map(|array| Self::new(array).with_retention(value.retention.clone()))
       .map_err(com_error)
   }
 
@@ -4263,7 +4381,9 @@ impl DynComVariant {
 
   fn to_safe_array(&self) -> napi::Result<DynComSafeArray> {
     match self.value()?.data().map_err(com_error)? {
-      dynwinrt::com::VariantData::SafeArray(value) => Ok(DynComSafeArray::new(value)),
+      dynwinrt::com::VariantData::SafeArray(value) => {
+        Ok(DynComSafeArray::new(value).with_retention(self.retention.clone()))
+      }
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain a SAFEARRAY",
       )),
@@ -4290,6 +4410,7 @@ native_class! {
     owner_thread: std::thread::ThreadId,
     value: Option<dynwinrt::com::DispatchParamsValue>,
     inputs: super::com_input::InputBindings,
+    retention: AutomationRetention,
   }
 }
 
@@ -4299,6 +4420,7 @@ impl DynComDispatchParams {
     arguments: Vec<&DynComVariant>,
     named_dispids: Option<Vec<f64>>,
   ) -> napi::Result<Self> {
+    let retention = arguments.iter().find_map(|value| value.retention.clone());
     let arguments = arguments
       .into_iter()
       .map(DynComVariant::value)
@@ -4320,7 +4442,7 @@ impl DynComDispatchParams {
       &arguments.into_iter().cloned().collect::<Vec<_>>(),
       &named_dispids,
     )
-    .map(Self::from_value)
+    .map(|value| Self::from_value(value, retention))
     .map_err(|error| com_error_opt(env, error))
   }
 
@@ -4329,7 +4451,7 @@ impl DynComDispatchParams {
     Self::new_impl(None, arguments, named_dispids)
   }
 
-  fn from_value(value: dynwinrt::com::DispatchParamsValue) -> Self {
+  fn from_value(value: dynwinrt::com::DispatchParamsValue, retention: AutomationRetention) -> Self {
     let inputs = super::com_input::InputBindings::capture(&dynwinrt::com::Value::DispatchParams(
       value.clone(),
     ));
@@ -4337,6 +4459,7 @@ impl DynComDispatchParams {
       owner_thread: std::thread::current().id(),
       value: Some(value),
       inputs,
+      retention,
     }
   }
 
@@ -4359,6 +4482,7 @@ impl Drop for DynComDispatchParams {
     if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
+        std::mem::forget(self.retention.take());
       }
     }
   }
@@ -4393,7 +4517,10 @@ impl DynComDispatchParams {
 
   #[napi(js_name = "clone")]
   pub fn clone_value(&self) -> napi::Result<Self> {
-    Ok(Self::from_value(self.value()?.clone()))
+    Ok(Self::from_value(
+      self.value()?.clone(),
+      self.retention.clone(),
+    ))
   }
 
   #[napi]
@@ -4405,6 +4532,7 @@ impl DynComDispatchParams {
     }
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
+    self.retention = None;
     Ok(())
   }
 
@@ -5171,6 +5299,7 @@ native_class! {
   pub struct DynComSafeArray {
     value: Option<dynwinrt::com::SafeArrayValue>,
     inputs: super::com_input::InputBindings,
+    retention: AutomationRetention,
   }
 }
 
@@ -5181,7 +5310,15 @@ impl DynComSafeArray {
     Self {
       value: Some(value),
       inputs,
+      retention: None,
     }
+  }
+
+  fn with_retention(mut self, retention: AutomationRetention) -> Self {
+    if self.inputs.contains_interfaces() {
+      self.retention = retention;
+    }
+    self
   }
 
   fn value(&self) -> napi::Result<&dynwinrt::com::SafeArrayValue> {
@@ -5253,6 +5390,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(env, &values)?;
+    let retention = values.iter().find_map(|value| value.subsystem_retention());
     let values = values
       .into_iter()
       .map(|value| {
@@ -5266,6 +5404,7 @@ impl DynComSafeArray {
       values,
       bounds,
     )
+    .map(|array| array.with_retention(retention))
   }
 
   fn interface_impl(
@@ -5275,6 +5414,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(env, &values)?;
+    let retention = values.iter().find_map(|value| value.subsystem_retention());
     let values = values
       .into_iter()
       .map(|value| {
@@ -5307,7 +5447,7 @@ impl DynComSafeArray {
       .map_err(|error| com_error_opt(env, error))?],
     };
     dynwinrt::com::SafeArrayValue::new_interface(iid.0, bounds, values)
-      .map(Self::new)
+      .map(|array| Self::new(array).with_retention(retention))
       .map_err(|error| com_error_opt(env, error))
   }
 
@@ -5361,6 +5501,15 @@ impl DynComSafeArray {
     values: Vec<&DynComVariant>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
+    Self::variant_impl(None, values, bounds)
+  }
+
+  fn variant_impl(
+    env: Option<Env>,
+    values: Vec<&DynComVariant>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let retention = values.iter().find_map(|value| value.retention.clone());
     let values = values
       .into_iter()
       .map(|value| {
@@ -5371,11 +5520,12 @@ impl DynComSafeArray {
       })
       .collect::<napi::Result<Vec<_>>>()?;
     Self::create(
-      None,
+      env,
       dynwinrt::com::SafeArrayElementType::Variant,
       values,
       bounds,
     )
+    .map(|array| array.with_retention(retention))
   }
 
   #[cfg(test)]
@@ -5404,7 +5554,7 @@ impl DynComSafeArray {
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
-          .map(|v| apartment_bound_com_object_opt(None, v))
+          .map(|v| apartment_bound_com_object_opt(None, v, self.retention.clone()))
           .transpose(),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
@@ -5419,6 +5569,7 @@ impl Drop for DynComSafeArray {
     if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
+        std::mem::forget(self.retention.take());
       }
     }
   }
@@ -5678,6 +5829,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(Some(env), &values)?;
+    let retention = values.iter().find_map(|value| value.subsystem_retention());
     let values = values
       .into_iter()
       .map(|value| {
@@ -5699,6 +5851,7 @@ impl DynComSafeArray {
       values,
       bounds,
     )
+    .map(|array| array.with_retention(retention))
   }
 
   #[napi(js_name = "variant")]
@@ -5707,21 +5860,7 @@ impl DynComSafeArray {
     values: Vec<&DynComVariant>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        value
-          .value()
-          .cloned()
-          .map(dynwinrt::com::SafeArrayElementValue::Variant)
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(
-      Some(env),
-      dynwinrt::com::SafeArrayElementType::Variant,
-      values,
-      bounds,
-    )
+    Self::variant_impl(Some(env), values, bounds)
   }
 
   #[napi(getter)]
@@ -5836,7 +5975,7 @@ impl DynComSafeArray {
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
-          .map(|v| apartment_bound_com_object_opt(Some(env), v))
+          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.clone()))
           .transpose(),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
@@ -5853,7 +5992,9 @@ impl DynComSafeArray {
       .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
-        dynwinrt::com::SafeArrayElementValue::Variant(value) => Ok(DynComVariant::new(value)),
+        dynwinrt::com::SafeArrayElementValue::Variant(value) => {
+          Ok(DynComVariant::new(value).with_retention(self.retention.clone()))
+        }
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_VARIANT",
         )),
@@ -5866,6 +6007,7 @@ impl DynComSafeArray {
     self.inputs.ensure_owner()?;
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
+    self.retention = None;
     Ok(())
   }
 
@@ -7763,23 +7905,7 @@ impl DynCom {
     iid: &WinGUID,
     values: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
-    let _guard = admit_com_inputs(Some(env), &values)?;
-    let values = values
-      .into_iter()
-      .map(|value| {
-        value
-          .winrt_as_object()
-          .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    dynwinrt::com::ComBufferValue::interface_array(iid.0, values)
-      .map(|value| {
-        DynWinRTValue::from_com_value(
-          dynwinrt::com::Value::Buffer(value),
-          dynwinrt::com::PointerOutputKind::None,
-        )
-      })
-      .map_err(|error| com_error_in(env, error))
+    Self::interface_array_impl(Some(env), iid, values)
   }
 
   #[napi]
@@ -7792,18 +7918,7 @@ impl DynCom {
 
   #[napi(js_name = "variantArray")]
   pub fn variant_array_js(env: Env, values: Vec<&DynComVariant>) -> napi::Result<DynWinRTValue> {
-    let values = values
-      .into_iter()
-      .map(|value| value.value().cloned())
-      .collect::<napi::Result<Vec<_>>>()?;
-    dynwinrt::com::ComBufferValue::variant_array(values)
-      .map(|value| {
-        DynWinRTValue::from_com_value(
-          dynwinrt::com::Value::Buffer(value),
-          dynwinrt::com::PointerOutputKind::None,
-        )
-      })
-      .map_err(|error| com_error_in(env, error))
+    Self::variant_array_impl(Some(env), values)
   }
 
   #[napi(js_name = "callerOutputArray")]
@@ -7852,9 +7967,10 @@ impl DynCom {
 
   #[napi]
   pub fn take_buffer(env: Env, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let buffer = value
-      .take_com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM buffer result"))?;
+    let (buffer, _retention) =
+      take_retained_buffer(value, "Value is not an owned COM buffer result", |buffer| {
+        !buffer.may_hold_com_interfaces()
+      })?;
     let bytes = buffer
       .snapshot_bytes()
       .map_err(|error| com_error_in(env, error))?
@@ -8001,15 +8117,22 @@ impl DynCom {
   #[napi]
   pub fn take_com_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<DynWinRTValue>> {
     value.admit_com_input_in(env)?;
-    value
-      .take_com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a managed COM array result"))?
+    let (buffer, retention) = take_retained_buffer(
+      value,
+      "Value is not a managed COM array result",
+      dynwinrt::com::ComBufferValue::has_com_values,
+    )?;
+    buffer
       .into_com_values()
       .map(|values| {
         values
           .into_iter()
           .map(|value| {
-            DynWinRTValue::from_com_result(value, dynwinrt::com::PointerOutputKind::None)
+            method_output(
+              dynwinrt::com::Value::WinRt(value),
+              dynwinrt::com::PointerOutputKind::None,
+              &retention,
+            )
           })
           .collect()
       })
@@ -8018,9 +8141,11 @@ impl DynCom {
 
   #[napi]
   pub fn take_bstr_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<String>> {
-    value
-      .take_com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not an owned BSTR array result"))?
+    let (buffer, _retention) =
+      take_retained_buffer(value, "Value is not an owned BSTR array result", |buffer| {
+        !buffer.may_hold_com_interfaces()
+      })?;
+    buffer
       .into_strings()
       .map_err(|error| com_error_in(env, error))
   }
@@ -8036,11 +8161,19 @@ impl DynCom {
   #[napi]
   pub fn take_variant_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<DynComVariant>> {
     value.admit_com_input_in(env)?;
-    value
-      .take_com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not an owned VARIANT array result"))?
+    let (buffer, retention) = take_retained_buffer(
+      value,
+      "Value is not an owned VARIANT array result",
+      dynwinrt::com::ComBufferValue::has_variants,
+    )?;
+    buffer
       .into_variants()
-      .map(|values| values.into_iter().map(DynComVariant::new).collect())
+      .map(|values| {
+        values
+          .into_iter()
+          .map(|value| DynComVariant::new(value).with_retention(retention.clone()))
+          .collect()
+      })
       .map_err(|error| com_error_in(env, error))
   }
 
@@ -8328,17 +8461,17 @@ impl DynCom {
 
   #[napi]
   pub fn variant(value: &DynComVariant) -> napi::Result<DynWinRTValue> {
-    Ok(DynWinRTValue::from_com_value(
+    Ok(retained_com_value(
       dynwinrt::com::Value::Variant(value.value()?.clone()),
-      dynwinrt::com::PointerOutputKind::None,
+      value.retention.clone(),
     ))
   }
 
   #[napi]
   pub fn safe_array(value: &DynComSafeArray) -> napi::Result<DynWinRTValue> {
-    Ok(DynWinRTValue::from_com_value(
+    Ok(retained_com_value(
       dynwinrt::com::Value::SafeArray(value.value()?.clone()),
-      dynwinrt::com::PointerOutputKind::None,
+      value.retention.clone(),
     ))
   }
 
@@ -8352,9 +8485,9 @@ impl DynCom {
 
   #[napi]
   pub fn dispatch_params(value: &DynComDispatchParams) -> napi::Result<DynWinRTValue> {
-    Ok(DynWinRTValue::from_com_value(
+    Ok(retained_com_value(
       dynwinrt::com::Value::DispatchParams(value.value()?.clone()),
-      dynwinrt::com::PointerOutputKind::None,
+      value.retention.clone(),
     ))
   }
 
@@ -8417,6 +8550,8 @@ impl DynCom {
       "Value is not a COM PROPVARIANT",
       crate::com_value::AutomationValue::take_prop_variant,
     )?;
+    // The supported PROPVARIANT subset never holds interfaces.
+    drop(value.take_output_subsystem());
     Ok(DynComPropVariant::new(result))
   }
 
@@ -8453,6 +8588,8 @@ impl DynCom {
       "Value is not COM STGMEDIUM",
       crate::com_value::AutomationValue::take_stg_medium,
     )?;
+    // Only copied TYMED_HGLOBAL bytes reach this projection.
+    drop(value.take_output_subsystem());
     Ok(DynComStgMedium { value: result })
   }
 
@@ -8775,7 +8912,8 @@ impl DynCom {
       "Value is not a COM VARIANT",
       crate::com_value::AutomationValue::take_variant,
     )?;
-    let result = DynComVariant::new(result);
+    let retention = value.take_output_subsystem();
+    let result = DynComVariant::new(result).with_retention(retention);
     value.set_input_bindings(None);
     Ok(result)
   }
@@ -8789,7 +8927,8 @@ impl DynCom {
       "Value is not a COM SAFEARRAY",
       crate::com_value::AutomationValue::take_safe_array,
     )?;
-    let result = DynComSafeArray::new(result);
+    let retention = value.take_output_subsystem();
+    let result = DynComSafeArray::new(result).with_retention(retention);
     value.set_input_bindings(None);
     Ok(result)
   }
@@ -8926,7 +9065,16 @@ impl DynCom {
 
   #[cfg(test)]
   fn interface_array(iid: &WinGUID, values: Vec<&DynWinRTValue>) -> napi::Result<DynWinRTValue> {
-    let _guard = admit_com_inputs(None, &values)?;
+    Self::interface_array_impl(None, iid, values)
+  }
+
+  fn interface_array_impl(
+    env: Option<Env>,
+    iid: &WinGUID,
+    values: Vec<&DynWinRTValue>,
+  ) -> napi::Result<DynWinRTValue> {
+    let _guard = admit_com_inputs(env, &values)?;
+    let retention = values.iter().find_map(|value| value.subsystem_retention());
     let values = values
       .into_iter()
       .map(|value| {
@@ -8936,29 +9084,27 @@ impl DynCom {
       })
       .collect::<napi::Result<Vec<_>>>()?;
     dynwinrt::com::ComBufferValue::interface_array(iid.0, values)
-      .map(|value| {
-        DynWinRTValue::from_com_value(
-          dynwinrt::com::Value::Buffer(value),
-          dynwinrt::com::PointerOutputKind::None,
-        )
-      })
-      .map_err(com_error)
+      .map(|value| retained_com_value(dynwinrt::com::Value::Buffer(value), retention))
+      .map_err(|error| com_error_opt(env, error))
   }
 
   #[cfg(test)]
   fn variant_array(values: Vec<&DynComVariant>) -> napi::Result<DynWinRTValue> {
+    Self::variant_array_impl(None, values)
+  }
+
+  fn variant_array_impl(
+    env: Option<Env>,
+    values: Vec<&DynComVariant>,
+  ) -> napi::Result<DynWinRTValue> {
+    let retention = values.iter().find_map(|value| value.retention.clone());
     let values = values
       .into_iter()
       .map(|value| value.value().cloned())
       .collect::<napi::Result<Vec<_>>>()?;
     dynwinrt::com::ComBufferValue::variant_array(values)
-      .map(|value| {
-        DynWinRTValue::from_com_value(
-          dynwinrt::com::Value::Buffer(value),
-          dynwinrt::com::PointerOutputKind::None,
-        )
-      })
-      .map_err(com_error)
+      .map(|value| retained_com_value(dynwinrt::com::Value::Buffer(value), retention))
+      .map_err(|error| com_error_opt(env, error))
   }
 
   #[cfg(test)]

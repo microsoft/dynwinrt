@@ -396,7 +396,7 @@ fn bench_property_value(c: &mut Criterion) {
 
     let dummy_obj = PropertyValue::CreateInt32(7).unwrap();
     let obj_arg = WinRTValue::query_interface(
-        &dummy_obj.cast().unwrap(),
+        &dummy_obj.cast::<windows::core::IUnknown>().unwrap(),
         &windows::core::IInspectable::IID,
     )
     .unwrap();

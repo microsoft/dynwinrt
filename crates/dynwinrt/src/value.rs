@@ -41,6 +41,30 @@ pub struct ComObject {
     is_inspectable: bool,
 }
 
+/// Preserve managed ownership when a query would otherwise dereference to `IUnknown`.
+pub trait ComQuerySource {
+    fn unknown(&self) -> &IUnknown;
+    fn retention(&self) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>;
+}
+
+impl ComQuerySource for IUnknown {
+    fn unknown(&self) -> &IUnknown {
+        self
+    }
+    fn retention(&self) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>> {
+        None
+    }
+}
+
+impl ComQuerySource for ComObject {
+    fn unknown(&self) -> &IUnknown {
+        &self.raw
+    }
+    fn retention(&self) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>> {
+        self.subsystem_retention()
+    }
+}
+
 impl ComObject {
     /// Wrap an `IUnknown` with unknown/unverified interface provenance (fail-closed).
     #[inline]
@@ -58,7 +82,9 @@ impl ComObject {
     ///
     /// Sets `known_iid = *iid` and marks `is_inspectable = (*iid == IInspectable::IID)`.
     /// Never infers or inherits `is_inspectable` across arbitrary `QueryInterface` calls.
-    pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<Self> {
+    pub fn query_interface(source: &impl ComQuerySource, iid: &GUID) -> result::Result<Self> {
+        let retention = source.retention();
+        let source = source.unknown();
         if source.as_raw().is_null() {
             return Err(result::Error::WindowsError(
                 windows_core::Error::from_hresult(windows_core::HRESULT(0x80004003_u32 as i32)),
@@ -82,7 +108,8 @@ impl ComObject {
         // is literally `IInspectable::IID`.
         Ok(unsafe {
             Self::from_verified_abi(IUnknown::from_raw(result), *iid, *iid == IInspectable::IID)
-        })
+        }
+        .with_subsystem_retention(retention))
     }
 
     /// Wrap an `IUnknown` whose interface provenance was verified at a native
@@ -376,7 +403,7 @@ impl WinRTValue {
     /// Query `source` for `iid` via `QueryInterface` and wrap the result with
     /// verified provenance.
     #[inline]
-    pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<Self> {
+    pub fn query_interface(source: &impl ComQuerySource, iid: &GUID) -> result::Result<Self> {
         ComObject::query_interface(source, iid).map(Self::Object)
     }
 
@@ -474,8 +501,7 @@ impl WinRTValue {
 
     pub fn cast(&self, iid: &GUID) -> result::Result<WinRTValue> {
         match self {
-            WinRTValue::Object(obj) => ComObject::query_interface(obj.as_unknown(), iid)
-                .map(|view| Self::Object(view.with_subsystem_retention(obj.subsystem_retention()))),
+            WinRTValue::Object(obj) => Self::query_interface(obj, iid),
             WinRTValue::Async(info) => {
                 if info.info.as_raw().is_null() {
                     return Err(result::Error::WindowsError(

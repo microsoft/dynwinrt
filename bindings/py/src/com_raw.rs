@@ -757,6 +757,7 @@ fn clone_managed_com_value_detached(
     drain_foreign_com_drops(Some(py));
     let (raw_obj, pin, slot) = value.get().pin_receiver_with_context(operation)?;
     if slot.subsystem.is_some() {
+        detach_native(py, (slot, pin), drop);
         return Err(PyValueError::new_err(format!(
             "{operation}: cannot detach a subsystem-dependent COM reference"
         )));
@@ -787,6 +788,7 @@ fn query_managed_com_value_detached(
     let expected_owner = ComOwner::require_initialized()?;
     let (raw_obj, pin, slot) = value.get().pin_receiver_with_context(operation)?;
     if slot.subsystem.is_some() {
+        detach_native(py, (slot, pin), drop);
         return Err(PyValueError::new_err(format!(
             "{operation}: cannot detach a subsystem-dependent COM reference"
         )));

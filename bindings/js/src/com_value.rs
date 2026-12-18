@@ -144,6 +144,8 @@ pub(crate) struct ComValueState {
   apartment: Option<ComApartmentBinding>,
   inputs: Option<com_input::InputBindings>,
   sink_control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
+  // Raw output slots and Automation payloads must be cleared before this lease.
+  subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
 }
 
 #[derive(Default)]
@@ -642,6 +644,36 @@ impl DynWinRTValue {
 
   pub(crate) fn is_released(&self) -> bool {
     self.released.get()
+  }
+
+  pub(crate) fn subsystem_retention(
+    &self,
+  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
+    let state = self.state.borrow();
+    state.com.subsystem.clone().or_else(|| match &state.winrt {
+      dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
+      _ => None,
+    })
+  }
+
+  pub(crate) fn retain_subsystem(
+    &self,
+    retention: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
+  ) {
+    if let Some(retention) = retention {
+      let mut state = self.state.borrow_mut();
+      if let Some(binding) = &mut state.com.apartment {
+        binding.subsystem.get_or_insert_with(|| retention.clone());
+      }
+
+      state.com.subsystem.get_or_insert(retention);
+    }
+  }
+
+  pub(crate) fn take_output_subsystem(
+    &self,
+  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
+    self.state.borrow_mut().com.subsystem.take()
   }
 
   pub(crate) fn ensure_not_actively_borrowed(&self) -> napi::Result<()> {
@@ -1175,9 +1207,10 @@ impl DynWinRTValue {
       if !self.released.get() {
         let mut state = self.state.borrow_mut();
         if state.com.apartment.is_none() {
-          if let dynwinrt::WinRTValue::Object(object) = &state.winrt {
-            binding.subsystem = object.subsystem_retention();
-          }
+          binding.subsystem = state.com.subsystem.clone().or_else(|| match &state.winrt {
+            dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
+            _ => None,
+          });
           state.com.apartment = Some(binding);
         }
       }
