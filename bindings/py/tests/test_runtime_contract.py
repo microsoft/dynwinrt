@@ -23,6 +23,7 @@ def test_runtime_contract_exports_and_default_compatibility():
         "async-coroutine",
         "async-info",
         "collection-views",
+        "com-projection-support-v1",
     ):
         assert capability in dynwinrt.RUNTIME_CAPABILITIES
 

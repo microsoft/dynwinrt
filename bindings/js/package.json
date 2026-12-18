@@ -30,6 +30,13 @@
       "require": "./dist/auto-init.js",
       "default": "./dist/auto-init.js"
     },
+    "./com-support/v1": {
+      "types": "./dist/com-support-v1.d.ts",
+      "require": "./dist/com-support-v1.cjs",
+      "module": "./dist/com-support-v1.esm.mjs",
+      "import": "./dist/com-support-v1.mjs",
+      "default": "./dist/com-support-v1.cjs"
+    },
     "./com": {
       "types": "./dist/com.d.ts",
       "import": "./dist/com.js",
@@ -78,6 +85,9 @@
     "*": {
       "winrt-support/v1": [
         "dist/winrt-support-v1.d.ts"
+      ],
+      "com-support/v1": [
+        "dist/com-support-v1.d.ts"
       ],
       "auto-init": [
         "dist/auto-init.d.ts"
@@ -155,7 +165,8 @@
     "format:toml": "taplo format",
     "format:rs": "cargo fmt",
     "lint": "oxlint",
-    "test": "npm run test:types && npm run test:winrt-support && ava && npm run test:native-classes && npm run test:interface-inputs && npm run test:winappsdk",
+    "test": "npm run test:types && npm run test:winrt-support && npm run test:com-support && ava && npm run test:native-classes && npm run test:interface-inputs && npm run test:winappsdk",
+    "test:com-support": "node --test __test__/com-support.e2e.mjs",
     "test:winrt-support": "node --test __test__/winrt-support.e2e.mjs",
     "test:winappsdk": "node --test __test__/winappsdk-config.e2e.cjs __test__/auto-init.e2e.cjs __test__/asar-bundler.e2e.cjs",
     "test:interface-inputs": "node --test __test__/interface-inputs.e2e.mjs",

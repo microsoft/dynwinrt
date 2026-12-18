@@ -739,7 +739,7 @@ const nativeRuntime = {{
   }}
 }};
 const comRuntime = {{}};
-vm.runInNewContext({runtime_source}, {{ require: (spec) => spec === 'node:util' ? require('node:util') : nativeRuntime, exports: comRuntime }});
+vm.runInNewContext({runtime_source}, {{ require: require('./tests/com/support.cjs')(nativeRuntime), exports: comRuntime }});
 const exported = {{}};
 vm.runInNewContext({source}, {{ require: (spec) => spec.endsWith('_com_runtime.js') ? comRuntime : nativeRuntime, exports: exported }});
 const raw = {{ cast() {{ return this; }}, release() {{}} }};
