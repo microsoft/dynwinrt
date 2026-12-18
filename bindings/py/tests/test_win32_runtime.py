@@ -423,6 +423,63 @@ def _create_connected_overlapped_pipe_pair() -> tuple[DynWin32Resource, DynWin32
 # ======================================================================
 
 
+def test_bitmap_selection_leases_cleanup_and_readback():
+    create_dc = win32_abi.bind({
+        "dll": "gdi32.dll", "entry_point": "CreateCompatibleDC",
+        "parameters": [{"type": "handle", "direction": "in", "nullable": True}],
+        "return_type": "handle", "return_cleanup": "deleteDC", "success_rule": "returnNonNull",
+    })
+    create_bitmap = win32_abi.bind({
+        "dll": "gdi32.dll", "entry_point": "CreateCompatibleBitmap",
+        "parameters": [
+            {"type": "handle", "direction": "in", "resource_cleanup": "deleteDC"},
+            {"type": "i32", "direction": "in"},
+            {"type": "i32", "direction": "in"},
+        ],
+        "return_type": "handle", "return_cleanup": "deleteObject", "success_rule": "returnNonNull",
+    })
+    result = create_dc.invoke([DynWin32.handle(None, nullable=True)])
+    with DynWin32.to_resource(result.return_value) as dc:
+        result = create_bitmap.invoke([DynWin32.handle(dc), DynWin32.i32(3), DynWin32.i32(2)])
+        with DynWin32.to_resource(result.return_value) as bitmap:
+            with pytest.raises(RuntimeError, match="unwind"):
+                with win32.select_bitmap(dc=dc, bitmap=bitmap) as guard:
+                    assert isinstance(guard, win32.DynWin32SelectedBitmap)
+                    assert not guard.restored
+                    for resource in (dc, bitmap):
+                        with pytest.raises(OSError, match="in use"):
+                            resource.close()
+                    with pytest.raises(ValueError, match="in use"):
+                        DynWin32.select_bitmap(dc, bitmap)
+                    with pytest.raises(ValueError, match="in use"):
+                        win32.read_bitmap_bgra(dc.value, bitmap)
+                    raise RuntimeError("unwind")
+            assert guard.restored
+            guard.close()
+            guard.restore()
+            with pytest.raises(RuntimeError):
+                guard.__enter__()
+            guard = DynWin32.select_bitmap(dc, bitmap)
+            del guard
+            gc.collect()
+            image = DynWin32.read_bitmap_bgra(dc, bitmap)
+            assert isinstance(image, win32.DynWin32BitmapBgra)
+            assert (image.width, image.height, image.stride) == (3, 2, 12)
+            assert type(image.pixels) is bytes and len(image.pixels) == 24
+            assert win32.read_bitmap_bgra(dc.value, bitmap).pixels == image.pixels
+            for bad in (None, True, 0, 1.5, 1 << 70, b"bad", bitmap):
+                with pytest.raises((TypeError, ValueError, OverflowError)):
+                    win32.read_bitmap_bgra(bad, bitmap)
+            with pytest.raises(TypeError):
+                win32.select_bitmap(dc.value, bitmap)
+            with pytest.raises(TypeError):
+                win32.read_bitmap_bgra(dc, bitmap.value)
+        with pytest.raises(ValueError):
+            win32.select_bitmap(dc, bitmap)
+        with pytest.raises(ValueError):
+            win32.read_bitmap_bgra(dc, bitmap)
+
+
 def test_three_layer_export_partition_and_zero_leakage():
     window_exports = {
         "DynWin32MessageWindow",
@@ -435,6 +492,10 @@ def test_three_layer_export_partition_and_zero_leakage():
         "read_clipboard_text",
         "write_clipboard_text",
         "clear_clipboard",
+        "DynWin32SelectedBitmap",
+        "DynWin32BitmapBgra",
+        "select_bitmap",
+        "read_bitmap_bgra",
     }
     forbidden_on_root = window_exports | {
         "DynWin32",
@@ -2100,6 +2161,16 @@ import dynwinrt.win32 as win32
 import dynwinrt.win32.abi as win32_abi
 import dynwinrt.win32.unsafe as win32_unsafe
 
+def check_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> bytes:
+    with win32.select_bitmap(dc, bitmap) as guard:
+        _restored: bool = guard.restored
+    _guard: win32.DynWin32SelectedBitmap = win32.DynWin32.select_bitmap(dc, bitmap)
+    _guard.restore()
+    _guard.close()
+    image: win32.DynWin32BitmapBgra = win32.read_bitmap_bgra(dc, bitmap)
+    _length: int = image.height * image.stride
+    return win32.DynWin32.read_bitmap_bgra(dc.value, bitmap).pixels
+
 async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Resource[win32.HMENU]) -> int:
     with win32.DynWin32MessageWindow() as window:
         with win32.load_icon_from_file(Path("tray.ico"), width=16, height=16) as icon:
@@ -2194,6 +2265,11 @@ win32.load_icon_from_file(b"bad")  # type: ignore[arg-type]
 win32.write_clipboard_text(b"bad")  # type: ignore[arg-type]
 win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # type: ignore[arg-type]
 win32.clear_clipboard(win32.HMENU(1))  # type: ignore[arg-type]
+def invalid_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> None:
+    win32.select_bitmap(dc.value, bitmap)  # type: ignore[arg-type]
+    win32.DynWin32.select_bitmap(bitmap, dc)  # type: ignore[arg-type]
+    win32.read_bitmap_bgra(dc, bitmap.value)  # type: ignore[arg-type]
+    win32.DynWin32.read_bitmap_bgra(bitmap.value, bitmap)  # type: ignore[arg-type]
 win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # type: ignore[arg-type]
 async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # type: ignore[arg-type]
@@ -2228,6 +2304,11 @@ win32.load_icon_from_file(b"bad")  # pyright: ignore[reportArgumentType]
 win32.write_clipboard_text(b"bad")  # pyright: ignore[reportArgumentType]
 win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # pyright: ignore[reportArgumentType]
 win32.clear_clipboard(win32.HMENU(1))  # pyright: ignore[reportArgumentType]
+def invalid_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> None:
+    win32.select_bitmap(dc.value, bitmap)  # pyright: ignore[reportArgumentType]
+    win32.DynWin32.select_bitmap(bitmap, dc)  # pyright: ignore[reportArgumentType]
+    win32.read_bitmap_bgra(dc, bitmap.value)  # pyright: ignore[reportArgumentType]
+    win32.DynWin32.read_bitmap_bgra(bitmap.value, bitmap)  # pyright: ignore[reportArgumentType]
 win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # pyright: ignore[reportArgumentType]
 async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # pyright: ignore[reportArgumentType]

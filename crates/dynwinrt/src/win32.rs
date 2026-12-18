@@ -66,6 +66,9 @@ use module::SystemModule;
 mod clipboard;
 #[path = "win32_enum.rs"]
 pub mod enumeration;
+#[path = "win32_gdi.rs"]
+mod gdi;
+pub use gdi::{BitmapBgra, BitmapDc, SelectedBitmap, read_bitmap_bgra, select_bitmap};
 #[path = "win32_message_window.rs"]
 pub mod message_window;
 pub use clipboard::{clear_clipboard, read_clipboard_text, write_clipboard_text};
@@ -1819,6 +1822,14 @@ impl CallPlan {
                     ResourceAccess::Consume
                 } else if changes_completion_modes {
                     ResourceAccess::MutateState("file completion modes")
+                } else if arg_index == 0
+                    && resource.cleanup() == Cleanup::DeleteDC
+                    && matches!(self.entry_point.as_str(), "SaveDC" | "RestoreDC")
+                    && self.dll.eq_ignore_ascii_case("gdi32.dll")
+                {
+                    // Even older descriptors describe the DC as borrowed. Its
+                    // state stack can capture or replace the scoped bitmap.
+                    ResourceAccess::MutateState("GDI device context stack")
                 } else {
                     ResourceAccess::Borrow
                 };
@@ -1915,6 +1926,25 @@ impl CallPlan {
                         resource_guard_by_arg[arg_index] = Some(resource_guards.len());
                     }
                     resource_guards.push(guard);
+                }
+                for effect in &self.contract.resource_effects {
+                    if let ResourceEffect::RetainParent {
+                        parent_parameter,
+                        output_parameter,
+                    } = *effect
+                        && self.parameters[parent_parameter].spec.resource_cleanup
+                            == Cleanup::DeleteObject
+                        && self.parameters[output_parameter].spec.cleanup
+                            == Cleanup::GdipDisposeImage
+                    {
+                        let index = self.parameters[parent_parameter]
+                            .input_index
+                            .expect("validated parent input");
+                        let Value::Resource(owner) = &args[index] else {
+                            unreachable!("validated parent resource")
+                        };
+                        gdi::validate_image_parent(owner)?;
+                    }
                 }
                 for guard in &aggregate_guards {
                     for (offset, resource) in guard.retained_resources() {

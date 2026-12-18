@@ -805,6 +805,18 @@ fail the requested initialization without adding an eager dependency to
 ordinary WinRT/COM imports. MAPI utility initialization is available only on
 the unsafe subpath and requires a configured provider.
 
+For screenshots, import `selectBitmap` and `readBitmapBgra` from
+`@microsoft/dynwinrt/win32`. Scope `using selected = selectBitmap(dc, bitmap)`
+around `bitBlt` with a managed memory DC and compatible bitmap. Leave the
+scope or call `selected.restore()` before `readBitmapBgra(dc, bitmap)`.
+It returns `{ width, height, stride, pixels }` with a top-down BGRA `Buffer`
+(four bytes per pixel, reserved alpha, 256 MiB limit). Pair `getDC(null)`
+with `releaseDC(null, screen)` in `finally`. GDI+ requires a **never-selected**
+source for `gdipCreateBitmapFromHBITMAP`; use `setBitmapBits` to copy captured
+pixels into a fresh 32-bit bitmap first. Use `gdipSaveImageToFile` with the PNG encoder CLSID
+`557CF406-1A04-11D3-9A73-0000F81EF32E` and no encoder parameters. See the
+[round trip](../../tests/e2e/runners/win32/screenshot-png.mjs).
+
 Fixed-IID COM factories such as `CreateBindCtx` and `SHCreateStreamOnFileW`
 require an initialized COM apartment on the calling thread (for example,
 `enterComApartment()` from `@microsoft/dynwinrt/com`). Their interface output

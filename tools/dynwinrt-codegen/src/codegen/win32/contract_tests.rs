@@ -1664,6 +1664,73 @@ fn notification_icon_builder_matches_shellapi_and_omits_ansi() {
 }
 
 #[test]
+fn gdiplus_bitmap_conversion_retains_the_source_and_save_hides_encoder_parameters() {
+    let Some(path) = metadata() else { return };
+    let gdip = "Windows.Win32.Graphics.GdiPlus";
+    let create = metadata_function(&path, gdip, "GdipCreateBitmapFromHBITMAP");
+    let save = metadata_function(&path, gdip, "GdipSaveImageToFile");
+
+    for (raw, index) in [(&create, 1), (&save, 3)] {
+        assert!(crate::win32_contracts::supports_null_only(raw, index));
+        let mut unrelated = raw.clone();
+        unrelated.name.push_str("Other");
+        assert!(!crate::win32_contracts::supports_null_only(
+            &unrelated, index
+        ));
+        let mut changed = raw.clone();
+        changed.parameters[index].typ.pointer_depth += 1;
+        assert!(!crate::win32_contracts::supports_null_only(&changed, index));
+        assert!(
+            Registry::builtin()
+                .unwrap()
+                .function_policy(&changed)
+                .is_err()
+        );
+    }
+
+    let create = project_one(create);
+    assert_eq!(create.parameters.len(), 1);
+    assert_eq!(create.runtime.call_contract.retained_parent(2), Some(0));
+    assert!(!create.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        create.runtime.parameters[2].cleanup,
+        Cleanup::GdipDisposeImage
+    );
+    assert_eq!(create.runtime.success_rule, SuccessRule::ReturnZero);
+    assert_eq!(
+        create.inputs,
+        [
+            InputExpression::Surface {
+                parameter_index: 0,
+                conversion: Conversion::ResourceInput(Cleanup::DeleteObject),
+            },
+            InputExpression::NullPointer,
+        ]
+    );
+
+    let save = project_one(save);
+    assert_eq!(save.parameters.len(), 3);
+    assert!(!save.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        save.runtime.parameters[0].resource_cleanup,
+        Cleanup::GdipDisposeImage
+    );
+    assert_eq!(save.runtime.success_rule, SuccessRule::ReturnZero);
+    assert_eq!(save.parameters[2].minimum_bytes, Some(16));
+    assert_eq!(save.parameters[2].alignment, Some(4));
+    assert!(!save.parameters[2].nullable);
+    assert_eq!(save.inputs[3], InputExpression::NullPointer);
+
+    for name in ["SelectObject", "GetDIBits"] {
+        let raw = metadata_function(&path, "Windows.Win32.Graphics.Gdi", name);
+        assert!(
+            crate::codegen::win32::validate_function(&raw).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_closed_contracts() {
     let Some(path) = metadata() else {
         return;
@@ -1890,7 +1957,7 @@ fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_c
         "GdipCreateFromHDC2",
         "GdipCreateFromHWND",
         "GdipCreateFromHWNDICM",
-        "GdipCreateBitmapFromHBITMAP",
+        "GdipSaveImageToStream",
         "GdipCreateCachedBitmap",
         "GdipCreateBitmapFromGraphics",
         "GdipCreateBitmapFromResource",

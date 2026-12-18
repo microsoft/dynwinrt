@@ -39,6 +39,8 @@ struct ResourceState {
     value: Option<usize>,
     activity: ResourceActivity,
     borrow_threads: Vec<ThreadId>,
+    gdi_selection: Option<Cleanup>,
+    bitmap_was_selected: bool,
     subsystem_retention: Option<SubsystemRetention>,
     parent: Option<OwnedResourceRetention>,
 }
@@ -75,6 +77,8 @@ impl ResourceControl {
                 value: Some(value),
                 activity: ResourceActivity::Idle,
                 borrow_threads: Vec::new(),
+                gdi_selection: None,
+                bitmap_was_selected: false,
                 subsystem_retention,
                 parent: None,
             }),
@@ -99,6 +103,9 @@ impl ResourceControl {
         let current = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
+            if state.gdi_selection == Some(Cleanup::DeleteObject) {
+                return Err(invalid_argument("bitmap is in use by a GDI selection"));
+            }
             match state.activity {
                 ResourceActivity::Idle => {
                     let Some(raw) = state.value else {
@@ -177,6 +184,11 @@ impl ResourceControl {
         let current = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
+            if let Some(kind) = state.gdi_selection
+                && (kind != Cleanup::DeleteDC || access != ResourceAccess::Borrow)
+            {
+                return Err(invalid_argument("resource is in use by a GDI selection"));
+            }
             match access {
                 ResourceAccess::Borrow => match state.activity {
                     ResourceActivity::Idle => {
@@ -479,6 +491,37 @@ pub struct OwnedResourceLease<'a> {
     _not_send: PhantomData<MutexGuard<'a, ()>>,
 }
 
+/// A long-lived borrow independent of the acquiring thread. Drawing calls
+/// can borrow the DC, but no other call may borrow the selected bitmap.
+pub(super) struct SelectionLease {
+    owner: Arc<OwnedResource>,
+    pub(super) raw: usize,
+}
+
+impl Drop for SelectionLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .owner
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.gdi_selection = None;
+    }
+}
+
+impl SelectionLease {
+    pub(super) fn mark_bitmap_selected(&self) {
+        let mut state = self
+            .owner
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.bitmap_was_selected = true;
+    }
+}
+
 impl Drop for OwnedResourceLease<'_> {
     fn drop(&mut self) {
         self.owner.control.release_borrow(self.owner_thread);
@@ -659,6 +702,38 @@ impl OwnedResource {
         self.control.active.load(Ordering::Acquire) != 0
     }
 
+    pub(super) fn selection_lease(self: &Arc<Self>, expected: Cleanup) -> Result<SelectionLease> {
+        if self.cleanup != expected {
+            return Err(invalid_argument(
+                "GDI selection requires a managed DeleteDC DC and DeleteObject bitmap",
+            ));
+        }
+        let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = state
+            .value
+            .ok_or_else(|| invalid_argument("closed GDI resource"))?;
+        if state.gdi_selection.is_some()
+            || state.activity != ResourceActivity::Idle
+            || self.has_async_leases()
+            || self.control.dependents.load(Ordering::Acquire) != 0
+        {
+            return Err(invalid_argument("GDI resource is already in use"));
+        }
+        state.gdi_selection = Some(expected);
+        Ok(SelectionLease {
+            owner: Arc::clone(self),
+            raw,
+        })
+    }
+
+    pub(super) fn bitmap_was_selected(&self) -> bool {
+        self.control
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bitmap_was_selected
+    }
+
     pub fn lease(&self, expected_cleanup: Cleanup) -> Result<OwnedResourceLease<'_>> {
         if self.cleanup != expected_cleanup {
             return Err(invalid_argument(
@@ -711,6 +786,9 @@ impl OwnedResource {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         loop {
+            if state.gdi_selection.is_some() {
+                return Err(invalid_argument("resource is in use by a GDI selection"));
+            }
             match state.activity {
                 ResourceActivity::Idle | ResourceActivity::Borrowed { .. } => {
                     let Some(raw) = state.value else {
@@ -769,6 +847,12 @@ impl OwnedResource {
                     return self.ensure_owner_thread("close");
                 }
                 self.control.ensure_no_dependents()?;
+                if state.gdi_selection.is_some() {
+                    return Err(windows_core::Error::new(
+                        ERROR_BUSY_HR,
+                        "resource is in use by a GDI selection",
+                    ));
+                }
                 match state.activity {
                     ResourceActivity::Idle => {
                         if self.has_async_leases() {

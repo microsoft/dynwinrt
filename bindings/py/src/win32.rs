@@ -74,6 +74,10 @@ use crate::win32_subsystem::{
     DynWin32SubsystemContext, init_gdi_plus, init_media_foundation, init_winsock, require_subsystem,
 };
 
+#[path = "win32_bitmap.rs"]
+mod bitmap;
+use bitmap::{DynWin32BitmapBgra, DynWin32SelectedBitmap};
+
 pub(crate) const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DESCRIPTOR_JSON_DEPTH: usize = 128;
 const MAX_MEMORYVIEW_NESTING: usize = 32;
@@ -1398,18 +1402,7 @@ impl DynWin32Resource {
         exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        match self.close_detached(py) {
-            Ok(()) => Ok(false),
-            Err(cleanup_error) if !exc_value.is_none() => {
-                if let Ok(module) = py.import("dynwinrt.dynwinrt")
-                    && let Ok(append) = module.getattr("_dynwinrt_append_exception_cause")
-                {
-                    let _ = append.call1((exc_value, cleanup_error.value(py)));
-                }
-                Ok(false)
-            }
-            Err(cleanup_error) => Err(cleanup_error),
-        }
+        finish_cleanup(py, exc_value, self.close_detached(py))
     }
 
     fn __repr__(&self) -> String {
@@ -1419,6 +1412,25 @@ impl DynWin32Resource {
             self.cleanup(),
             self.inner.is_closed(),
         )
+    }
+}
+
+fn finish_cleanup(
+    py: Python<'_>,
+    exc_value: &Bound<'_, PyAny>,
+    result: PyResult<()>,
+) -> PyResult<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(cleanup_error) if !exc_value.is_none() => {
+            if let Ok(module) = py.import("dynwinrt.dynwinrt")
+                && let Ok(append) = module.getattr("_dynwinrt_append_exception_cause")
+            {
+                let _ = append.call1((exc_value, cleanup_error.value(py)));
+            }
+            Ok(false)
+        }
+        Err(cleanup_error) => Err(cleanup_error),
     }
 }
 
@@ -4034,6 +4046,26 @@ fn with_enum_handle<T>(
 
 #[pymethods]
 impl DynWin32 {
+    /// Select a managed bitmap into a memory DC until restore() or context exit.
+    #[staticmethod]
+    fn select_bitmap(
+        py: Python<'_>,
+        dc: &DynWin32Resource,
+        bitmap: &DynWin32Resource,
+    ) -> PyResult<DynWin32SelectedBitmap> {
+        bitmap::select_bitmap(py, dc, bitmap)
+    }
+
+    /// Copy a deselected bitmap into top-down 32-bit BGRA bytes.
+    #[staticmethod]
+    fn read_bitmap_bgra(
+        py: Python<'_>,
+        dc: &Bound<'_, PyAny>,
+        bitmap: &DynWin32Resource,
+    ) -> PyResult<DynWin32BitmapBgra> {
+        bitmap::read_bitmap_bgra(py, dc, bitmap)
+    }
+
     #[staticmethod]
     fn enum_windows(py: Python<'_>) -> PyResult<Vec<usize>> {
         py.detach(dynwinrt::win32::enumeration::windows)
@@ -5158,6 +5190,8 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
     m.add_class::<DynWin32>()?;
     m.add_class::<DynWin32Unsafe>()?;
     m.add_class::<DynWin32Resource>()?;
+    m.add_class::<DynWin32SelectedBitmap>()?;
+    m.add_class::<DynWin32BitmapBgra>()?;
     m.add_class::<DynWin32NativeStruct>()?;
     m.add_class::<DynWin32Value>()?;
     m.add_class::<DynWin32Function>()?;

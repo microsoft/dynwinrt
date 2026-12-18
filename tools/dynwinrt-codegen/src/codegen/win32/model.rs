@@ -308,29 +308,8 @@ pub(super) fn validate_function_with_policy(
                 && parameter.direction == RawDirection::In
                 && parameter.typ.pointer_depth == 1
                 && matches!(parameter.typ.base, RawBaseType::Void);
-            let opaque_borrowed_input = matches!(
-                parameter.typ.base,
-                RawBaseType::Named {
-                    kind: RawNamedKind::OpaquePointerHandle,
-                    ..
-                }
-            ) && parameter.typ.pointer_depth == 1
-                && matches!(parameter.direction, RawDirection::In | RawDirection::InOut);
             let forced_null_pointer = if policy.null_pointer_only(parameter_index) {
-                let valid_standard_null = parameter.direction == RawDirection::In
-                    && parameter.nullable
-                    && (parameter.typ.pointer_depth > 0
-                        || matches!(
-                            parameter.typ.base,
-                            RawBaseType::Named {
-                                kind: RawNamedKind::DataPointer
-                                    | RawNamedKind::StringPointer { .. }
-                                    | RawNamedKind::FunctionPointer
-                                    | RawNamedKind::ComInterface { .. },
-                                ..
-                            }
-                        ));
-                if buffer.is_some() || !(valid_standard_null || opaque_borrowed_input) {
+                if !crate::win32_contracts::supports_null_only(raw, parameter_index) {
                     return Err(format!(
                         "null-pointer-only evidence conflicts with native parameter `{}`",
                         parameter.name

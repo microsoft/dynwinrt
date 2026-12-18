@@ -20,6 +20,8 @@ use windows::Win32::Foundation::HANDLE;
 
 use super::{com, win32_subsystem, DynWin32SubsystemContext, DynWinRTValue, WinGUID};
 
+#[path = "win32_bitmap.rs"]
+mod bitmap;
 #[path = "win32_boundary.rs"]
 pub(super) mod boundary;
 #[path = "win32_call_error.rs"]
