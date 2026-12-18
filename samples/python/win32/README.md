@@ -122,6 +122,39 @@ python-win32-com-ok
 
 ### Tray icon
 
+Start with [tray_icon.py](tray_icon.py). The sample-local
+[TrayIcon helper](tray_icon_helper.py) owns the Win32 resources. The caller
+chooses the actions and how long to run:
+
+```python
+import asyncio
+from datetime import datetime, timezone
+from tray_icon_helper import MenuItem, TrayIcon
+
+
+async def main():
+    def update_tooltip():
+        tray.set_tooltip(f"Updated at {datetime.now(timezone.utc).isoformat()}")
+
+    tray = TrayIcon(
+        "dynwinrt Python tray sample",
+        on_click=lambda x, y: print("Tray icon clicked."),
+        menu=[
+            MenuItem("Update tooltip", update_tooltip),
+            MenuItem("Exit", lambda: tray.close()),
+        ],
+    )
+    await tray.show()
+
+
+asyncio.run(main())
+```
+
+This example runs until **Exit** or cancellation. Callbacks can be synchronous
+or asynchronous. `on_click` receives signed screen coordinates on mouse or
+keyboard selection, not the accompanying button-up event. `show()` waits for
+cleanup before returning or propagating a callback error.
+
 `.\run.ps1 -Sample tray` shows an information icon for 10 seconds by default.
 Check the notification area overflow if it is hidden. Right-click and choose
 **Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
@@ -147,8 +180,8 @@ NIM_DELETE: True
 
 The sample uses generated notification flags and decodes `WM_APP + 1` with
 `loword` and `hiword`. `signed_loword` and `signed_hiword` preserve negative
-screen coordinates. `await win.track_popup_menu_async(menu, x, y)` waits for
-a selection or dismissal without blocking the event loop.
+screen coordinates. A single `track_popup_menu_async` task lets the helper
+ignore duplicate right-clicks and restore the icon even while the menu is open.
 
 `TaskbarCreated` restores the icon, current tooltip, and version after Explorer
 restarts. On exit, timeout, or Ctrl+C the sample requests deletion and the
