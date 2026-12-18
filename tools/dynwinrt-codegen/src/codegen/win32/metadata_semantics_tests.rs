@@ -5,6 +5,52 @@ use super::{ir::*, test_support::*, *};
 use crate::win32_metadata::*;
 
 #[test]
+fn synchronous_enumerations_require_exact_callback_and_context_evidence() {
+    let Some(path) = metadata() else { return };
+    for (namespace, names) in [
+        (
+            "Windows.Win32.UI.WindowsAndMessaging",
+            &["EnumWindows", "EnumThreadWindows", "EnumChildWindows"][..],
+        ),
+        ("Windows.Win32.Graphics.Gdi", &["EnumDisplayMonitors"][..]),
+    ] {
+        let mut raw = parse_apis(&path, namespace, "Apis").unwrap();
+        raw.functions.retain(|f| names.contains(&f.name.as_str()));
+        let js = project_apis(&raw);
+        let py = project_apis_py(&raw);
+        assert_eq!(
+            js.projected.enumerations.len(),
+            names.len(),
+            "{:?}",
+            js.omitted
+        );
+        assert_eq!(
+            py.projected.enumerations.len(),
+            names.len(),
+            "{:?}",
+            py.omitted
+        );
+        for mut f in raw.functions {
+            let mut uncontracted = f.clone();
+            uncontracted.name.push_str("Other");
+            uncontracted.entry_point = uncontracted.name.clone();
+            uncontracted.evidence = None;
+            let rejected = project_apis(&apis(vec![uncontracted]));
+            assert_eq!(rejected.complete_count(), 0);
+            assert!(
+                rejected.omitted[0]
+                    .reason
+                    .contains("managed callback thunks")
+            );
+            f.parameters.last_mut().unwrap().typ = scalar(RawScalar::U32);
+            let drifted = apis(vec![f]);
+            assert_eq!(project_apis(&drifted).complete_count(), 0);
+            assert_eq!(project_apis_py(&drifted).complete_count(), 0);
+        }
+    }
+}
+
+#[test]
 fn metadata_complete_exports_do_not_require_method_allowlisting() {
     let Some(path) = metadata() else { return };
     for (namespace, name, abi, shape) in [

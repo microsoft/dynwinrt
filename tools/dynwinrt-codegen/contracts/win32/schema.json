@@ -405,6 +405,17 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["kind", "operation", "callback", "context"],
+          "properties": {
+            "kind": { "const": "synchronous-enumeration" },
+            "operation": { "enum": ["windows", "child-windows", "thread-windows", "display-monitors"] },
+            "callback": { "type": "integer", "minimum": 0, "maximum": 2 },
+            "context": { "type": "integer", "minimum": 1, "maximum": 3 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": [
             "kind",
             "operation",

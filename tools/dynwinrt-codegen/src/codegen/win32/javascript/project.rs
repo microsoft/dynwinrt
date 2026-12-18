@@ -10,8 +10,8 @@ use crate::win32_metadata::{RawApis, RawConstant, RawConstantValue, RawHandleCon
 
 use super::super::shared::{
     ir::{
-        EnumDefinition, EnumUnderlying, FunctionContract, LoweredFunction, LoweredInput,
-        LoweredParameter, LoweredResultDelivery, NativeAggregateKind, NativeLayout,
+        EnumDefinition, EnumUnderlying, Enumeration, FunctionContract, LoweredFunction,
+        LoweredInput, LoweredParameter, LoweredResultDelivery, NativeAggregateKind, NativeLayout,
         NativeOutputFieldKind, OmittedFunction, ParameterContract, Scalar, StringEncoding,
         Subsystem, ValueType,
     },
@@ -31,6 +31,10 @@ use super::ir::{
 
 pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
     let lowered = lower::lower_apis(raw);
+    let mut enumerations = lowered.enumerations;
+    for f in &mut enumerations {
+        f.name = camel_case(&f.name);
+    }
     let mut async_functions = lowered
         .async_functions
         .into_iter()
@@ -50,7 +54,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
         .collect::<Vec<_>>();
 
     let (mut functions, surviving_enums, native_layouts, layout_symbols, layout_omissions) =
-        disambiguate_native_layouts(raw, candidate_functions, &async_functions);
+        disambiguate_native_layouts(raw, candidate_functions, &async_functions, &enumerations);
     omitted.extend(layout_omissions);
     functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
     async_functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
@@ -62,7 +66,10 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
         .map(|b| (b.layout_namespace.clone(), b.layout_name.clone()))
         .collect::<BTreeSet<_>>();
 
-    let mut reserved_alias_names = BTreeSet::new();
+    let mut reserved_alias_names = enumerations
+        .iter()
+        .map(|f| f.name.clone())
+        .collect::<BTreeSet<_>>();
     for (symbol, layout) in &native_layouts {
         if !builder_keys.contains(&(layout.namespace.clone(), layout.name.clone())) {
             reserved_alias_names.insert(symbol.clone());
@@ -81,6 +88,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
         &native_layouts,
         &native_builders,
     );
+    claimed_exports.extend(enumerations.iter().map(|f| f.name.clone()));
     let pod_structs = project_pod_structs(
         &native_layouts,
         &layout_symbols,
@@ -119,6 +127,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
             pod_structs,
             native_builders,
             async_functions,
+            enumerations,
         },
         omitted: omitted
             .into_iter()
@@ -289,6 +298,7 @@ fn disambiguate_native_layouts(
     raw: &RawApis,
     candidates: Vec<(FunctionContract, ProjectedFunction)>,
     async_functions: &[ProjectedAsyncFunction],
+    enumerations: &[Enumeration],
 ) -> (
     Vec<ProjectedFunction>,
     BTreeMap<(String, String), EnumDefinition>,
@@ -302,6 +312,7 @@ fn disambiguate_native_layouts(
 
     let (final_entries, final_symbols) = loop {
         let mut higher_priority = BTreeSet::from(["Apis".to_string()]);
+        higher_priority.extend(enumerations.iter().map(|f| f.name.clone()));
         for f in async_functions {
             higher_priority.insert(f.js_name.clone());
         }
@@ -320,6 +331,9 @@ fn disambiguate_native_layouts(
 
         let mut by_key = BTreeMap::<(String, String), NativeLayout>::new();
         let mut unresolvable = BTreeSet::<(String, String)>::new();
+        for rect in enumerations.iter().filter_map(|f| f.rect.as_ref()) {
+            record_layout_with_nested(rect, &mut by_key, &mut unresolvable);
+        }
         for (_, function) in &active {
             for layout in function_native_layouts(function) {
                 record_layout_with_nested(layout, &mut by_key, &mut unresolvable);

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::shared::{
+    ir::EnumerationKind,
     lower::direct_scalar_return_delivery_guaranteed,
     metadata::{
         abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
@@ -38,6 +39,7 @@ pub(crate) fn export_names(apis: &ProjectedApis) -> Vec<String> {
         }
     }
     result.extend(apis.async_functions.iter().map(|f| f.js_name.clone()));
+    result.extend(apis.enumerations.iter().map(|f| f.name.clone()));
     result.extend(
         collect_subsystems(apis)
             .into_iter()
@@ -397,6 +399,28 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
         render_async_function_js(&mut output, function);
         output.push('\n');
     }
+    for f in &apis.enumerations {
+        let name = &f.name;
+        let (args, result) = match f.kind {
+            EnumerationKind::Windows => ("", "DynWin32.enumWindows()".into()),
+            EnumerationKind::ChildWindows => ("parent", "DynWin32.enumChildWindows(parent)".into()),
+            EnumerationKind::ThreadWindows => {
+                ("threadId", "DynWin32.enumThreadWindows(threadId)".into())
+            }
+            EnumerationKind::DisplayMonitors => {
+                let rect = native_layouts.symbol(f.rect.as_ref().expect("validated monitor RECT"));
+                (
+                    "hdc, clip",
+                    format!(
+                        "DynWin32.enumDisplayMonitors(hdc, clip == null ? null : [clip.left, clip.top, clip.right, clip.bottom]).map(({{ monitor, ...bounds }}) => ({{ monitor, rect: new {rect}(bounds) }}))"
+                    ),
+                )
+            }
+        };
+        output.push_str(&format!(
+            "function {name}({args}) {{\n  return {result}\n}}\nexports.{name} = {name}\n\n"
+        ));
+    }
     output.push_str("const Apis = Object.freeze({\n");
     for subsystem in &subsystems {
         let initializer = subsystem_initializer(*subsystem);
@@ -410,6 +434,9 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
     }
     for function in &apis.async_functions {
         output.push_str(&format!("  {}: {},\n", function.js_name, function.js_name));
+    }
+    for f in &apis.enumerations {
+        output.push_str(&format!("  {0}: {0},\n", f.name));
     }
     for constant in &apis.constants {
         output.push_str(&format!("  {0}: exports.{0},\n", constant.name));
@@ -1244,6 +1271,9 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
     output.push('\n');
 
     let mut handles = BTreeSet::new();
+    for f in &apis.enumerations {
+        handles.extend(f.kind.handles().iter().map(|s| s.to_string()));
+    }
     if !apis.async_functions.is_empty() {
         handles.insert("HANDLE".to_string());
     }
@@ -1490,7 +1520,27 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             function.js_name
         ));
     }
+    for f in &apis.enumerations {
+        let signature = match f.kind {
+            EnumerationKind::Windows => "(): HWND[]".into(),
+            EnumerationKind::ChildWindows => {
+                format!("(parent: {} | null): HWND[]", handle_input_dts_type("HWND"))
+            }
+            EnumerationKind::ThreadWindows => "(threadId: number): HWND[]".into(),
+            EnumerationKind::DisplayMonitors => {
+                let rect = native_layouts.symbol(f.rect.as_ref().expect("validated monitor RECT"));
+                format!(
+                    "(hdc: {} | null, clip: {rect} | null): {{ readonly monitor: HMONITOR; readonly rect: {rect} }}[]",
+                    handle_input_dts_type("HDC")
+                )
+            }
+        };
+        output.push_str(&format!("export declare function {}{signature}\n", f.name));
+    }
     output.push_str("\nexport declare const Apis: Readonly<{\n");
+    for f in &apis.enumerations {
+        output.push_str(&format!("  {0}: typeof {0}\n", f.name));
+    }
     for subsystem in &subsystems {
         let initializer = subsystem_initializer(*subsystem);
         output.push_str(&format!("  {initializer}: typeof {initializer}\n"));

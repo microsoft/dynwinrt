@@ -64,6 +64,8 @@ pub mod module;
 use module::SystemModule;
 #[path = "win32_clipboard.rs"]
 mod clipboard;
+#[path = "win32_enum.rs"]
+pub mod enumeration;
 #[path = "win32_message_window.rs"]
 pub mod message_window;
 pub use clipboard::{clear_clipboard, read_clipboard_text, write_clipboard_text};

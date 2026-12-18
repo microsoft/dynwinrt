@@ -149,6 +149,19 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
             |e| matches!(e, FunctionEffect::ResultContract { contract } if contract.target == ResultTarget::Return {} && contract.may_be_unavailable()),
         ),
         (
+            json!({"kind":"synchronous-enumeration","operation":"windows","callback":0,"context":1}),
+            |e| {
+                matches!(
+                    e,
+                    FunctionEffect::SynchronousEnumeration {
+                        operation: crate::codegen::win32::shared::ir::EnumerationKind::Windows,
+                        callback: 0,
+                        context: 1,
+                    }
+                )
+            },
+        ),
+        (
             json!({"kind":"overlapped-io","operation":"read","roles":["file","buffer","count","transferred","overlapped"]}),
             |e| {
                 matches!(

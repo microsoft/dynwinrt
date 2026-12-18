@@ -267,7 +267,8 @@ of a dynamic projection.
 29. [x] Ship Flat Win32 Python support (`dynwinrt.win32`, `dynwinrt.win32.abi`,
         `dynwinrt.win32.unsafe` over pure-Rust core `crates/dynwinrt/src/win32*.rs`,
         `--lang py` + `--emit-wheel` with `WIN32_PY_MANIFEST_VERSION = 1`,
-        full 182-namespace census parity with JS — 9,504 complete functions,
+        full 182-namespace census parity with JS — 9,508 complete functions,
+        including bounded window and monitor enumeration snapshots,
         GDI+ offscreen drawing with parent-image retention and pixel readback,
         522 POD structs with PEP 688 `memoryview`, 71,626 constants, shared
         `NewType` handle brands, `shell_notify_icon_w` with a `NOTIFYICONDATAW`

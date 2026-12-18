@@ -58,6 +58,9 @@ pub fn project_apis(raw: &RawApis) -> ProjectionResult {
 }
 
 pub fn validate_function(function: &crate::win32_metadata::RawFunction) -> Result<(), String> {
+    if model::validate_enumeration(function).is_some() {
+        return Ok(());
+    }
     model::validate_function(function).map(|_| ())
 }
 

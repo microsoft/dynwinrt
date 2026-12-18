@@ -153,10 +153,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         generated_files.push(pyi_path);
     }
 
-    assert!(
-        py_namespaces > 0,
-        "expected generated Python Win32 namespaces"
-    );
+    assert_eq!((py_namespaces, py_complete), (182, 9_508));
     assert_eq!(
         (py_namespaces, py_complete, py_pods, py_constants),
         (js_namespaces, js_complete, js_pods, js_constants),
