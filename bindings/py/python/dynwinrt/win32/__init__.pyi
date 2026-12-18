@@ -423,6 +423,7 @@ class DynWin32:
         value: DynWinRTValue | DynComValue | None,
         iid: _GuidLike,
         nullable: bool = ...,
+        allow_subsystem: bool = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def null_pointer() -> DynWin32Value: ...

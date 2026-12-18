@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from _helpers import setup_generated_imports
 
+CLSID_SHELL_LINK = "00021401-0000-0000-c000-000000000046"
+IID_ISHELLLINKW = "000214f9-0000-0000-c000-000000000046"
 IID_IBINDCTX = "0000000e-0000-0000-c000-000000000046"
 IID_IMONIKER = "0000000f-0000-0000-c000-000000000046"
 IID_IMFSAMPLE = "c40a00f2-b93a-4d80-ae8c-5a1c634f58e4"
@@ -22,9 +24,9 @@ def main() -> None:
 
     from com import IBindCtx, IMFSample, IStream, STREAM_SEEK
     from dynwinrt.com import (
-        COINIT_MULTITHREADED, ComApartment, DynComSafeArray, DynComVariant, from_winrt, project_as, to_winrt,
+        COINIT_APARTMENTTHREADED, ComApartment, DynComSafeArray, DynComVariant, from_winrt, project_as, to_winrt,
     )
-    from dynwinrt.com.abi import DynComValue
+    from dynwinrt.com.abi import DynComValue, co_create_instance
     from dynwinrt.com.unsafe import DynComRawOwnedComPointer, DynComRawPointer
     from dynwinrt.win32 import DynWin32CallError
     from dynwinrt.win32.abi import DynWin32
@@ -42,15 +44,32 @@ def main() -> None:
         create_item_moniker,
     )
     from win32.windows.win32.ui.shell import (
+        i_unknown_set_site,
         sh_create_stream_on_file_ex,
         sh_create_stream_on_file_w,
     )
+    from win32.windows.win32.ui.shell.apis import _bind_IUnknown_SetSite_plan
+
+    raises = TestCase().assertRaisesRegex
 
     def check_interface(value: DynComValue, iid: str) -> None:
         assert isinstance(value, DynComValue)
         assert isinstance(co_is_handler_connected(value), bool)
         with value.query_interface(iid) as queried:
             assert not queried.is_released()
+            assert isinstance(co_is_handler_connected(queried), bool)
+
+    def check_site(sample: DynComValue, media_type: DynComValue) -> None:
+        with co_create_instance(CLSID_SHELL_LINK, IID_ISHELLLINKW) as link, create_bind_ctx().bind_ctx as ordinary:
+            assert i_unknown_set_site(link, ordinary).status == 0
+            for retained in (sample, media_type):
+                with raises(ValueError, "subsystem-dependent"):
+                    i_unknown_set_site(link, retained)
+            iid = "00000000-0000-0000-c000-000000000046"
+            borrowed = DynWin32.com_object(sample, iid, False, True)
+            with raises(ValueError, "subsystem-dependent"):
+                _bind_IUnknown_SetSite_plan().invoke_i32([DynWin32.com_object(link, iid), borrowed])
+            assert i_unknown_set_site(link, None).status == 0
 
     def probe() -> None:
         # Use the generated owned-output contract without opening a new MF context.
@@ -58,20 +77,27 @@ def main() -> None:
         assert DynWin32.to_int(call.return_value) == 0
         DynWin32.to_com_object(call.outputs[0]).release()
 
+    def check_raw_guards(alias: DynComValue, iid: str) -> None:
+        guarded = "cannot detach a subsystem-dependent COM reference"
+        with raises(ValueError, guarded):
+            DynComRawOwnedComPointer.add_ref(alias)
+        with raises(ValueError, guarded):
+            DynComRawOwnedComPointer.query_interface(alias, iid)
+        with raises(ValueError, guarded):
+            DynComRawPointer.from_managed_borrowed(alias)
+
     def check_last_alias(alias: DynComValue, iid: str) -> None:
-        raises = TestCase().assertRaisesRegex
         with alias:
             probe()
             check_interface(alias, iid)
-            guarded = "cannot detach a subsystem-dependent COM reference"
-            with raises(ValueError, guarded):
-                DynComRawOwnedComPointer.add_ref(alias)
-            with raises(ValueError, guarded):
-                DynComRawOwnedComPointer.query_interface(alias, iid)
-            with raises(ValueError, guarded):
-                DynComRawPointer.from_managed_borrowed(alias)
+            check_raw_guards(alias, iid)
         with raises(DynWin32CallError, "Media Foundation subsystem is not initialized"):
             probe()
+
+    def check_receiver(value: DynComValue, sample: DynComValue) -> None:
+        with project_as(value, IBindCtx) as ctx:
+            with raises(ValueError, "receiver without subsystem retention"):
+                ctx.register_object_param("k", sample)
 
     def check_sample_attribute() -> None:
         key = str(uuid4())
@@ -80,13 +106,36 @@ def main() -> None:
                 a = owners.enter_context(mf_create_sample(mf).sample)
                 projection = owners.enter_context(project_as(a, IMFSample))
                 with mf_create_sample(mf).sample as b:
-                    with create_bind_ctx().bind_ctx as raw, project_as(raw, IBindCtx) as ctx:
-                        with TestCase().assertRaisesRegex(ValueError, "receiver without subsystem retention"):
-                            ctx.register_object_param("k", b)
+                    with create_bind_ctx().bind_ctx as raw:
+                        check_receiver(raw, b)
                     projection.set_unknown(key, b)
                 alias = projection.get_unknown(key, IID_IMFSAMPLE)
                 projection.delete_item(key)
         check_last_alias(alias, IID_IMFSAMPLE)
+
+    def check_bind_ctx_attribute() -> None:
+        key = str(uuid4())
+        with init_media_foundation() as mf, mf_create_sample(mf).sample as a, project_as(a, IMFSample) as projection:
+            with mf_create_sample(mf).sample as b, create_bind_ctx().bind_ctx as c:
+                projection.set_unknown(key, c)
+                with projection.get_unknown(key, IID_IBINDCTX) as alias:
+                    projection.delete_item(key)
+                    queried = alias.query_interface(IID_IBINDCTX)
+                    for value in (alias, queried):
+                        check_receiver(value, b)
+                        check_raw_guards(value, IID_IBINDCTX)
+        check_last_alias(queried, IID_IBINDCTX)
+
+    def check_mixed_array() -> None:
+        with init_media_foundation() as mf, mf_create_sample(mf).sample as b, create_bind_ctx().bind_ctx as c:
+            with DynComSafeArray.from_unknown([c, b]) as array:
+                ordinary, retained = array.to_interfaces()
+        with ordinary:
+            check_receiver(ordinary, retained)
+            DynComRawOwnedComPointer.add_ref(ordinary).release()
+            # MF must shut down while the ordinary element is still live.
+            check_last_alias(retained, IID_IMFSAMPLE)
+            check_interface(ordinary, IID_IBINDCTX)
 
     def nested_variant(value: DynComValue) -> DynComVariant:
         with DynComVariant.from_unknown(value) as item, DynComSafeArray.from_variant([item]) as array:
@@ -119,8 +168,11 @@ def main() -> None:
             assert mf.closed
             check_interface(sample.sample, IID_IMFSAMPLE)
             check_interface(media_type.media_type, IID_IMFMEDIATYPE)
+            check_site(sample.sample, media_type.media_type)
         assert sample.sample.is_released() and media_type.media_type.is_released()
         check_sample_attribute()
+        check_bind_ctx_attribute()
+        check_mixed_array()
         for create, iid in (
             (lambda ctx: mf_create_sample(ctx).sample, IID_IMFSAMPLE),
             (lambda ctx: mf_create_media_type(ctx).media_type, IID_IMFMEDIATYPE),
@@ -150,7 +202,7 @@ def main() -> None:
     stgm_share_exclusive = 0x10
     stgm_create_readwrite = 0x1002
     file_attribute_normal = 0x80
-    with ComApartment(COINIT_MULTITHREADED):
+    with ComApartment(COINIT_APARTMENTTHREADED):
         try:
             missing = sh_create_stream_on_file_w(str(path), stgm_share_exclusive)
             assert missing.status < 0 and missing.stream is None

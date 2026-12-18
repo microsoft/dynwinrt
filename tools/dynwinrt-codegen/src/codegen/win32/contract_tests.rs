@@ -22,6 +22,44 @@ use crate::win32_metadata::{
 };
 
 #[test]
+fn win32_call_scoped_com_input_is_not_inferred_from_iunknown() {
+    use crate::codegen::win32::{generate_apis_files, generate_apis_py_files, test_support::apis};
+    let Some(path) = metadata() else { return };
+    for (name, scoped) in [
+        ("CoIsHandlerConnected", true),
+        ("CoDisconnectObject", false),
+    ] {
+        let raw = metadata_function(&path, "Windows.Win32.System.Com", name);
+        assert_eq!(semantic(&raw).parameters[0].call_scoped_com_input, scoped);
+        let container = apis(vec![raw]);
+        let (js, _) = generate_apis_files(&container, "@test/runtime/win32");
+        let (py, _) = generate_apis_py_files(&container);
+        for (source, helper, args) in [
+            (
+                js.js,
+                "DynWin32.comObject(",
+                if scoped { "false, true" } else { "false" },
+            ),
+            (
+                py.py,
+                "_DynWin32.com_object(",
+                if scoped { "False, True" } else { "False" },
+            ),
+        ] {
+            let (_, call) = source
+                .split_once(helper)
+                .unwrap_or_else(|| panic!("{name}: missing {helper}"));
+            assert!(
+                call.split_once(", ").unwrap().1.starts_with(&format!(
+                    "\"00000000-0000-0000-c000-000000000046\", {args})"
+                )),
+                "{name}: {call}"
+            );
+        }
+    }
+}
+
+#[test]
 fn win32_fixed_iid_rejects_missing_or_mismatched_ownership() {
     use crate::codegen::win32::test_support::{
         parameter, project_with_policy, scalar, synthetic_function,

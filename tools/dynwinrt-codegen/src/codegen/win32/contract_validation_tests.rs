@@ -125,6 +125,9 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
         (json!({"kind":"raw-handle-input","parameter":1}), |e| {
             matches!(e, FunctionEffect::RawHandleInput { parameter: 1 })
         }),
+        (json!({"kind":"call-scoped-com-input","parameter":0}), |e| {
+            matches!(e, FunctionEffect::CallScopedComInput { parameter: 0 })
+        }),
         (json!({"kind":"return-status","status":"zero"}), |e| {
             matches!(
                 e,
@@ -247,6 +250,35 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
         let mut extra = value;
         extra["runtimeMethod"] = "unchecked".into();
         assert!(serde_json::from_value::<FunctionEffect>(extra).is_err());
+    }
+}
+
+#[test]
+fn call_scoped_com_input_rejects_other_selectors_and_parameters() {
+    let audited = Registry::builtin()
+        .unwrap()
+        .functions
+        .get(&(
+            "Windows.Win32.System.Com".into(),
+            "Apis".into(),
+            "CoIsHandlerConnected".into(),
+        ))
+        .unwrap();
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_eq!(
+        schema["$defs"]["functionEntry"]["then"]["properties"]["selector"]["const"],
+        serde_json::to_value(&audited.selector).unwrap()
+    );
+    for change in [
+        (|entry: &mut FunctionEntry| entry.selector.name = "CoDisconnectObject".into())
+            as fn(&mut FunctionEntry),
+        |entry| entry.selector.entry_point = "CoDisconnectObject".into(),
+        |entry| entry.selector.source_fingerprint = "B".repeat(64),
+        |entry| entry.contracts[0] = FunctionEffect::CallScopedComInput { parameter: 1 },
+    ] {
+        let mut invalid = audited.clone();
+        change(&mut invalid);
+        assert!(Registry::validate(vec![invalid], vec![], vec![]).is_err());
     }
 }
 

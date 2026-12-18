@@ -37,6 +37,7 @@ pub struct ComObject {
     raw: IUnknown,
     // Declaration order keeps the native subsystem alive through Release.
     subsystem: Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>,
+    factory_origin: bool,
     known_iid: GUID,
     is_inspectable: bool,
 }
@@ -45,6 +46,9 @@ pub struct ComObject {
 pub trait ComQuerySource {
     fn unknown(&self) -> &IUnknown;
     fn retention(&self) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>;
+    fn factory_origin(&self) -> bool {
+        false
+    }
 }
 
 impl ComQuerySource for IUnknown {
@@ -63,6 +67,9 @@ impl ComQuerySource for ComObject {
     fn retention(&self) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>> {
         self.subsystem_retention()
     }
+    fn factory_origin(&self) -> bool {
+        self.factory_origin
+    }
 }
 
 impl ComObject {
@@ -72,6 +79,7 @@ impl ComObject {
         Self {
             raw,
             subsystem: None,
+            factory_origin: false,
             known_iid: GUID::zeroed(),
             is_inspectable: false,
         }
@@ -82,8 +90,11 @@ impl ComObject {
     ///
     /// Sets `known_iid = *iid` and marks `is_inspectable = (*iid == IInspectable::IID)`.
     /// Never infers or inherits `is_inspectable` across arbitrary `QueryInterface` calls.
+    /// Pass `&ComObject` directly to preserve its lease. For a windows-rs
+    /// cast, specify the target explicitly: `&x.cast::<IUnknown>().unwrap()`.
     pub fn query_interface(source: &impl ComQuerySource, iid: &GUID) -> result::Result<Self> {
         let retention = source.retention();
+        let factory_origin = source.factory_origin();
         let source = source.unknown();
         if source.as_raw().is_null() {
             return Err(result::Error::WindowsError(
@@ -109,7 +120,7 @@ impl ComObject {
         Ok(unsafe {
             Self::from_verified_abi(IUnknown::from_raw(result), *iid, *iid == IInspectable::IID)
         }
-        .with_subsystem_retention(retention))
+        .with_subsystem_lease(retention, factory_origin))
     }
 
     /// Wrap an `IUnknown` whose interface provenance was verified at a native
@@ -141,6 +152,7 @@ impl ComObject {
         Self {
             raw,
             subsystem: None,
+            factory_origin: false,
             known_iid,
             is_inspectable,
         }
@@ -154,10 +166,26 @@ impl ComObject {
     }
 
     pub fn with_subsystem_retention(
-        mut self,
+        self,
         retention: Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>,
     ) -> Self {
+        self.with_subsystem_lease(retention, false)
+    }
+
+    /// Only the audited factory identity may receive subsystem-dependent inputs.
+    /// A method result can retain the subsystem without sharing that identity.
+    pub fn factory_origin(&self) -> bool {
+        self.factory_origin
+    }
+
+    /// Restore a managed lease. Preserve factory origin only for the same COM identity.
+    pub fn with_subsystem_lease(
+        mut self,
+        retention: Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>,
+        factory_origin: bool,
+    ) -> Self {
         if self.subsystem.is_none() {
+            self.factory_origin = retention.is_some() && factory_origin;
             self.subsystem = retention;
         }
         self
@@ -402,6 +430,8 @@ impl WinRTValue {
 
     /// Query `source` for `iid` via `QueryInterface` and wrap the result with
     /// verified provenance.
+    /// Pass `&ComObject` directly to preserve its lease, or use an explicit
+    /// `&x.cast::<IUnknown>().unwrap()` instead of `&x.cast().unwrap()`.
     #[inline]
     pub fn query_interface(source: &impl ComQuerySource, iid: &GUID) -> result::Result<Self> {
         ComObject::query_interface(source, iid).map(Self::Object)

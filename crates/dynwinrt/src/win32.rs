@@ -1388,6 +1388,15 @@ impl CallPlan {
         &self.entry_point
     }
 
+    /// Recheck call-scoped borrows at dispatch: an input carrier can be reused
+    /// with a different plan than the one that requested it.
+    pub fn allows_subsystem_com_input(&self, index: usize) -> bool {
+        index == 0
+            && self.dll.eq_ignore_ascii_case("ole32.dll")
+            && self.entry_point == "CoIsHandlerConnected"
+            && self.input_count == 1
+    }
+
     pub fn input_count(&self) -> usize {
         self.input_count
     }
@@ -2060,7 +2069,7 @@ impl CallPlan {
             result_owners.reserve(self.owned_result_capacity)?;
         }
         if self.has_com_outputs() {
-            result_owners.prepare_com(self.output_count, &self.contract)?;
+            result_owners.prepare_com(self)?;
         }
         // Fail closed before retiring any typed output buffer if an untyped
         // aggregate pointer argument still holds pending raw cleanup targets.

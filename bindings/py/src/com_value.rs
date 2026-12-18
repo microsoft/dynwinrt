@@ -40,7 +40,7 @@ use crate::com_automation::{
     variant_has_com_interfaces_off_gil,
 };
 use crate::com_borrowed::{
-    OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
+    ExtractionContext, OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
 };
 use crate::com_input::{
     encode_pstr, encode_pwstr, parse_bool_strict, parse_char16, parse_f32_strict, parse_f64_strict,
@@ -2258,8 +2258,9 @@ impl DynComValue {
         let object = object.into();
         if let Some(retention) = object.subsystem_retention() {
             slot.subsystem = Some(retention);
+            slot.factory_origin = object.factory_origin();
         }
-        let object = object.with_subsystem_retention(slot.subsystem.clone());
+        let object = object.with_subsystem_lease(slot.subsystem.clone(), slot.factory_origin);
         Self::new_apartment_bound_with_slots(
             dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)),
             ComValueKind::ComObject,
@@ -2699,7 +2700,7 @@ impl DynComValue {
                         })?;
                     slot.ensure_tracked_idle_off_gil(borrowed)?;
                     let object = dynwinrt::ComObject::new(borrowed.clone())
-                        .with_subsystem_retention(slot.subsystem.clone());
+                        .with_subsystem_lease(slot.subsystem.clone(), slot.factory_origin);
                     let detached = DetachedValue::resolve(dynwinrt::WinRTValue::Object(object))?;
                     Ok::<NativeSend<(DetachedValue, OwnedContextSlot)>, dynwinrt::Error>(
                         NativeSend((detached, slot)),
@@ -4364,7 +4365,7 @@ impl DynComValue {
                 py,
                 had_owner,
                 captured,
-                &[],
+                &ExtractionContext::new(&[]),
                 "DynComValue.take_variant()",
             ) {
                 Ok(slots) => slots,
@@ -4457,7 +4458,7 @@ impl DynComValue {
                 py,
                 had_owner,
                 captured,
-                &[],
+                &ExtractionContext::new(&[]),
                 "DynComValue.take_safe_array()",
             ) {
                 Ok(slots) => slots,
@@ -4872,13 +4873,14 @@ impl DynComValue {
             };
 
         let mut out: Vec<DynComVariant> = Vec::with_capacity(extracted.len());
+        let context = ExtractionContext::new(&old_slots);
         let mut iter = extracted.into_iter();
         while let Some((var, has_com, captured)) = iter.next() {
             let slots = match resolve_extracted_context_slots(
                 py,
                 has_com,
                 captured,
-                &old_slots,
+                &context,
                 "DynComValue.take_variant_list()",
             ) {
                 Ok(slots) => slots,

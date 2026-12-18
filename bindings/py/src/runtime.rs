@@ -5968,6 +5968,7 @@ impl DynWinRTValue {
                                 )
                             });
                             context.subsystem = Some(retention);
+                            context.factory_origin = object.factory_origin();
                         }
                         object.as_unknown().clone()
                     }

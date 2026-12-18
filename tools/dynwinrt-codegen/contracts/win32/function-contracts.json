@@ -9026,6 +9026,31 @@
       ]
     },
     {
+      "id": "windows.win32.system.com.apis.coishandlerconnected.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CoIsHandlerConnected",
+        "name": "CoIsHandlerConnected",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "E7DC936C69E3F3825D92DA3D73E483F3B573F95379C31C9E56CEBDAC08FDD83B"
+      },
+      "contracts": [
+        {
+          "kind": "call-scoped-com-input",
+          "parameter": 0
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coishandlerconnected"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.system.com.apis.createantimoniker.v1",
       "selector": {
         "architectures": 7,

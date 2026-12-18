@@ -8796,11 +8796,13 @@ pub fn co_create_instance_with_clsctx(
 
 /// Query `source` for `iid`, preserving Classic COM `IErrorInfo` on failure
 /// and returning a `ComObject` with verified interface provenance.
+/// Pass a managed `ComObject` directly, or specify `cast::<IUnknown>()` for a raw view.
 pub fn query_interface(
     source: &impl crate::ComQuerySource,
     iid: &GUID,
 ) -> result::Result<crate::ComObject> {
     let retention = source.retention();
+    let factory_origin = source.factory_origin();
     let source = source.unknown();
     if source.as_raw().is_null() {
         return Err(result::Error::WindowsError(com_error_from_hresult(
@@ -8830,7 +8832,7 @@ pub fn query_interface(
             *iid == IInspectable::IID,
         )
     }
-    .with_subsystem_retention(retention))
+    .with_subsystem_lease(retention, factory_origin))
 }
 
 pub fn co_get_class_object(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {

@@ -1854,13 +1854,15 @@ fn render_input_py(
         PyInputExpression::ComInterface {
             parameter_index,
             iid,
+            call_scoped,
         } => {
             let param = &function.parameters[*parameter_index];
             format!(
-                "_DynWin32.com_object({}, {}, {})",
+                "_DynWin32.com_object({}, {}, {}{})",
                 param.name,
                 py_string_literal(iid),
-                py_bool(param.nullable)
+                py_bool(param.nullable),
+                if *call_scoped { ", True" } else { "" }
             )
         }
         PyInputExpression::StringPointerPointer {

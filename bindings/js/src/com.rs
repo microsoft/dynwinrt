@@ -780,7 +780,7 @@ pub(crate) fn apartment_bound_com_object(value: IUnknown) -> napi::Result<DynWin
 fn apartment_bound_com_object_opt(
   env: Option<Env>,
   value: IUnknown,
-  retention: AutomationRetention,
+  retention: MethodRetention,
 ) -> napi::Result<DynWinRTValue> {
   let value = DynWinRTValue::classic(dynwinrt::WinRTValue::Object(
     dynwinrt::ComObject::from(value).with_subsystem_retention(retention),
@@ -1301,7 +1301,7 @@ fn adopt_com_pointer(
 ) -> napi::Result<DynWinRTValue> {
   value.ensure_existing_com_apartment()?;
   let ptr = take_native_output_pointer(value, PointerProvenance::ComOutput, "COM interface")?;
-  let retention = value.take_output_subsystem();
+  let retention = value.take_output_subsystem().pin;
   let binding = value.take_com_binding();
   if ptr.is_null() {
     return Err(napi::Error::from_reason(
@@ -2319,10 +2319,12 @@ type MethodRetention = Option<Arc<dynwinrt::win32::subsystem::SubsystemRetention
 fn method_retention(obj: &DynWinRTValue, args: &[&DynWinRTValue]) -> napi::Result<MethodRetention> {
   let retention = obj.subsystem_retention();
   // A native container may retain the input past this call and return it via
-  // another wrapper. Only a receiver with its own MF lease can cover that gap.
-  if retention.is_none() && args.iter().any(|arg| arg.subsystem_retention().is_some()) {
+  // another wrapper. An inherited lease doesn't cover other aliases of the receiver.
+  if (!obj.factory_origin() || retention.is_none())
+    && args.iter().any(|arg| arg.subsystem_retention().is_some())
+  {
     return Err(napi::Error::from_reason(
-      "Cannot pass a subsystem-dependent COM input to a receiver without subsystem retention",
+      "Cannot pass a subsystem-dependent COM input to a receiver without subsystem retention from a direct factory",
     ));
   }
   Ok(retention)
@@ -2352,7 +2354,7 @@ fn method_output(
   ) || matches!(kind, dynwinrt::com::PointerOutputKind::Com);
   let output = DynWinRTValue::from_com_value(value, kind);
   if carries_interfaces {
-    output.retain_subsystem(retention.clone());
+    output.retain_subsystem(retention.clone().into());
   }
   output
 }
@@ -4034,10 +4036,58 @@ impl DynComNativeUnion {
   }
 }
 
-// Automation copies own bare interface pointers. All subsystem-backed COM
-// objects currently share one process-wide MF lifetime, so one pin suffices
-// for a compound value. Keep it after native storage in drop order.
-type AutomationRetention = MethodRetention;
+// Native copies strip interface provenance. Method results inherit one pin;
+// locally assembled arrays preserve each slot, including unpinned siblings.
+#[derive(Clone, Default)]
+pub(crate) struct AutomationRetention {
+  pub(crate) pin: MethodRetention,
+  elements: Option<Arc<[Self]>>,
+}
+
+impl From<MethodRetention> for AutomationRetention {
+  fn from(pin: MethodRetention) -> Self {
+    Self {
+      pin,
+      elements: None,
+    }
+  }
+}
+
+impl AutomationRetention {
+  fn array(mut values: impl Iterator<Item = Self>) -> Self {
+    let Some((index, first)) = values.by_ref().enumerate().find(|(_, v)| v.pin.is_some()) else {
+      return Self::default();
+    };
+    let pin = first.pin.clone();
+    let mut elements = vec![Self::default(); index];
+    elements.push(first);
+    elements.extend(values);
+    Self {
+      pin,
+      elements: Some(elements.into()),
+    }
+  }
+
+  fn interfaces(values: &[&DynWinRTValue]) -> Self {
+    Self::array(
+      values
+        .iter()
+        .map(|value| value.subsystem_retention().into()),
+    )
+  }
+
+  fn variants(values: &[&DynComVariant]) -> Self {
+    Self::array(values.iter().map(|value| value.retention.clone()))
+  }
+
+  fn element(&self, index: usize) -> &Self {
+    self
+      .elements
+      .as_ref()
+      .and_then(|elements| elements.get(index))
+      .unwrap_or(self)
+  }
+}
 
 fn retained_com_value(
   value: dynwinrt::com::Value,
@@ -4077,7 +4127,7 @@ impl DynComVariant {
     Self {
       value: Some(value),
       inputs,
-      retention: None,
+      retention: AutomationRetention::default(),
     }
   }
 
@@ -4102,7 +4152,7 @@ impl Drop for DynComVariant {
     if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
-        std::mem::forget(self.retention.take());
+        std::mem::forget(std::mem::take(&mut self.retention));
       }
     }
   }
@@ -4211,7 +4261,7 @@ impl DynComVariant {
     let retention = value.and_then(|v| v.subsystem_retention());
     let value = optional_com_object(value, "VARIANT VT_UNKNOWN")?;
     let variant = dynwinrt::com::VariantValue::from_unknown(value.as_ref());
-    Ok(Self::new(variant).with_retention(retention))
+    Ok(Self::new(variant).with_retention(retention.into()))
   }
 
   #[napi]
@@ -4220,7 +4270,7 @@ impl DynComVariant {
     let value = optional_com_object(value, "VARIANT VT_DISPATCH")?;
     let variant = dynwinrt::com::VariantValue::from_dispatch(value.as_ref())
       .map_err(|error| com_error_in(env, error))?;
-    Ok(Self::new(variant).with_retention(retention))
+    Ok(Self::new(variant).with_retention(retention.into()))
   }
 
   #[napi(js_name = "safeArray")]
@@ -4321,7 +4371,7 @@ impl DynComVariant {
     {
       dynwinrt::com::VariantData::Unknown(value) | dynwinrt::com::VariantData::Dispatch(value) => {
         value
-          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.clone()))
+          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.pin.clone()))
           .transpose()
       }
       _ => Err(napi::Error::from_reason(
@@ -4351,7 +4401,7 @@ impl DynComVariant {
     self.inputs.ensure_owner()?;
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = None;
+    self.retention = AutomationRetention::default();
     Ok(())
   }
 
@@ -4420,7 +4470,7 @@ impl DynComDispatchParams {
     arguments: Vec<&DynComVariant>,
     named_dispids: Option<Vec<f64>>,
   ) -> napi::Result<Self> {
-    let retention = arguments.iter().find_map(|value| value.retention.clone());
+    let retention = AutomationRetention::variants(&arguments);
     let arguments = arguments
       .into_iter()
       .map(DynComVariant::value)
@@ -4482,7 +4532,7 @@ impl Drop for DynComDispatchParams {
     if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
-        std::mem::forget(self.retention.take());
+        std::mem::forget(std::mem::take(&mut self.retention));
       }
     }
   }
@@ -4532,7 +4582,7 @@ impl DynComDispatchParams {
     }
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = None;
+    self.retention = AutomationRetention::default();
     Ok(())
   }
 
@@ -5310,7 +5360,7 @@ impl DynComSafeArray {
     Self {
       value: Some(value),
       inputs,
-      retention: None,
+      retention: AutomationRetention::default(),
     }
   }
 
@@ -5390,7 +5440,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(env, &values)?;
-    let retention = values.iter().find_map(|value| value.subsystem_retention());
+    let retention = AutomationRetention::interfaces(&values);
     let values = values
       .into_iter()
       .map(|value| {
@@ -5414,7 +5464,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(env, &values)?;
-    let retention = values.iter().find_map(|value| value.subsystem_retention());
+    let retention = AutomationRetention::interfaces(&values);
     let values = values
       .into_iter()
       .map(|value| {
@@ -5509,7 +5559,7 @@ impl DynComSafeArray {
     values: Vec<&DynComVariant>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
-    let retention = values.iter().find_map(|value| value.retention.clone());
+    let retention = AutomationRetention::variants(&values);
     let values = values
       .into_iter()
       .map(|value| {
@@ -5551,10 +5601,13 @@ impl DynComSafeArray {
       .elements()
       .map_err(com_error)?
       .into_iter()
-      .map(|value| match value {
+      .enumerate()
+      .map(|(index, value)| match value {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
-          .map(|v| apartment_bound_com_object_opt(None, v, self.retention.clone()))
+          .map(|v| {
+            apartment_bound_com_object_opt(None, v, self.retention.element(index).pin.clone())
+          })
           .transpose(),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
@@ -5569,7 +5622,7 @@ impl Drop for DynComSafeArray {
     if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
       if let Some(value) = self.value.take() {
         std::mem::forget(value);
-        std::mem::forget(self.retention.take());
+        std::mem::forget(std::mem::take(&mut self.retention));
       }
     }
   }
@@ -5829,7 +5882,7 @@ impl DynComSafeArray {
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
     let _guard = admit_com_inputs(Some(env), &values)?;
-    let retention = values.iter().find_map(|value| value.subsystem_retention());
+    let retention = AutomationRetention::interfaces(&values);
     let values = values
       .into_iter()
       .map(|value| {
@@ -5972,10 +6025,13 @@ impl DynComSafeArray {
       .elements()
       .map_err(|error| com_error_in(env, error))?
       .into_iter()
-      .map(|value| match value {
+      .enumerate()
+      .map(|(index, value)| match value {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
-          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.clone()))
+          .map(|v| {
+            apartment_bound_com_object_opt(Some(env), v, self.retention.element(index).pin.clone())
+          })
           .transpose(),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
@@ -5991,9 +6047,10 @@ impl DynComSafeArray {
       .elements()
       .map_err(|error| com_error_in(env, error))?
       .into_iter()
-      .map(|value| match value {
+      .enumerate()
+      .map(|(index, value)| match value {
         dynwinrt::com::SafeArrayElementValue::Variant(value) => {
-          Ok(DynComVariant::new(value).with_retention(self.retention.clone()))
+          Ok(DynComVariant::new(value).with_retention(self.retention.element(index).clone()))
         }
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_VARIANT",
@@ -6007,7 +6064,7 @@ impl DynComSafeArray {
     self.inputs.ensure_owner()?;
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = None;
+    self.retention = AutomationRetention::default();
     Ok(())
   }
 
@@ -8127,11 +8184,12 @@ impl DynCom {
       .map(|values| {
         values
           .into_iter()
-          .map(|value| {
+          .enumerate()
+          .map(|(index, value)| {
             method_output(
               dynwinrt::com::Value::WinRt(value),
               dynwinrt::com::PointerOutputKind::None,
-              &retention,
+              &retention.element(index).pin,
             )
           })
           .collect()
@@ -8171,7 +8229,10 @@ impl DynCom {
       .map(|values| {
         values
           .into_iter()
-          .map(|value| DynComVariant::new(value).with_retention(retention.clone()))
+          .enumerate()
+          .map(|(index, value)| {
+            DynComVariant::new(value).with_retention(retention.element(index).clone())
+          })
           .collect()
       })
       .map_err(|error| com_error_in(env, error))
@@ -9074,7 +9135,7 @@ impl DynCom {
     values: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
     let _guard = admit_com_inputs(env, &values)?;
-    let retention = values.iter().find_map(|value| value.subsystem_retention());
+    let retention = AutomationRetention::interfaces(&values);
     let values = values
       .into_iter()
       .map(|value| {
@@ -9097,7 +9158,7 @@ impl DynCom {
     env: Option<Env>,
     values: Vec<&DynComVariant>,
   ) -> napi::Result<DynWinRTValue> {
-    let retention = values.iter().find_map(|value| value.retention.clone());
+    let retention = AutomationRetention::variants(&values);
     let values = values
       .into_iter()
       .map(|value| value.value().cloned())

@@ -1148,7 +1148,11 @@ test('Win32 COM inputs borrow an exact IID and retain the independent reference'
     t.throws(() => DynWin32.comObject(object, '00000000-0000-0000-0000-000000000000'), {
       message: /required Win32 interface/,
     })
-    const borrowed = DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119')
+    const borrowed = DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119', false, true)
+    if (false) {
+      // @ts-expect-error The call-scoped borrow opt-in is boolean.
+      DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119', false, 'true')
+    }
     const spoofed = Object.setPrototypeOf(DynWin32.createNativeStruct(pointDescriptor()), DynWinRtValue.prototype)
     t.throws(() => DynWin32.comObject(spoofed, '00000000-0000-0000-c000-000000000046'), {
       message: /not managed COM references/,

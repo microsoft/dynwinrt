@@ -32,7 +32,8 @@ use windows::core::{HRESULT, IUnknown, Interface as _};
 
 use crate::com::map_com_error;
 use crate::com_borrowed::{
-    OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil, ensure_slots_idle_py,
+    ExtractionContext, OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
+    ensure_slots_idle_py,
 };
 use crate::com_input::{
     parse_bool_strict, parse_f32_strict, parse_f64_strict, parse_guid, parse_i8, parse_i16,
@@ -232,7 +233,7 @@ pub(crate) fn resolve_extracted_context_slots(
     py: Python<'_>,
     has_com: bool,
     captured: Option<Vec<OwnedContextSlot>>,
-    parent_slots: &[OwnedContextSlot],
+    context: &ExtractionContext<'_>,
     op: &str,
 ) -> PyResult<Vec<OwnedContextSlot>> {
     if !has_com {
@@ -245,14 +246,16 @@ pub(crate) fn resolve_extracted_context_slots(
     }
     match captured {
         Some(mut slots) => {
-            if parent_slots.iter().any(|slot| slot.subsystem.is_some()) {
-                for slot in &mut slots {
-                    slot.inherit_subsystem(parent_slots);
-                }
+            context.inherit_subsystems(&mut slots);
+            Ok(slots)
+        }
+        None if !context.parents.is_empty() => {
+            let mut slots = clone_slots_on_owner_thread(context.parents, op)?;
+            for slot in &mut slots {
+                slot.factory_origin = false;
             }
             Ok(slots)
         }
-        None if !parent_slots.is_empty() => clone_slots_on_owner_thread(parent_slots, op),
         None => Err(PyRuntimeError::new_err(format!(
             "{op}: cannot verify borrowed-copy context provenance for deeply nested or unreadable COM Automation value"
         ))),
@@ -1080,7 +1083,8 @@ impl DynComVariant {
         };
         let (data, has_com, captured) = res;
         let resolved = if capture_slots {
-            match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
+            let context = ExtractionContext::new(&parent_slots);
+            match resolve_extracted_context_slots(py, has_com, captured, &context, op) {
                 Ok(slots) => slots,
                 Err(err) => {
                     detach_native(py, NativeSend((data, parent_slots)), drop);
@@ -2058,10 +2062,11 @@ impl DynComSafeArray {
         };
 
         let mut resolved = Vec::with_capacity(raw_elems.len());
+        let context = ExtractionContext::new(&parent_slots);
         let mut iter = raw_elems.into_iter();
         while let Some((elem, has_com, captured)) = iter.next() {
             let slots = if capture_slots {
-                match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
+                match resolve_extracted_context_slots(py, has_com, captured, &context, op) {
                     Ok(slots) => slots,
                     Err(err) => {
                         let rest: Vec<_> = iter.collect();
@@ -3642,20 +3647,20 @@ impl DynComDispatchParams {
         };
 
         let mut out: Vec<DynComVariant> = Vec::with_capacity(extracted.len());
+        let context = ExtractionContext::new(&parent_slots);
         let mut iter = extracted.into_iter();
         while let Some((var, has_com, captured)) = iter.next() {
-            let slots =
-                match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
-                    Ok(slots) => slots,
-                    Err(err) => {
-                        let rest: Vec<_> = iter.collect();
-                        detach_native(py, NativeSend((var, rest, parent_slots)), drop);
-                        for existing in out {
-                            let _ = existing.inner.release_detached(py);
-                        }
-                        return Err(err);
+            let slots = match resolve_extracted_context_slots(py, has_com, captured, &context, op) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    let rest: Vec<_> = iter.collect();
+                    detach_native(py, NativeSend((var, rest, parent_slots)), drop);
+                    for existing in out {
+                        let _ = existing.inner.release_detached(py);
                     }
-                };
+                    return Err(err);
+                }
+            };
             match DynComVariant::from_core_with_slots(var, has_com, slots) {
                 Ok(item) => out.push(item),
                 Err(err) => {
@@ -4145,7 +4150,7 @@ impl DynComDispatchInvokeResult {
             py,
             has_com,
             captured,
-            &[],
+            &ExtractionContext::new(&[]),
             "DynComDispatchInvokeResult.take_result()",
         ) {
             Ok(slots) => slots,

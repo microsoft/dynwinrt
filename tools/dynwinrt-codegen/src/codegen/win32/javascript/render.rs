@@ -1226,11 +1226,13 @@ fn render_input(
         InputExpression::ComInterface {
             parameter_index,
             iid,
+            call_scoped,
         } => {
             let value = &function.parameters[*parameter_index].name;
             format!(
-                "DynWin32.comObject({value}, {iid:?}, {})",
-                function.parameters[*parameter_index].nullable
+                "DynWin32.comObject({value}, {iid:?}, {}{})",
+                function.parameters[*parameter_index].nullable,
+                if *call_scoped { ", true" } else { "" }
             )
         }
         InputExpression::StringPointerPointer {

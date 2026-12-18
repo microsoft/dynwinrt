@@ -3707,6 +3707,11 @@ impl DynWin32Function {
                         .bind(py)
                         .get()
                         .pin_receiver_with_context("DynWin32Function.invoke()")?;
+                    if slot.subsystem.is_some() && !self.plan.allows_subsystem_com_input(index) {
+                        return Err(PyValueError::new_err(
+                            "Cannot pass a subsystem-dependent COM input to this Win32 export",
+                        ));
+                    }
                     com_pins.push((RawComPtr(raw_ptr), pin, slot));
                     values.push(dynwinrt::win32::Value::Pointer(raw_ptr));
                 }
@@ -4241,12 +4246,13 @@ impl DynWin32 {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (value, iid, nullable = false))]
+    #[pyo3(signature = (value, iid, nullable = false, allow_subsystem = false))]
     fn com_object(
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
         iid: &Bound<'_, PyAny>,
         nullable: bool,
+        allow_subsystem: bool,
     ) -> PyResult<DynWin32Value> {
         if value.is_none() {
             return if nullable {
@@ -4307,6 +4313,11 @@ impl DynWin32 {
             .bind(py)
             .get()
             .pin_receiver_with_context("DynWin32.com_object()")?;
+        if !allow_subsystem && slot.subsystem.is_some() {
+            return Err(PyValueError::new_err(
+                "A subsystem-dependent COM input requires a call-scoped Win32 borrow",
+            ));
+        }
         let (queried, slot) = detach_native(
             py,
             (RawComPtr(raw_obj), pin, slot),

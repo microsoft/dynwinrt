@@ -609,6 +609,7 @@ pub(super) fn validate_function_with_policy(
                 null_null_terminated: parameter.null_null_terminated,
                 cleanup,
                 raw_handle_input,
+                call_scoped_com_input: policy.call_scoped_com_input(parameter_index),
                 consumes_resource,
                 resource_cleanup,
                 buffer,

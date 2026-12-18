@@ -431,6 +431,7 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
                         )
                     })?,
                     iid: iid.clone(),
+                    call_scoped: parameter.call_scoped_com_input,
                 }
             } else if let ValueType::StringPointerPointer(encoding) = parameter.typ {
                 LoweredInput::StringPointerPointer {

@@ -52,6 +52,20 @@ impl RawPtrCleanup {
 }
 
 impl DynWinRTValueState {
+  fn subsystem_retention(
+    &self,
+  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
+    self
+      .com
+      .subsystem
+      .pin
+      .clone()
+      .or_else(|| match &self.winrt {
+        dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
+        _ => None,
+      })
+  }
+
   #[inline]
   pub(crate) fn has_com_payload(&self) -> bool {
     !matches!(self.com.payload, ComPayload::None)
@@ -145,7 +159,7 @@ pub(crate) struct ComValueState {
   inputs: Option<com_input::InputBindings>,
   sink_control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
   // Raw output slots and Automation payloads must be cleared before this lease.
-  subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
+  subsystem: com::AutomationRetention,
 }
 
 #[derive(Default)]
@@ -649,31 +663,25 @@ impl DynWinRTValue {
   pub(crate) fn subsystem_retention(
     &self,
   ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
-    let state = self.state.borrow();
-    state.com.subsystem.clone().or_else(|| match &state.winrt {
-      dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
-      _ => None,
-    })
+    self.state.borrow().subsystem_retention()
   }
 
-  pub(crate) fn retain_subsystem(
-    &self,
-    retention: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
-  ) {
-    if let Some(retention) = retention {
+  pub(crate) fn factory_origin(&self) -> bool {
+    matches!(&self.state.borrow().winrt, dynwinrt::WinRTValue::Object(object) if object.factory_origin())
+  }
+
+  pub(crate) fn retain_subsystem(&self, retention: com::AutomationRetention) {
+    if let Some(pin) = &retention.pin {
       let mut state = self.state.borrow_mut();
       if let Some(binding) = &mut state.com.apartment {
-        binding.subsystem.get_or_insert_with(|| retention.clone());
+        binding.subsystem.get_or_insert_with(|| pin.clone());
       }
-
-      state.com.subsystem.get_or_insert(retention);
+      state.com.subsystem = retention;
     }
   }
 
-  pub(crate) fn take_output_subsystem(
-    &self,
-  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
-    self.state.borrow_mut().com.subsystem.take()
+  pub(crate) fn take_output_subsystem(&self) -> com::AutomationRetention {
+    mem::take(&mut self.state.borrow_mut().com.subsystem)
   }
 
   pub(crate) fn ensure_not_actively_borrowed(&self) -> napi::Result<()> {
@@ -1207,10 +1215,7 @@ impl DynWinRTValue {
       if !self.released.get() {
         let mut state = self.state.borrow_mut();
         if state.com.apartment.is_none() {
-          binding.subsystem = state.com.subsystem.clone().or_else(|| match &state.winrt {
-            dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
-            _ => None,
-          });
+          binding.subsystem = state.subsystem_retention();
           state.com.apartment = Some(binding);
         }
       }
@@ -1671,6 +1676,7 @@ impl Drop for super::ValueOwner {
     {
       let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
+      mem::forget(mem::take(&mut state.com.subsystem));
       if let Some(binding) = state.com.apartment.take() {
         mem::forget(binding);
       }
@@ -1690,6 +1696,7 @@ impl Drop for super::ValueOwner {
       state.com.pointer.provenance = PointerProvenance::None;
       let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
+      mem::forget(mem::take(&mut state.com.subsystem));
       if let Some(value) = state.take_com_buffer_inner() {
         mem::forget(value);
       }

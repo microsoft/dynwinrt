@@ -71,6 +71,7 @@ pub enum InputExpression {
     ComInterface {
         parameter_index: usize,
         iid: String,
+        call_scoped: bool,
     },
     StringPointerPointer {
         parameter_index: usize,

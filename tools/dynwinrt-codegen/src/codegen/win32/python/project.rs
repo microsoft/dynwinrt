@@ -267,9 +267,14 @@ fn project_lowered_function(lowered: &LoweredFunction) -> PyFunction {
                 scalar: *scalar,
                 nullable: *nullable,
             },
-            LoweredInput::ComInterface { surface_index, iid } => PyInputExpression::ComInterface {
+            LoweredInput::ComInterface {
+                surface_index,
+                iid,
+                call_scoped,
+            } => PyInputExpression::ComInterface {
                 parameter_index: *surface_index,
                 iid: iid.clone(),
+                call_scoped: *call_scoped,
             },
             LoweredInput::StringPointerPointer {
                 surface_index,

@@ -323,6 +323,7 @@ pub struct ParameterContract {
     pub null_null_terminated: bool,
     pub cleanup: Cleanup,
     pub raw_handle_input: bool,
+    pub call_scoped_com_input: bool,
     pub consumes_resource: bool,
     pub resource_cleanup: Cleanup,
     pub buffer: Option<BufferContract>,
@@ -675,6 +676,7 @@ pub enum LoweredInput {
     ComInterface {
         surface_index: usize,
         iid: String,
+        call_scoped: bool,
     },
     StringPointerPointer {
         surface_index: usize,

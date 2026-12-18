@@ -1470,6 +1470,15 @@ impl DynWin32Function {
       .iter()
       .filter_map(|owner| owner.com_value())
       .collect::<Vec<_>>();
+    if !self.plan.allows_subsystem_com_input(0)
+      && com_inputs
+        .iter()
+        .any(|input| input.subsystem_retention().is_some())
+    {
+      return Err(napi::Error::from_reason(
+        "Cannot pass a subsystem-dependent COM input to this Win32 export",
+      ));
+    }
     com::with_win32_input_leases(&com_inputs, |validate_inputs| {
       for owner in &owners {
         owner.validate_storage()?;
@@ -1861,6 +1870,7 @@ impl DynWin32 {
     #[napi(ts_arg_type = "DynWinRtValue | null | undefined")] value: Unknown,
     #[napi(ts_arg_type = "string")] iid: specification::Name,
     nullable: Option<bool>,
+    allow_subsystem: Option<bool>,
   ) -> napi::Result<DynWin32Value> {
     use windows::core::Interface;
 
@@ -1886,6 +1896,11 @@ impl DynWin32 {
       ));
     }
     let owner = boundary::with_managed_com_value(&value, |value| {
+      if !allow_subsystem.unwrap_or(false) && value.subsystem_retention().is_some() {
+        return Err(napi::Error::from_reason(
+          "A subsystem-dependent COM input requires a call-scoped Win32 borrow",
+        ));
+      }
       let iid = WinGUID(
         windows::core::GUID::try_from(iid.as_str())
           .map_err(|_| napi::Error::from_reason("Invalid COM interface IID"))?,

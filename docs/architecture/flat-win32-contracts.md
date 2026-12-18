@@ -184,8 +184,16 @@ remain apartment-local and release before their subsystem guard.
 
 Managed queries, interface results from an MF-backed receiver, and supported
 Automation copies retain the MF lifetime independently of the original wrapper.
-A non-retaining receiver (for example `IBindCtx`) cannot safely store such an
-input for later retrieval, so its COM methods reject the transfer before dispatch.
+Only a direct factory result or a same-identity query of it may accept a
+subsystem-dependent COM input. A method result inherits lifetime protection,
+not permission to store another object: an `IBindCtx` retrieved through
+`GetUnknown` still rejects that transfer. Automation copies preserve each
+element's provenance instead of applying one element's lease to its siblings.
+
+Flat Win32 rejects these inputs unless an audited `call-scoped-com-input`
+contract proves that the reference cannot escape. Only parameter 0 of
+`CoIsHandlerConnected` qualifies. The runtime rechecks the export at dispatch
+so a prepared borrow cannot be reused with `IUnknown_SetSite`.
 Borrowed address inspection does not transfer ownership or extend the lifetime.
 
 ### Synchronous enumeration snapshots

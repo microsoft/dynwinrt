@@ -815,6 +815,9 @@ Foundation context defers shutdown until the object and its managed
 `QueryInterface` aliases are released. `asRaw()` only observes a borrowed
 address. Detaching an independently owned raw COM reference (for example
 with `addRef` or `fromManagedBorrowed`) is rejected for these objects.
+`coIsHandlerConnected` may borrow them for the call, but `iUnknown_SetSite`
+cannot store them. An inherited lease on a COM method result keeps it alive
+without authorizing it to store another Media Foundation object.
 
 When a failed call cannot close an owned result, both Win32 entrypoints throw
 `DynWin32CallError`, an `Error` with the original invocation message.

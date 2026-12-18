@@ -2127,6 +2127,7 @@ async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Re
         res: win32_abi.DynWin32CallResult = fn.invoke([])
         val: win32.DynWin32Value | None = res.return_value
         _managed: DynComValue | None = win32.DynWin32.to_com_object(res.outputs[0])
+        _borrow = win32.DynWin32.com_object(_managed, "00000000-0000-0000-c000-000000000046", False, True)
         if val is not None:
             _n: int = win32.DynWin32.to_int(val)
         _ = pid
@@ -2205,6 +2206,7 @@ def invalid_io(handle: win32.DynWin32Resource) -> None:
     win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # type: ignore[arg-type]
 win32.DynWin32.bool32(1)  # type: ignore[arg-type]
 win32.DynWin32.to_com_object(1)  # type: ignore[arg-type]
+win32.DynWin32.com_object(None, "iid", True, "true")  # type: ignore[arg-type]
 win32.DynWin32.i32("bad")  # type: ignore[arg-type]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # type: ignore[arg-type]
 """,
@@ -2238,6 +2240,7 @@ def invalid_io(handle: win32.DynWin32Resource) -> None:
     win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.bool32(1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.to_com_object(1)  # pyright: ignore[reportArgumentType]
+win32.DynWin32.com_object(None, "iid", True, "true")  # pyright: ignore[reportArgumentType]
 win32.DynWin32.i32("bad")  # pyright: ignore[reportArgumentType]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # pyright: ignore[reportArgumentType]
 """,

@@ -277,6 +277,13 @@ fn media_foundation_com_factories_retain_until_last_view_drops() {
     assert_eq!(lease_count(MediaFoundation), 2);
     let queried = crate::com::query_interface(&sample, &IUnknown::IID).unwrap();
     let direct = crate::ComObject::query_interface(&media_type, &IUnknown::IID).unwrap();
+    assert!(queried.factory_origin() && direct.factory_origin());
+    let inherited = crate::ComObject::new(queried.as_unknown().clone())
+        .with_subsystem_retention(queried.subsystem_retention());
+    let alias = crate::com::query_interface(&inherited, &IUnknown::IID).unwrap();
+    assert!(!alias.factory_origin());
+    assert!(alias.subsystem_retention().is_some());
+    drop((inherited, alias));
     let sample = crate::WinRTValue::Object(sample);
     let view = sample.cast(&IUnknown::IID).unwrap();
     drop(sample);

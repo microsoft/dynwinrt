@@ -14,10 +14,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use dynwinrt::com::borrowed::{
     BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, ContextIdleStatus, Identity, contracts,
 };
+use dynwinrt::win32::subsystem::SubsystemRetention;
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -64,7 +66,10 @@ pub(crate) struct OwnedContextSlot {
     identity_error: Option<(Option<i32>, String)>,
     // Keep aliases that temporarily carry only IUnknown (including capsules)
     // paired with the subsystem until their final owner-thread Release.
-    pub(crate) subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
+    pub(crate) subsystem: Option<Arc<SubsystemRetention>>,
+    // Authority belongs to a factory wrapper and its direct aliases, not the
+    // shared canonical identity or every wrapper that keeps a lease alive.
+    pub(crate) factory_origin: bool,
 }
 
 // Safety: `slot_raw` is NEVER dereferenced, cloned, or dropped except when
@@ -97,26 +102,52 @@ pub(crate) fn borrowed_invalid_argument(message: impl Into<String>) -> dynwinrt:
     ))
 }
 
-impl OwnedContextSlot {
-    pub(crate) fn inherit_subsystem(&mut self, parents: &[Self]) {
-        // Re-capturing a container element via canonical IUnknown recovers its
-        // shared identity, but not the lifetime carried by the original slot.
-        let matching = parents.iter().find(|parent| {
-            !self.slot_raw.is_null()
-                && self.slot_raw == parent.slot_raw
-                && parent.subsystem.is_some()
-        });
-        self.subsystem = matching
-            .or_else(|| {
-                // If identity is unavailable, keep the subsystem alive conservatively.
-                parents.iter().find(|parent| {
-                    parent.subsystem.is_some()
-                        && (self.slot_raw.is_null() || parent.slot_raw.is_null())
-                })
-            })
-            .and_then(|parent| parent.subsystem.clone());
+/// Index only retained identities, once per extraction. Borrowing the parent
+/// slots keeps their canonical identity keys valid until extraction finishes.
+pub(crate) struct ExtractionContext<'a> {
+    pub(crate) parents: &'a [OwnedContextSlot],
+    retained: HashMap<usize, &'a Arc<SubsystemRetention>>,
+    first: Option<&'a Arc<SubsystemRetention>>,
+}
+
+impl<'a> ExtractionContext<'a> {
+    pub(crate) fn new(parents: &'a [OwnedContextSlot]) -> Self {
+        let mut retained = HashMap::new();
+        let mut first = None;
+        for parent in parents {
+            if let Some(lease) = &parent.subsystem {
+                first.get_or_insert(lease);
+                retained.entry(parent.slot_raw.addr()).or_insert(lease);
+            }
+        }
+        Self {
+            parents,
+            retained,
+            first,
+        }
     }
 
+    pub(crate) fn inherit_subsystems(&self, slots: &mut [OwnedContextSlot]) {
+        if self.first.is_none() {
+            return;
+        }
+        for slot in slots {
+            // Preserve a lease conservatively when either identity is unavailable.
+            let lease = if slot.slot_raw.is_null() {
+                self.first
+            } else {
+                self.retained
+                    .get(&slot.slot_raw.addr())
+                    .or_else(|| self.retained.get(&0))
+                    .copied()
+            };
+            slot.subsystem = lease.cloned();
+            slot.factory_origin = false;
+        }
+    }
+}
+
+impl OwnedContextSlot {
     pub(crate) fn owner(&self) -> ComOwner {
         self.owner
     }
@@ -131,6 +162,7 @@ impl OwnedContextSlot {
                 owner,
                 slot_raw: std::ptr::null(),
                 subsystem: None,
+                factory_origin: false,
                 identity_error: Some((
                     hr.is_err().then_some(hr.0),
                     format!(
@@ -166,6 +198,7 @@ impl OwnedContextSlot {
             slot_raw: Rc::into_raw(slot),
             identity_error: None,
             subsystem: None,
+            factory_origin: false,
         }
     }
 
@@ -181,6 +214,7 @@ impl OwnedContextSlot {
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
             subsystem: self.subsystem.clone(),
+            factory_origin: self.factory_origin,
         })
     }
 
@@ -203,6 +237,7 @@ impl OwnedContextSlot {
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
             subsystem: self.subsystem.clone(),
+            factory_origin: self.factory_origin,
         })
     }
 

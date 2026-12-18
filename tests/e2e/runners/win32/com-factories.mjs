@@ -21,9 +21,11 @@ import {
   coIsHandlerConnected, createAntiMoniker, createBindCtx, createFileMoniker, createItemMoniker,
 } from "../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js";
 import {
-  shCreateStreamOnFileEx, shCreateStreamOnFileW,
+  iUnknown_SetSite, shCreateStreamOnFileEx, shCreateStreamOnFileW,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
 
+const CLSID_ShellLink = "00021401-0000-0000-c000-000000000046";
+const IID_IShellLinkW = "000214f9-0000-0000-c000-000000000046";
 const IID_IBindCtx = "0000000e-0000-0000-c000-000000000046";
 const IID_IMoniker = "0000000f-0000-0000-c000-000000000046";
 const IID_IMFSample = "c40a00f2-b93a-4d80-ae8c-5a1c634f58e4";
@@ -33,7 +35,44 @@ function checkInterface(value, iid) {
   assert(value instanceof DynWinRtValue);
   assert.equal(typeof coIsHandlerConnected(value), "boolean");
   const queried = value.cast(WinGuid.parse(iid));
-  queried.release();
+  try {
+    assert.equal(typeof coIsHandlerConnected(queried), "boolean");
+  } finally {
+    queried.release();
+  }
+}
+
+function checkSite(sample, mediaType) {
+  const link = DynCom.coCreateInstance(CLSID_ShellLink, WinGuid.parse(IID_IShellLinkW));
+  let ordinary;
+  try {
+    ordinary = createBindCtx().bindCtx;
+    assert.equal(iUnknown_SetSite(link, ordinary).status, 0);
+    for (const retained of [sample, mediaType]) {
+      assert.throws(() => iUnknown_SetSite(link, retained), /subsystem-dependent/);
+    }
+    // An opt-in borrow prepared for CoIsHandlerConnected cannot be repurposed.
+    const iid = "00000000-0000-0000-c000-000000000046";
+    const setSite = DynWin32Function.bind({
+      dll: "shlwapi.dll",
+      entryPoint: "IUnknown_SetSite",
+      parameters: [{ type: "pointer", direction: "in" }, { type: "pointer", direction: "in" }],
+      returnType: "i32",
+    });
+    const receiver = DynWin32.comObject(link, iid);
+    let borrowed;
+    try {
+      borrowed = DynWin32.comObject(sample, iid, false, true);
+      assert.throws(() => setSite.invokeI32([receiver, borrowed]), /subsystem-dependent/);
+    } finally {
+      if (borrowed) DynWin32.releaseComInput(borrowed);
+      DynWin32.releaseComInput(receiver);
+    }
+    assert.equal(iUnknown_SetSite(link, null).status, 0);
+  } finally {
+    link.release();
+    ordinary?.release();
+  }
 }
 
 function checkFactory(call, value, iid) {
@@ -122,18 +161,31 @@ function bindSampleProbe() {
   };
 }
 
+function checkRawGuards(alias, iid) {
+  const guarded = /cannot detach a subsystem-dependent COM reference/;
+  assert.throws(() => DynComRawOwnedComPointer.addRef(alias), guarded);
+  assert.throws(() => DynComRawOwnedComPointer.queryInterface(alias, WinGuid.parse(iid)), guarded);
+  assert.throws(() => DynComRawPointer.fromManagedBorrowed(alias), guarded);
+}
+
 function checkLastAlias(alias, iid, probe) {
   try {
     probe();
     checkInterface(alias, iid);
-    const guarded = /cannot detach a subsystem-dependent COM reference/;
-    assert.throws(() => DynComRawOwnedComPointer.addRef(alias), guarded);
-    assert.throws(() => DynComRawOwnedComPointer.queryInterface(alias, WinGuid.parse(iid)), guarded);
-    assert.throws(() => DynComRawPointer.fromManagedBorrowed(alias), guarded);
+    checkRawGuards(alias, iid);
   } finally {
     alias?.release();
   }
   assert.throws(probe, /Media Foundation subsystem is not initialized/);
+}
+
+function checkReceiver(value, sample) {
+  const ctx = IBindCtx._fromNative(value);
+  try {
+    assert.throws(() => ctx.registerObjectParam("k", sample), /receiver without subsystem retention/);
+  } finally {
+    ctx.release();
+  }
 }
 
 function checkSampleAttribute(probe) {
@@ -145,11 +197,9 @@ function checkSampleAttribute(probe) {
     projection = IMFSample._fromNative(a);
     b = mfCreateSample(mf).sample;
     const raw = createBindCtx().bindCtx;
-    const ctx = IBindCtx._fromNative(raw);
     try {
-      assert.throws(() => ctx.registerObjectParam("k", b), /receiver without subsystem retention/);
+      checkReceiver(raw, b);
     } finally {
-      ctx.release();
       raw.release();
     }
     projection.setUnknown(key, b);
@@ -164,6 +214,59 @@ function checkSampleAttribute(probe) {
     projection?.release();
   }
   checkLastAlias(alias, IID_IMFSample, probe);
+}
+
+function checkBindCtxAttribute(probe) {
+  const mf = initializeMediaFoundation();
+  const key = randomUUID();
+  let a, b, c, projection, alias, queried;
+  try {
+    a = mfCreateSample(mf).sample;
+    b = mfCreateSample(mf).sample;
+    c = createBindCtx().bindCtx;
+    projection = IMFSample._fromNative(a);
+    projection.setUnknown(key, c);
+    alias = projection.getUnknown(key, IID_IBindCtx);
+    projection.deleteItem(key);
+    queried = alias.cast(WinGuid.parse(IID_IBindCtx));
+    for (const value of [alias, queried]) {
+      checkReceiver(value, b);
+      checkRawGuards(value, IID_IBindCtx);
+    }
+  } finally {
+    mf.close();
+    alias?.release();
+    projection?.release();
+    a?.release();
+    b?.release();
+    c?.release();
+  }
+  checkLastAlias(queried, IID_IBindCtx, probe);
+}
+
+function checkMixedArray(probe) {
+  const mf = initializeMediaFoundation();
+  let b, c, array, ordinary, retained;
+  try {
+    try {
+      b = mfCreateSample(mf).sample;
+      c = createBindCtx().bindCtx;
+      array = DynComSafeArray.unknown([c, b]);
+      [ordinary, retained] = array.toInterfaces();
+    } finally {
+      mf.close();
+      array?.release();
+      c?.release();
+      b?.release();
+    }
+    checkReceiver(ordinary, retained);
+    DynComRawOwnedComPointer.addRef(ordinary).release();
+    // MF must shut down while the ordinary element is still live.
+    checkLastAlias(retained, IID_IMFSample, probe);
+    checkInterface(ordinary, IID_IBindCtx);
+  } finally {
+    ordinary?.release();
+  }
 }
 
 function nestedVariant(value) {
@@ -212,6 +315,7 @@ function checkMediaFoundation() {
     assert.throws(() => mfCreateSample(mf), /context is closed/);
     checkInterface(sample.sample, IID_IMFSample);
     checkInterface(mediaType.mediaType, IID_IMFMediaType);
+    checkSite(sample.sample, mediaType.mediaType);
   } finally {
     mediaType?.mediaType?.release();
     sample?.sample?.release();
@@ -219,6 +323,8 @@ function checkMediaFoundation() {
 
   const probe = bindSampleProbe();
   checkSampleAttribute(probe);
+  checkBindCtxAttribute(probe);
+  checkMixedArray(probe);
   for (const [create, iid] of [
     [ctx => mfCreateSample(ctx).sample, IID_IMFSample],
     [ctx => mfCreateMediaType(ctx).mediaType, IID_IMFMediaType],
@@ -251,7 +357,7 @@ function checkMediaFoundation() {
 }
 
 const path = fileURLToPath(new URL(`../../e2e_generated/stream-流-${randomUUID()}.bin`, import.meta.url));
-const apartment = enterComApartment(1);
+const apartment = enterComApartment(0); // STA for ShellLink
 try {
   try {
     checkStreams(path);

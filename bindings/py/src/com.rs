@@ -2343,11 +2343,11 @@ impl DynComMethodHandle {
                     arg_slots.extend(slots);
                 }
             }
-            if receiver_slot.subsystem.is_none()
+            if !receiver_slot.factory_origin
                 && arg_slots.iter().any(|slot| slot.subsystem.is_some())
             {
                 return Err(PyValueError::new_err(format!(
-                    "{operation}: cannot transfer a subsystem-dependent COM reference to a receiver without subsystem retention"
+                    "{operation}: cannot transfer a subsystem-dependent COM reference to a receiver without subsystem retention from a direct factory call"
                 )));
             }
             Ok(())
