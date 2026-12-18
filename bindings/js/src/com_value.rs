@@ -433,6 +433,8 @@ pub(crate) struct ComApartmentBinding {
   owner_thread: std::thread::ThreadId,
   context: ComContextSlot,
   identity_error: Option<(Option<i32>, String)>,
+  // A reentrant release may leave an invocation guard holding a bare IUnknown.
+  subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
 }
 
 type ComContextSlot = std::rc::Rc<std::cell::RefCell<Option<dynwinrt::com::borrowed::Identity>>>;
@@ -494,6 +496,10 @@ fn throw_dynwinrt_opt(env: Option<napi::Env>, error: dynwinrt::Error) -> napi::E
 }
 
 impl ComApartmentBinding {
+  pub(crate) fn retains_subsystem(&self) -> bool {
+    self.subsystem.is_some()
+  }
+
   pub(crate) fn is_owner(&self) -> bool {
     self.owner_thread == std::thread::current().id()
   }
@@ -510,6 +516,7 @@ impl ComApartmentBinding {
       return Self {
         owner_thread,
         context: Default::default(),
+        subsystem: None,
         identity_error: Some((
           hr.is_err().then_some(hr.0),
           format!(
@@ -536,6 +543,7 @@ impl ComApartmentBinding {
       owner_thread,
       context,
       identity_error: None,
+      subsystem: None,
     }
   }
 
@@ -1162,11 +1170,14 @@ impl DynWinRTValue {
       inputs.bind_current_apartment_opt(env)?;
     }
     if !has_apartment {
-      let binding = ComApartmentBinding::for_object(&object);
+      let mut binding = ComApartmentBinding::for_object(&object);
       self.ensure_not_actively_borrowed()?;
       if !self.released.get() {
         let mut state = self.state.borrow_mut();
         if state.com.apartment.is_none() {
+          if let dynwinrt::WinRTValue::Object(object) = &state.winrt {
+            binding.subsystem = object.subsystem_retention();
+          }
           state.com.apartment = Some(binding);
         }
       }

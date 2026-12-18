@@ -136,6 +136,9 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
         (json!({"kind":"mutable-string","parameter":1}), |e| {
             matches!(e, FunctionEffect::MutableString { parameter: 1 })
         }),
+        (json!({"kind":"reserved-zero","parameter":0}), |e| {
+            matches!(e, FunctionEffect::ReservedZero { parameter: 0 })
+        }),
         (
             json!({"kind":"call-contract","contract":{}}),
             |e| matches!(e, FunctionEffect::CallContract { contract } if contract.is_empty()),

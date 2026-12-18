@@ -226,6 +226,9 @@ pub(crate) fn classify_result_delivery(
             _ => None,
         })
     };
+    if delivered().any(|ownership| matches!(ownership, ResultOwnership::OwnedCom { .. })) {
+        return LoweredResultDelivery::OwnedCom;
+    }
     let owns = delivered().any(|ownership| matches!(ownership, ResultOwnership::Owned { .. }));
     let borrows = delivered().any(|ownership| matches!(ownership, ResultOwnership::Borrowed {}));
     let aliases =
@@ -322,7 +325,6 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
             parameter.typ,
             ValueType::ScalarPointer { .. }
                 | ValueType::GuidPointer
-                | ValueType::ComInterface { .. }
                 | ValueType::StringPointerPointer(_)
         ) || parameter.buffer.is_some()
         {

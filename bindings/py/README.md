@@ -1855,6 +1855,16 @@ overlapped I/O, it requests cancellation and wakes the affected tasks. Keep
 the loop running until those tasks finish so they can confirm native cleanup
 before you close their handles.
 
+Call fixed-IID COM factories such as `CreateBindCtx` and `SHCreateStreamOnFileW`
+inside an initialized COM apartment (for example, `with dynwinrt.com.ComApartment():`).
+The interface output is a managed `DynComValue` or `None`, not an integer.
+Use `dynwinrt.com.project_as` to obtain a generated interface wrapper or pass
+the value to a borrowed COM input. Use `with` or `.release()` before leaving
+the apartment. For `MFCreateSample` and `MFCreateMediaType`, closing the Media
+Foundation context defers shutdown until the object and its managed
+`QueryInterface` aliases are released. Raw COM pointer extraction is not
+supported for these subsystem-dependent objects.
+
 When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
 exposes each failed cleanup target and retained `DynWin32Resource`; call

@@ -72,6 +72,7 @@ pub enum PyConversion {
     ToResource,
     ToResourceOrHandle,
     ToOwnedString,
+    ToOwnedCom,
     ToNativeAggregate,
 }
 

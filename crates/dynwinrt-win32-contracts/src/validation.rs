@@ -75,6 +75,21 @@ impl CallContract {
             for policy in result.policies() {
                 validate_policy_structure(*policy)?;
                 if let ResultPolicy::Defined {
+                    ownership: ResultOwnership::OwnedCom { iid },
+                    delivery,
+                } = policy
+                    && (self.version != CURRENT_VERSION
+                        || *iid == [0; 16]
+                        || !matches!(result.target, ResultTarget::Parameter { .. })
+                        || *delivery != Delivery::Deliver
+                        || result.on_failure != (ResultPolicy::Undefined {})
+                        || !result.overrides.is_empty())
+                {
+                    return Err(error(
+                        "Owned COM requires a fixed IID and an unconditional success-only v3 output",
+                    ));
+                }
+                if let ResultPolicy::Defined {
                     ownership: ResultOwnership::AliasInput { parameter },
                     ..
                 } = policy
@@ -351,6 +366,27 @@ fn validate_policy_signature(
         return Ok(());
     };
     match ownership {
+        ResultOwnership::OwnedCom { .. } => {
+            let ResultTarget::Parameter { index } = target else {
+                return Err(error("Owned COM requires an output parameter"));
+            };
+            let parameter = &shape.parameters[index];
+            if typ != NativeType::Pointer
+                || parameter.direction != Direction::Out
+                || parameter.cleanup != Cleanup::None
+                || parameter.resource_cleanup != Cleanup::None
+                || parameter.consumes_resource
+                || shape.return_type != Some(NativeType::I32)
+                || !matches!(
+                    shape.success_rule,
+                    SuccessRule::HResultSucceeded | SuccessRule::SignedNonNegative
+                )
+            {
+                return Err(error(
+                    "Owned COM requires an HRESULT and a pure pointer output without handle cleanup",
+                ));
+            }
+        }
         ResultOwnership::Value {} if typ.is_pointer() => {
             return Err(error(
                 "A pointer-shaped result must declare borrowed, owned or alias ownership",

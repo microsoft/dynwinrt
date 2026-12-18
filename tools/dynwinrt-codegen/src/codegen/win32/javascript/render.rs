@@ -930,12 +930,24 @@ fn render_function_js(
             ));
         }
     }
+    let mut com_inputs = Vec::new();
     let arguments = function
         .inputs
         .iter()
-        .map(|input| render_input(input, function, native_layouts, pod_structs))
+        .enumerate()
+        .map(|(index, input)| {
+            let expression = render_input(input, function, native_layouts, pod_structs);
+            if matches!(input, InputExpression::ComInterface { .. }) {
+                let slot = format!("_comInput{index}");
+                com_inputs.push(slot.clone());
+                format!("{slot} = {expression}")
+            } else {
+                expression
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
+    let body_start = output.len();
     let plan = format!("{bind_name}()");
     let return_layout_symbol = function
         .runtime
@@ -1036,6 +1048,21 @@ fn render_function_js(
                 output.push_str("  }\n");
             }
         }
+    }
+    if !com_inputs.is_empty() {
+        // Each temporary QI reference must end with the call, not at a later GC.
+        let body = output.split_off(body_start);
+        output.push_str(&format!("  let {}\n  try {{\n", com_inputs.join(", ")));
+        for line in body.lines() {
+            output.push_str(&format!("  {line}\n"));
+        }
+        output.push_str("  } finally {\n");
+        for slot in com_inputs.iter().rev() {
+            output.push_str(&format!(
+                "    if ({slot}) DynWin32.releaseComInput({slot})\n"
+            ));
+        }
+        output.push_str("  }\n");
     }
     output.push_str("}\n");
     output.push_str(&format!("exports.{0} = {0}\n", function.js_name));
@@ -1138,6 +1165,7 @@ fn render_input(
                 | Conversion::Resource
                 | Conversion::ResourceOrHandle
                 | Conversion::OwnedString
+                | Conversion::OwnedCom
                 | Conversion::NativeAggregate => {
                     unreachable!("result conversion cannot be an input")
                 }
@@ -1231,6 +1259,7 @@ fn render_output_conversion(conversion: Conversion, value: &str) -> String {
         Conversion::Resource => format!("DynWin32.toResource({value})"),
         Conversion::ResourceOrHandle => format!("DynWin32.toResourceOrHandle({value})"),
         Conversion::OwnedString => format!("DynWin32.toStringValue({value})"),
+        Conversion::OwnedCom => format!("DynWin32.toComObject({value}) ?? null"),
         Conversion::NativeAggregate => {
             unreachable!("native aggregate output requires its descriptor")
         }

@@ -351,6 +351,32 @@
         },
         {
           "additionalProperties": false,
+          "description": "Fixed interface IID in canonical GUID (network byte) order. The\ndistinct wire tag makes older decoders reject this ownership mode.",
+          "properties": {
+            "iid": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 16,
+              "minItems": 16,
+              "type": "array"
+            },
+            "kind": {
+              "const": "owned-com",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "iid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "cleanup": {
               "$ref": "#/$defs/Cleanup"

@@ -375,6 +375,24 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "parameter"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reserved-zero"
+            },
+            "parameter": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1023
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "contract"
           ],
           "properties": {

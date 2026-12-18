@@ -62,6 +62,9 @@ pub(crate) struct OwnedContextSlot {
     owner: ComOwner,
     slot_raw: *const RefCell<Option<Identity>>,
     identity_error: Option<(Option<i32>, String)>,
+    // Keep aliases that temporarily carry only IUnknown (including capsules)
+    // paired with the subsystem until their final owner-thread Release.
+    pub(crate) subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
 }
 
 // Safety: `slot_raw` is NEVER dereferenced, cloned, or dropped except when
@@ -81,6 +84,7 @@ impl Drop for OwnedContextSlot {
             let slot = unsafe { Rc::from_raw(ptr) };
             drop(slot);
         } else {
+            std::mem::forget(self.subsystem.take());
             log_unsafe_native_owner_drop();
         }
     }
@@ -107,6 +111,7 @@ impl OwnedContextSlot {
             return Self {
                 owner,
                 slot_raw: std::ptr::null(),
+                subsystem: None,
                 identity_error: Some((
                     hr.is_err().then_some(hr.0),
                     format!(
@@ -141,6 +146,7 @@ impl OwnedContextSlot {
             owner,
             slot_raw: Rc::into_raw(slot),
             identity_error: None,
+            subsystem: None,
         }
     }
 
@@ -155,6 +161,7 @@ impl OwnedContextSlot {
             owner: self.owner,
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
+            subsystem: self.subsystem.clone(),
         })
     }
 
@@ -176,6 +183,7 @@ impl OwnedContextSlot {
             owner: self.owner,
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
+            subsystem: self.subsystem.clone(),
         })
     }
 

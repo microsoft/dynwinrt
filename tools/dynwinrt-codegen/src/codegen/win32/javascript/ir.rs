@@ -106,6 +106,7 @@ pub enum Conversion {
     Resource,
     ResourceOrHandle,
     OwnedString,
+    OwnedCom,
     NativeAggregate,
 }
 

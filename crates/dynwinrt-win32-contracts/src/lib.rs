@@ -246,6 +246,11 @@ pub enum Delivery {
 pub enum ResultOwnership {
     Value {},
     Borrowed {},
+    /// Fixed interface IID in canonical GUID (network byte) order. The
+    /// distinct wire tag makes older decoders reject this ownership mode.
+    OwnedCom {
+        iid: [u8; 16],
+    },
     Owned {
         #[serde(deserialize_with = "string_enum")]
         cleanup: Cleanup,

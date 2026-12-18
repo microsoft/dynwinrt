@@ -805,6 +805,16 @@ fail the requested initialization without adding an eager dependency to
 ordinary WinRT/COM imports. MAPI utility initialization is available only on
 the unsafe subpath and requires a configured provider.
 
+Fixed-IID COM factories such as `CreateBindCtx` and `SHCreateStreamOnFileW`
+require an initialized COM apartment on the calling thread (for example,
+`enterComApartment()` from `@microsoft/dynwinrt/com`). Their interface output
+is a managed `DynWinRtValue` or `null`, not a handle. Pass it to generated COM
+wrappers or borrowed COM inputs and call `.release()` before leaving the
+apartment. For `MFCreateSample` and `MFCreateMediaType`, closing the Media
+Foundation context defers shutdown until the object and its managed
+`QueryInterface` aliases are released. Raw COM pointer extraction is not
+supported for these subsystem-dependent objects.
+
 When a failed call cannot close an owned result, both Win32 entrypoints throw
 `DynWin32CallError`, an `Error` with the original invocation message.
 Its read-only `cleanupFailures` array contains each native `target`, the original

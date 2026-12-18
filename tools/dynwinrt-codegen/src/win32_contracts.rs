@@ -214,6 +214,9 @@ pub(crate) enum FunctionEffect {
     NullPointerOnly {
         parameter: usize,
     },
+    ReservedZero {
+        parameter: usize,
+    },
     CallContract {
         contract: CallContract,
     },
@@ -262,6 +265,7 @@ impl FunctionEffect {
             Self::ReturnStatus { .. } => "return-status".into(),
             Self::MutableString { parameter } => format!("mutable-string:{parameter}"),
             Self::NullPointerOnly { parameter } => format!("null-pointer:{parameter}"),
+            Self::ReservedZero { parameter } => format!("reserved-zero:{parameter}"),
             Self::CallContract { .. } => "call-contract".into(),
             Self::ResultContract { contract } => match contract.target {
                 ResultTarget::Return {} => "result:return".into(),
@@ -786,6 +790,13 @@ impl FunctionPolicy<'_> {
                             .into(),
                     );
                 }
+                FunctionEffect::ReservedZero { parameter } => {
+                    let input = result
+                        .parameters
+                        .get_mut(*parameter)
+                        .ok_or("win32.contract-conflict: missing reserved parameter")?;
+                    input.reserved = true;
+                }
                 FunctionEffect::OwnedReturn { .. }
                 | FunctionEffect::BorrowedReturn {}
                 | FunctionEffect::OwnedOutput { .. }
@@ -1053,6 +1064,7 @@ impl Registry {
                     | FunctionEffect::ConsumedInput { parameter, .. }
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter }
+                    | FunctionEffect::ReservedZero { parameter }
                     | FunctionEffect::NullPointerOnly { parameter } => vec![*parameter],
                     FunctionEffect::SynchronousEnumeration {
                         operation,
@@ -1511,6 +1523,16 @@ impl Registry {
                                         ..
                                     }
                                 )
+                        })
+                    }
+                    FunctionEffect::ReservedZero { parameter } => {
+                        raw.parameters.get(*parameter).is_some_and(|p| {
+                            p.direction == RawDirection::In
+                                && p.typ.pointer_depth == 0
+                                && p.typ.base == RawBaseType::Scalar(RawScalar::U32)
+                                && !p.nullable
+                                && p.buffer.is_none()
+                                && p.free_with.is_none()
                         })
                     }
                     FunctionEffect::NullPointerOnly { parameter } => {

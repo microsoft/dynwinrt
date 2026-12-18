@@ -35,6 +35,8 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ComObject {
     raw: IUnknown,
+    // Declaration order keeps the native subsystem alive through Release.
+    subsystem: Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>,
     known_iid: GUID,
     is_inspectable: bool,
 }
@@ -45,6 +47,7 @@ impl ComObject {
     pub const fn new(raw: IUnknown) -> Self {
         Self {
             raw,
+            subsystem: None,
             known_iid: GUID::zeroed(),
             is_inspectable: false,
         }
@@ -110,9 +113,27 @@ impl ComObject {
         };
         Self {
             raw,
+            subsystem: None,
             known_iid,
             is_inspectable,
         }
+    }
+
+    /// Carry the factory lifetime alongside a new interface view of this object.
+    pub fn subsystem_retention(
+        &self,
+    ) -> Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>> {
+        self.subsystem.clone()
+    }
+
+    pub fn with_subsystem_retention(
+        mut self,
+        retention: Option<std::sync::Arc<crate::win32::subsystem::SubsystemRetention>>,
+    ) -> Self {
+        if self.subsystem.is_none() {
+            self.subsystem = retention;
+        }
+        self
     }
 
     /// Borrow the underlying `IUnknown` smart pointer.
@@ -453,7 +474,8 @@ impl WinRTValue {
 
     pub fn cast(&self, iid: &GUID) -> result::Result<WinRTValue> {
         match self {
-            WinRTValue::Object(obj) => Self::query_interface(obj.as_unknown(), iid),
+            WinRTValue::Object(obj) => ComObject::query_interface(obj.as_unknown(), iid)
+                .map(|view| Self::Object(view.with_subsystem_retention(obj.subsystem_retention()))),
             WinRTValue::Async(info) => {
                 if info.info.as_raw().is_null() {
                     return Err(result::Error::WindowsError(

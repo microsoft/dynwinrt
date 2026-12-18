@@ -793,6 +793,8 @@ pub enum Value {
     FunctionPointer(usize),
     Handle(usize),
     Resource(Arc<OwnedResource>),
+    /// Apartment-local owner is moved separately via `CallResult::take_com_object`.
+    ComObject,
     AggregatePointer(Arc<NativeAggregateBuffer>),
     Aggregate {
         layout: Arc<NativeAggregateLayout>,
@@ -1055,8 +1057,17 @@ unsafe impl Sync for CallPlan {}
 pub struct CallResult {
     pub return_value: Option<Value>,
     pub outputs: Vec<Value>,
+    com_objects: Vec<Option<crate::ComObject>>,
     pub last_error: Option<u32>,
     pub succeeded: bool,
+}
+
+impl CallResult {
+    /// Transfer a successful fixed-IID output exactly once. Keeping the owners
+    /// here rather than in `Value` prevents sending them across apartments.
+    pub fn take_com_object(&mut self, output_index: usize) -> Option<crate::ComObject> {
+        self.com_objects.get_mut(output_index)?.take()
+    }
 }
 
 struct NativeOutputs<'a> {
@@ -1385,6 +1396,18 @@ impl CallPlan {
         self.output_count
     }
 
+    pub fn has_com_outputs(&self) -> bool {
+        self.contract.results.iter().any(|result| {
+            matches!(
+                result.on_success,
+                ResultPolicy::Defined {
+                    ownership: ResultOwnership::OwnedCom { .. },
+                    ..
+                }
+            )
+        })
+    }
+
     pub fn calling_convention(&self) -> CallingConvention {
         self.calling_convention
     }
@@ -1623,6 +1646,7 @@ impl CallPlan {
         Ok(CallResult {
             return_value,
             outputs,
+            com_objects: Vec::new(),
             last_error,
             succeeded,
         })
@@ -2035,6 +2059,9 @@ impl CallPlan {
         if self.owned_result_capacity != 0 {
             result_owners.reserve(self.owned_result_capacity)?;
         }
+        if self.has_com_outputs() {
+            result_owners.prepare_com(self.output_count, &self.contract)?;
+        }
         // Fail closed before retiring any typed output buffer if an untyped
         // aggregate pointer argument still holds pending raw cleanup targets.
         if !aggregate_guards.is_empty() {
@@ -2224,6 +2251,17 @@ impl CallPlan {
                         self.legacy_surface
                             .null_on_failure(result.target, succeeded, overridden);
                     output_cleanup_mut[output] = result_cleanup(policy);
+                    if let ResultPolicy::Defined {
+                        ownership: ResultOwnership::OwnedCom { .. },
+                        ..
+                    } = policy
+                    {
+                        // Safety: only a defined, successful +1 slot is read.
+                        unsafe {
+                            result_owners
+                                .capture_com(output, &output_storage.values.as_slice()[output])
+                        };
+                    }
                 }
                 ResultTarget::AggregateField { parameter, field } => {
                     let input = self.parameters[parameter]
@@ -2495,6 +2533,7 @@ impl CallPlan {
         Ok(CallResult {
             return_value,
             outputs,
+            com_objects: std::mem::take(&mut result_owners.com_objects),
             last_error,
             succeeded,
         })
@@ -2518,6 +2557,11 @@ impl CallPlan {
             ));
         };
         let result = match ownership {
+            ResultOwnership::OwnedCom { .. } => match value {
+                AbiValue::Pointer(pointer) if pointer.is_null() => Value::Null,
+                AbiValue::Pointer(_) => Value::ComObject,
+                _ => unreachable!("validated COM output is pointer-shaped"),
+            },
             ResultOwnership::Owned { cleanup } => {
                 let AbiValue::Pointer(pointer) = value else {
                     return Err(invalid_argument(
@@ -2598,7 +2642,10 @@ fn build_direct_win32_plan(
             ..
         } => true,
         ResultPolicy::Defined {
-            ownership: ResultOwnership::Owned { .. } | ResultOwnership::AliasInput { .. },
+            ownership:
+                ResultOwnership::Owned { .. }
+                | ResultOwnership::OwnedCom { .. }
+                | ResultOwnership::AliasInput { .. },
             ..
         } => false,
     };

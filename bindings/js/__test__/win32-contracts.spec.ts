@@ -1174,6 +1174,9 @@ test('Win32 COM inputs borrow an exact IID and retain the independent reference'
       returnType: 'bool32',
     })
     t.true(DynWin32.toBoolean(connected.invoke([borrowed]).returnValue!))
+    DynWin32.releaseComInput(borrowed)
+    t.throws(() => connected.invoke([borrowed]), { message: /released/ })
+    t.throws(() => DynWin32Unsafe.pointerAddress(borrowed), { message: /released/ })
   } finally {
     object.release()
   }

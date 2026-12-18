@@ -22,6 +22,187 @@ use crate::win32_metadata::{
 };
 
 #[test]
+fn win32_fixed_iid_rejects_missing_or_mismatched_ownership() {
+    use crate::codegen::win32::test_support::{
+        parameter, project_with_policy, scalar, synthetic_function,
+    };
+    use crate::win32_metadata::RawType;
+    let mut raw = synthetic_function("CreateAntiMoniker");
+    raw.namespace = "Windows.Win32.System.Com".into();
+    raw.dll = "OLE32.dll".into();
+    raw.return_type = scalar(RawScalar::I32);
+    raw.return_status = RawStatusSemantics::SignedNonNegativeIsSuccess;
+    raw.parameters.push(parameter(
+        "ppmk",
+        RawType {
+            base: RawBaseType::Named {
+                namespace: raw.namespace.clone(),
+                name: "IMoniker".into(),
+                kind: RawNamedKind::ComInterface {
+                    iid: "0000000f-0000-0000-c000-000000000046".into(),
+                },
+            },
+            pointer_depth: 1,
+            constness: RawConstness::Mutable,
+        },
+        RawDirection::Out,
+    ));
+    let registry = Registry::builtin().unwrap();
+    assert!(registry.function_policy(&raw).is_err());
+    let mut entry = registry.function_entry(&raw).unwrap().clone();
+    let project = |entry: &FunctionEntry| {
+        project_with_policy(
+            &raw,
+            &FunctionPolicy {
+                entry: Some(entry),
+                subsystem: None,
+                require_explicit_function_contract: false,
+            },
+        )
+    };
+    let projected = project(&entry).unwrap();
+    assert!(
+        matches!(projected.return_shape, ReturnShape::Object { status: true, outputs, .. }
+        if matches!(&outputs[..], [ProjectedOutput { conversion: Conversion::OwnedCom, may_be_unavailable: true, .. }]))
+    );
+    for ownership in [
+        ResultOwnership::OwnedCom { iid: [1; 16] },
+        ResultOwnership::Borrowed {},
+    ] {
+        let FunctionEffect::ResultContract { contract } = &mut entry.contracts[0] else {
+            unreachable!()
+        };
+        contract.on_success = ResultPolicy::delivered(ownership);
+        assert!(project(&entry).is_err());
+    }
+    entry.contracts.clear();
+    assert!(project(&entry).is_err());
+}
+
+#[test]
+fn win32_fixed_iid_factory_contracts() {
+    use crate::codegen::win32::{generate_apis_files, generate_apis_py_files, test_support::apis};
+    let Some(path) = metadata() else { return };
+    let com = "Windows.Win32.System.Com";
+    let shell = "Windows.Win32.UI.Shell";
+    let mf = "Windows.Win32.Media.MediaFoundation";
+    for (namespace, name, index, interface, js_field, py_field) in [
+        (
+            shell,
+            "SHCreateStreamOnFileW",
+            2,
+            "IStream",
+            "stream",
+            "stream",
+        ),
+        (
+            shell,
+            "SHCreateStreamOnFileEx",
+            5,
+            "IStream",
+            "stream",
+            "stream",
+        ),
+        (com, "CreateBindCtx", 1, "IBindCtx", "bindCtx", "bind_ctx"),
+        (
+            com,
+            "CreateFileMoniker",
+            1,
+            "IMoniker",
+            "moniker",
+            "moniker",
+        ),
+        (
+            com,
+            "CreateItemMoniker",
+            2,
+            "IMoniker",
+            "moniker",
+            "moniker",
+        ),
+        (
+            com,
+            "CreateAntiMoniker",
+            0,
+            "IMoniker",
+            "moniker",
+            "moniker",
+        ),
+        (mf, "MFCreateSample", 0, "IMFSample", "sample", "sample"),
+        (
+            mf,
+            "MFCreateMediaType",
+            0,
+            "IMFMediaType",
+            "mediaType",
+            "media_type",
+        ),
+    ] {
+        let raw = metadata_function(&path, namespace, name);
+        let projected = project_one(raw.clone());
+        assert_eq!(
+            projected.subsystem,
+            (namespace == mf).then_some(Subsystem::MediaFoundation)
+        );
+        assert_eq!(
+            projected.runtime.success_rule,
+            SuccessRule::SignedNonNegative
+        );
+        let output = &projected.runtime.parameters[index];
+        assert_eq!(
+            (output.abi, output.direction, output.cleanup),
+            (AbiType::Pointer, Direction::Out, Cleanup::None)
+        );
+        let RawBaseType::Named {
+            name: native,
+            kind: RawNamedKind::ComInterface { iid },
+            ..
+        } = &raw.parameters[index].typ.base
+        else {
+            panic!("{name}")
+        };
+        assert_eq!(native, interface);
+        let iid = u128::from_str_radix(&iid.replace('-', ""), 16)
+            .unwrap()
+            .to_be_bytes();
+        let result = projected
+            .runtime
+            .call_contract
+            .result(ResultTarget::Parameter { index })
+            .unwrap();
+        assert_eq!(
+            result.on_success,
+            ResultPolicy::delivered(ResultOwnership::OwnedCom { iid })
+        );
+        assert_eq!(result.on_failure, ResultPolicy::Undefined {});
+        match name {
+            "CreateBindCtx" => assert_eq!(projected.inputs, [InputExpression::Zero(AbiType::U32)]),
+            "SHCreateStreamOnFileEx" => {
+                assert!(raw.parameters[4].nullable);
+                assert_eq!(projected.inputs[4], InputExpression::NullPointer);
+            }
+            _ => {}
+        }
+        let container = apis(vec![raw]);
+        let (js, _) = generate_apis_files(&container, "@test/runtime/win32");
+        let (py, _) = generate_apis_py_files(&container);
+        assert!(js.js.contains("DynWin32.toComObject("));
+        assert!(py.py.contains("_DynWin32.to_com_object("));
+        assert!(
+            js.dts
+                .contains(&format!("{js_field}: DynWinRtValue | null")),
+            "{}",
+            js.dts
+        );
+        assert!(
+            py.pyi.contains(&format!("{py_field}: _DynComValue | None")),
+            "{}",
+            py.pyi
+        );
+    }
+}
+
+#[test]
 fn win32_contracts_are_strict_and_integrity_checked() {
     let registry = Registry::builtin().unwrap();
     let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();

@@ -944,6 +944,7 @@ fn project_result(
 ) -> (PySurfaceType, PyConversion) {
     match delivery {
         LoweredResultDelivery::OwnedString { .. } => (value_surface, PyConversion::ToOwnedString),
+        LoweredResultDelivery::OwnedCom => (value_surface, PyConversion::ToOwnedCom),
         LoweredResultDelivery::ResourceOrHandle { handle_name } => (
             PySurfaceType::ResourceOrHandle(handle_name.clone()),
             PyConversion::ToResourceOrHandle,

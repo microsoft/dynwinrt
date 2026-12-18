@@ -294,6 +294,13 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    pub fn com_output_name(&self) -> Option<&str> {
+        let Self::ComInterface { name, .. } = self else {
+            return None;
+        };
+        name.strip_prefix("IMF").or_else(|| name.strip_prefix('I'))
+    }
+
     pub fn handle_name(&self) -> Option<String> {
         match self {
             Self::Handle { name, .. } => Some(name.clone()),
@@ -679,6 +686,7 @@ pub enum LoweredInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoweredResultDelivery {
     Value,
+    OwnedCom,
     Resource { handle_name: Option<String> },
     ResourceOrHandle { handle_name: Option<String> },
     OwnedString { nullable: bool },

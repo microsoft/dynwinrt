@@ -322,9 +322,20 @@ foreach ($l in @($Lang | Where-Object { $_ -in @("py", "ts") })) {
     Generate $l $outDir
 }
 
+# The flat Win32 factory tests also consume a generated Classic COM stream.
+if ("com" -in $Lang -or "win32" -in $Lang) {
+    $comRuntimeImport = "../../../../../../bindings/js/dist/com.js"
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
+        --namespace Windows.Win32.System.Com `
+        --class-name IStream `
+        --output $comStreamDir `
+        --import-name $comRuntimeImport
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM stream generation failed"; exit 1 }
+}
+
 if ("com" -in $Lang) {
     Write-Host "`n--- Generate (Classic COM) ---" -ForegroundColor Yellow
-    $comRuntimeImport = "../../../../../../bindings/js/dist/com.js"
     $winrtRuntimeImport = "../../../../../bindings/js/dist/winrt.js"
 
     & $codegenCommand @codegenArguments generate `
@@ -366,14 +377,6 @@ if ("com" -in $Lang) {
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
-
-    & $codegenCommand @codegenArguments generate `
-        --winmd $win32Winmd `
-        --namespace Windows.Win32.System.Com `
-        --class-name IStream `
-        --output $comStreamDir `
-        --import-name $comRuntimeImport
-    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM stream generation failed"; exit 1 }
 
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -465,6 +468,14 @@ if ("com-py" -in $Lang) {
         --lang py `
         --output $comPyWinrtDir
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python WinRT interop generation failed"; exit 1 }
+} elseif ("win32-py" -in $Lang) {
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
+        --namespace Windows.Win32.System.Com `
+        --class-name IStream `
+        --lang py `
+        --output $comPyBindingsDir
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python stream generation failed"; exit 1 }
 }
 
 # --------------------------------------------------------------------------
@@ -704,7 +715,7 @@ if ("win32" -in $Lang) {
         --types node --typeRoots (Join-Path $root "bindings\js\node_modules\@types") `
         (Join-Path $PSScriptRoot "typecheck\win32_contracts.ts")
     if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 declarations failed typecheck"; exit 1 }
-    $win32Runners = @("registry.mjs", "returns.mjs", "subsystems.mjs", "contracts.mjs", "owned-fields.mjs", "snapshot-io.mjs", "tray-icon.mjs", "enumeration.mjs")
+    $win32Runners = @("registry.mjs", "returns.mjs", "com-factories.mjs", "subsystems.mjs", "contracts.mjs", "owned-fields.mjs", "snapshot-io.mjs", "tray-icon.mjs", "enumeration.mjs")
     $win32Passed = 0
     foreach ($runner in $win32Runners) {
         Write-Host "  $runner"
@@ -744,12 +755,13 @@ if ("win32-py" -in $Lang) {
     $win32PyTypecheck = Invoke-StrictPythonWin32Typecheck `
         -PythonExe $pythonExe `
         -GeneratedWin32Root $win32PyBindingsDir `
+        -GeneratedComRoot $comPyBindingsDir `
         -ConsumerFile (Join-Path $PSScriptRoot "typecheck\win32_contracts.py") `
         -WorkingDir $e2eDir
     if (-not $win32PyTypecheck.Ok) { Write-Error $win32PyTypecheck.Error; exit 1 }
 
     Write-Host "`n--- Flat Win32 Python E2E ---" -ForegroundColor Yellow
-    $win32PyRunners = @("contracts.py", "registry.py", "returns.py", "subsystems.py", "snapshot_io.py", "tray_icon.py", "enumeration.py")
+    $win32PyRunners = @("contracts.py", "registry.py", "returns.py", "com_factories.py", "subsystems.py", "snapshot_io.py", "tray_icon.py", "enumeration.py")
     $win32PyPassed = 0
     $win32PyFailed = 0
     foreach ($runner in $win32PyRunners) {
