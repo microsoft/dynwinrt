@@ -1711,6 +1711,14 @@ isolated layers:
 sign-extend each word, so negative screen coordinates work on multi-monitor
 desktops. All four reject booleans and non-integers.
 
+Inside `with DynWin32MessageWindow() as window:`, call `window.subscribe(0x0312)`
+(`WM_HOTKEY`), then `window.register_hot_key(1, 0x4007, 0x87)` for
+Ctrl+Alt+Shift+F24 without repeat. Registration waits without the GIL and
+raises `OSError` on conflict. The message carries the ID in `wparam`, modifiers
+in `loword(lparam)` and the virtual key in `hiword(lparam)`. Use unique IDs
+from 0 to `0xbfff`. Call `window.unregister_hot_key(1)` or exit the context
+to release the shortcut.
+
 `load_icon_from_file(path, width=0, height=0)` accepts a string or text
 `os.PathLike` naming an `.ico` file. Both dimensions defaulting to zero
 selects the system icon size. Use `with load_icon_from_file(path) as icon:`
