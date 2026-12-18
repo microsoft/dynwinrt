@@ -542,7 +542,7 @@ const runtime = {DynWin32: {
   assert.equal(parameter.type, 'pointer')
   assert.equal(parameter.direction, 'in')
   assert.equal(parameter.aggregateDescriptor, undefined)
-  assert.equal(parameter.cleanup, 'none')
+  assert.equal(parameter.cleanup, undefined)
   const layout = JSON.parse(parameter.pointeeDescriptor)
   assert.deepEqual(layout.outputFields, ['hProcess','hThread','dwProcessId','dwThreadId'])
   const contract = JSON.parse(spec.callContractDescriptor)
