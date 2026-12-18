@@ -187,6 +187,35 @@ Known folder (Desktop): C:\Users\example\Desktop
 
 ### Tray icon
 
+Start with [tray-icon.mjs](tray-icon.mjs). The sample-local
+[TrayIcon helper](tray-icon-helper.mjs) owns the Win32 resources. The caller
+chooses the actions and how long to run:
+
+```js
+import { TrayIcon } from "./tray-icon-helper.mjs";
+
+const tray = new TrayIcon({
+  tooltip: "dynwinrt JavaScript tray sample",
+  onClick: () => console.log("Tray icon clicked."),
+  menu: [
+    { label: "Update tooltip", onClick: () => tray.setTooltip(`Updated at ${new Date().toISOString()}`) },
+    { label: "Exit", onClick: () => tray.close() },
+  ],
+});
+
+const timer = setTimeout(() => tray.close(), 30_000);
+try {
+  await tray.show();
+} finally {
+  clearTimeout(timer);
+}
+```
+
+`show()` waits until the tray closes and cleanup finishes. The message window
+alone does not keep Node running, so a standalone script needs a timer or
+another active event source. `onClick` handles selection by mouse or keyboard,
+not the accompanying button-up event.
+
 `npm run tray-icon` shows an information icon for 10 seconds by default.
 Look in the notification area overflow if it is hidden. Right-click and choose
 **Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
