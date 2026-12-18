@@ -90,6 +90,61 @@ test('Win32 loadIconFromFile returns a disposable, private HICON and validates b
   }
 })
 
+test.serial('Win32 global hotkeys belong to the window and deliver WM_HOTKEY', async (t) => {
+  t.timeout(10000)
+  let deliver!: (event: safe.DynWin32WindowMessage) => void
+  const received = new Promise<safe.DynWin32WindowMessage>((resolve) => { deliver = resolve })
+  const first = new safe.DynWin32MessageWindow(deliver)
+  const second = new safe.DynWin32MessageWindow(() => {})
+  t.teardown(() => { first.close(); second.close() })
+  first.subscribe(0x0312)
+  const flags = 0x4007
+  let vk = 0x87
+  for (;; --vk) {
+    try {
+      first.registerHotKey(42, flags, vk)
+      break
+    } catch (error) {
+      if (vk === 0x7c || !(error instanceof Error) || !/80070581/i.test(error.message)) throw error
+    }
+  }
+  t.throws(() => second.registerHotKey(1, flags, vk), { message: /80070581/i })
+  first.postMessage(0x0312, 42n, BigInt((vk << 16) | 7))
+  const event = await received
+  t.deepEqual([event.hwnd, event.message, event.wParam, safe.loword(event.lParam), safe.hiword(event.lParam)],
+    [first.hwnd, 0x0312, 42n, 7, vk])
+  first.unregisterHotKey(42)
+  second.registerHotKey(1, flags, vk)
+  second.close()
+  first.registerHotKey(42, flags, vk)
+  t.throws(() => second.registerHotKey(1, flags, vk), { message: /closed/ })
+  t.throws(() => second.unregisterHotKey(1), { message: /closed/ })
+})
+
+test('Win32 hotkey operations reject invalid integers, flags and reserved messages', (t) => {
+  const win = new safe.DynWin32MessageWindow(() => {})
+  t.teardown(() => win.close())
+  for (const bad of [NaN, Infinity, 1.5, -1, 2 ** 32 + 1, true, '1']) {
+    t.throws(() => win.registerHotKey(bad as number, 7, 0x87))
+    t.throws(() => win.unregisterHotKey(bad as number))
+    t.throws(() => win.registerHotKey(1, bad as number, 0x87))
+    t.throws(() => win.registerHotKey(1, 7, bad as number))
+  }
+  t.throws(() => win.registerHotKey(0xc000, 7, 0x87))
+  t.throws(() => win.unregisterHotKey(0xc000))
+  t.throws(() => win.unregisterHotKey(1), { message: /8007058b/i })
+  for (const flags of [0x10, 0x8000]) t.throws(() => win.registerHotKey(1, flags, 0x87))
+  for (const vk of [0, 0xff]) t.throws(() => win.registerHotKey(1, 7, vk))
+  t.throws(() => win.subscribe(0x7401))
+  t.throws(() => win.postMessage(0x7401))
+  if (false) {
+    // @ts-expect-error modifiers are numeric flags
+    win.registerHotKey(1, 'CTRL', 65)
+    // @ts-expect-error hotkey IDs are numbers, not WPARAMs
+    win.unregisterHotKey(1n)
+  }
+})
+
 test('Win32 trackPopupMenu requires a live managed HMENU and returns a promise on the JS thread', async (t) => {
   t.timeout(10000)
   const win = new safe.DynWin32MessageWindow(() => {})

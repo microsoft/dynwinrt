@@ -7,9 +7,10 @@
 use super::{Cleanup, OwnedResource, OwnedResourceAsyncLease, SystemModule, invalid_argument};
 use crate::result::{Error, Result};
 use std::{
-    cell::RefCell,
-    collections::HashSet,
+    cell::{Cell, RefCell},
+    collections::{HashSet, VecDeque},
     ffi::c_void,
+    rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -23,14 +24,16 @@ use windows::Win32::{
         MSG, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_HORNEGANIMATION, TPM_HORPOSANIMATION,
         TPM_LAYOUTRTL, TPM_NOANIMATION, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
         TPM_RIGHTBUTTON, TPM_VCENTERALIGN, TPM_VERNEGANIMATION, TPM_VERPOSANIMATION, WM_APP,
-        WM_CANCELMODE, WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        WM_CANCELMODE, WM_CLOSE, WM_HOTKEY, WM_NCDESTROY, WM_NULL, WM_QUIT, WM_TIMER, WM_USER,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     },
 };
 use windows_core::PCWSTR;
 
 pub const QUEUE_CAPACITY: usize = 256;
 const TRACK_MENU: u32 = WM_USER + 0x7000;
+const HOTKEY_OP: u32 = WM_USER + 0x7001;
+const HOTKEY_MODIFIERS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x4000;
 const ALLOWED_FLAGS: u32 = TPM_RIGHTBUTTON.0
     | TPM_CENTERALIGN.0
     | TPM_RIGHTALIGN.0
@@ -91,6 +94,8 @@ window_api! {
     end_menu: user.c"EndMenu" => unsafe extern "system" fn() -> i32,
     wake: user.c"PostThreadMessageW" => unsafe extern "system" fn(u32, u32, WPARAM, LPARAM) -> i32,
     register_message: user.c"RegisterWindowMessageW" => unsafe extern "system" fn(PCWSTR) -> u32,
+    register_hot_key: user.c"RegisterHotKey" => unsafe extern "system" fn(HWND, i32, u32, u32) -> i32,
+    unregister_hot_key: user.c"UnregisterHotKey" => unsafe extern "system" fn(HWND, i32) -> i32,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
@@ -100,6 +105,13 @@ struct Shared {
     subscriptions: Mutex<HashSet<u32>>,
     stopped: AtomicBool,
     popup: Mutex<Option<Popup>>,
+    hotkeys: Mutex<VecDeque<Arc<HotKeyRequest>>>,
+}
+
+struct HotKeyRequest {
+    id: i32,
+    combination: Option<(u32, u32)>,
+    reply: SyncSender<Result<()>>,
 }
 
 struct Popup {
@@ -154,6 +166,15 @@ impl Drop for PopupMenuRequest {
 }
 
 impl Shared {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        // Disconnect every pending receiver, including requests racing close.
+        self.hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     fn cancel_popup(&self, hwnd: usize, request: Option<&Arc<AtomicBool>>) -> Result<()> {
         let slot = self.popup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(popup) = slot.as_ref() else {
@@ -219,28 +240,86 @@ struct Dispatch {
     hwnd: HWND,
     shared: Arc<Shared>,
     sender: SyncSender<WindowMessage>,
+    registered: RefCell<HashSet<i32>>,
+    draining: Cell<bool>,
+}
+
+impl Dispatch {
+    fn drain_hotkeys(&self, api: &Api) {
+        // A nested send must not overtake the operation currently in USER32.
+        if self.draining.replace(true) {
+            return;
+        }
+        loop {
+            let request = self
+                .shared
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(request) = request else { break };
+            if self.shared.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let id = request.id;
+            let result = match request.combination {
+                Some(_) if self.registered.borrow().contains(&id) => {
+                    // Windows can retain multiple combinations for the same HWND/id.
+                    Err(invalid_argument("hotkey ID already in use"))
+                }
+                Some((modifiers, vk)) => {
+                    if unsafe { (api.register_hot_key)(self.hwnd, id, modifiers, vk) } == 0 {
+                        Err(last_error())
+                    } else {
+                        self.registered.borrow_mut().insert(id);
+                        Ok(())
+                    }
+                }
+                None => {
+                    if unsafe { (api.unregister_hot_key)(self.hwnd, id) } == 0 {
+                        Err(last_error())
+                    } else {
+                        self.registered.borrow_mut().remove(&id);
+                        Ok(())
+                    }
+                }
+            };
+            let _ = request.reply.send(result);
+        }
+        self.draining.set(false);
+    }
+
+    fn release_hotkeys(&self, api: &Api) {
+        let ids = self.registered.take();
+        for id in ids {
+            unsafe { (api.unregister_hot_key)(self.hwnd, id) };
+        }
+    }
 }
 
 thread_local! {
     // Never trust a pointer supplied by the caller of CreateWindowExW.
-    static OWNER: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
+    static OWNER: RefCell<Option<Rc<Dispatch>>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(api) = API.get() else {
         return LRESULT(0);
     };
-    let destroyed = OWNER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(owner) = slot.as_ref().filter(|owner| owner.hwnd == hwnd) else {
-            return false;
-        };
-        if message == WM_NCDESTROY {
-            owner.shared.stopped.store(true, Ordering::Release);
-            slot.take();
-            return true;
+    if let Some(owner) = OWNER
+        .with(|slot| slot.borrow().clone())
+        .filter(|owner| owner.hwnd == hwnd)
+    {
+        if message == HOTKEY_OP {
+            owner.drain_hotkeys(api);
+            return LRESULT(0);
         }
-        if owner
+        if message == WM_NCDESTROY {
+            owner.shared.stop();
+            OWNER.set(None);
+            owner.release_hotkeys(api);
+            unsafe { (api.quit)(0) };
+        } else if owner
             .shared
             .subscriptions
             .lock()
@@ -255,19 +334,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 lparam: l.0,
             });
         }
-        false
-    });
-    if destroyed {
-        unsafe { (api.quit)(0) };
-    }
-    if message == WM_CANCELMODE
-        && OWNER.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|owner| owner.hwnd == hwnd)
-        })
-    {
-        unsafe { (api.end_menu)() };
+        if message == WM_CANCELMODE {
+            unsafe { (api.end_menu)() };
+        }
     }
     unsafe { (api.default_proc)(hwnd, message, w, l) }
 }
@@ -315,11 +384,14 @@ fn pump(
         if hwnd.0.is_null() {
             return Err(last_error());
         }
-        OWNER.set(Some(Dispatch {
+        let owner = Rc::new(Dispatch {
             hwnd,
             shared: shared.clone(),
             sender,
-        }));
+            registered: RefCell::default(),
+            draining: Cell::new(false),
+        });
+        OWNER.set(Some(owner.clone()));
         let mut result = Ok(());
         if ready.send((hwnd.0 as usize, id)).is_ok() {
             while !shared.stopped.load(Ordering::Acquire) {
@@ -331,6 +403,10 @@ fn pump(
                     }
                     0 => break,
                     _ => {}
+                }
+                if msg.message == HOTKEY_OP && msg.hwnd == hwnd {
+                    owner.drain_hotkeys(api);
+                    continue;
                 }
                 // Only the outer loop can start tracking, never a nested send.
                 if msg.message == TRACK_MENU && msg.hwnd == hwnd {
@@ -346,7 +422,8 @@ fn pump(
                 }
             }
         }
-        shared.stopped.store(true, Ordering::Release);
+        shared.stop();
+        owner.release_hotkeys(api);
         let popup = shared
             .popup
             .lock()
@@ -428,7 +505,7 @@ impl Win32MessageWindow {
         self.hwnd()?;
         if matches!(
             message,
-            WM_NULL | WM_CLOSE | WM_QUIT | WM_NCDESTROY | TRACK_MENU
+            WM_NULL | WM_CLOSE | WM_QUIT | WM_NCDESTROY | TRACK_MENU | HOTKEY_OP
         ) || message > 0xffff
         {
             return Err(invalid_argument("invalid or reserved window message"));
@@ -466,12 +543,68 @@ impl Win32MessageWindow {
         Ok(id)
     }
 
-    /// Only application/registered messages; system messages can require pointers.
+    pub fn register_hot_key(&self, id: i32, modifiers: u32, vk: u32) -> Result<()> {
+        if modifiers & !HOTKEY_MODIFIERS != 0 || !(1..=0xfe).contains(&vk) {
+            return Err(invalid_argument("invalid hotkey modifiers or virtual key"));
+        }
+        self.hotkey_request(id, Some((modifiers, vk)))
+    }
+
+    pub fn unregister_hot_key(&self, id: i32) -> Result<()> {
+        self.hotkey_request(id, None)
+    }
+
+    fn hotkey_request(&self, id: i32, combination: Option<(u32, u32)>) -> Result<()> {
+        if !(0..=0xbfff).contains(&id) {
+            return Err(invalid_argument("invalid application hotkey ID"));
+        }
+        if unsafe { (self.api.thread_id)() } == self.thread_id {
+            return Err(invalid_argument("cannot wait on the message pump thread"));
+        }
+        let (reply, result) = mpsc::sync_channel(1);
+        let request = Arc::new(HotKeyRequest {
+            id,
+            combination,
+            reply,
+        });
+        let hwnd = {
+            let mut queue = self
+                .shared
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let hwnd = self.hwnd()?;
+            queue.push_back(request.clone());
+            HWND(hwnd as *mut _)
+        };
+        if unsafe {
+            (self.api.post)(hwnd, HOTKEY_OP, WPARAM(0), LPARAM(0)) == 0
+                && (self.api.notify)(hwnd, HOTKEY_OP, WPARAM(0), LPARAM(0)) == 0
+        } {
+            let error = last_error();
+            // Another wake may already have claimed this request.
+            let mut queue = self
+                .shared
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = queue.iter().position(|item| Arc::ptr_eq(item, &request)) {
+                queue.remove(index);
+                return Err(error);
+            }
+        }
+        drop(request);
+        result
+            .recv()
+            .map_err(|_| invalid_argument("message window is closed"))?
+    }
+
+    /// WM_HOTKEY is scalar; other system messages can require pointers.
     pub fn post_message(&self, message: u32, wparam: usize, lparam: isize) -> Result<()> {
         let hwnd = HWND(self.hwnd()? as *mut _);
-        if !(WM_APP..=0xffff).contains(&message) {
+        if message != WM_HOTKEY && !(WM_APP..=0xffff).contains(&message) {
             return Err(invalid_argument(
-                "expected application or registered message",
+                "expected WM_HOTKEY, application or registered message",
             ));
         }
         if unsafe { (self.api.post)(hwnd, message, WPARAM(wparam), LPARAM(lparam)) } == 0 {
@@ -528,7 +661,7 @@ impl Win32MessageWindow {
     pub fn close(&self) -> Result<()> {
         let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = thread.take() {
-            self.shared.stopped.store(true, Ordering::Release);
+            self.shared.stop();
             if let Err(error) = self.shared.cancel_popup(self.hwnd, None) {
                 *thread = Some(handle);
                 return Err(error);
@@ -555,6 +688,68 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+
+    const MODIFIERS: u32 = 0x4007; // Ctrl+Alt+Shift, no repeat
+
+    fn register_available(window: &Win32MessageWindow, id: i32, modifiers: u32) -> u32 {
+        for vk in (0x7c..=0x87).rev() {
+            match window.register_hot_key(id, modifiers, vk) {
+                Ok(()) => return vk,
+                Err(Error::WindowsError(e))
+                    if e.code() == windows_core::HRESULT::from_win32(1409) => {}
+                Err(e) => panic!("{}", e.message()),
+            }
+        }
+        panic!("no free hotkey from F13 to F24");
+    }
+
+    #[test]
+    fn hotkeys_follow_window_ownership_and_deliver_scalar_messages() {
+        let (first, rx) = Win32MessageWindow::new().unwrap();
+        let (second, _) = Win32MessageWindow::new().unwrap();
+        first.subscribe(WM_HOTKEY).unwrap();
+        let vk = register_available(&first, 0, MODIFIERS);
+        assert!(matches!(second.register_hot_key(0xbfff, MODIFIERS, vk),
+            Err(Error::WindowsError(e)) if e.code() == windows_core::HRESULT::from_win32(1409)));
+        assert!(first.register_hot_key(0, MODIFIERS, vk).is_err());
+        let packed = ((vk << 16) | 7) as isize;
+        first.post_message(WM_HOTKEY, 0, packed).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WindowMessage {
+                hwnd: first.hwnd().unwrap(),
+                message: WM_HOTKEY,
+                wparam: 0,
+                lparam: packed
+            }
+        );
+        first.unregister_hot_key(0).unwrap();
+        second.register_hot_key(0xbfff, MODIFIERS, vk).unwrap();
+        second.close().unwrap();
+        first.register_hot_key(1, MODIFIERS, vk).unwrap();
+        drop(first);
+        let (third, _) = Win32MessageWindow::new().unwrap();
+        third.register_hot_key(2, MODIFIERS, vk).unwrap();
+    }
+
+    #[test]
+    fn hotkeys_reject_invalid_inputs_and_closed_windows() {
+        let (window, _) = Win32MessageWindow::new().unwrap();
+        for id in [-1, 0xc000] {
+            assert!(window.register_hot_key(id, MODIFIERS, 0x87).is_err());
+            assert!(window.unregister_hot_key(id).is_err());
+        }
+        for (flags, vk) in [(0x10, 1), (0x8000, 1), (0, 0), (0, 0xff)] {
+            assert!(window.register_hot_key(1, flags, vk).is_err());
+        }
+        assert!(window.subscribe(HOTKEY_OP).is_err());
+        assert!(window.post_message(HOTKEY_OP, 0, 0).is_err());
+        assert!(matches!(window.unregister_hot_key(1),
+            Err(Error::WindowsError(e)) if e.code() == windows_core::HRESULT::from_win32(1419)));
+        window.close().unwrap();
+        assert!(window.register_hot_key(1, MODIFIERS, 0x87).is_err());
+        assert!(window.unregister_hot_key(1).is_err());
+    }
 
     #[test]
     fn modal_menu_dismissal_and_shutdown_release_the_lease() {
@@ -598,6 +793,21 @@ mod tests {
             }
             assert!(menu.close().is_err());
             assert!(window.track_popup_menu(&menu, 0, 0, 0).is_err());
+            thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let window = &window;
+                scope.spawn(move || {
+                    register_available(window, 42, 0x4006);
+                    window.unregister_hot_key(42).unwrap();
+                    tx.send(()).unwrap();
+                });
+                if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    request.cancel().unwrap();
+                    panic!("hotkey request stalled in modal pump");
+                }
+                unsafe { GetGUIThreadInfo(window.thread_id, &mut gui).unwrap() };
+                assert!(gui.flags.contains(GUI_POPUPMENUMODE));
+            });
             if closing {
                 window.close().unwrap();
             } else {

@@ -740,6 +740,7 @@ writeFileSync(
 const win32NativeExports = [
   'win32WindowCreate', 'win32WindowClosed', 'win32WindowClose', 'win32WindowHwnd',
   'win32WindowRegister', 'win32WindowSubscription', 'win32WindowPost',
+  'win32WindowRegisterHotKey', 'win32WindowUnregisterHotKey',
   'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
   'DynWin32', 'DynWin32Unsafe', 'win32CarrierKind',
   'win32NativeStructBytes', 'win32NativeStructLength',

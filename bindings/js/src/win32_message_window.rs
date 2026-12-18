@@ -82,6 +82,31 @@ pub fn win32_window_closed(value: &WindowCarrier) -> bool {
 }
 
 #[napi]
+pub fn win32_window_register_hot_key(
+  value: &WindowCarrier,
+  id: f64,
+  modifiers: f64,
+  vk: f64,
+) -> napi::Result<()> {
+  check_integer(id, 0.0, 0xbfff as f64, "registerHotKey id")?;
+  check_integer(modifiers, 0.0, u32::MAX as f64, "registerHotKey modifiers")?;
+  check_integer(vk, 1.0, 0xfe as f64, "registerHotKey vk")?;
+  value
+    .window
+    .register_hot_key(id as i32, modifiers as u32, vk as u32)
+    .map_err(map_win32_error)
+}
+
+#[napi]
+pub fn win32_window_unregister_hot_key(value: &WindowCarrier, id: f64) -> napi::Result<()> {
+  check_integer(id, 0.0, 0xbfff as f64, "unregisterHotKey id")?;
+  value
+    .window
+    .unregister_hot_key(id as i32)
+    .map_err(map_win32_error)
+}
+
+#[napi]
 pub fn win32_window_track_popup_menu(
   env: Env,
   value: &WindowCarrier,
