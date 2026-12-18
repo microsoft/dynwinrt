@@ -6,7 +6,8 @@
     "system-info": "node system-info.mjs",
     "registry": "node registry-product-name.mjs",
     "overlapped-file": "node overlapped-file.mjs",
-    "desktop-scenarios": "node desktop-scenarios.mjs"
+    "desktop-scenarios": "node desktop-scenarios.mjs",
+    "tray-icon": "node tray-icon.mjs"
   },
   "dependencies": {
     "@microsoft/dynwinrt": "file:../../../bindings/js"

@@ -34,6 +34,11 @@ stock Windows 10/11 machine:
    while confirming clean isolation between `generated.com`, `generated.win32`,
    and the WinRT-only `dynwinrt` root.
 
+[tray_icon.py](tray_icon.py) uses the same wheel's `Windows.Win32.UI.Shell`
+and `Windows.Win32.UI.WindowsAndMessaging` bindings to show a tray icon and
+receive events with `asyncio`. The default [app.py](app.py) runs only the
+seven workflows above.
+
 None of these workflows requires administrator privileges, runtime network
 access, package identity, or Windows App SDK initialization.
 
@@ -46,6 +51,10 @@ access, package identity, or Windows App SDK initialization.
 - `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview` (SHA-256
   `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`), containing
   `Windows.Win32.winmd`.
+
+For the tray sample, build `dynwinrt` and `dynwinrt-codegen` from the same
+checkout with tray support, then rerun `generate.ps1`. The published
+`0.1.0rc26` pair lacks the message window and generated notification flags.
 
 Restore the pinned Win32Metadata package if it is not already installed:
 
@@ -71,12 +80,13 @@ From `samples\python\win32`:
   -Codegen ..\..\..\target\release\dynwinrt-codegen.exe
 
 .\run.ps1 -Python ..\..\..\bindings\py\.venv\Scripts\python.exe
+.\run.ps1 -Python ..\..\..\bindings\py\.venv\Scripts\python.exe -Sample tray --seconds 10
 ```
 
-If you installed `dynwinrt` and `dynwinrt-codegen` from PyPI into your active
-interpreter, you can omit `-Codegen` and `-Python` (and omit `-Win32Winmd` when
+For the default app, you can omit `-Codegen` and `-Python` if you installed
+both packages from PyPI into your active interpreter. Omit `-Win32Winmd` when
 `DYNWINRT_WIN32_WINMD` is set or `Microsoft.Windows.SDK.Win32Metadata`
-`71.0.14-preview` is in `$env:USERPROFILE\.nuget\packages`):
+`71.0.14-preview` is in `$env:USERPROFILE\.nuget\packages`:
 
 ```powershell
 .\generate.ps1
@@ -91,6 +101,7 @@ regenerated wheel into an interpreter that already has `dynwinrt` installed):
 ```powershell
 python -m pip install (Get-ChildItem .\generated\dist\*.whl).FullName
 python .\app.py
+python .\tray_icon.py --seconds 10
 ```
 
 ## Expected output
@@ -108,6 +119,74 @@ profile path depend on the host machine):
 7. Classic COM interop: IShellLinkW=('DynWinRT Python COM + Win32 Sample', '--sample=win32-com'), IMalloc='dynwinrt-imalloc'
 python-win32-com-ok
 ```
+
+### Tray icon
+
+Start with [tray_icon.py](tray_icon.py). The sample-local
+[TrayIcon helper](tray_icon_helper.py) owns the Win32 resources. The caller
+chooses the actions and how long to run:
+
+```python
+import asyncio
+from datetime import datetime, timezone
+from tray_icon_helper import MenuItem, TrayIcon
+
+
+async def main():
+    def update_tooltip():
+        tray.set_tooltip(f"Updated at {datetime.now(timezone.utc).isoformat()}")
+
+    tray = TrayIcon(
+        "dynwinrt Python tray sample",
+        on_click=lambda x, y: print("Tray icon clicked."),
+        menu=[
+            MenuItem("Update tooltip", update_tooltip),
+            MenuItem("Exit", lambda: tray.close()),
+        ],
+    )
+    await tray.show()
+
+
+asyncio.run(main())
+```
+
+This example runs until **Exit** or cancellation. Callbacks can be synchronous
+or asynchronous. `on_click` receives signed screen coordinates on mouse or
+keyboard selection, not the accompanying button-up event. `show()` waits for
+cleanup before returning or propagating a callback error.
+
+`.\run.ps1 -Sample tray` shows an information icon for 10 seconds by default.
+Check the notification area overflow if it is hidden. Right-click and choose
+**Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
+stop early. Windows notification settings can suppress the balloon. Use
+`.\run.ps1 -Sample tray --seconds 0` to add and remove the icon without waiting.
+
+To load your own `.ico` with `load_icon_from_file` instead of copying the
+stock icon, pass `--icon` with an existing file:
+
+```powershell
+.\run.ps1 -Sample tray --icon "C:\Icons\app.ico" --seconds 30
+```
+
+Example output after choosing **Update tooltip** and then **Exit**:
+
+```text
+Tray icon added (version 4).
+WM_CONTEXTMENU (1510, 1030)
+Tooltip updated.
+WM_CONTEXTMENU (1510, 1030)
+NIM_DELETE: True
+```
+
+The sample uses generated notification flags and decodes `WM_APP + 1` with
+`loword` and `hiword`. `signed_loword` and `signed_hiword` preserve negative
+screen coordinates. A single `track_popup_menu_async` task lets the helper
+ignore duplicate right-clicks and restore the icon even while the menu is open.
+
+`TaskbarCreated` restores the icon, current tooltip, and version after Explorer
+restarts. On exit, timeout, or Ctrl+C the sample requests deletion and the
+context managers close the window before the menu. If `NIM_ADD` fails, the
+sample explains that an interactive Explorer taskbar may be unavailable.
 
 ## Troubleshooting
 
