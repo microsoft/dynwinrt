@@ -122,13 +122,33 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,516 complete projections (51.94%): 9,512 synchronous functions
+exports and 9,518 complete projections (51.95%): 9,514 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs and 71,626 constants. The 84,682 `Apis` exports include
+522 typed POD structs and 71,626 constants. The 84,684 `Apis` exports include
 Unicode aliases, constants, POD wrappers, builders and helper functions;
 namespace indexes also expose 732 enum modules. The JS/TS and Python
 projections agree on the enum definitions. These are generation counts, not a claim
 that every API has been exercised against a live system.
+
+`selectBitmap` / `select_bitmap` and `readBitmapBgra` / `read_bitmap_bgra`
+replace raw `SelectObject` and `GetDIBits`, which remain unprojected. The
+System32 loader resolves GDI exports on demand. Selection leases both managed
+owners, verifies `OBJ_MEMDC` and `OBJ_BITMAP`, and allows drawing through the
+DC but not borrowing the selected bitmap. The runtime treats `SaveDC` and
+`RestoreDC` as exclusive changes to a managed DC, even for older generated
+bindings. Neither can capture or replace a scoped selection. Restore reselects the previous
+object before releasing either lease. Failed explicit restoration is retryable;
+failed finalization retains both owners rather than deleting a selected object.
+Readback checks the DC type and bitmap dimensions, then copies at most 256 MiB
+of top-down 32-bit BI_RGB data with no palette. The fourth byte is reserved,
+not a guarantee of opacity.
+
+[`GdipCreateBitmapFromHBITMAP`](https://learn.microsoft.com/windows/win32/api/gdiplusheaders/nf-gdiplusheaders-bitmap-fromhbitmap)
+requires a managed, never-selected bitmap and a null palette. The runtime
+checks selection history under the input borrow and retains the parent until
+`GdipDisposeImage`. For screenshots, copy the captured pixels to a fresh
+bitmap first. `GdipSaveImageToFile` takes an encoder CLSID and always passes
+NULL for the variable-length `EncoderParameters`.
 
 `GdipGetImageGraphicsContext` creates an owned `GpGraphics` on `Status::Ok`.
 Its version 4 `retain-parent` effect keeps the managed image (including a

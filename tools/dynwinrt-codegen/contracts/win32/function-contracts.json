@@ -1721,6 +1721,96 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromhbitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromHBITMAP",
+        "name": "GdipCreateBitmapFromHBITMAP",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "8102353EC33F968A41FB2D1AB05CFB657B1000FB5F8E1AB76EFB614C8B66A50F"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-resource-input",
+          "parameter": 0,
+          "cleanup": "delete-object"
+        },
+        {
+          "kind": "null-pointer-only",
+          "parameter": 1
+        },
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-dispose-image"
+        },
+        {
+          "kind": "call-contract",
+          "contract": {
+            "version": 4,
+            "results": [
+              {
+                "target": {
+                  "kind": "return"
+                },
+                "onSuccess": {
+                  "kind": "defined",
+                  "ownership": {
+                    "kind": "value"
+                  },
+                  "delivery": "deliver"
+                },
+                "onFailure": {
+                  "kind": "defined",
+                  "ownership": {
+                    "kind": "value"
+                  },
+                  "delivery": "deliver"
+                }
+              },
+              {
+                "target": {
+                  "kind": "parameter",
+                  "index": 2
+                },
+                "onSuccess": {
+                  "kind": "defined",
+                  "ownership": {
+                    "kind": "owned",
+                    "cleanup": "gdip-dispose-image"
+                  },
+                  "delivery": "deliver"
+                },
+                "onFailure": {
+                  "kind": "undefined"
+                }
+              }
+            ],
+            "resourceEffects": [
+              {
+                "kind": "retain-parent",
+                "outputParameter": 2,
+                "parentParameter": 0
+              }
+            ]
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/gdiplusheaders/nf-gdiplusheaders-bitmap-fromhbitmap"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromhicon.v1",
       "selector": {
         "architectures": 7,
@@ -6923,6 +7013,40 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-matrix-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipsaveimagetofile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipSaveImageToFile",
+        "name": "GdipSaveImageToFile",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "A4F9844CD1F1BBCB6B77165317FD7158148BD3BA575ABBFFA9FC652932E06853"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-resource-input",
+          "parameter": 0,
+          "cleanup": "gdip-dispose-image"
+        },
+        {
+          "kind": "null-pointer-only",
+          "parameter": 3
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/gdiplusheaders/nf-gdiplusheaders-image-save(constwchar_constclsid_constencoderparameters)"
         },
         {
           "kind": "sdk-header",

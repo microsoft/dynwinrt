@@ -7,6 +7,10 @@ import {
   DynWin32NativeStruct,
   DynWin32OverlappedOperation,
   DynWin32Resource,
+  DynWin32SelectedBitmap,
+  readBitmapBgra,
+  selectBitmap,
+  type DynWin32BitmapBgra,
   DynWin32SubsystemContext,
   DynWin32Value,
   DynWinRtValue,
@@ -37,6 +41,29 @@ import {
 
 import type * as Win32Tier1 from '../../dist/win32.js'
 import type * as Win32AbiTier2 from '../../dist/win32-abi.js'
+
+function bitmapUsage(dc: DynWin32Resource<'HDC'>, bitmap: DynWin32Resource<'HBITMAP'>): void {
+  {
+    using guard: DynWin32SelectedBitmap = selectBitmap(dc, bitmap)
+    const restored: boolean = guard.restored
+    if (!restored) guard.restore()
+    guard.close()
+  }
+  SafeDynWin32.selectBitmap(dc, bitmap).dispose()
+  const image: DynWin32BitmapBgra = readBitmapBgra(dc, bitmap)
+  const pixels: Buffer = SafeDynWin32.readBitmapBgra(dc.value, bitmap).pixels
+  void [image.width, image.height, image.stride, pixels]
+  // @ts-expect-error only managed DCs can be selected
+  selectBitmap(dc.value, bitmap)
+  // @ts-expect-error a bitmap cannot stand in for a DC
+  SafeDynWin32.selectBitmap(bitmap, dc)
+  // @ts-expect-error borrowed bitmaps cannot be leased
+  readBitmapBgra(dc, bitmap.value)
+  // @ts-expect-error wrong borrowed handle brand
+  SafeDynWin32.readBitmapBgra(bitmap.value, bitmap)
+  // @ts-expect-error guards must originate from selectBitmap
+  new DynWin32SelectedBitmap()
+}
 
 function positiveUsage(
   resource: DynWin32Resource,
@@ -294,4 +321,4 @@ function negativeUsage(
   void [badStruct, badValue]
 }
 
-void [positiveUsage, negativeUsage]
+void [positiveUsage, negativeUsage, bitmapUsage]

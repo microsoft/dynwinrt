@@ -755,6 +755,7 @@ const win32NativeExports = [
   'win32WindowRegisterHotKey', 'win32WindowUnregisterHotKey',
   'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
   'win32ReadClipboardText', 'win32WriteClipboardText', 'win32ClearClipboard',
+  'win32RestoreBitmap', 'win32BitmapRestored',
   'DynWin32', 'DynWin32Unsafe', 'win32CarrierKind',
   'win32NativeStructBytes', 'win32NativeStructLength',
   'win32NativeStructAlignment', 'win32NativeStructFieldNames',
@@ -814,8 +815,9 @@ const win32CarrierNames = [
   'DynWin32Value', 'DynWin32NativeStruct', 'DynWin32Resource', 'DynWin32Function',
   'DynWin32CallResult', 'DynWin32SubsystemContext', 'DynWin32OverlappedOperation',
   'DynWin32CallError',
+  'DynWin32SelectedBitmap',
 ]
-const disposableWin32Carriers = new Set(['DynWin32Resource', 'DynWin32SubsystemContext'])
+const disposableWin32Carriers = new Set(['DynWin32Resource', 'DynWin32SubsystemContext', 'DynWin32SelectedBitmap'])
 const safeWin32Names = [
   'DynWin32', 'DynWin32CallError', 'DynWin32NativeStruct', 'DynWin32OverlappedOperation',
   'DynWin32Resource', 'DynWin32SubsystemContext', 'DynWin32Value', 'DynWinRtValue',
@@ -892,6 +894,13 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   '  close() { return native.win32ResourceClose(this) }',
   '  dispose() { return native.win32ResourceClose(this) }',
   '}',
+  'class DynWin32SelectedBitmap {',
+  "  constructor() { throw new TypeError('Use selectBitmap(dc, bitmap)') }",
+  '  get restored() { return native.win32BitmapRestored(this) }',
+  '  restore() { return native.win32RestoreBitmap(this) }',
+  '  close() { return native.win32RestoreBitmap(this) }',
+  '  dispose() { return native.win32RestoreBitmap(this) }',
+  '}',
   'class DynWin32Function {',
   "  constructor() { throw new TypeError('Use DynWin32Function.bind with an exact native descriptor') }",
   '  static bind(spec) { return project(native.win32Bind(spec)) }',
@@ -919,7 +928,7 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   '  dispose() { return native.win32SubsystemClose(this) }',
   '}',
   'if (typeof Symbol.dispose === "symbol") {',
-  '  for (const ctor of [DynWin32Resource, DynWin32SubsystemContext]) {',
+  `  for (const ctor of [${[...disposableWin32Carriers].join(', ')}]) {`,
   '    Object.defineProperty(ctor.prototype, Symbol.dispose, {',
   '      __proto__: null,',
   '      value: ctor.prototype.dispose,',
@@ -940,7 +949,8 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   '  get cleanupFailures() { return cleanupFailures(this) }',
   '  retryCleanup() { return native.win32CallErrorRetryCleanup(this) }',
   '}',
-  `const classes = [null, ${win32CarrierNames.join(', ')}]`,
+  // Tag 9 is the private message window carrier, not a projected class.
+  `const classes = [null, ${win32CarrierNames.slice(0, 8).join(', ')}, null, ${win32CarrierNames.slice(8).join(', ')}]`,
   'function project(value) {',
   '  if (value === null || typeof value !== "object") return value',
   '  if (Array.isArray(value)) return value.map(project)',
@@ -1061,6 +1071,7 @@ const carrierMembers = [
     'readonly cleanupFailures: readonly DynWin32CleanupFailure[]',
     'retryCleanup(): void',
   ],
+  ['readonly restored: boolean', 'restore(): void', 'close(): void', 'dispose(): void'],
 ]
 const win32CleanupDeclarations = [
   'export type DynWin32ResultTarget =',
@@ -1257,6 +1268,11 @@ for (const { file, names, dynWin32Runtime, omittedDynWin32Methods, includeFuncti
     "'use strict'",
     "const runtime = require('./win32-internal.js')",
     ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-message-window.js'), 'utf8')] : []),
+    ...(file === 'win32' ? [
+      'module.exports.DynWin32SelectedBitmap = runtime.DynWin32SelectedBitmap',
+      'module.exports.selectBitmap = runtime.safeDynWin32.selectBitmap',
+      'module.exports.readBitmapBgra = runtime.safeDynWin32.readBitmapBgra',
+    ] : []),
     ...names.map(
       (name) =>
         `module.exports.${name} = runtime.${name === 'DynWin32' ? dynWin32Runtime : name}`,
@@ -1271,6 +1287,14 @@ for (const { file, names, dynWin32Runtime, omittedDynWin32Methods, includeFuncti
     "export type { DynWin32CleanupFailure, DynWin32ResultTarget } from './index.js'",
     `export type { ${win32HandleTypeExports.join(', ')} } from './win32-handles.js'`,
     ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-message-window.d.ts'), 'utf8')] : []),
+    ...(file === 'win32' ? [
+      "export { DynWin32SelectedBitmap } from './index.js'",
+      "export type { DynWin32BitmapBgra } from './index.js'",
+      '/** Select a managed bitmap into a memory DC until restore() or disposal. */',
+      'export declare const selectBitmap: typeof DynWin32.selectBitmap',
+      '/** Copy a deselected bitmap into a top-down, 32-bit BGRA buffer. */',
+      'export declare const readBitmapBgra: typeof DynWin32.readBitmapBgra',
+    ] : []),
     "export declare function asWin32Handle<Tag extends string>(value: bigint | number): import('./win32-handles.js').DynWin32Handle<Tag>",
     "export declare function asWin32Hwnd(value: import('./win32-handles.js').DynWin32HwndInput): import('./win32-handles.js').DynWin32Handle<'HWND'>",
     ...(omitsDynWin32

@@ -31,6 +31,60 @@ import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
 
+test('Win32 selection guards lease both owners and read back independent bitmap buffers', (t) => {
+  const createDc = DynWin32Function.bind({
+    dll: 'gdi32.dll', entryPoint: 'CreateCompatibleDC',
+    parameters: [{ type: 'handle', direction: 'in', nullable: true }],
+    returnType: 'handle', returnCleanup: 'deleteDC', successRule: 'nonnull',
+  })
+  const createBitmap = DynWin32Function.bind({
+    dll: 'gdi32.dll', entryPoint: 'CreateCompatibleBitmap',
+    parameters: [
+      { type: 'handle', direction: 'in', resourceCleanup: 'deleteDC' },
+      { type: 'i32', direction: 'in' },
+      { type: 'i32', direction: 'in' },
+    ],
+    returnType: 'handle', returnCleanup: 'deleteObject', successRule: 'nonnull',
+  })
+  using dc = DynWin32.toResource(createDc.invoke([DynWin32.handle(0n, true)]).returnValue!) as DynWin32Resource<'HDC'>
+  const result = createBitmap.invoke([DynWin32.handle(dc), DynWin32.i32(3), DynWin32.i32(2)])
+  using bitmap = DynWin32.toResource(result.returnValue!) as DynWin32Resource<'HBITMAP'>
+  const guard = safe.selectBitmap(dc, bitmap)
+  t.true(guard instanceof safe.DynWin32SelectedBitmap)
+  t.throws(() => {
+    using selected = guard
+    t.false(selected.restored)
+    t.throws(() => dc.close(), { message: /in use/ })
+    t.throws(() => bitmap.close(), { message: /in use/ })
+    t.throws(() => safe.DynWin32.selectBitmap(dc, bitmap), { message: /in use/ })
+    t.throws(() => safe.readBitmapBgra(dc.value, bitmap), { message: /in use/ })
+    throw new Error('unwind')
+  }, { message: 'unwind' })
+  t.true(guard.restored)
+  guard.close()
+  guard.restore()
+  const image = safe.DynWin32.readBitmapBgra(dc, bitmap)
+  t.deepEqual([image.width, image.height, image.stride, image.pixels.length], [3, 2, 12, 24])
+  t.true(Buffer.isBuffer(image.pixels))
+  const original = image.pixels[0]
+  image.pixels[0] ^= 255
+  t.is(safe.readBitmapBgra(dc.value, bitmap).pixels[0], original)
+  for (const bad of [bitmap.value, Object.create(DynWin32Resource.prototype), dc, null]) {
+    t.throws(() => safe.selectBitmap(dc, bad))
+    t.throws(() => safe.readBitmapBgra(dc, bad))
+    t.throws(() => safe.DynWin32SelectedBitmap.prototype.restore.call(bad))
+  }
+  const forged = Object.create(safe.DynWin32SelectedBitmap.prototype)
+  t.throws(() => forged.close())
+  t.throws(() => forged.restored)
+  for (const bad of [0, NaN, true, Buffer.alloc(8), 1n << 70n]) {
+    t.throws(() => safe.readBitmapBgra(bad as number, bitmap))
+  }
+  bitmap.close()
+  t.throws(() => safe.selectBitmap(dc, bitmap))
+  t.throws(() => safe.readBitmapBgra(dc, bitmap))
+})
+
 test('Win32 word helpers extract unsigned words and signed screen coordinates without precision loss', (t) => {
   for (const packed of [0x8000ffff, -2147418113, (1n << 100n) | 0x8000ffffn, -2147418113n]) {
     t.is(safe.loword(packed), 65535)
@@ -366,6 +420,9 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWin32NativeStruct',
       'DynWin32OverlappedOperation',
       'DynWin32Resource',
+      'DynWin32SelectedBitmap',
+      'selectBitmap',
+      'readBitmapBgra',
       'DynWin32SubsystemContext',
       'DynWin32Value',
       'DynWinRtValue',

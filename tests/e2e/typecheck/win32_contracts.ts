@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import {
+  DynWin32, DynWin32MessageWindow, DynWin32Resource, DynWin32SelectedBitmap,
+  readBitmapBgra, selectBitmap,
+} from "../../../bindings/js/dist/win32.js";
 import type { DynWinRtValue } from "../../../bindings/js/dist/winrt.js";
 import { IStream } from "../e2e_generated/com/stream/com/windows/win32/system/com/IStream.js";
 import {
@@ -44,7 +47,8 @@ import {
   createMONITORINFO,
   createPOINT,
   createRECT,
-  createCompatibleDC, enumDisplayMonitors, getMonitorInfoW, type HMONITOR, type HDC,
+  bitBlt, createBitmap, createCompatibleBitmap, createCompatibleDC, setBitmapBits,
+  enumDisplayMonitors, getMonitorInfoW, type HMONITOR, type HDC,
   ptInRect,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import {
@@ -116,6 +120,44 @@ import {
   gdipCreatePath,
   gdipDeletePath,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
+
+function checkScreenshot(screen: HDC, region: DynWin32Resource<"HRGN">, encoder: Buffer) {
+  const dc = createCompatibleDC(screen);
+  const bitmap = createCompatibleBitmap(screen, 2, 2);
+  const fresh = createBitmap(2, 2, 1, 32);
+  if (!dc || !bitmap || !fresh) return;
+  const selection: DynWin32SelectedBitmap = selectBitmap(dc, bitmap);
+  const copied: boolean = bitBlt(dc, 0, 0, 2, 2, screen, 0, 0, 0x00cc0020).result;
+  selection.restore();
+  const restored: boolean = selection.restored;
+  DynWin32.selectBitmap(dc, bitmap).close();
+  const { width, height, stride, pixels } = readBitmapBgra(screen, bitmap);
+  const bgra: Buffer = DynWin32.readBitmapBgra(dc, bitmap).pixels;
+  const dimensions: number[] = [width, height, stride];
+  // @ts-expect-error A borrowed screen DC cannot own a selection.
+  selectBitmap(screen, bitmap);
+  // @ts-expect-error HRGN also uses DeleteObject, but is not an HBITMAP.
+  selectBitmap(dc, region);
+  // @ts-expect-error Readback requires a managed bitmap.
+  readBitmapBgra(screen, bitmap.value);
+  const ctx = initializeGdiPlus();
+  setBitmapBits(fresh, bgra);
+  const image = drawing.gdipCreateBitmapFromHBITMAP(ctx, fresh).bitmap;
+  // @ts-expect-error The palette slot is fixed to NULL.
+  drawing.gdipCreateBitmapFromHBITMAP(ctx, fresh, 1n);
+  // @ts-expect-error An HRGN cannot be converted to a GDI+ bitmap.
+  drawing.gdipCreateBitmapFromHBITMAP(ctx, region);
+  // @ts-expect-error A raw HBITMAP cannot be retained until image disposal.
+  drawing.gdipCreateBitmapFromHBITMAP(ctx, fresh.value);
+  if (image) {
+    const status: number = drawing.gdipSaveImageToFile(ctx, image, "test.png", encoder).status;
+    // @ts-expect-error Variable-length EncoderParameters cannot be supplied.
+    drawing.gdipSaveImageToFile(ctx, image, "test.png", encoder, Buffer.alloc(16));
+    void status;
+  }
+  return { copied, restored, dimensions, pixels };
+}
+void checkScreenshot;
 
 function checkComFactories(path: string) {
   const mf = initializeMediaFoundation();
