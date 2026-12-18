@@ -208,11 +208,54 @@ struct OwnedResult {
 
 #[derive(Default)]
 pub(super) struct ResultOwners {
+    pub(super) com_objects: Vec<Option<crate::ComObject>>,
+    subsystem: Option<Arc<super::subsystem::SubsystemRetention>>,
+    factory_origin: bool,
     owned: Vec<OwnedResult>,
     failures: Vec<CleanupFailure>,
 }
 
 impl ResultOwners {
+    pub(super) fn prepare_com(&mut self, plan: &super::CallPlan) -> Result<()> {
+        use super::subsystem::{SubsystemKind, SubsystemRetention};
+        let count = plan.output_count();
+        self.com_objects
+            .try_reserve_exact(count)
+            .map_err(|_| super::out_of_memory("COM result owners"))?;
+        self.com_objects.resize_with(count, || None);
+        // Acquire before dispatch, not while adopting an already-owned pointer.
+        const IMF_SAMPLE: u128 = 0xc40a00f2_b93a_4d80_ae8c_5a1c634f58e4;
+        const IMF_MEDIA_TYPE: u128 = 0x44ae0fa8_ea31_4109_8d2e_4cae4997c555;
+        if plan.contract.results.iter().any(|result| {
+            matches!(result.on_success,
+            ResultPolicy::Defined { ownership: super::ResultOwnership::OwnedCom { iid }, .. }
+                if matches!(u128::from_be_bytes(iid), IMF_SAMPLE | IMF_MEDIA_TYPE))
+        }) {
+            self.factory_origin = plan.dll().eq_ignore_ascii_case("mfplat.dll")
+                && matches!(plan.entry_point(), "MFCreateSample" | "MFCreateMediaType")
+                && count == 1
+                && plan.input_count() == 0;
+            self.subsystem = Some(Arc::new(SubsystemRetention::acquire_active(
+                SubsystemKind::MediaFoundation,
+            )?));
+        }
+        Ok(())
+    }
+
+    /// Safety: a defined non-null slot transfers one IUnknown-rooted reference.
+    pub(super) unsafe fn capture_com(&mut self, index: usize, value: &AbiValue) {
+        use windows_core::{IUnknown, Interface};
+        let AbiValue::Pointer(pointer) = value else {
+            unreachable!("validated COM output is pointer-shaped");
+        };
+        if !pointer.is_null() {
+            // A caller-authored descriptor cannot establish verified QI provenance.
+            let object = crate::ComObject::new(unsafe { IUnknown::from_raw(*pointer) });
+            self.com_objects[index] =
+                Some(object.with_subsystem_lease(self.subsystem.clone(), self.factory_origin));
+        }
+    }
+
     pub(super) fn reserve(&mut self, capacity: usize) -> Result<()> {
         self.owned
             .try_reserve_exact(capacity)

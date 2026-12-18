@@ -273,6 +273,7 @@ function Invoke-StrictPythonWin32Typecheck {
     param(
         [Parameter(Mandatory = $true)][string]$PythonExe,
         [Parameter(Mandatory = $true)][string]$GeneratedWin32Root,
+        [Parameter(Mandatory = $true)][string]$GeneratedComRoot,
         [Parameter(Mandatory = $true)][string]$ConsumerFile,
         [Parameter(Mandatory = $true)][string]$WorkingDir
     )
@@ -290,7 +291,7 @@ function Invoke-StrictPythonWin32Typecheck {
 
     $previousMypyPath = $env:MYPYPATH
     try {
-        $env:MYPYPATH = $GeneratedWin32Root
+        $env:MYPYPATH = $GeneratedWin32Root, $GeneratedComRoot -join [IO.Path]::PathSeparator
         & $PythonExe -m mypy --strict --warn-unused-ignores --no-incremental `
             --cache-dir (Join-Path $WorkingDir ".mypy_cache_win32_py") `
             $win32PackageDir $ConsumerFile | Out-Host
@@ -307,6 +308,7 @@ function Invoke-StrictPythonWin32Typecheck {
     }
 
     $relativeRoot = [IO.Path]::GetRelativePath($WorkingDir, $GeneratedWin32Root).Replace('\', '/')
+    $relativeComRoot = [IO.Path]::GetRelativePath($WorkingDir, $GeneratedComRoot).Replace('\', '/')
     $relativeConsumer = [IO.Path]::GetRelativePath($WorkingDir, $ConsumerFile).Replace('\', '/')
 
     $pyrightStubsConfig = Join-Path $WorkingDir "pyrightconfig.win32_py.stubs.json"
@@ -324,7 +326,7 @@ function Invoke-StrictPythonWin32Typecheck {
     @{
         typeCheckingMode = "strict"
         reportUnnecessaryTypeIgnoreComment = $true
-        extraPaths = @($relativeRoot)
+        extraPaths = @($relativeRoot, $relativeComRoot)
         include = @($relativeConsumer)
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightConsumerConfig
     & $pyrightExe --pythonpath $PythonExe -p $pyrightConsumerConfig | Out-Host

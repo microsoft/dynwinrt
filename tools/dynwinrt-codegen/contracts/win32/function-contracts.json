@@ -7891,6 +7891,124 @@
       ]
     },
     {
+      "id": "windows.win32.media.mediafoundation.apis.mfcreatemediatype.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "MFPlat.dll",
+        "entryPoint": "MFCreateMediaType",
+        "name": "MFCreateMediaType",
+        "namespace": "Windows.Win32.Media.MediaFoundation",
+        "sourceFingerprint": "6E286C8DD52C6C2F2F2A02DB5B7308990FA6ABF372E4D97F9DBDCB5501FF33F7"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  68,
+                  174,
+                  15,
+                  168,
+                  234,
+                  49,
+                  65,
+                  9,
+                  141,
+                  46,
+                  76,
+                  174,
+                  73,
+                  151,
+                  197,
+                  85
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatemediatype"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.media.mediafoundation.apis.mfcreatesample.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "MFPlat.dll",
+        "entryPoint": "MFCreateSample",
+        "name": "MFCreateSample",
+        "namespace": "Windows.Win32.Media.MediaFoundation",
+        "sourceFingerprint": "95D583245E2EC8C520AB6AD3C2EBF7343AD949A6BFC3ECF220612BB3A65CF4AA"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  196,
+                  10,
+                  0,
+                  242,
+                  185,
+                  58,
+                  77,
+                  128,
+                  174,
+                  140,
+                  90,
+                  28,
+                  99,
+                  79,
+                  88,
+                  228
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatesample"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.networking.winsock.apis.accept.v1",
       "selector": {
         "architectures": 7,
@@ -8904,6 +9022,271 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-writefile"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.coishandlerconnected.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CoIsHandlerConnected",
+        "name": "CoIsHandlerConnected",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "E7DC936C69E3F3825D92DA3D73E483F3B573F95379C31C9E56CEBDAC08FDD83B"
+      },
+      "contracts": [
+        {
+          "kind": "call-scoped-com-input",
+          "parameter": 0
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coishandlerconnected"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.createantimoniker.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CreateAntiMoniker",
+        "name": "CreateAntiMoniker",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "B74FDB2AA3B7A3F70CB14FB030175240644F0673DA6CC3CD244606B4FBAF16BA"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  15,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createantimoniker"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.createbindctx.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CreateBindCtx",
+        "name": "CreateBindCtx",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "38F7B9E4E82B39576B6460CAFEC687D20674331BF4B39324588D9A30C27FFB23"
+      },
+      "contracts": [
+        {
+          "kind": "reserved-zero",
+          "parameter": 0
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 1
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  14,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createbindctx"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.createfilemoniker.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CreateFileMoniker",
+        "name": "CreateFileMoniker",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "8BC4FA242CC9D0EF7697C287E5B95F1DD481FE0380702D051C3A63B46FAAD376"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 1
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  15,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createfilemoniker"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.createitemmoniker.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "CreateItemMoniker",
+        "name": "CreateItemMoniker",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "DE400DFD0C57767FD2268BED17A6EC4BAE59DD589EF2BBC29CF673197D88CCFE"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 2
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  15,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createitemmoniker"
         }
       ]
     },
@@ -11627,6 +12010,136 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.apis.shcreatestreamonfileex.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHLWAPI.dll",
+        "entryPoint": "SHCreateStreamOnFileEx",
+        "name": "SHCreateStreamOnFileEx",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "023D9F1C5A271998674E5A2963079F1FB1E6206696661E665391928123AD798A"
+      },
+      "contracts": [
+        {
+          "kind": "null-pointer-only",
+          "parameter": 4
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 5
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  12,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfileex"
+        },
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/com/rules-for-managing-reference-counts"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.apis.shcreatestreamonfilew.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHLWAPI.dll",
+        "entryPoint": "SHCreateStreamOnFileW",
+        "name": "SHCreateStreamOnFileW",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "627A41C363E3D8A065BD2958BF8B1D841E1EB9E8699039F212AB2EA3F887FD80"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 2
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  0,
+                  0,
+                  0,
+                  12,
+                  0,
+                  0,
+                  0,
+                  0,
+                  192,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  70
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfilew"
+        },
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/com/rules-for-managing-reference-counts"
         }
       ]
     },

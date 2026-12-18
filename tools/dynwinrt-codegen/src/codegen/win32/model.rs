@@ -478,6 +478,27 @@ pub(super) fn validate_function_with_policy(
                     RawStringEncoding::Ansi => (StringEncoding::Ansi, AbiType::OwnedAnsiString),
                 };
                 (ValueType::OwnedStringOut(enc), abi, owned_cleanup)
+            } else if let RawBaseType::Named {
+                name,
+                kind: RawNamedKind::ComInterface { iid },
+                ..
+            } = &parameter.typ.base
+                && parameter.direction == RawDirection::Out
+                && parameter.typ.pointer_depth == 1
+                && parameter.typ.constness == crate::win32_metadata::RawConstness::Mutable
+                && !parameter.nullable
+                && parameter.free_with.is_none()
+                && raw.return_status == RawStatusSemantics::SignedNonNegativeIsSuccess
+                && policy.entry.is_some()
+            {
+                (
+                    ValueType::ComInterface {
+                        name: name.clone(),
+                        iid: iid.clone(),
+                    },
+                    AbiType::Pointer,
+                    Cleanup::None,
+                )
             } else {
                 map_parameter_type(
                     &parameter.typ,
@@ -588,6 +609,7 @@ pub(super) fn validate_function_with_policy(
                 null_null_terminated: parameter.null_null_terminated,
                 cleanup,
                 raw_handle_input,
+                call_scoped_com_input: policy.call_scoped_com_input(parameter_index),
                 consumes_resource,
                 resource_cleanup,
                 buffer,
@@ -672,6 +694,33 @@ pub(super) fn validate_function_with_policy(
 
 pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), String> {
     for (parameter_index, parameter) in function.parameters.iter().enumerate() {
+        if matches!(parameter.typ, ValueType::ComInterface { .. })
+            && parameter.direction != Direction::In
+        {
+            let target = ResultTarget::Parameter {
+                index: parameter_index,
+            };
+            let result = function
+                .result_contracts
+                .iter()
+                .find(|r| r.target == target)
+                .or_else(|| function.call_contract.result(target));
+            if parameter.direction != Direction::Out
+                || parameter.pointer_depth != 1
+                || parameter.abi != AbiType::Pointer
+                || parameter.cleanup != Cleanup::None
+                || function.success_rule != SuccessRule::SignedNonNegative
+                || !matches!(
+                    result.map(|r| r.on_success),
+                    Some(ResultPolicy::Defined {
+                        ownership: ResultOwnership::OwnedCom { .. },
+                        ..
+                    })
+                )
+            {
+                return Err("unsupported COM interface output without fixed-IID ownership".into());
+            }
+        }
         if let ValueType::NativeStructPointer { layout }
         | ValueType::NativeUnionPointer { layout }
         | ValueType::NativeStruct { layout } = &parameter.typ
@@ -821,6 +870,7 @@ fn validate_result_target(function: &FunctionContract, target: ResultTarget) -> 
                         | ValueType::Enum { .. }
                         | ValueType::Handle { .. }
                         | ValueType::DataPointer
+                        | ValueType::ComInterface { .. }
                         | ValueType::OwnedStringOut(_)
                 )
             {
@@ -965,6 +1015,13 @@ fn validate_result_ownership(
         ResultTarget::AggregateField { .. } => unreachable!("aggregate field checked above"),
     };
     match ownership {
+        ResultOwnership::OwnedCom { iid } => {
+            if !matches!(typ, ValueType::ComInterface { iid: native, .. }
+                if native.replace('-', "") == format!("{:032x}", u128::from_be_bytes(iid)))
+            {
+                return Err("win32.contract-shape-conflict: COM output IID mismatch".into());
+            }
+        }
         ResultOwnership::Owned { cleanup: expected } => {
             if cleanup != expected {
                 return Err("win32.contract-shape-conflict: result ownership lacks matching native cleanup provenance".into());

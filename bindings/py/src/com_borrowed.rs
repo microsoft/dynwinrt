@@ -14,10 +14,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use dynwinrt::com::borrowed::{
     BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, ContextIdleStatus, Identity, contracts,
 };
+use dynwinrt::win32::subsystem::SubsystemRetention;
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -62,6 +64,12 @@ pub(crate) struct OwnedContextSlot {
     owner: ComOwner,
     slot_raw: *const RefCell<Option<Identity>>,
     identity_error: Option<(Option<i32>, String)>,
+    // Keep aliases that temporarily carry only IUnknown (including capsules)
+    // paired with the subsystem until their final owner-thread Release.
+    pub(crate) subsystem: Option<Arc<SubsystemRetention>>,
+    // Authority belongs to a factory wrapper and its direct aliases, not the
+    // shared canonical identity or every wrapper that keeps a lease alive.
+    pub(crate) factory_origin: bool,
 }
 
 // Safety: `slot_raw` is NEVER dereferenced, cloned, or dropped except when
@@ -81,6 +89,7 @@ impl Drop for OwnedContextSlot {
             let slot = unsafe { Rc::from_raw(ptr) };
             drop(slot);
         } else {
+            std::mem::forget(self.subsystem.take());
             log_unsafe_native_owner_drop();
         }
     }
@@ -91,6 +100,51 @@ pub(crate) fn borrowed_invalid_argument(message: impl Into<String>) -> dynwinrt:
         HRESULT(0x80070057u32 as i32),
         message.into(),
     ))
+}
+
+/// Index only retained identities, once per extraction. Borrowing the parent
+/// slots keeps their canonical identity keys valid until extraction finishes.
+pub(crate) struct ExtractionContext<'a> {
+    pub(crate) parents: &'a [OwnedContextSlot],
+    retained: HashMap<usize, &'a Arc<SubsystemRetention>>,
+    first: Option<&'a Arc<SubsystemRetention>>,
+}
+
+impl<'a> ExtractionContext<'a> {
+    pub(crate) fn new(parents: &'a [OwnedContextSlot]) -> Self {
+        let mut retained = HashMap::new();
+        let mut first = None;
+        for parent in parents {
+            if let Some(lease) = &parent.subsystem {
+                first.get_or_insert(lease);
+                retained.entry(parent.slot_raw.addr()).or_insert(lease);
+            }
+        }
+        Self {
+            parents,
+            retained,
+            first,
+        }
+    }
+
+    pub(crate) fn inherit_subsystems(&self, slots: &mut [OwnedContextSlot]) {
+        if self.first.is_none() {
+            return;
+        }
+        for slot in slots {
+            // Preserve a lease conservatively when either identity is unavailable.
+            let lease = if slot.slot_raw.is_null() {
+                self.first
+            } else {
+                self.retained
+                    .get(&slot.slot_raw.addr())
+                    .or_else(|| self.retained.get(&0))
+                    .copied()
+            };
+            slot.subsystem = lease.cloned();
+            slot.factory_origin = false;
+        }
+    }
 }
 
 impl OwnedContextSlot {
@@ -107,6 +161,8 @@ impl OwnedContextSlot {
             return Self {
                 owner,
                 slot_raw: std::ptr::null(),
+                subsystem: None,
+                factory_origin: false,
                 identity_error: Some((
                     hr.is_err().then_some(hr.0),
                     format!(
@@ -141,6 +197,8 @@ impl OwnedContextSlot {
             owner,
             slot_raw: Rc::into_raw(slot),
             identity_error: None,
+            subsystem: None,
+            factory_origin: false,
         }
     }
 
@@ -155,6 +213,8 @@ impl OwnedContextSlot {
             owner: self.owner,
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
+            subsystem: self.subsystem.clone(),
+            factory_origin: self.factory_origin,
         })
     }
 
@@ -176,6 +236,8 @@ impl OwnedContextSlot {
             owner: self.owner,
             slot_raw: self.slot_raw,
             identity_error: self.identity_error.clone(),
+            subsystem: self.subsystem.clone(),
+            factory_origin: self.factory_origin,
         })
     }
 

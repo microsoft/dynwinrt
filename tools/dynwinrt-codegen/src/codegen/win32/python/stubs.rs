@@ -869,7 +869,7 @@ fn pyi_result_type(
         PySurfaceType::NativeStruct(name) | PySurfaceType::NativeUnion(name) => layout_symbol
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone()),
-        PySurfaceType::ComInterface(_) => "_ComInput".into(),
+        PySurfaceType::ComInterface(_) => "_DynComValue".into(),
     };
     if may_be_unavailable
         && !matches!(

@@ -5955,9 +5955,23 @@ impl DynWinRTValue {
         let extracted = detach_native(
             py,
             crate::com_automation::NativeSend((value_arc, slot)),
-            |crate::com_automation::NativeSend((value_arc, slot))| {
+            |crate::com_automation::NativeSend((value_arc, mut slot))| {
                 let unk = match &*value_arc {
-                    dynwinrt::WinRTValue::Object(object) => object.as_unknown().clone(),
+                    dynwinrt::WinRTValue::Object(object) => {
+                        // A managed WinRT clone can preserve ComObject without the
+                        // Python sidecar. Never strip its lifetime when unwrapping it.
+                        if let Some(retention) = object.subsystem_retention() {
+                            let context = slot.get_or_insert_with(|| {
+                                crate::com_borrowed::OwnedContextSlot::for_object_off_gil(
+                                    object,
+                                    crate::com_value::ComOwner::current(),
+                                )
+                            });
+                            context.subsystem = Some(retention);
+                            context.factory_origin = object.factory_origin();
+                        }
+                        object.as_unknown().clone()
+                    }
                     dynwinrt::WinRTValue::Async(info) => info
                         .info
                         .cast::<IUnknown>()

@@ -1667,6 +1667,7 @@ fn render_output_conversion_py(conversion: PyConversion, value: &str) -> String 
         PyConversion::ToResource => format!("_DynWin32.to_resource({value})"),
         PyConversion::ToResourceOrHandle => format!("_DynWin32.to_resource_or_handle({value})"),
         PyConversion::ToOwnedString => format!("_DynWin32.to_string_value({value})"),
+        PyConversion::ToOwnedCom => format!("_DynWin32.to_com_object({value})"),
         PyConversion::ToNativeAggregate => {
             unreachable!("native aggregate output requires its layout descriptor")
         }
@@ -1784,6 +1785,7 @@ fn render_input_py(
                 | PyConversion::ToResource
                 | PyConversion::ToResourceOrHandle
                 | PyConversion::ToOwnedString
+                | PyConversion::ToOwnedCom
                 | PyConversion::ToNativeAggregate => {
                     unreachable!("result conversion cannot be an input")
                 }
@@ -1852,13 +1854,15 @@ fn render_input_py(
         PyInputExpression::ComInterface {
             parameter_index,
             iid,
+            call_scoped,
         } => {
             let param = &function.parameters[*parameter_index];
             format!(
-                "_DynWin32.com_object({}, {}, {})",
+                "_DynWin32.com_object({}, {}, {}{})",
                 param.name,
                 py_string_literal(iid),
-                py_bool(param.nullable)
+                py_bool(param.nullable),
+                if *call_scoped { ", True" } else { "" }
             )
         }
         PyInputExpression::StringPointerPointer {

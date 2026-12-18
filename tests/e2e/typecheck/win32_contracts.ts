@@ -2,6 +2,14 @@
 // Licensed under the MIT License.
 
 import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import type { DynWinRtValue } from "../../../bindings/js/dist/winrt.js";
+import { IStream } from "../e2e_generated/com/stream/com/windows/win32/system/com/IStream.js";
+import {
+  initializeMediaFoundation, mfCreateMediaType, mfCreateSample,
+} from "../e2e_generated/win32/win32/windows/win32/media/media-foundation/Apis.js";
+import {
+  coIsHandlerConnected, createAntiMoniker, createBindCtx, createFileMoniker, createItemMoniker,
+} from "../e2e_generated/win32/win32/windows/win32/system/com/Apis.js";
 import { NOTIFY_ICON_DATA_FLAGS as NIF, NOTIFY_ICON_INFOTIP_FLAGS as NIIF, NOTIFY_ICON_STATE as NIS } from "../e2e_generated/win32/win32/windows/win32/ui/shell/index.js";
 import {
   copyIcon, createPopupMenu, createWindowEx, createWindowExA, createWindowExW,
@@ -91,6 +99,8 @@ import {
 } from "../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
 import {
   shGetKnownFolderPath,
+  shCreateStreamOnFileEx,
+  shCreateStreamOnFileW,
   createNotifyIconDataW,
   shell_NotifyIconW,
   createShellExecuteInfoW,
@@ -106,6 +116,49 @@ import {
   gdipCreatePath,
   gdipDeletePath,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
+
+function checkComFactories(path: string) {
+  const mf = initializeMediaFoundation();
+  const opened = shCreateStreamOnFileW(path, 0x10);
+  const status: number = opened.status;
+  const values: (DynWinRtValue | null)[] = [
+    opened.stream,
+    shCreateStreamOnFileEx(path, 0x1012, 0x80, true).stream,
+    createBindCtx().bindCtx,
+    createFileMoniker(path).moniker,
+    createItemMoniker("!", "item").moniker,
+    createAntiMoniker().moniker,
+    mfCreateSample(mf).sample,
+    mfCreateMediaType(mf).mediaType,
+  ];
+  if (opened.stream !== null) {
+    const connected: boolean = coIsHandlerConnected(opened.stream);
+    const stream: IStream = IStream._fromNative(opened.stream);
+    stream.release();
+    void connected;
+  }
+  for (const value of values) value?.release();
+  // @ts-expect-error A failed HRESULT leaves the output unavailable.
+  opened.stream.release();
+  // @ts-expect-error Path is not a numeric address.
+  shCreateStreamOnFileW(1n, 0);
+  // @ts-expect-error The reserved template slot cannot receive a caller-supplied pointer.
+  shCreateStreamOnFileEx(path, 0x10, 0, false, 1n);
+  // @ts-expect-error The reserved parameter is fixed to zero.
+  createBindCtx(1);
+  // @ts-expect-error File monikers require a Unicode path.
+  createFileMoniker(1n);
+  // @ts-expect-error Item names must be strings.
+  createItemMoniker("!", 1n);
+  // @ts-expect-error Callers cannot supply an output pointer.
+  createAntiMoniker(1n);
+  // @ts-expect-error Media Foundation factories require an explicit context.
+  mfCreateSample();
+  // @ts-expect-error A COM carrier is not a subsystem context.
+  mfCreateMediaType(opened.stream);
+  return status;
+}
+void checkComFactories;
 
 declare const rawBitmap: drawing.GpBitmap;
 // @ts-expect-error a borrowed raw handle cannot keep the parent alive

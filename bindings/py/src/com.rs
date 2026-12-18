@@ -659,6 +659,11 @@ fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -
         let (native_val, pin, slot) = match arg {
             Some((ptr, pin, slot)) => {
                 let checked = (|| {
+                    if slot.subsystem.is_some() {
+                        return Err(borrowed_invalid_argument(
+                            "set_error_info() cannot transfer a subsystem-dependent COM reference",
+                        ));
+                    }
                     let borrowed =
                         unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
                             dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
@@ -2338,6 +2343,13 @@ impl DynComMethodHandle {
                     arg_slots.extend(slots);
                 }
             }
+            if !receiver_slot.factory_origin
+                && arg_slots.iter().any(|slot| slot.subsystem.is_some())
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{operation}: cannot transfer a subsystem-dependent COM reference to a receiver without subsystem retention from a direct factory call"
+                )));
+            }
             Ok(())
         })();
         let cleanup = DetachedInvokeCleanup {
@@ -2646,9 +2658,15 @@ impl DynComMethodHandle {
             },
         );
         let published = match raw_results {
-            Ok(quads) => {
-                DynComValue::from_invoke_outputs_detached(py, quads.0, &self.output_contracts)
-            }
+            Ok(quads) => DynComValue::from_invoke_outputs_detached(
+                py,
+                quads.0,
+                &self.output_contracts,
+                cleanup
+                    .as_ref()
+                    .and_then(|c| c.receiver_slot.as_ref())
+                    .and_then(|slot| slot.subsystem.as_ref()),
+            ),
             Err(err) => Err(err.into_py_err()),
         };
         if let Some(cleanup) = cleanup {
@@ -2871,6 +2889,16 @@ impl DynComMethodHandle {
             args,
             "DynComMethodHandle.invoke_dispatch()",
         )?;
+        if cleanup
+            .receiver_slot
+            .as_ref()
+            .is_some_and(|slot| slot.subsystem.is_some())
+        {
+            detach_native(py, cleanup, DetachedInvokeCleanup::release);
+            return Err(PyValueError::new_err(
+                "invoke_dispatch() cannot transfer subsystem retention to a dispatch result",
+            ));
+        }
         let method = &self.inner;
         let (captured, cleanup) = detach_native(
             py,

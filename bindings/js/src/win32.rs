@@ -141,6 +141,7 @@ pub struct DynWin32Value {
 boundary::carrier!(DynWin32Value, 1, "DynWin32Value");
 
 enum Win32PointerOwner {
+  ComOutput(std::cell::RefCell<Option<Box<DynWinRTValue>>>),
   Native(Rc<RetainedNativePointer>),
   Aggregate(Rc<NativeAggregateStorage>),
   AggregateSubView {
@@ -183,6 +184,11 @@ impl RetainedNativePointer {
 
   fn validate(&self) -> napi::Result<()> {
     if let Self::Com(value) = self {
+      if value.is_released() {
+        return Err(napi::Error::from_reason(
+          "Win32 COM input has been released",
+        ));
+      }
       value.ensure_existing_com_apartment()?;
       value.check_com_input_state()?;
     }
@@ -217,6 +223,11 @@ impl DynWin32Value {
   }
 
   fn validate(&self) -> napi::Result<()> {
+    if matches!(self.value, dynwinrt::win32::Value::ComObject) {
+      return Err(napi::Error::from_reason(
+        "Use DynWin32.comObject() to query a Win32 COM input",
+      ));
+    }
     if let Some(Win32PointerOwner::Native(owner)) = &self.pointer_owner {
       owner.validate()?;
     }
@@ -1385,10 +1396,32 @@ impl DynWin32Function {
     env: napi::Env,
     args: Vec<&DynWin32Value>,
   ) -> napi::Result<DynWin32CallResult> {
-    let result = self.invoke_core(env, args)?;
+    let mut result = self.invoke_core(env, args)?;
+    let mut outputs = Vec::with_capacity(result.outputs.len());
+    for index in 0..result.outputs.len() {
+      let pointer_owner = if matches!(result.outputs[index], dynwinrt::win32::Value::ComObject) {
+        let object = result.take_com_object(index).ok_or_else(|| {
+          napi::Error::from_reason("Missing owned COM reference for Win32 output")
+        })?;
+        let managed = DynWinRTValue::classic(dynwinrt::WinRTValue::Object(object));
+        managed.bind_current_com_apartment_in(env)?;
+        Some(Win32PointerOwner::ComOutput(std::cell::RefCell::new(Some(
+          Box::new(managed),
+        ))))
+      } else {
+        None
+      };
+      outputs.push(DynWin32Value {
+        value: std::mem::replace(
+          &mut result.outputs[index],
+          dynwinrt::win32::Value::Unavailable,
+        ),
+        pointer_owner,
+      });
+    }
     Ok(DynWin32CallResult {
       return_value: result.return_value.map(DynWin32Value::new),
-      outputs: Some(result.outputs.into_iter().map(DynWin32Value::new).collect()),
+      outputs: Some(outputs),
       last_error: result.last_error,
       succeeded: result.succeeded,
     })
@@ -1437,6 +1470,15 @@ impl DynWin32Function {
       .iter()
       .filter_map(|owner| owner.com_value())
       .collect::<Vec<_>>();
+    if !self.plan.allows_subsystem_com_input(0)
+      && com_inputs
+        .iter()
+        .any(|input| input.subsystem_retention().is_some())
+    {
+      return Err(napi::Error::from_reason(
+        "Cannot pass a subsystem-dependent COM input to this Win32 export",
+      ));
+    }
     com::with_win32_input_leases(&com_inputs, |validate_inputs| {
       for owner in &owners {
         owner.validate_storage()?;
@@ -1570,6 +1612,11 @@ impl DynWin32Function {
     } else {
       None
     };
+    if self.plan.has_com_outputs() {
+      let (mut kind, mut qualifier) = Default::default();
+      unsafe { windows::Win32::System::Com::CoGetApartmentType(&mut kind, &mut qualifier) }
+        .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
+    }
     match unsafe { self.plan.invoke(values) } {
       Ok(result) => Ok(result),
       Err(error) => Err(match failure {
@@ -1823,6 +1870,7 @@ impl DynWin32 {
     #[napi(ts_arg_type = "DynWinRtValue | null | undefined")] value: Unknown,
     #[napi(ts_arg_type = "string")] iid: specification::Name,
     nullable: Option<bool>,
+    allow_subsystem: Option<bool>,
   ) -> napi::Result<DynWin32Value> {
     use windows::core::Interface;
 
@@ -1848,6 +1896,11 @@ impl DynWin32 {
       ));
     }
     let owner = boundary::with_managed_com_value(&value, |value| {
+      if !allow_subsystem.unwrap_or(false) && value.subsystem_retention().is_some() {
+        return Err(napi::Error::from_reason(
+          "A subsystem-dependent COM input requires a call-scoped Win32 borrow",
+        ));
+      }
       let iid = WinGUID(
         windows::core::GUID::try_from(iid.as_str())
           .map_err(|_| napi::Error::from_reason("Invalid COM interface IID"))?,
@@ -1870,6 +1923,21 @@ impl DynWin32 {
         RetainedNativePointer::Com(Box::new(owner)),
       ))),
     })
+  }
+
+  #[napi]
+  pub fn release_com_input(value: &DynWin32Value) -> napi::Result<()> {
+    match (&value.value, &value.pointer_owner) {
+      (dynwinrt::win32::Value::Null, _) => Ok(()),
+      (_, Some(Win32PointerOwner::Native(owner))) => {
+        let object = owner
+          .com_value()
+          .ok_or_else(|| napi::Error::from_reason("Expected a Win32 COM input"))?;
+        object.ensure_not_actively_borrowed()?;
+        object.release()
+      }
+      _ => Err(napi::Error::from_reason("Expected a Win32 COM input")),
+    }
   }
 
   #[napi]
@@ -2526,6 +2594,24 @@ impl DynWin32 {
       dynwinrt::win32::Value::Bool(value) => Ok(value),
       dynwinrt::win32::Value::U8(value) => Ok(value != 0),
       _ => Err(napi::Error::from_reason("Win32 value is not BOOL")),
+    }
+  }
+
+  #[napi]
+  pub fn to_com_object(value: &DynWin32Value) -> napi::Result<Option<DynWinRTValue>> {
+    match (&value.value, &value.pointer_owner) {
+      (dynwinrt::win32::Value::Null, _) => Ok(None),
+      (dynwinrt::win32::Value::ComObject, Some(Win32PointerOwner::ComOutput(slot))) => {
+        let mut slot = slot.borrow_mut();
+        let object = slot
+          .as_ref()
+          .ok_or_else(|| napi::Error::from_reason("Win32 COM output was already consumed"))?;
+        object.ensure_com_apartment()?;
+        Ok(slot.take().map(|object| *object))
+      }
+      _ => Err(napi::Error::from_reason(
+        "Win32 value is not an owned COM output",
+      )),
     }
   }
 
@@ -3583,6 +3669,11 @@ mod tests {
 
   #[test]
   fn discarded_results_have_no_delivered_resource_without_relaxing_invalid_types() {
+    let null = DynWin32Value::new(dynwinrt::win32::Value::Null);
+    assert!(DynWin32::to_com_object(&null).unwrap().is_none());
+    let orphan = DynWin32Value::new(dynwinrt::win32::Value::ComObject);
+    assert!(DynWin32::to_com_object(&orphan).is_err());
+    assert!(DynWin32::to_bigint(&orphan).is_err());
     let discarded = DynWin32Value::new(dynwinrt::win32::Value::Discarded);
     assert!(DynWin32::is_unavailable(&discarded));
     assert!(DynWin32::to_resource(&discarded).unwrap().is_none());

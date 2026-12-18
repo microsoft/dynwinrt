@@ -300,6 +300,9 @@ pub(crate) fn py_input_name(raw: &str, index: usize) -> String {
 }
 
 pub(crate) fn py_output_name(parameter: &ParameterContract) -> String {
+    if let Some(name) = parameter.typ.com_output_name() {
+        return escape_output_field(to_snake_case(name));
+    }
     if matches!(parameter.typ, ValueType::OwnedStringOut(_)) {
         for prefix in ["lplpsz", "ppsz", "lpsz", "psz"] {
             if let Some(rest) = parameter.name.strip_prefix(prefix) {

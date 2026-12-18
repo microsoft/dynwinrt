@@ -52,6 +52,20 @@ impl RawPtrCleanup {
 }
 
 impl DynWinRTValueState {
+  fn subsystem_retention(
+    &self,
+  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
+    self
+      .com
+      .subsystem
+      .pin
+      .clone()
+      .or_else(|| match &self.winrt {
+        dynwinrt::WinRTValue::Object(object) => object.subsystem_retention(),
+        _ => None,
+      })
+  }
+
   #[inline]
   pub(crate) fn has_com_payload(&self) -> bool {
     !matches!(self.com.payload, ComPayload::None)
@@ -144,6 +158,8 @@ pub(crate) struct ComValueState {
   apartment: Option<ComApartmentBinding>,
   inputs: Option<com_input::InputBindings>,
   sink_control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
+  // Raw output slots and Automation payloads must be cleared before this lease.
+  subsystem: com::AutomationRetention,
 }
 
 #[derive(Default)]
@@ -433,6 +449,8 @@ pub(crate) struct ComApartmentBinding {
   owner_thread: std::thread::ThreadId,
   context: ComContextSlot,
   identity_error: Option<(Option<i32>, String)>,
+  // A reentrant release may leave an invocation guard holding a bare IUnknown.
+  subsystem: Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
 }
 
 type ComContextSlot = std::rc::Rc<std::cell::RefCell<Option<dynwinrt::com::borrowed::Identity>>>;
@@ -494,6 +512,10 @@ fn throw_dynwinrt_opt(env: Option<napi::Env>, error: dynwinrt::Error) -> napi::E
 }
 
 impl ComApartmentBinding {
+  pub(crate) fn retains_subsystem(&self) -> bool {
+    self.subsystem.is_some()
+  }
+
   pub(crate) fn is_owner(&self) -> bool {
     self.owner_thread == std::thread::current().id()
   }
@@ -510,6 +532,7 @@ impl ComApartmentBinding {
       return Self {
         owner_thread,
         context: Default::default(),
+        subsystem: None,
         identity_error: Some((
           hr.is_err().then_some(hr.0),
           format!(
@@ -536,6 +559,7 @@ impl ComApartmentBinding {
       owner_thread,
       context,
       identity_error: None,
+      subsystem: None,
     }
   }
 
@@ -634,6 +658,30 @@ impl DynWinRTValue {
 
   pub(crate) fn is_released(&self) -> bool {
     self.released.get()
+  }
+
+  pub(crate) fn subsystem_retention(
+    &self,
+  ) -> Option<std::sync::Arc<dynwinrt::win32::subsystem::SubsystemRetention>> {
+    self.state.borrow().subsystem_retention()
+  }
+
+  pub(crate) fn factory_origin(&self) -> bool {
+    matches!(&self.state.borrow().winrt, dynwinrt::WinRTValue::Object(object) if object.factory_origin())
+  }
+
+  pub(crate) fn retain_subsystem(&self, retention: com::AutomationRetention) {
+    if let Some(pin) = &retention.pin {
+      let mut state = self.state.borrow_mut();
+      if let Some(binding) = &mut state.com.apartment {
+        binding.subsystem.get_or_insert_with(|| pin.clone());
+      }
+      state.com.subsystem = retention;
+    }
+  }
+
+  pub(crate) fn take_output_subsystem(&self) -> com::AutomationRetention {
+    mem::take(&mut self.state.borrow_mut().com.subsystem)
   }
 
   pub(crate) fn ensure_not_actively_borrowed(&self) -> napi::Result<()> {
@@ -1162,11 +1210,12 @@ impl DynWinRTValue {
       inputs.bind_current_apartment_opt(env)?;
     }
     if !has_apartment {
-      let binding = ComApartmentBinding::for_object(&object);
+      let mut binding = ComApartmentBinding::for_object(&object);
       self.ensure_not_actively_borrowed()?;
       if !self.released.get() {
         let mut state = self.state.borrow_mut();
         if state.com.apartment.is_none() {
+          binding.subsystem = state.subsystem_retention();
           state.com.apartment = Some(binding);
         }
       }
@@ -1627,6 +1676,7 @@ impl Drop for super::ValueOwner {
     {
       let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
+      mem::forget(mem::take(&mut state.com.subsystem));
       if let Some(binding) = state.com.apartment.take() {
         mem::forget(binding);
       }
@@ -1646,6 +1696,7 @@ impl Drop for super::ValueOwner {
       state.com.pointer.provenance = PointerProvenance::None;
       let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
+      mem::forget(mem::take(&mut state.com.subsystem));
       if let Some(value) = state.take_com_buffer_inner() {
         mem::forget(value);
       }

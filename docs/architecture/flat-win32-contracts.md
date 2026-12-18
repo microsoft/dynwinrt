@@ -122,9 +122,9 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,508 complete projections (51.90%): 9,504 synchronous functions
+exports and 9,516 complete projections (51.94%): 9,512 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs and 71,626 constants. The 84,673 `Apis` exports include
+522 typed POD structs and 71,626 constants. The 84,682 `Apis` exports include
 Unicode aliases, constants, POD wrappers, builders and helper functions;
 namespace indexes also expose 732 enum modules. The JS/TS and Python
 projections agree on the enum definitions. These are generation counts, not a claim
@@ -145,13 +145,56 @@ their handles only during dispatch.
 | Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`OwnedWideString` / `OwnedAnsiString` for `PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
 | Resources | 33 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 10 additional Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DestroyMenu`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
 | Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `NOTIFYICONDATAW`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
-| COM inputs | Exact-IID, borrowed managed interface inputs without changing the WinRT model. |
+| Classic COM | Exact-IID borrowed inputs and eight audited fixed-IID owned output factories. |
 | Asynchronous I/O | Pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing `ReadFile`, `WriteFile`, `ConnectNamedPipe` and `ReadDirectoryChangesW` via JS Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`). |
 | Subsystems | Lazy-loaded Winsock, GDI+, Media Foundation, and explicit unsafe MAPI utility contexts (`crates/dynwinrt/src/win32_subsystem.rs`) with resource-backed subsystem retention. |
 | Tooling | Three-layer entrypoints for both JS (`@microsoft/dynwinrt/win32{,/abi,/unsafe}`) and Python (`dynwinrt.win32{,.abi,.unsafe}`), strict `.d.ts` and `.pyi` declarations, deterministic `win32-census --json`, versioned manifests (`WIN32_MANIFEST_VERSION = 4`, `WIN32_PY_MANIFEST_VERSION = 1`), `--emit-wheel`, examples, and stock-Windows E2E (`-Lang win32` and `-Lang win32-py`). |
 
 The examples under `samples/js/win32` demonstrate system information,
 Registry queries and asynchronous file I/O with the namespace layout.
+
+### Fixed-IID Classic COM factories
+
+Enter a COM apartment on the calling thread (`enterComApartment` in JS,
+`ComApartment` in Python) and release the returned interfaces before leaving
+it. The generated result preserves the signed HRESULT as `status`. Its
+interface field is a managed `DynWinRtValue` or `DynComValue`, not a pointer
+or Win32 resource. A failed HRESULT or a successful null output yields
+`null`/`None`. Pass a live value to `coIsHandlerConnected` /
+`co_is_handler_connected`, or project a stream with `IStream._fromNative`
+or `project_as(raw, IStream)`. Release each view independently with
+`.release()` or a Python `with` block.
+
+| Native exports | Owned output | Additional requirements |
+| --- | --- | --- |
+| `SHCreateStreamOnFileW`, `SHCreateStreamOnFileEx` | `IStream` | The optional [Ex template](https://learn.microsoft.com/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfileex) is reserved; the projection passes NULL. |
+| `CreateBindCtx` | `IBindCtx` | The projection supplies [reserved DWORD zero](https://learn.microsoft.com/windows/win32/api/objbase/nf-objbase-createbindctx). |
+| `CreateFileMoniker`, `CreateItemMoniker`, `CreateAntiMoniker` | `IMoniker` | No subsystem context. |
+| `MFCreateSample`, `MFCreateMediaType` | `IMFSample`, `IMFMediaType` | Pass an open `initializeMediaFoundation()` / `init_media_foundation()` context. Closing it prevents new calls but defers shutdown until the last retained COM view releases its reference. |
+
+The v3 `owned-com` ownership tag records the fixed IID in canonical byte
+order. Older decoders reject the unknown tag. A typed interface pointer alone
+never authorizes adoption: codegen checks the audited function fingerprint,
+output direction, depth and IID. The runtime requires a pure pointer output
+with no handle cleanup, defined only on nonnegative HRESULT. `ResultOwners`
+captures each non-null +1 before fallible decoding and drops undelivered
+references. `CallResult::take_com_object` transfers it once by output index;
+the sendable `Value::ComObject` marker carries no address. COM references
+remain apartment-local and release before their subsystem guard.
+
+Managed queries, interface results from an MF-backed receiver, and supported
+Automation copies retain the MF lifetime independently of the original wrapper.
+Only a direct factory result or a same-identity query of it may accept a
+subsystem-dependent COM input. A method result inherits lifetime protection,
+not permission to store another object: an `IBindCtx` retrieved through
+`GetUnknown` still rejects that transfer. Automation copies preserve each
+element's provenance instead of applying one element's lease to its siblings.
+
+Flat Win32 rejects these inputs unless an audited `call-scoped-com-input`
+contract proves that the reference cannot escape. Only parameter 0 of
+`CoIsHandlerConnected` qualifies. The runtime rechecks the export at dispatch
+so a prepared borrow cannot be reused with `IUnknown_SetSite`.
+Borrowed address inspection does not transfer ownership or extend the lifetime.
 
 ### Synchronous enumeration snapshots
 

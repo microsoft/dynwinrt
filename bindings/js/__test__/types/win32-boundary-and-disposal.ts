@@ -53,6 +53,11 @@ function positiveUsage(
 ): void {
   // Safe tier helpers & disposal
   const val: DynWin32Value = SafeDynWin32.u32(42)
+  const managed: DynWinRtValue | null = SafeDynWin32.toComObject(val)
+  managed?.release()
+  // @ts-expect-error Win32 COM results are nullable, never numeric handles.
+  const invalidHandle: bigint = SafeDynWin32.toComObject(val)
+  void invalidHandle
   const num: number = SafeDynWin32.toNumber(val)
   const failures: readonly DynWin32CleanupFailure[] = callError.cleanupFailures
   const target: DynWin32ResultTarget = failures[0].target

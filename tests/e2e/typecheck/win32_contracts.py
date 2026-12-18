@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from typing import assert_type
 
+from com import IStream
 from dynwinrt import DynWinRTValue
+from dynwinrt.com import project_as
+from dynwinrt.com.abi import DynComValue
 from dynwinrt.win32 import (
     DynWin32MessageWindow,
     DynWin32Resource,
@@ -71,7 +74,19 @@ from win32.windows.win32.storage.file_system import (
     read_file_async,
     write_file_async,
 )
-from win32.windows.win32.system.com import co_is_handler_connected, string_from_clsid
+from win32.windows.win32.media.media_foundation import (
+    init_media_foundation,
+    mf_create_media_type,
+    mf_create_sample,
+)
+from win32.windows.win32.system.com import (
+    co_is_handler_connected,
+    create_anti_moniker,
+    create_bind_ctx,
+    create_file_moniker,
+    create_item_moniker,
+    string_from_clsid,
+)
 from win32.windows.win32.system.diagnostics.tool_help import (
     PROCESSENTRY32W,
     create_toolhelp32_snapshot,
@@ -106,6 +121,8 @@ from win32.windows.win32.system.threading import (
     take_process_information_process,
 )
 from win32.windows.win32.ui.shell import (
+    sh_create_stream_on_file_ex,
+    sh_create_stream_on_file_w,
     NOTIFY_ICON_DATA_FLAGS as NIF,
     NOTIFY_ICON_INFOTIP_FLAGS as NIIF,
     NOTIFY_ICON_STATE as NIS,
@@ -132,6 +149,34 @@ from win32.windows.win32.ui.windows_and_messaging import (
     load_icon_w,
     set_menu,
 )
+
+
+def check_com_factories(path: str) -> None:
+    mf = init_media_foundation()
+    opened = sh_create_stream_on_file_w(path, 0x10)
+    assert_type(opened.status, int)
+    assert_type(opened.stream, DynComValue | None)
+    assert_type(sh_create_stream_on_file_ex(path, 0x1012, 0x80, True).stream, DynComValue | None)
+    assert_type(create_bind_ctx().bind_ctx, DynComValue | None)
+    assert_type(create_file_moniker(path).moniker, DynComValue | None)
+    assert_type(create_item_moniker("!", "item").moniker, DynComValue | None)
+    assert_type(create_anti_moniker().moniker, DynComValue | None)
+    assert_type(mf_create_sample(mf).sample, DynComValue | None)
+    assert_type(mf_create_media_type(mf).media_type, DynComValue | None)
+    if opened.stream is not None:
+        with opened.stream as stream:
+            assert_type(co_is_handler_connected(stream), bool)
+            with project_as(stream, IStream) as reader:
+                assert_type(reader.read(16), tuple[int, bytes])
+    opened.stream.release()  # type: ignore[union-attr]
+    sh_create_stream_on_file_w(1, 0)  # type: ignore[arg-type]
+    sh_create_stream_on_file_ex(path, 0x10, 0, False, 1)  # type: ignore[call-arg]
+    create_bind_ctx(1)  # type: ignore[call-arg]
+    create_file_moniker(1)  # type: ignore[arg-type]
+    create_item_moniker("!", 1)  # type: ignore[arg-type]
+    create_anti_moniker(1)  # type: ignore[call-arg]
+    mf_create_sample()  # type: ignore[call-arg]
+    mf_create_media_type(opened.stream)  # type: ignore[arg-type]
 
 
 def check_enumeration(key: HKEY, dc: HDC, parent: DynWin32Resource[HWND]) -> None:

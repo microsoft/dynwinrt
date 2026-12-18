@@ -1314,6 +1314,12 @@ fn extract_imalloc(
     }
 
     let (raw_unk, pin, slot) = value.get().pin_receiver_with_context(op)?;
+    if slot.subsystem.is_some() {
+        detach_native(py, (slot, pin), drop);
+        return Err(PyValueError::new_err(format!(
+            "{op}: cannot detach a subsystem-dependent COM allocator"
+        )));
+    }
     let (imalloc, identity, pin) = detach_native(
         py,
         (RawComPtr(raw_unk), pin, slot),
