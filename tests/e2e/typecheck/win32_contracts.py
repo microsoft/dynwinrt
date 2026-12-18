@@ -16,6 +16,9 @@ from dynwinrt.win32 import (
     HICON,
     HMENU,
     HKEY,
+    HDC,
+    HWND,
+    HMONITOR,
     SOCKET,
 )
 from win32.windows.win32.graphics.gdi import (
@@ -31,6 +34,8 @@ from win32.windows.win32.graphics.gdi import (
     create_monitorinfo,
     create_point,
     create_rect,
+    enum_display_monitors,
+    get_monitor_info_w,
     pt_in_rect,
 )
 import win32.windows.win32.graphics.gdi_plus as drawing
@@ -94,6 +99,7 @@ from win32.windows.win32.system.system_information import (
     get_tick_count64,
 )
 from win32.windows.win32.system.threading import (
+    get_current_thread_id,
     create_process_information,
     create_startup_info_w,
     take_process_information_process,
@@ -110,6 +116,12 @@ from win32.windows.win32.ui.shell import (
     take_shell_execute_info_w_process,
 )
 from win32.windows.win32.ui.windows_and_messaging import (
+    RECT as WindowRect,
+    enum_windows,
+    enum_child_windows,
+    enum_thread_windows,
+    get_window_text_w,
+    get_window_rect,
     copy_icon,
     create_popup_menu,
     create_window_ex_w,
@@ -119,6 +131,20 @@ from win32.windows.win32.ui.windows_and_messaging import (
     load_icon_w,
     set_menu,
 )
+
+
+def check_enumeration(key: HKEY, dc: HDC) -> None:
+    hwnd = assert_type(enum_windows()[0], HWND)
+    get_window_text_w(hwnd, bytearray(128))
+    get_window_rect(enum_child_windows(hwnd)[0], WindowRect())
+    assert_type(enum_thread_windows(get_current_thread_id()), list[HWND])
+    monitor, rect = enum_display_monitors(None, None)[0]
+    get_monitor_info_w(assert_type(monitor, HMONITOR), MONITORINFO(cb_size=MONITORINFO.SIZE))
+    enum_display_monitors(dc, assert_type(rect, RECT))
+    enum_child_windows(key)  # type: ignore[arg-type]
+    enum_display_monitors(key, None)  # type: ignore[arg-type]
+    enum_child_windows(monitor)  # type: ignore[arg-type]
+    enum_windows(lambda: True, 0)  # type: ignore[call-arg]
 
 
 def check_tray(win: DynWin32MessageWindow, raw: HMENU) -> None:

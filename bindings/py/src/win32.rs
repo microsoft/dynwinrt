@@ -3914,6 +3914,53 @@ pub(crate) struct DynWin32;
 #[pymethods]
 impl DynWin32 {
     #[staticmethod]
+    fn enum_windows() -> PyResult<Vec<usize>> {
+        dynwinrt::win32::enumeration::windows().map_err(map_win32_error)
+    }
+
+    #[staticmethod]
+    fn enum_child_windows(parent: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let parent = if parent.is_none() {
+            0
+        } else {
+            parse_win32_handle_int(parent, "parent")?
+        };
+        dynwinrt::win32::enumeration::child_windows(parent).map_err(map_win32_error)
+    }
+
+    #[staticmethod]
+    fn enum_thread_windows(thread_id: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        dynwinrt::win32::enumeration::thread_windows(parse_u32(thread_id, "thread_id")?)
+            .map_err(map_win32_error)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (hdc, clip))]
+    fn enum_display_monitors(
+        hdc: &Bound<'_, PyAny>,
+        clip: Option<(i32, i32, i32, i32)>,
+    ) -> PyResult<Vec<(usize, (i32, i32, i32, i32))>> {
+        let hdc = if hdc.is_none() {
+            0
+        } else {
+            parse_win32_handle_int(hdc, "hdc")?
+        };
+        let clip = clip.map(
+            |(left, top, right, bottom)| windows::Win32::Foundation::RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        );
+        Ok(dynwinrt::win32::enumeration::display_monitors(hdc, clip)
+            .map_err(map_win32_error)?
+            .into_iter()
+            .map(|(handle, rect)| (handle, (rect.left, rect.top, rect.right, rect.bottom)))
+            .collect())
+    }
+
+    #[staticmethod]
     fn initialize_winsock(py: Python<'_>) -> PyResult<DynWin32SubsystemContext> {
         init_winsock(py)
     }

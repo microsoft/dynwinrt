@@ -62,6 +62,8 @@ pub use result_cleanup::{CallError, CleanupFailure};
 #[path = "win32_module.rs"]
 pub mod module;
 use module::SystemModule;
+#[path = "win32_enum.rs"]
+pub mod enumeration;
 #[path = "win32_message_window.rs"]
 pub mod message_window;
 #[cfg(not(all(windows, target_pointer_width = "32")))]

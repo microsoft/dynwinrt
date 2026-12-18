@@ -235,6 +235,7 @@ pub struct ProjectedApis {
     pub native_layouts: BTreeMap<String, NativeLayout>,
     pub pod_structs: BTreeMap<String, ProjectedPodStruct>,
     pub native_builders: Vec<ProjectedNativeBuilder>,
+    pub enumerations: Vec<super::super::shared::ir::Enumeration>,
     pub async_functions: Vec<ProjectedAsyncFunction>,
 }
 
@@ -246,6 +247,8 @@ pub struct ProjectionResult {
 
 impl ProjectionResult {
     pub fn complete_count(&self) -> usize {
-        self.projected.functions.len() + self.projected.async_functions.len()
+        self.projected.functions.len()
+            + self.projected.async_functions.len()
+            + self.projected.enumerations.len()
     }
 }

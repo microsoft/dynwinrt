@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::shared::{
+    ir::{Enumeration, EnumerationKind},
     lower::direct_scalar_return_delivery_guaranteed,
     metadata::{
         abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
@@ -63,8 +64,27 @@ pub(crate) fn layout_symbol_map(apis: &PyProjectedApis) -> BTreeMap<(String, Str
         .collect()
 }
 
+pub(super) fn enumeration_signature(
+    f: &Enumeration,
+    symbols: &BTreeMap<(String, String), String>,
+) -> String {
+    match f.kind {
+        EnumerationKind::Windows => "() -> list[HWND]".into(),
+        EnumerationKind::ChildWindows => "(parent: HWND | None) -> list[HWND]".into(),
+        EnumerationKind::ThreadWindows => "(thread_id: int) -> list[HWND]".into(),
+        EnumerationKind::DisplayMonitors => {
+            let layout = f.rect.as_ref().expect("validated monitor RECT");
+            let rect = &symbols[&(layout.namespace.clone(), layout.name.clone())];
+            format!("(hdc: HDC | None, clip: {rect} | None) -> list[tuple[HMONITOR, {rect}]]")
+        }
+    }
+}
+
 pub(crate) fn collect_handles(apis: &PyProjectedApis) -> BTreeSet<String> {
     let mut raw_handles = BTreeSet::new();
+    for f in &apis.enumerations {
+        raw_handles.extend(f.kind.handles().iter().map(|s| s.to_string()));
+    }
     if !apis.async_functions.is_empty() {
         raw_handles.insert("HANDLE".to_string());
     }
@@ -217,6 +237,7 @@ pub(crate) fn export_names(apis: &PyProjectedApis) -> Vec<String> {
     for function in &apis.async_functions {
         result.insert(function.py_name.clone());
     }
+    result.extend(apis.enumerations.iter().map(|f| f.name.clone()));
     for constant in &apis.constants {
         result.insert(constant.name.clone());
     }
@@ -570,6 +591,26 @@ pub(crate) fn render_py(apis: &PyProjectedApis) -> String {
     // Functions
     for function in &apis.functions {
         render_function_py(&mut body, function, &symbols, &apis.pod_structs);
+    }
+
+    for f in &apis.enumerations {
+        let name = &f.name;
+        let signature = enumeration_signature(f, &symbols);
+        body.push_str(&format!("def {name}{signature}:\n"));
+        let args = match f.kind {
+            EnumerationKind::Windows => "",
+            EnumerationKind::ChildWindows => "parent",
+            EnumerationKind::ThreadWindows => "thread_id",
+            EnumerationKind::DisplayMonitors => {
+                let layout = f.rect.as_ref().expect("validated monitor RECT");
+                let rect = &symbols[&(layout.namespace.clone(), layout.name.clone())];
+                body.push_str(&format!(
+                    "    bounds = None if clip is None else (clip.left, clip.top, clip.right, clip.bottom)\n    return [(monitor, {rect}(left=l, top=t, right=r, bottom=b))\n            for monitor, (l, t, r, b) in _DynWin32.enum_display_monitors(hdc, bounds)]\n\n\n"
+                ));
+                continue;
+            }
+        };
+        body.push_str(&format!("    return _DynWin32.{name}({args})\n\n\n"));
     }
 
     // Async I/O functions

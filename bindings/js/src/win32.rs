@@ -11,6 +11,7 @@ use dynwinrt::win32::descriptor::{
   self, AggregateDescriptor, AggregateKind, FieldDescriptor, FieldKind,
   FunctionSpec as CoreFunctionSpec, NestedAggregateLayout, ParameterSpec as CoreParameterSpec,
 };
+use dynwinrt::win32::enumeration;
 use napi::bindgen_prelude::{BigInt, Buffer, Either, FromNapiValue, ToNapiValue, Unknown};
 use napi::{Env, JsValue};
 use napi_derive::napi;
@@ -35,6 +36,25 @@ mod storage;
 
 fn map_win32_error(error: dynwinrt::Error) -> napi::Error {
   napi::Error::from_reason(error.message())
+}
+
+#[napi(object)]
+pub struct DynWin32MonitorSnapshot {
+  pub monitor: BigInt,
+  pub left: i32,
+  pub top: i32,
+  pub right: i32,
+  pub bottom: i32,
+}
+
+fn window_snapshot(items: dynwinrt::Result<Vec<usize>>) -> napi::Result<Vec<BigInt>> {
+  Ok(
+    items
+      .map_err(map_win32_error)?
+      .into_iter()
+      .map(|hwnd| BigInt::from(hwnd as u64))
+      .collect(),
+  )
 }
 
 #[napi(object)]
@@ -1541,6 +1561,67 @@ native_class! {
 
 #[napi]
 impl DynWin32 {
+  #[napi]
+  pub fn enum_windows() -> napi::Result<Vec<BigInt>> {
+    window_snapshot(enumeration::windows())
+  }
+
+  #[napi]
+  pub fn enum_child_windows(
+    #[napi(ts_arg_type = "bigint | null")] parent: Option<Unknown>,
+  ) -> napi::Result<Vec<BigInt>> {
+    let parent = parent
+      .as_ref()
+      .map(|v| extract_handle_bits(v, false))
+      .transpose()?
+      .unwrap_or(0);
+    window_snapshot(enumeration::child_windows(parent))
+  }
+
+  #[napi]
+  pub fn enum_thread_windows(thread_id: f64) -> napi::Result<Vec<BigInt>> {
+    window_snapshot(enumeration::thread_windows(crate::js_numbers::js_u32(
+      thread_id, "threadId",
+    )?))
+  }
+
+  #[napi]
+  pub fn enum_display_monitors(
+    #[napi(ts_arg_type = "bigint | null")] hdc: Option<Unknown>,
+    clip: Option<Vec<f64>>,
+  ) -> napi::Result<Vec<DynWin32MonitorSnapshot>> {
+    use crate::js_numbers::js_i32;
+    use windows::Win32::Foundation::RECT;
+    let hdc = hdc
+      .as_ref()
+      .map(|v| extract_handle_bits(v, false))
+      .transpose()?
+      .unwrap_or(0);
+    let clip = match clip.as_deref() {
+      None => None,
+      Some([left, top, right, bottom]) => Some(RECT {
+        left: js_i32(*left, "left")?,
+        top: js_i32(*top, "top")?,
+        right: js_i32(*right, "right")?,
+        bottom: js_i32(*bottom, "bottom")?,
+      }),
+      Some(_) => return Err(napi::Error::from_reason("Expected four RECT coordinates")),
+    };
+    Ok(
+      enumeration::display_monitors(hdc, clip)
+        .map_err(map_win32_error)?
+        .into_iter()
+        .map(|(handle, rect)| DynWin32MonitorSnapshot {
+          monitor: BigInt::from(handle as u64),
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+        })
+        .collect(),
+    )
+  }
+
   #[napi]
   pub fn initialize_winsock() -> napi::Result<DynWin32SubsystemContext> {
     win32_subsystem::initialize("winsock")

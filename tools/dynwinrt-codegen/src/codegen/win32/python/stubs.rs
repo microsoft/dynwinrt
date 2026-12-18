@@ -19,7 +19,8 @@ use super::ir::{
 };
 use super::naming::{is_runtime_shared_handle, py_enum_member_name, py_subsystem_initializer_name};
 use super::render::{
-    collect_handles, collect_subsystems, export_names, find_native_builder, layout_symbol_map,
+    collect_handles, collect_subsystems, enumeration_signature, export_names, find_native_builder,
+    layout_symbol_map,
 };
 
 pub(crate) fn render_pyi(apis: &PyProjectedApis) -> String {
@@ -144,6 +145,11 @@ pub(crate) fn render_pyi(apis: &PyProjectedApis) -> String {
     // Functions
     for function in &apis.functions {
         render_function_pyi(&mut body, function, &symbols, &handles);
+    }
+
+    for f in &apis.enumerations {
+        let signature = enumeration_signature(f, &symbols);
+        body.push_str(&format!("def {}{signature}: ...\n", f.name));
     }
 
     // Async I/O functions

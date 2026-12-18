@@ -27,18 +27,22 @@ use super::ir::{
 
 pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
     let mut async_functions = Vec::new();
-    let mut async_names = BTreeSet::new();
+    let mut enumerations = Vec::new();
+    let mut specialized_names = BTreeSet::new();
     for function in &raw.functions {
         let candidates = raw
             .functions
             .iter()
             .filter(|candidate| candidate.name == function.name)
             .collect::<Vec<_>>();
-        if let [function] = candidates.as_slice()
-            && let Some(lowered) = detect_async_function(function)
-        {
-            async_names.insert(function.name.clone());
-            async_functions.push(lowered);
+        if let [function] = candidates.as_slice() {
+            if let Some(lowered) = model::validate_enumeration(function) {
+                specialized_names.insert(function.name.clone());
+                enumerations.push(lowered);
+            } else if let Some(lowered) = detect_async_function(function) {
+                specialized_names.insert(function.name.clone());
+                async_functions.push(lowered);
+            }
         }
     }
     let sync_raw = RawApis {
@@ -47,7 +51,7 @@ pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
         functions: raw
             .functions
             .iter()
-            .filter(|function| !async_names.contains(&function.name))
+            .filter(|function| !specialized_names.contains(&function.name))
             .cloned()
             .collect(),
         constants: Vec::new(),
@@ -67,6 +71,7 @@ pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
         namespace: raw.namespace.clone(),
         class_name: raw.class_name.clone(),
         functions,
+        enumerations,
         async_functions,
         omitted,
     }

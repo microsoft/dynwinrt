@@ -417,6 +417,48 @@ impl RuntimePlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum EnumerationKind {
+    Windows,
+    ChildWindows,
+    ThreadWindows,
+    DisplayMonitors,
+}
+
+impl EnumerationKind {
+    pub fn entry_point(self) -> &'static str {
+        match self {
+            Self::Windows => "EnumWindows",
+            Self::ChildWindows => "EnumChildWindows",
+            Self::ThreadWindows => "EnumThreadWindows",
+            Self::DisplayMonitors => "EnumDisplayMonitors",
+        }
+    }
+
+    pub fn callback_index(self) -> usize {
+        match self {
+            Self::Windows => 0,
+            Self::ChildWindows | Self::ThreadWindows => 1,
+            Self::DisplayMonitors => 2,
+        }
+    }
+
+    pub fn handles(self) -> &'static [&'static str] {
+        match self {
+            Self::DisplayMonitors => &["HDC", "HMONITOR"],
+            _ => &["HWND"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enumeration {
+    pub name: String,
+    pub kind: EnumerationKind,
+    pub rect: Option<NativeLayout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AsyncIoKind {
     Read,
     Write,
@@ -705,6 +747,7 @@ pub struct LoweredApis {
     pub namespace: String,
     pub class_name: String,
     pub functions: Vec<LoweredFunction>,
+    pub enumerations: Vec<Enumeration>,
     pub async_functions: Vec<LoweredAsyncFunction>,
     pub omitted: Vec<(String, String)>,
 }

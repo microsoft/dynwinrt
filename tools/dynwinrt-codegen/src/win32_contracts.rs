@@ -16,7 +16,7 @@ use crate::codegen::win32::ir::{
     AsyncIoKind, CallContract, Cleanup, ResultContract, ResultOwnership, ResultPolicy,
     ResultTarget, Subsystem,
 };
-use crate::codegen::win32::shared::ir::AsyncIoRole;
+use crate::codegen::win32::shared::ir::{AsyncIoRole, EnumerationKind};
 use crate::win32_metadata::{RawFunction, RawScalar};
 
 pub(crate) const METADATA_SHA256: &str =
@@ -220,6 +220,12 @@ pub(crate) enum FunctionEffect {
     ResultContract {
         contract: ResultContract,
     },
+    SynchronousEnumeration {
+        #[serde(deserialize_with = "string_enum")]
+        operation: EnumerationKind,
+        callback: usize,
+        context: usize,
+    },
     OverlappedIo {
         #[serde(deserialize_with = "string_enum")]
         operation: AsyncIoKind,
@@ -264,6 +270,7 @@ impl FunctionEffect {
                     format!("result:aggregate-field:{parameter}:{field}")
                 }
             },
+            Self::SynchronousEnumeration { .. } => "enumeration".into(),
             Self::OverlappedIo { .. } => "async".into(),
             Self::Subsystem { .. } | Self::SubsystemExempt {} | Self::ManagedLifecycle { .. } => {
                 "subsystem".into()
@@ -790,6 +797,7 @@ impl FunctionPolicy<'_> {
                 | FunctionEffect::NullPointerOnly { .. }
                 | FunctionEffect::CallContract { .. }
                 | FunctionEffect::ResultContract { .. }
+                | FunctionEffect::SynchronousEnumeration { .. }
                 | FunctionEffect::OverlappedIo { .. }
                 | FunctionEffect::Subsystem { .. }
                 | FunctionEffect::SubsystemExempt {}
@@ -1046,6 +1054,25 @@ impl Registry {
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter }
                     | FunctionEffect::NullPointerOnly { parameter } => vec![*parameter],
+                    FunctionEffect::SynchronousEnumeration {
+                        operation,
+                        callback,
+                        context,
+                    } => {
+                        if entry.contracts.len() != 1
+                            || !selector.dll.eq_ignore_ascii_case("user32.dll")
+                            || selector.entry_point != operation.entry_point()
+                            || selector.name != operation.entry_point()
+                            || *callback != operation.callback_index()
+                            || *context != operation.callback_index() + 1
+                        {
+                            return Err(format!(
+                                "win32.contract-conflict: enumeration {}",
+                                entry.id
+                            ));
+                        }
+                        vec![*callback, *context]
+                    }
                     FunctionEffect::OverlappedIo { operation, roles } => {
                         if roles != operation.roles()
                             || selector.entry_point != operation.entry_point()
@@ -1539,6 +1566,9 @@ impl Registry {
                     }
                     FunctionEffect::ResultContract { contract } => {
                         raw_result_target(self, raw, contract.target)
+                    }
+                    FunctionEffect::SynchronousEnumeration { context, .. } => {
+                        raw.parameters.len() == context + 1
                     }
                     FunctionEffect::OverlappedIo { roles, .. } => {
                         roles.len() == raw.parameters.len()

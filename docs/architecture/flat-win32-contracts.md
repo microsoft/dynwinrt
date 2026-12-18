@@ -94,9 +94,9 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,504 complete projections (51.87%): 9,500 synchronous functions
+exports and 9,508 complete projections (51.90%): 9,504 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs and 71,626 constants. The 84,669 `Apis` exports include
+522 typed POD structs and 71,626 constants. The 84,673 `Apis` exports include
 Unicode aliases, constants, POD wrappers, builders and helper functions;
 namespace indexes also expose 732 enum modules. The JS/TS and Python
 projections agree on the enum definitions. These are generation counts, not a claim
@@ -124,6 +124,24 @@ their handles only during dispatch.
 
 The examples under `samples/js/win32` demonstrate system information,
 Registry queries and asynchronous file I/O with the namespace layout.
+
+### Synchronous enumeration snapshots
+
+`enumWindows()`, `enumChildWindows(parent)` and `enumThreadWindows(threadId)`
+return borrowed `HWND` values. `enumDisplayMonitors(hdc, clip)` returns
+`{ monitor, rect }` entries in JavaScript and `enum_display_monitors(hdc, clip)`
+returns `(HMONITOR, RECT)` pairs in Python. Pass `null`/`None` for both arguments
+to enumerate the virtual desktop, or supply a borrowed `HDC` and/or a GDI
+`RECT` to restrict the region. A snapshot does not keep windows or monitors alive.
+
+Only these four pinned user32 exports have a `synchronous-enumeration`
+contract. Rust supplies the callback and context, copies each rectangle before
+returning from the same-thread callback, and never retains the callback HDC.
+Host objects are built only after the native call returns. The 65,537th item
+stops enumeration and raises an error rather than returning a partial list.
+A false result with no items and cleared LastError means an empty list only
+for child and thread enumeration; other false results report the captured
+LastError. The remaining 394 callback omissions still require separate contracts.
 
 ## Contract boundary
 

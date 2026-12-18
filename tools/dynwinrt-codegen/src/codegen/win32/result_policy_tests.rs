@@ -480,6 +480,7 @@ fn scalar_and_resource_non_delivery_is_guarded_for_direct_status_and_output_slot
             pod_structs: std::collections::BTreeMap::new(),
             native_builders: Vec::new(),
             async_functions: Vec::new(),
+            enumerations: Vec::new(),
         },
         "@test/runtime/win32",
     );

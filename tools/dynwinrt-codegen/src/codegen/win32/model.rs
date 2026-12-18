@@ -18,6 +18,91 @@ use super::shared::ir::{
     ResultTarget, Scalar, StringEncoding, SuccessRule, ValueType,
 };
 
+pub(super) fn validate_enumeration(raw: &RawFunction) -> Option<super::shared::ir::Enumeration> {
+    use super::shared::ir::{Enumeration, EnumerationKind};
+    use crate::win32_contracts::FunctionEffect;
+    use crate::win32_metadata::RawConstness;
+
+    let registry = Registry::builtin().ok()?;
+    let [
+        FunctionEffect::SynchronousEnumeration {
+            operation,
+            callback,
+            context,
+        },
+    ] = registry.function_entry(raw)?.contracts.as_slice()
+    else {
+        return None;
+    };
+    // The pinned file hash covers the delegate Invoke signatures as well as
+    // the import. Never accept a same-named delegate from another metadata set.
+    registry.function_policy(raw).ok()?;
+    let params = &raw.parameters;
+    let monitors = *operation == EnumerationKind::DisplayMonitors;
+    let (namespace, delegate) = if monitors {
+        ("Windows.Win32.Graphics.Gdi", "MONITORENUMPROC")
+    } else {
+        ("Windows.Win32.UI.WindowsAndMessaging", "WNDENUMPROC")
+    };
+    if raw.namespace != namespace
+        || raw.calling_convention != RawCallingConvention::System
+        || raw.variadic
+        || raw.return_type.pointer_depth != 0
+        || !matches!(raw.return_type.base, RawBaseType::Scalar(RawScalar::Bool32))
+        || !matches!(&params[*callback].typ.base, RawBaseType::Named { namespace: ns, name, kind: RawNamedKind::FunctionPointer } if ns == namespace && name == delegate)
+        || !matches!(
+            params[*context].typ.base,
+            RawBaseType::Scalar(RawScalar::NativeIsize)
+        )
+        || params.iter().enumerate().any(|(i, p)| {
+            p.direction != RawDirection::In
+                || p.typ.pointer_depth != u8::from(monitors && i == 1)
+                || p.nullable != (i < *callback && *operation != EnumerationKind::ThreadWindows)
+        })
+    {
+        return None;
+    }
+    let handle = |ns: &str, alias: &str| {
+        matches!(&params[0].typ.base,
+        RawBaseType::Named { namespace, name, kind: RawNamedKind::Handle { .. } }
+        if namespace == ns && name == alias)
+    };
+    let rect = match operation {
+        EnumerationKind::Windows => None,
+        EnumerationKind::ChildWindows if handle("Windows.Win32.Foundation", "HWND") => None,
+        EnumerationKind::ThreadWindows
+            if matches!(params[0].typ.base, RawBaseType::Scalar(RawScalar::U32)) =>
+        {
+            None
+        }
+        EnumerationKind::DisplayMonitors if handle(namespace, "HDC") => {
+            let RawBaseType::Named {
+                namespace,
+                name,
+                kind: RawNamedKind::NativeStruct { layout },
+            } = &params[1].typ.base
+            else {
+                return None;
+            };
+            // The pinned signature encodes [in, optional] RECT* without
+            // ConstAttribute. Winuser.h specifies LPCRECT; pass a local copy.
+            if namespace != "Windows.Win32.Foundation"
+                || name != "RECT"
+                || params[1].typ.constness != RawConstness::Mutable
+            {
+                return None;
+            }
+            Some(validate_native_layout(namespace, name, layout).ok()?)
+        }
+        _ => return None,
+    };
+    Some(Enumeration {
+        name: raw.name.clone(),
+        kind: *operation,
+        rect,
+    })
+}
+
 pub(super) fn validate_apis(raw: &RawApis) -> (Vec<FunctionContract>, Vec<(String, String)>) {
     let name_counts =
         raw.functions
