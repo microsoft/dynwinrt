@@ -738,6 +738,13 @@ for tray applications. `loword` and `hiword` extract bits 0–15 and 16–31;
 `signedLoword` and `signedHiword` interpret them as signed screen coordinates.
 All four accept a `bigint` or safe integer and return a `number`.
 
+For global hotkeys, call `win.subscribe(0x0312)` (`WM_HOTKEY`), then
+`win.registerHotKey(1, 0x4007, 0x87)` (Ctrl+Alt+Shift+F24, no repeat).
+The callback receives `wParam === 1n`, with modifiers in `loword(lParam)`
+and the virtual key in `hiword(lParam)`. Registration runs synchronously on
+the window's pump and throws on conflicts. Use a unique ID from 0 to `0xbfff`;
+`win.unregisterHotKey(1)` or `win.close()` releases the shortcut.
+
 ```js
 import { loadIconFromFile, signedLoword, signedHiword } from '@microsoft/dynwinrt/win32'
 

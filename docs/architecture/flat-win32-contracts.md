@@ -41,8 +41,8 @@ registered `TaskbarCreated` notification. The runtime loads USER32 on demand;
 it never exposes a window procedure or executes host code on the pump.
 
 Subscribe to numeric IDs before posting or registering an external listener.
-`postMessage` / `post_message` accepts only application and registered IDs
-(`0x8000`–`0xffff`). Parameters are unsigned `WPARAM` and signed `LPARAM`
+`postMessage` / `post_message` accepts application and registered IDs
+(`0x8000`–`0xffff`) plus scalar `WM_HOTKEY` (`0x0312`). Parameters are unsigned `WPARAM` and signed `LPARAM`
 bits, not usable pointers. Unsubscribe stops new forwarding, not records
 already queued. Each queue (native and, for Node, the callback queue) holds
 256 records and drops new arrivals when full.
@@ -57,6 +57,15 @@ listeners before closing. Close wakes and joins the pump and is idempotent.
 `loword` and `hiword` extract unsigned words from any message parameter.
 Use `signedLoword` / `signedHiword` (`signed_loword` / `signed_hiword` in
 Python) for signed screen coordinates on monitors left of or above the origin.
+
+Subscribe to `WM_HOTKEY` before calling `registerHotKey(id, modifiers, vk)`
+(`register_hot_key` in Python and Rust). Use a unique application ID
+(`0..=0xbfff`), only Alt, Control, Shift, Win and NoRepeat bits (`0x400f`),
+and a virtual key in `1..=0xfe`. The owning thread processes the private
+`0x7401` wake in both normal and modal loops. The caller waits for the native
+result, including conflicts. `unregisterHotKey(id)` / `unregister_hot_key(id)`
+releases a combination early; shutdown releases all remaining registrations.
+Posting `WM_HOTKEY` simulates delivery, not a keypress or a registration.
 
 `window.trackPopupMenu(menu, x, y, flags)` returns a Promise for a command
 ID (zero on dismissal). Python has blocking `track_popup_menu` and awaitable

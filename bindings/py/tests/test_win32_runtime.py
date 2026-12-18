@@ -2107,6 +2107,8 @@ async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Re
         _text: str | None = win32.read_clipboard_text(window.hwnd)
         win32.write_clipboard_text("text", owner_hwnd=None)
         win32.clear_clipboard()
+        window.register_hot_key(hotkey_id=1, modifiers=0x4007, vk=0x87)
+        window.unregister_hot_key(hotkey_id=1)
         window.subscribe(0x8001)
         window.post_message(0x8001, 42, -7)
         _event: win32.DynWin32WindowMessage = await window.next_message()
@@ -2182,6 +2184,8 @@ import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32MessageWindow().subscribe("bad")  # type: ignore[arg-type]
+win32.DynWin32MessageWindow().register_hot_key(1, "bad", 65)  # type: ignore[arg-type]
+win32.DynWin32MessageWindow().unregister_hot_key("bad")  # type: ignore[arg-type]
 win32.loword("bad")  # type: ignore[arg-type]
 win32.load_icon_from_file(b"bad")  # type: ignore[arg-type]
 win32.write_clipboard_text(b"bad")  # type: ignore[arg-type]
@@ -2212,6 +2216,8 @@ import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32MessageWindow().subscribe("bad")  # pyright: ignore[reportArgumentType]
+win32.DynWin32MessageWindow().register_hot_key(1, "bad", 65)  # pyright: ignore[reportArgumentType]
+win32.DynWin32MessageWindow().unregister_hot_key("bad")  # pyright: ignore[reportArgumentType]
 win32.loword("bad")  # pyright: ignore[reportArgumentType]
 win32.load_icon_from_file(b"bad")  # pyright: ignore[reportArgumentType]
 win32.write_clipboard_text(b"bad")  # pyright: ignore[reportArgumentType]

@@ -150,6 +150,12 @@ class DynWin32MessageWindow:
     def register_window_message(self, name: str) -> int:
         return self._window.register_window_message(name)
 
+    def register_hot_key(self, hotkey_id: int, modifiers: int, vk: int) -> None:
+        self._window.register_hot_key(hotkey_id, modifiers, vk)
+
+    def unregister_hot_key(self, hotkey_id: int) -> None:
+        self._window.unregister_hot_key(hotkey_id)
+
     def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None:
         self._window.post_message(message_id, wparam, lparam)
 

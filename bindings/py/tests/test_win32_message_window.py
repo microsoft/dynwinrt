@@ -41,6 +41,62 @@ def test_message_words_ignore_upper_bits_and_sign_extend_each_half():
                 extract(invalid)
 
 
+def test_global_hotkeys_follow_window_ownership_and_deliver_wm_hotkey():
+    with DynWin32MessageWindow() as first, DynWin32MessageWindow() as second:
+        first.subscribe(0x0312)
+        flags = 0x4007
+        for vk in range(0x87, 0x7B, -1):
+            try:
+                first.register_hot_key(hotkey_id=42, modifiers=flags, vk=vk)
+                break
+            except OSError as error:
+                if error.winerror & 0xFFFF != 1409:
+                    raise
+        else:
+            pytest.fail("no free hotkey from F13 to F24")
+        with pytest.raises(OSError) as conflict:
+            second.register_hot_key(1, flags, vk)
+        assert conflict.value.winerror & 0xFFFF == 1409
+        first.post_message(0x0312, 42, (vk << 16) | 7)
+        event = first.receive(5000)
+        assert (event.hwnd, event.message, event.wparam) == (first.hwnd, 0x0312, 42)
+        assert (loword(event.lparam), hiword(event.lparam)) == (7, vk)
+        first.unregister_hot_key(hotkey_id=42)
+        second.register_hot_key(1, flags, vk)
+        second.close()
+        first.register_hot_key(42, flags, vk)
+        with pytest.raises(ValueError, match="closed"):
+            second.register_hot_key(1, flags, vk)
+        with pytest.raises(ValueError, match="closed"):
+            second.unregister_hot_key(1)
+
+
+def test_hotkey_validation():
+    with DynWin32MessageWindow() as window:
+        invalid = (TypeError, ValueError, OverflowError)
+        for bad in (-1, 2**32 + 1, True, "1", 1.5, float("nan")):
+            with pytest.raises(invalid):
+                window.register_hot_key(bad, 7, 0x87)
+            with pytest.raises(invalid):
+                window.unregister_hot_key(bad)
+            with pytest.raises(invalid):
+                window.register_hot_key(1, bad, 0x87)
+            with pytest.raises(invalid):
+                window.register_hot_key(1, 7, bad)
+        for args in [(0xC000, 7, 1), (1, 0x10, 1), (1, 0x8000, 1), (1, 7, 0), (1, 7, 255)]:
+            with pytest.raises(ValueError):
+                window.register_hot_key(*args)
+        with pytest.raises(ValueError):
+            window.unregister_hot_key(0xC000)
+        with pytest.raises(OSError) as missing:
+            window.unregister_hot_key(1)
+        assert missing.value.winerror & 0xFFFF == 1419
+        with pytest.raises(ValueError):
+            window.subscribe(0x7401)
+        with pytest.raises(ValueError):
+            window.post_message(0x7401)
+
+
 def test_private_icon_from_unicode_path(tmp_path):
     path = tmp_path / "小图标.ico"
     path.write_bytes(b"corrupt")
