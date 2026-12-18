@@ -74,6 +74,8 @@ macro_rules! window_api {
     };
 }
 
+pub(super) use window_api;
+
 window_api! {
     user, kernel;
     module: kernel.c"GetModuleHandleW" => unsafe extern "system" fn(PCWSTR) -> HINSTANCE,

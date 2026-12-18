@@ -1704,6 +1704,16 @@ isolated layers:
 | `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
+### Text clipboard
+
+On `dynwinrt.win32`, `read_clipboard_text(owner_hwnd=None)` returns a `str`
+(including `""`) or `None` when text is unavailable. `write_clipboard_text(text, owner_hwnd=None)`
+replaces **all formats**; `clear_clipboard(owner_hwnd=None)` removes them.
+Pass a live `window.hwnd`, a managed HWND, or omit the owner. Calls release
+the GIL but are synchronous. Embedded NUL on write, malformed UTF-16, and
+blocks over 64 MiB including the terminator are rejected. A failed write
+after emptying can lose the old contents.
+
 ### Message windows, tray icons, and popup menus
 
 `dynwinrt.win32.loword` and `hiword` extract unsigned 16-bit words from bits

@@ -3,6 +3,7 @@
 
 import asyncio
 import ctypes
+import os
 import struct
 import subprocess
 import sys
@@ -15,11 +16,14 @@ from dynwinrt.win32 import (
     DynWin32,
     DynWin32MessageWindow,
     DynWin32WindowMessage,
+    clear_clipboard,
     hiword,
     load_icon_from_file,
     loword,
+    read_clipboard_text,
     signed_hiword,
     signed_loword,
+    write_clipboard_text,
 )
 from dynwinrt.win32.abi import bind
 
@@ -106,6 +110,8 @@ def test_private_icon_from_unicode_path(tmp_path):
     with load_icon_from_file(path) as icon, load_icon_from_file(str(path), 16, 16) as small:
         assert icon.value and small.value and icon.value != small.value
         assert icon.cleanup == small.cleanup == "destroyIcon"
+        with pytest.raises(ValueError, match="cleanup"):
+            read_clipboard_text(icon)
         with DynWin32MessageWindow() as window, pytest.raises(ValueError, match="cleanup"):
             window.track_popup_menu(icon, 0, 0)
     assert icon.closed and small.closed
@@ -140,6 +146,89 @@ def popup_menu():
         user = ctypes.WinDLL("user32", use_last_error=True)
         assert user.AppendMenuW(ctypes.c_void_p(menu.value), 0, 1, "Cancel")
         yield menu
+
+
+def test_clipboard_rejects_invalid_text_and_owners(popup_menu):
+    with pytest.raises(ValueError, match="NUL"):
+        write_clipboard_text("bad\0text")
+    with pytest.raises(UnicodeError):
+        write_clipboard_text("\ud800")
+    with pytest.raises(ValueError, match="64 MiB"):
+        write_clipboard_text("x" * (32 * 1024 * 1024), owner_hwnd=0)
+    with pytest.raises(TypeError):
+        write_clipboard_text(b"bytes")
+    with pytest.raises(ValueError, match="cleanup"):
+        read_clipboard_text(popup_menu)
+    for bad in (False, "1", 1.5, object()):
+        with pytest.raises(TypeError):
+            read_clipboard_text(bad)
+
+
+@pytest.fixture
+def clipboard_owner():
+    create = bind({
+        "dll": "user32.dll",
+        "entry_point": "CreateWindowExW",
+        "parameters": [
+            {"type": kind, "direction": "in"}
+            for kind in ("u32", "pointer", "pointer", "u32", "i32", "i32", "i32", "i32")
+        ] + [{"type": "pointer", "direction": "in", "nullable": True}] * 4,
+        "return_type": "handle",
+        "return_cleanup": "destroyWindow",
+        "success_rule": "returnNonNull",
+    })
+    result = create.invoke([
+        DynWin32.u32(0), DynWin32.wide_string("STATIC"), DynWin32.wide_string(""),
+        DynWin32.u32(0), DynWin32.i32(0), DynWin32.i32(0), DynWin32.i32(1), DynWin32.i32(1),
+        *[DynWin32.null_pointer() for _ in range(4)],
+    ])
+    with DynWin32.to_resource(result.return_value) as owner:
+        assert owner.cleanup == "destroyWindow"
+        yield owner
+
+
+def test_clipboard_rejects_closed_hwnd(clipboard_owner):
+    clipboard_owner.close()
+    with pytest.raises(ValueError, match="closed"):
+        read_clipboard_text(clipboard_owner)
+
+
+@pytest.mark.skipif(
+    os.getenv("DYNWINRT_TEST_CLIPBOARD") != "1" and os.getenv("GITHUB_ACTIONS") != "true",
+    reason="requires a disposable clipboard",
+)
+def test_live_clipboard_listener_round_trip(clipboard_owner):
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    with DynWin32MessageWindow() as window:
+        hwnd = ctypes.c_void_p(window.hwnd)
+        window.subscribe(0x031D)
+        saved = read_clipboard_text()
+        assert user.AddClipboardFormatListener(hwnd)
+        try:
+            write_clipboard_text("中文 🌍", window.hwnd)
+            assert window.receive(5000).message == 0x031D
+            assert read_clipboard_text() == "中文 🌍"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert user.OpenClipboard(hwnd)
+                try:
+                    with pytest.raises(OSError):
+                        pool.submit(write_clipboard_text, "contended", clipboard_owner).result(timeout=5)
+                finally:
+                    assert user.CloseClipboard()
+            assert read_clipboard_text(clipboard_owner) == "中文 🌍"
+            for text in ("ASCII", ""):
+                write_clipboard_text(text)
+                assert read_clipboard_text(window.hwnd) == text
+            clear_clipboard(window.hwnd)
+            assert read_clipboard_text() is None
+        finally:
+            try:
+                assert user.RemoveClipboardFormatListener(hwnd)
+            finally:
+                if saved is None:
+                    clear_clipboard()
+                else:
+                    write_clipboard_text(saved, window.hwnd)
 
 
 def test_async_popup_cancellation_retires_menu_lease(popup_menu):

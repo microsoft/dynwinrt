@@ -432,6 +432,9 @@ def test_three_layer_export_partition_and_zero_leakage():
         "signed_loword",
         "signed_hiword",
         "load_icon_from_file",
+        "read_clipboard_text",
+        "write_clipboard_text",
+        "clear_clipboard",
     }
     forbidden_on_root = window_exports | {
         "DynWin32",
@@ -2101,6 +2104,9 @@ async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Re
         with win32.load_icon_from_file(Path("tray.ico"), width=16, height=16) as icon:
             _icon_handle: win32.HICON = icon.value
         _hwnd: win32.HWND = window.hwnd
+        _text: str | None = win32.read_clipboard_text(window.hwnd)
+        win32.write_clipboard_text("text", owner_hwnd=None)
+        win32.clear_clipboard()
         window.register_hot_key(hotkey_id=1, modifiers=0x4007, vk=0x87)
         window.unregister_hot_key(hotkey_id=1)
         window.subscribe(0x8001)
@@ -2182,6 +2188,9 @@ win32.DynWin32MessageWindow().register_hot_key(1, "bad", 65)  # type: ignore[arg
 win32.DynWin32MessageWindow().unregister_hot_key("bad")  # type: ignore[arg-type]
 win32.loword("bad")  # type: ignore[arg-type]
 win32.load_icon_from_file(b"bad")  # type: ignore[arg-type]
+win32.write_clipboard_text(b"bad")  # type: ignore[arg-type]
+win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # type: ignore[arg-type]
+win32.clear_clipboard(win32.HMENU(1))  # type: ignore[arg-type]
 win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # type: ignore[arg-type]
 async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # type: ignore[arg-type]
@@ -2211,6 +2220,9 @@ win32.DynWin32MessageWindow().register_hot_key(1, "bad", 65)  # pyright: ignore[
 win32.DynWin32MessageWindow().unregister_hot_key("bad")  # pyright: ignore[reportArgumentType]
 win32.loword("bad")  # pyright: ignore[reportArgumentType]
 win32.load_icon_from_file(b"bad")  # pyright: ignore[reportArgumentType]
+win32.write_clipboard_text(b"bad")  # pyright: ignore[reportArgumentType]
+win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # pyright: ignore[reportArgumentType]
+win32.clear_clipboard(win32.HMENU(1))  # pyright: ignore[reportArgumentType]
 win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # pyright: ignore[reportArgumentType]
 async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # pyright: ignore[reportArgumentType]

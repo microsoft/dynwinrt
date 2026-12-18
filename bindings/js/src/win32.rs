@@ -1114,6 +1114,47 @@ impl DynWin32NativeStruct {
 pub struct DynWin32Resource(Arc<dynwinrt::win32::OwnedResource>);
 boundary::carrier!(DynWin32Resource, 3, "DynWin32Resource");
 
+fn with_clipboard_owner<T>(
+  owner: Option<Unknown>,
+  call: impl FnOnce(Option<usize>) -> dynwinrt::Result<T>,
+) -> napi::Result<T> {
+  let Some(value) = owner else {
+    return call(None).map_err(map_win32_error);
+  };
+  if let Ok(resource) =
+    unsafe { <&DynWin32Resource>::from_napi_value(value.value().env, value.raw()) }
+  {
+    let lease = resource
+      .0
+      .lease(dynwinrt::win32::Cleanup::DestroyWindow)
+      .map_err(map_win32_error)?;
+    return call(Some(lease.raw())).map_err(map_win32_error);
+  }
+  call(Some(extract_handle_bits(&value, false)?)).map_err(map_win32_error)
+}
+
+#[napi]
+pub fn win32_read_clipboard_text(owner: Option<Unknown>) -> napi::Result<Option<String>> {
+  with_clipboard_owner(owner, dynwinrt::win32::read_clipboard_text)?
+    .map(|units| {
+      String::from_utf16(&units).map_err(|_| napi::Error::from_reason("Invalid clipboard UTF-16"))
+    })
+    .transpose()
+}
+
+#[napi]
+pub fn win32_write_clipboard_text(text: Unknown, owner: Option<Unknown>) -> napi::Result<()> {
+  let units = storage::utf16(text.value().env, text.raw())?;
+  with_clipboard_owner(owner, |hwnd| {
+    dynwinrt::win32::write_clipboard_text(&units, hwnd)
+  })
+}
+
+#[napi]
+pub fn win32_clear_clipboard(owner: Option<Unknown>) -> napi::Result<()> {
+  with_clipboard_owner(owner, dynwinrt::win32::clear_clipboard)
+}
+
 #[napi]
 pub fn win32_load_icon_from_file(
   #[napi(ts_arg_type = "string")] path: Unknown,

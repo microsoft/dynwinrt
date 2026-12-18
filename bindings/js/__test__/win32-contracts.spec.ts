@@ -49,6 +49,38 @@ test('Win32 word helpers extract unsigned words and signed screen coordinates wi
   }
 })
 
+test('Win32 clipboard validates text and owners before opening', (t) => {
+  t.throws(() => safe.writeClipboardText('bad\0text'), { message: /NUL/ })
+  t.throws(() => safe.writeClipboardText('\ud800'), { message: /UTF-16/ })
+  // @ts-expect-error text must be a string
+  t.throws(() => safe.writeClipboardText(1), { instanceOf: TypeError })
+  for (const bad of [true, '1', {}, 0, 0.5, 1n << 65n]) {
+    t.throws(() => safe.readClipboardText(bad as number))
+  }
+})
+
+const liveClipboard = process.env.DYNWINRT_TEST_CLIPBOARD === '1' || process.env.GITHUB_ACTIONS === 'true'
+  ? test.serial
+  : test.skip
+liveClipboard('Win32 live clipboard round trip on a disposable clipboard', (t) => {
+  const win = new safe.DynWin32MessageWindow(() => {})
+  t.teardown(() => win.close())
+  const saved = safe.readClipboardText()
+  try {
+    for (const text of ['ASCII', '中文 🌍', '']) {
+      safe.writeClipboardText(text, win.hwnd)
+      t.is(safe.readClipboardText(null), text)
+    }
+    safe.writeClipboardText('ownerless')
+    t.is(safe.readClipboardText(win.hwnd), 'ownerless')
+    safe.clearClipboard()
+    t.is(safe.readClipboardText(), null)
+  } finally {
+    if (saved === null) safe.clearClipboard(win.hwnd)
+    else safe.writeClipboardText(saved, win.hwnd)
+  }
+})
+
 test('Win32 loadIconFromFile returns a disposable, private HICON and validates before loading', (t) => {
   // ICO directory, one 1x1 32-bit DIB, BGRA pixel and padded AND mask.
   const bytes = Buffer.from(
@@ -69,6 +101,8 @@ test('Win32 loadIconFromFile returns a disposable, private HICON and validates b
   t.true(icon instanceof safe.DynWin32Resource)
   t.not(icon.value, 0n)
   t.not(icon.value, sized.value)
+  // @ts-expect-error an HICON owner cannot be used as an HWND
+  t.throws(() => safe.readClipboardText(icon), { message: /cleanup/ })
   icon.dispose()
   t.true(icon.closed)
   t.false(sized.closed)
@@ -159,6 +193,15 @@ test('Win32 trackPopupMenu requires a live managed HMENU and returns a promise o
   }).invoke([])
   const menu = DynWin32.toResource(result.returnValue!) as safe.DynWin32Resource<'HMENU'>
   t.teardown(() => menu.close())
+  // @ts-expect-error a menu is not a clipboard owner
+  t.throws(() => safe.readClipboardText(menu), { message: /cleanup/ })
+  if (false) {
+    const text: string | null = safe.readClipboardText(win.hwnd)
+    safe.writeClipboardText(text ?? '', null)
+    safe.clearClipboard(undefined)
+    // @ts-expect-error wrong raw handle brand
+    safe.clearClipboard(menu.value)
+  }
   const key = openKey()
   t.teardown(() => key.close())
   for (const bad of [key, menu.value, Object.create(safe.DynWin32Resource.prototype), null]) {
@@ -333,6 +376,9 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'signedLoword',
       'signedHiword',
       'loadIconFromFile',
+      'readClipboardText',
+      'writeClipboardText',
+      'clearClipboard',
     ].sort(),
   )
   t.deepEqual(

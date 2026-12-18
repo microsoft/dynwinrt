@@ -215,6 +215,7 @@ test('package facades exactly partition native exports', (t) => {
     'win32WindowRegister', 'win32WindowSubscription', 'win32WindowPost',
     'win32WindowRegisterHotKey', 'win32WindowUnregisterHotKey',
     'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
+    'win32ReadClipboardText', 'win32WriteClipboardText', 'win32ClearClipboard',
     'DynWin32',
     'DynWin32Unsafe',
     'win32Bind',
@@ -427,7 +428,10 @@ test('package facades exactly partition native exports', (t) => {
   const win32Keys = moduleKeys(win32CjsRuntime)
   const win32AbiKeys = moduleKeys(win32AbiCjsRuntime)
   const unsafeWin32Keys = moduleKeys(unsafeWin32Runtime)
-  const windowHelpers = ['DynWin32MessageWindow', 'loword', 'hiword', 'signedLoword', 'signedHiword', 'loadIconFromFile']
+  const windowHelpers = [
+    'DynWin32MessageWindow', 'loword', 'hiword', 'signedLoword', 'signedHiword', 'loadIconFromFile',
+    'readClipboardText', 'writeClipboardText', 'clearClipboard',
+  ]
   t.deepEqual(win32Keys, [...safeWin32Names, ...windowHelpers].sort())
   for (const name of windowHelpers) t.false(Object.hasOwn(winrtCjsRuntime, name))
   t.deepEqual(win32AbiKeys, [...abiWin32Names].sort())
