@@ -1822,6 +1822,14 @@ impl CallPlan {
                     ResourceAccess::Consume
                 } else if changes_completion_modes {
                     ResourceAccess::MutateState("file completion modes")
+                } else if arg_index == 0
+                    && resource.cleanup() == Cleanup::DeleteDC
+                    && matches!(self.entry_point.as_str(), "SaveDC" | "RestoreDC")
+                    && self.dll.eq_ignore_ascii_case("gdi32.dll")
+                {
+                    // Even older descriptors describe the DC as borrowed. Its
+                    // state stack can capture or replace the scoped bitmap.
+                    ResourceAccess::MutateState("GDI device context stack")
                 } else {
                     ResourceAccess::Borrow
                 };

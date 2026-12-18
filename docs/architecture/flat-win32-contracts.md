@@ -134,7 +134,9 @@ that every API has been exercised against a live system.
 replace raw `SelectObject` and `GetDIBits`, which remain unprojected. The
 System32 loader resolves GDI exports on demand. Selection leases both managed
 owners, verifies `OBJ_MEMDC` and `OBJ_BITMAP`, and allows drawing through the
-DC but not borrowing the selected bitmap. Restore reselects the previous
+DC but not borrowing the selected bitmap. The runtime treats `SaveDC` and
+`RestoreDC` as exclusive changes to a managed DC, even for older generated
+bindings. Neither can capture or replace a scoped selection. Restore reselects the previous
 object before releasing either lease. Failed explicit restoration is retryable;
 failed finalization retains both owners rather than deleting a selected object.
 Readback checks the DC type and bitmap dimensions, then copies at most 256 MiB

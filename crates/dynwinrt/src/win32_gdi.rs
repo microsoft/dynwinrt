@@ -250,6 +250,71 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn dc_stack_cannot_capture_or_replace_a_scoped_bitmap() {
+        use crate::win32::{
+            CallPlan, CallPlanSpec, CallingConvention, Parameter, SuccessRule, Type, Value,
+        };
+
+        let stack_plan = |entry: &str, result: Type| {
+            let mut parameters = vec![Parameter {
+                resource_cleanup: Cleanup::DeleteDC,
+                ..Parameter::input(Type::Handle, false)
+            }];
+            if entry == "RestoreDC" {
+                parameters.push(Parameter::input(Type::I32, false));
+            }
+            unsafe {
+                CallPlan::new(CallPlanSpec {
+                    dll: "GDI32.dll".into(),
+                    entry_point: entry.into(),
+                    parameter_aggregates: vec![None; parameters.len()],
+                    parameters,
+                    return_type: Some(result),
+                    return_cleanup: Cleanup::None,
+                    success_rule: SuccessRule::Always,
+                    capture_last_error: false,
+                    calling_convention: CallingConvention::System,
+                    return_aggregate: None,
+                })
+                .unwrap()
+            }
+        };
+        let save = stack_plan("SaveDC", Type::I32);
+        let restore = stack_plan("RestoreDC", Type::Bool32);
+        let dc = memory_dc();
+        let bm = bitmap();
+        let native = HDC(dc.raw() as _);
+        let current = || unsafe { GetCurrentObject(native, OBJ_BITMAP) }.0 as usize;
+        let original = current();
+        let save_dc = || unsafe { save.invoke(&[Value::Resource(dc.clone())]) };
+        let Some(Value::I32(level)) = save_dc().unwrap().return_value else {
+            panic!("expected SaveDC level")
+        };
+        assert!(level > 0);
+        let restore_dc =
+            || unsafe { restore.invoke(&[Value::Resource(dc.clone()), Value::I32(level)]) };
+        let mut selected = select_bitmap(&dc, &bm).unwrap();
+        assert!(save_dc().unwrap_err().message().contains("in use"));
+        assert!(restore_dc().unwrap_err().message().contains("in use"));
+        assert_eq!(current(), bm.raw());
+        unsafe {
+            assert_eq!(
+                SetPixel(native, 0, 0, COLORREF(0x123456)),
+                COLORREF(0x123456)
+            )
+        };
+        selected.restore().unwrap();
+        assert!(matches!(
+            restore_dc().unwrap().return_value,
+            Some(Value::Bool(true))
+        ));
+        assert_eq!(current(), original);
+        let copy = read_bitmap_bgra(BitmapDc::Managed(&dc), &bm).unwrap();
+        assert_eq!(&copy.pixels[..3], &[0x12, 0x34, 0x56]);
+    }
+
     #[test]
     fn selection_blocks_consumption_and_restores_before_readback() {
         let dc = memory_dc();

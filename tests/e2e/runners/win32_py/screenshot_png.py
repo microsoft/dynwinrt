@@ -4,6 +4,8 @@
 """Exercise scoped GDI selection, top-down BGRA and two live PNG round trips."""
 
 from contextlib import ExitStack
+from pathlib import Path
+import subprocess
 from uuid import UUID, uuid4
 
 from _helpers import setup_generated_imports
@@ -56,9 +58,13 @@ def run(screen):
         rejects(lambda: select_bitmap(screen, bitmap), "DynWin32Resource")
         rejects(lambda: select_bitmap(dc, region), "OBJ_BITMAP")
         rejects(lambda: plus.gdip_create_bitmap_from_hbitmap(ctx, region), "OBJ_BITMAP")
+        level = gdi.save_dc(dc)
+        assert level > 0
         with select_bitmap(dc, bitmap) as selection:
             assert not selection.restored
             for operation in (
+                lambda: gdi.save_dc(dc),
+                lambda: gdi.restore_dc(dc, level),
                 dc.close,
                 bitmap.close,
                 lambda: gdi.delete_dc(dc),
@@ -76,14 +82,21 @@ def run(screen):
                 assert gdi.bit_blt(dc, 0, 0, 2, 2, src, 0, 0, gdi.ROP_CODE.SRCCOPY).result
         selection.restore()
         assert selection.restored
+        assert gdi.restore_dc(dc, level)
         rejects(lambda: plus.gdip_create_bitmap_from_hbitmap(ctx, bitmap), "never selected")
         drawn = read_bitmap_bgra(dc, bitmap)
         assert (drawn.width, drawn.height, drawn.stride) == (2, 2, 8)
         assert drawn.pixels == bytes.fromhex("0000ff00 00ff0000 ff000000 ffffff00")
 
         with select_bitmap(dc, bitmap):
-            assert gdi.bit_blt(dc, 0, 0, 2, 2, screen, 0, 0, gdi.ROP_CODE.SRCCOPY).result
-        capture = read_bitmap_bgra(screen, bitmap)
+            desktop = gdi.bit_blt(dc, 0, 0, 2, 2, screen, 0, 0, gdi.ROP_CODE.SRCCOPY)
+        if not desktop.result:
+            assert desktop.last_error == 6, desktop.last_error
+            probe = Path(__file__).resolve().parents[1] / "probe-desktop.ps1"
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File", probe],
+                           check=True, timeout=30)
+            print("SKIP desktop capture: native BitBlt also returned ERROR_INVALID_HANDLE; exporting offscreen pixels")
+        capture = read_bitmap_bgra(screen, bitmap) if desktop.result else drawn
         assert (capture.width, capture.height, capture.stride, len(capture.pixels)) == (2, 2, 8, 16)
         colors = [
             0xFF000000 | int.from_bytes(capture.pixels[i:i + 3], "little")
@@ -112,4 +125,4 @@ try:
     run(screen)
 finally:
     assert gdi.release_dc(None, screen)
-print("PASS scoped GDI selection, top-down BGRA, desktop capture and PNG round trips")
+print("PASS scoped GDI selection, top-down BGRA and PNG round trips")

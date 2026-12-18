@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -57,10 +58,13 @@ function run(screen) {
     assert.throws(() => selectBitmap(screen, bitmap));
     assert.throws(() => selectBitmap(dc, region), /OBJ_BITMAP/);
     assert.throws(() => plus.gdipCreateBitmapFromHBITMAP(ctx, region), /OBJ_BITMAP/);
+    const level = gdi.saveDC(dc);
+    assert.ok(level > 0);
     const selection = selectBitmap(dc, bitmap);
     try {
       assert.equal(selection.restored, false);
       for (const operation of [
+        () => gdi.saveDC(dc), () => gdi.restoreDC(dc, level),
         () => dc.close(), () => bitmap.close(),
         () => gdi.deleteDC(dc), () => gdi.deleteObject(bitmap),
         () => selectBitmap(src, bitmap), () => selectBitmap(dc, source),
@@ -82,18 +86,26 @@ function run(screen) {
     }
     selection.close();
     assert.equal(selection.restored, true);
+    assert.equal(gdi.restoreDC(dc, level), true);
     assert.throws(() => plus.gdipCreateBitmapFromHBITMAP(ctx, bitmap), /never selected/i);
     const drawn = readBitmapBgra(dc, bitmap);
     assert.deepEqual([drawn.width, drawn.height, drawn.stride], [2, 2, 8]);
     assert.deepEqual(drawn.pixels, Buffer.from("0000ff0000ff0000ff000000ffffff00", "hex"));
 
     const capture = selectBitmap(dc, bitmap);
+    let desktop;
     try {
-      assert.ok(gdi.bitBlt(dc, 0, 0, 2, 2, screen, 0, 0, SRCCOPY).result);
+      desktop = gdi.bitBlt(dc, 0, 0, 2, 2, screen, 0, 0, SRCCOPY);
     } finally {
       capture.restore();
     }
-    const { pixels, width, height, stride } = readBitmapBgra(screen, bitmap);
+    if (!desktop.result) {
+      assert.equal(desktop.lastError, 6);
+      const probe = fileURLToPath(new URL("../probe-desktop.ps1", import.meta.url));
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File", probe], { timeout: 30000 });
+      console.log("SKIP desktop capture: native BitBlt also returned ERROR_INVALID_HANDLE; exporting offscreen pixels");
+    }
+    const { pixels, width, height, stride } = desktop.result ? readBitmapBgra(screen, bitmap) : drawn;
     assert.deepEqual([width, height, stride, pixels.length], [2, 2, 8, 16]);
     const colors = [0, 4, 8, 12].map(offset => 0xff000000 + pixels.readUIntLE(offset, 3));
     // FromHBITMAP requires a never-selected bitmap. Copy the capture into a fresh 32-bit DDB.
@@ -134,4 +146,4 @@ try {
 } finally {
   assert.ok(gdi.releaseDC(null, screen));
 }
-console.log("PASS scoped GDI selection, top-down BGRA, desktop capture and PNG round trips");
+console.log("PASS scoped GDI selection, top-down BGRA and PNG round trips");
