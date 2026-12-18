@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::shared::{
-    ir::{Enumeration, EnumerationKind},
+    ir::{CallingConvention, Enumeration, EnumerationKind, SuccessRule},
     lower::direct_scalar_return_delivery_guaranteed,
     metadata::{
-        abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
-        native_layout_descriptor_json, scalar_pointer_alignment, scalar_pointer_kind,
-        subsystem_name, success_name,
+        abi_name, calling_convention_name, cleanup_name, contract_ids, direction_name,
+        handle_input_family, native_layout_descriptor_json, scalar_pointer_alignment,
+        scalar_pointer_kind, subsystem_name, success_name,
     },
 };
 use super::ir::{
@@ -593,8 +593,21 @@ pub(crate) fn render_py(apis: &PyProjectedApis) -> String {
     }
 
     // Functions
-    for function in &apis.functions {
-        render_function_py(&mut body, function, &symbols, &apis.pod_structs);
+    if apis
+        .functions
+        .iter()
+        .any(|f| !f.runtime.parameters.is_empty())
+    {
+        body.push_str(
+            "def _p(abi: str, direction: str = \"in\", **options: object) -> dict[str, object]:\n\
+             \x20   return {\"type\": abi, \"direction\": direction, **options}\n\n\n",
+        );
+    }
+    let contracts = contract_ids(apis.functions.iter().map(|f| &f.runtime), |id, json| {
+        body.push_str(&format!("_CC{id} = {}\n", py_string_literal(json)));
+    });
+    for (function, contract) in apis.functions.iter().zip(contracts) {
+        render_function_py(&mut body, function, &symbols, &apis.pod_structs, contract);
     }
 
     for f in &apis.enumerations {
@@ -656,6 +669,9 @@ pub(crate) fn render_py(apis: &PyProjectedApis) -> String {
             enum_items.push("IntFlag as _dw_IntFlag");
         }
         out.push_str(&format!("from enum import {}\n", enum_items.join(", ")));
+    }
+    if !apis.functions.is_empty() {
+        out.push_str("from functools import cache as _dw_cache\n");
     }
     let mut typing_items = Vec::new();
     for (needle, spec) in [
@@ -1301,87 +1317,101 @@ fn render_runtime_plan_py(
     out: &mut String,
     runtime: &RuntimePlan,
     symbols: &BTreeMap<(String, String), String>,
-    plan_var: &str,
+    contract: usize,
     bind_fn: &str,
 ) {
     out.push_str(&format!(
-        "{plan_var}: _DynWin32Function | None = None\n\n\n\
+        "\n\n@_dw_cache\n\
          def {bind_fn}() -> _DynWin32Function:\n\
-         \x20   global {plan_var}\n\
-         \x20   if {plan_var} is None:\n\
-         \x20       {plan_var} = _DynWin32Function.bind({{\n\
-         \x20           \"dll\": {},\n\
-         \x20           \"entry_point\": {},\n\
-         \x20           \"parameters\": [\n",
+         \x20   return _DynWin32Function.bind({{\n\
+         \x20       \"dll\": {}, \"entry_point\": {},\n\
+         \x20       \"parameters\": [",
         py_string_literal(&runtime.dll),
         py_string_literal(&runtime.entry_point),
     ));
-    for parameter in &runtime.parameters {
-        let aggregate = parameter
-            .aggregate
-            .as_ref()
-            .map(|layout| {
-                format!(
-                    "_NATIVE_LAYOUT_{}",
-                    symbols
-                        .get(&(layout.namespace.clone(), layout.name.clone()))
-                        .expect("resolved aggregate symbol")
-                )
-            })
-            .unwrap_or_else(|| "None".into());
-        let pointee = parameter
-            .pointee_aggregate
-            .as_ref()
-            .map(|layout| {
-                format!(
-                    ", \"pointee_descriptor\": _NATIVE_LAYOUT_{}",
-                    symbols
-                        .get(&(layout.namespace.clone(), layout.name.clone()))
-                        .expect("resolved pointee symbol")
-                )
-            })
-            .unwrap_or_default();
+    let symbol = |layout: &NativeLayout| &symbols[&(layout.namespace.clone(), layout.name.clone())];
+    for (index, parameter) in runtime.parameters.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
         out.push_str(&format!(
-            "                {{\"type\": {}, \"direction\": {}, \"nullable\": {}, \"cleanup\": {}, \"consumes_resource\": {}, \"resource_cleanup\": {}, \"aggregate_descriptor\": {aggregate}{pointee}}},\n",
-            py_string_literal(abi_name(parameter.abi)),
-            py_string_literal(direction_name(parameter.direction)),
-            py_bool(parameter.nullable),
-            py_string_literal(cleanup_name(parameter.cleanup)),
-            py_bool(parameter.consumes_resource),
-            py_string_literal(cleanup_name(parameter.resource_cleanup)),
+            "_p({}",
+            py_string_literal(abi_name(parameter.abi))
+        ));
+        if parameter.direction != Direction::In {
+            out.push_str(&format!(
+                ", {}",
+                py_string_literal(direction_name(parameter.direction))
+            ));
+        }
+        if parameter.nullable {
+            out.push_str(", nullable=True");
+        }
+        if parameter.cleanup != Cleanup::None {
+            out.push_str(&format!(
+                ", cleanup={}",
+                py_string_literal(cleanup_name(parameter.cleanup))
+            ));
+        }
+        if parameter.consumes_resource {
+            out.push_str(", consumes_resource=True");
+        }
+        if parameter.resource_cleanup != Cleanup::None {
+            out.push_str(&format!(
+                ", resource_cleanup={}",
+                py_string_literal(cleanup_name(parameter.resource_cleanup))
+            ));
+        }
+        if let Some(layout) = &parameter.aggregate {
+            out.push_str(&format!(
+                ", aggregate_descriptor=_NATIVE_LAYOUT_{}",
+                symbol(layout)
+            ));
+        }
+        if let Some(layout) = &parameter.pointee_aggregate {
+            out.push_str(&format!(
+                ", pointee_descriptor=_NATIVE_LAYOUT_{}",
+                symbol(layout)
+            ));
+        }
+        out.push(')');
+    }
+    out.push_str("],\n");
+    if let Some(abi) = runtime.return_abi {
+        out.push_str(&format!(
+            "        \"return_type\": {},\n",
+            py_string_literal(abi_name(abi))
         ));
     }
-    let return_aggregate = runtime
-        .return_aggregate
-        .as_ref()
-        .map(|layout| {
-            format!(
-                "_NATIVE_LAYOUT_{}",
-                symbols
-                    .get(&(layout.namespace.clone(), layout.name.clone()))
-                    .expect("resolved return aggregate symbol")
-            )
-        })
-        .unwrap_or_else(|| "None".into());
-    let contract_json =
-        serde_json::to_string(&runtime.call_contract).expect("validated native call contract");
+    if runtime.return_cleanup != Cleanup::None {
+        out.push_str(&format!(
+            "        \"return_cleanup\": {},\n",
+            py_string_literal(cleanup_name(runtime.return_cleanup))
+        ));
+    }
+    if runtime.success_rule != SuccessRule::Always {
+        out.push_str(&format!(
+            "        \"success_rule\": {},\n",
+            py_string_literal(success_name(runtime.success_rule))
+        ));
+    }
+    if runtime.capture_last_error {
+        out.push_str("        \"capture_last_error\": True,\n");
+    }
+    if runtime.calling_convention != CallingConvention::System {
+        out.push_str(&format!(
+            "        \"calling_convention\": {},\n",
+            py_string_literal(calling_convention_name(runtime.calling_convention))
+        ));
+    }
+    if let Some(layout) = &runtime.return_aggregate {
+        out.push_str(&format!(
+            "        \"return_aggregate_descriptor\": _NATIVE_LAYOUT_{},\n",
+            symbol(layout)
+        ));
+    }
     out.push_str(&format!(
-        "            ],\n\
-         \x20           \"return_type\": {},\n\
-         \x20           \"return_cleanup\": {},\n\
-         \x20           \"success_rule\": {},\n\
-         \x20           \"capture_last_error\": {},\n\
-         \x20           \"calling_convention\": {},\n\
-         \x20           \"return_aggregate_descriptor\": {return_aggregate},\n\
-         \x20           \"call_contract_descriptor\": {},\n\
-         \x20       }})\n\
-         \x20   return {plan_var}\n\n\n",
-        py_string_literal(runtime.return_abi.map(abi_name).unwrap_or("void")),
-        py_string_literal(cleanup_name(runtime.return_cleanup)),
-        py_string_literal(success_name(runtime.success_rule)),
-        py_bool(runtime.capture_last_error),
-        py_string_literal(calling_convention_name(runtime.calling_convention)),
-        py_string_literal(&contract_json),
+        "        \"call_contract_descriptor\": _CC{contract},\n    }})\n\n\n"
     ));
 }
 
@@ -1390,10 +1420,10 @@ fn render_function_py(
     function: &PyFunction,
     symbols: &BTreeMap<(String, String), String>,
     pod_structs: &BTreeMap<String, PyPodStruct>,
+    contract: usize,
 ) {
-    let plan_var = format!("_plan_{}", function.metadata_name);
     let bind_fn = format!("_bind_{}_plan", function.metadata_name);
-    render_runtime_plan_py(out, &function.runtime, symbols, &plan_var, &bind_fn);
+    render_runtime_plan_py(out, &function.runtime, symbols, contract, &bind_fn);
 
     let mut params = function
         .parameters

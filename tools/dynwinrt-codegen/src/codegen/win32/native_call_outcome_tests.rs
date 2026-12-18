@@ -30,7 +30,7 @@ const runtime={DynWin32:{
   assert.equal(spec.dll,'KERNEL32.dll')
   assert.equal(spec.entryPoint,'FreeLibrary')
   assert.equal(spec.returnType,'bool32')
-  assert.equal(spec.returnCleanup,'none')
+  assert.equal(spec.returnCleanup,undefined)
   assert.equal(spec.successRule,'nonzero')
   assert.equal(spec.captureLastError,true)
   assert.deepEqual(JSON.parse(spec.callContractDescriptor),{
@@ -191,7 +191,7 @@ const runtime = {
         ],
         resourceEffects:[]
       })
-      assert.equal(spec.parameters[target].cleanup, query ? 'none' : 'regCloseKey')
+      assert.equal(spec.parameters[target].cleanup, query ? undefined : 'regCloseKey')
       return {
         invoke(args) {
           calls.push({ spec, args })

@@ -191,10 +191,29 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
         "ShellExecuteInfoW/A builders must enforce explicit fMask allowlists before dispatch"
     );
     // SHGetKnownFolderPath explicitly discards on failure; ConvertSidToStringSidW & StringFromCLSID stay undefined.
-    let sh_start = shell_js
-        .find("function _bindSHGetKnownFolderPathPlan()")
-        .expect("SHGetKnownFolderPath plan");
-    let sh_slice = &shell_js[sh_start..shell_js.len().min(sh_start + 2400)];
+    fn contract<'a>(module: &'a str, name: &str) -> &'a str {
+        let (_, plan) = module
+            .split_once(&format!("const _bind{name}Plan = "))
+            .unwrap();
+        let reference = plan
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .split_once("callContractDescriptor: ")
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0;
+        module
+            .split_once(&format!("const {reference} = "))
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+    }
+    let sh_slice = contract(&shell_js, "SHGetKnownFolderPath");
     assert!(
         sh_slice.contains(r#"\"onFailure\":{\"kind\":\"defined\",\"ownership\":{\"kind\":\"owned\",\"cleanup\":\"co-task-mem-free\"},\"delivery\":\"discard\"}"#),
         "SHGetKnownFolderPath must emit explicit DiscardOwned on failure"
@@ -208,10 +227,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             .with_extension("js"),
     )
     .unwrap();
-    let sid_start = auth_js
-        .find("function _bindConvertSidToStringSidWPlan()")
-        .expect("ConvertSidToStringSidW plan");
-    let sid_slice = &auth_js[sid_start..auth_js.len().min(sid_start + 2000)];
+    let sid_slice = contract(&auth_js, "ConvertSidToStringSidW");
     assert!(
         sid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
             && !sid_slice.contains(r#"\"delivery\":\"discard\""#),
@@ -224,10 +240,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             .with_extension("js"),
     )
     .unwrap();
-    let clsid_start = com_js
-        .find("function _bindStringFromCLSIDPlan()")
-        .expect("StringFromCLSID plan");
-    let clsid_slice = &com_js[clsid_start..com_js.len().min(clsid_start + 2000)];
+    let clsid_slice = contract(&com_js, "StringFromCLSID");
     assert!(
         clsid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
             && !clsid_slice.contains(r#"\"delivery\":\"discard\""#),

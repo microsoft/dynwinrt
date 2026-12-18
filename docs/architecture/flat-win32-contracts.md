@@ -445,6 +445,12 @@ remain unchanged. Normal shared-addon PE import tables must not contain these
 optional lifecycle DLLs; test-hook-only COM media fixtures retain their separate
 native test dependencies.
 
+Generated `Apis.js` and `apis.py` share identical serialized call contracts
+within each module, not bound functions. Each export builds its descriptor
+on first use and caches only a successful bind. Parameter helpers supply the
+required type and direction; omitted optional fields use the defaults in
+`win32_descriptor::parse_function_spec`.
+
 MAPI utility symbols follow the same loading and caching policy. Their x86
 exports carry stdcall suffixes (`ScInitMapiUtil@4`, `DeinitMapiUtil@0`);
 binding them as unconditional undecorated imports would prevent unrelated
