@@ -3911,40 +3911,56 @@ impl DynWin32Function {
 #[pyclass(frozen, module = "dynwinrt.win32")]
 pub(crate) struct DynWin32;
 
+fn with_enum_handle<T>(
+    input: &Bound<'_, PyAny>,
+    name: &str,
+    cleanup: Cleanup,
+    call: impl FnOnce(usize) -> dynwinrt::Result<T>,
+) -> PyResult<T> {
+    if let Ok(resource) = input.cast::<DynWin32Resource>() {
+        let lease = resource
+            .get()
+            .inner()
+            .lease(cleanup)
+            .map_err(map_win32_error)?;
+        call(lease.raw())
+    } else if input.is_none() {
+        call(0)
+    } else {
+        call(parse_win32_handle_int(input, name)?)
+    }
+    .map_err(map_win32_error)
+}
+
 #[pymethods]
 impl DynWin32 {
     #[staticmethod]
-    fn enum_windows() -> PyResult<Vec<usize>> {
-        dynwinrt::win32::enumeration::windows().map_err(map_win32_error)
+    fn enum_windows(py: Python<'_>) -> PyResult<Vec<usize>> {
+        py.detach(dynwinrt::win32::enumeration::windows)
+            .map_err(map_win32_error)
     }
 
     #[staticmethod]
-    fn enum_child_windows(parent: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        let parent = if parent.is_none() {
-            0
-        } else {
-            parse_win32_handle_int(parent, "parent")?
-        };
-        dynwinrt::win32::enumeration::child_windows(parent).map_err(map_win32_error)
+    fn enum_child_windows(py: Python<'_>, parent: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        with_enum_handle(parent, "parent", Cleanup::DestroyWindow, |bits| {
+            py.detach(|| dynwinrt::win32::enumeration::child_windows(bits))
+        })
     }
 
     #[staticmethod]
-    fn enum_thread_windows(thread_id: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        dynwinrt::win32::enumeration::thread_windows(parse_u32(thread_id, "thread_id")?)
+    fn enum_thread_windows(py: Python<'_>, thread_id: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let id = parse_u32(thread_id, "thread_id")?;
+        py.detach(|| dynwinrt::win32::enumeration::thread_windows(id))
             .map_err(map_win32_error)
     }
 
     #[staticmethod]
     #[pyo3(signature = (hdc, clip))]
     fn enum_display_monitors(
+        py: Python<'_>,
         hdc: &Bound<'_, PyAny>,
         clip: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<Vec<(usize, (i32, i32, i32, i32))>> {
-        let hdc = if hdc.is_none() {
-            0
-        } else {
-            parse_win32_handle_int(hdc, "hdc")?
-        };
         let clip = clip.map(
             |(left, top, right, bottom)| windows::Win32::Foundation::RECT {
                 left,
@@ -3953,11 +3969,12 @@ impl DynWin32 {
                 bottom,
             },
         );
-        Ok(dynwinrt::win32::enumeration::display_monitors(hdc, clip)
-            .map_err(map_win32_error)?
-            .into_iter()
-            .map(|(handle, rect)| (handle, (rect.left, rect.top, rect.right, rect.bottom)))
-            .collect())
+        Ok(with_enum_handle(hdc, "hdc", Cleanup::DeleteDC, |bits| {
+            py.detach(|| dynwinrt::win32::enumeration::display_monitors(bits, clip))
+        })?
+        .into_iter()
+        .map(|(handle, rect)| (handle, (rect.left, rect.top, rect.right, rect.bottom)))
+        .collect())
     }
 
     #[staticmethod]

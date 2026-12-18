@@ -70,12 +70,16 @@ pub(super) fn enumeration_signature(
 ) -> String {
     match f.kind {
         EnumerationKind::Windows => "() -> list[HWND]".into(),
-        EnumerationKind::ChildWindows => "(parent: HWND | None) -> list[HWND]".into(),
+        EnumerationKind::ChildWindows => {
+            "(parent: HWND | _DynWin32Resource[HWND] | None) -> list[HWND]".into()
+        }
         EnumerationKind::ThreadWindows => "(thread_id: int) -> list[HWND]".into(),
         EnumerationKind::DisplayMonitors => {
             let layout = f.rect.as_ref().expect("validated monitor RECT");
             let rect = &symbols[&(layout.namespace.clone(), layout.name.clone())];
-            format!("(hdc: HDC | None, clip: {rect} | None) -> list[tuple[HMONITOR, {rect}]]")
+            format!(
+                "(hdc: HDC | _DynWin32Resource[HDC] | None, clip: {rect} | None) -> list[tuple[HMONITOR, {rect}]]"
+            )
         }
     }
 }

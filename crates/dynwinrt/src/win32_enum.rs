@@ -14,17 +14,26 @@ const MAX_ENUM_ITEMS: usize = 65_536;
 
 struct Snapshot<T> {
     items: Vec<T>,
-    stopped: Option<&'static str>,
+    stopped: Option<Stop>,
+}
+
+enum Stop {
+    Limit,
+    Allocation,
+    MissingRect,
 }
 
 impl<T> Snapshot<T> {
     fn push(&mut self, item: T) -> i32 {
         if self.items.len() == MAX_ENUM_ITEMS {
-            self.stopped = Some("enumeration exceeded 65536 items");
+            self.stopped = Some(Stop::Limit);
             return 0;
         }
-        // Capacity is reserved before crossing the ABI. No allocation or
-        // fallible host conversion is allowed inside either trampoline.
+        // Keep allocation failure inside the ABI; construct errors after return.
+        if self.items.try_reserve(1).is_err() {
+            self.stopped = Some(Stop::Allocation);
+            return 0;
+        }
         self.items.push(item);
         1
     }
@@ -41,14 +50,18 @@ fn collect<T>(
     };
     snapshot
         .items
-        .try_reserve_exact(MAX_ENUM_ITEMS)
+        .try_reserve(16)
         .map_err(|_| out_of_memory(name))?;
     let context = (&raw mut snapshot) as isize;
     unsafe { SetLastError(WIN32_ERROR(0)) };
     let success = invoke(context);
     let error = unsafe { GetLastError() }.0;
     if let Some(reason) = snapshot.stopped {
-        return Err(invalid_argument(reason));
+        return Err(match reason {
+            Stop::Limit => invalid_argument("enumeration exceeded 65536 items"),
+            Stop::Allocation => out_of_memory(name),
+            Stop::MissingRect => invalid_argument("missing monitor rectangle"),
+        });
     }
     if success == 0 && !(false_if_empty && snapshot.items.is_empty() && error == 0) {
         let code = if error == 0 {
@@ -76,7 +89,7 @@ unsafe extern "system" fn monitor(handle: usize, _: usize, rect: *mut RECT, cont
     // SAFETY: the callback HDC and RECT are valid only for this invocation.
     let snapshot = unsafe { &mut *(context as *mut Snapshot<(usize, RECT)>) };
     if rect.is_null() {
-        snapshot.stopped = Some("missing monitor rectangle");
+        snapshot.stopped = Some(Stop::MissingRect);
         return 0;
     }
     snapshot.push((handle, unsafe { *rect }))

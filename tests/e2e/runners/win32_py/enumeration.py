@@ -46,6 +46,34 @@ assert gdi.enum_display_monitors(None, gdi.RECT()) == []
 dc = gdi.get_dc(None)
 assert dc
 try:
-    assert gdi.enum_display_monitors(dc, None)
+    region = gdi.get_clip_box(dc, gdi.RECT())
+    assert region != gdi.GDI_REGION_TYPE.RGN_ERROR
+    assert (not gdi.enum_display_monitors(dc, None)) == (region == gdi.GDI_REGION_TYPE.NULLREGION)
 finally:
     assert gdi.release_dc(None, dc)
+
+
+def rejects(call, reason):
+    try:
+        call()
+    except ValueError as error:
+        assert reason in str(error), error
+    else:
+        raise AssertionError(f"Expected resource rejection: {reason}")
+
+
+def memory_dc_outcome(dc):
+    # A memory DC is not a display DC. Compare user32's outcome with the raw handle.
+    try:
+        return [(m, bounds(rect)) for m, rect in gdi.enum_display_monitors(dc, None)]
+    except OSError as error:
+        assert "EnumDisplayMonitors failed (LastError " in str(error)
+        return str(error)
+
+
+with gdi.create_compatible_dc(None) as memory_dc:
+    assert memory_dc_outcome(memory_dc) == memory_dc_outcome(memory_dc.value)
+    rejects(lambda: ui.enum_child_windows(memory_dc), "cleanup kind")
+rejects(lambda: gdi.enum_display_monitors(memory_dc, None), "closed")
+with ui.create_popup_menu().result as menu:
+    rejects(lambda: gdi.enum_display_monitors(menu, None), "cleanup kind")

@@ -47,14 +47,32 @@ pub struct DynWin32MonitorSnapshot {
   pub bottom: i32,
 }
 
-fn window_snapshot(items: dynwinrt::Result<Vec<usize>>) -> napi::Result<Vec<BigInt>> {
-  Ok(
-    items
-      .map_err(map_win32_error)?
-      .into_iter()
-      .map(|hwnd| BigInt::from(hwnd as u64))
-      .collect(),
-  )
+fn window_snapshot(items: Vec<usize>) -> Vec<BigInt> {
+  items
+    .into_iter()
+    .map(|hwnd| BigInt::from(hwnd as u64))
+    .collect()
+}
+
+fn with_enum_handle<T>(
+  input: Option<Unknown>,
+  cleanup: dynwinrt::win32::Cleanup,
+  call: impl FnOnce(usize) -> dynwinrt::Result<T>,
+) -> napi::Result<T> {
+  use dynwinrt::win32::Value;
+  let Some(input) = input else {
+    return call(0).map_err(map_win32_error);
+  };
+  match handle_value(input, true)?.value {
+    Value::Resource(resource) => {
+      let lease = resource.lease(cleanup).map_err(map_win32_error)?;
+      call(lease.raw())
+    }
+    Value::Handle(bits) => call(bits),
+    Value::Null => call(0),
+    _ => return Err(napi::Error::from_reason("Expected a Win32 handle")),
+  }
+  .map_err(map_win32_error)
 }
 
 #[napi(object)]
@@ -1563,40 +1581,39 @@ native_class! {
 impl DynWin32 {
   #[napi]
   pub fn enum_windows() -> napi::Result<Vec<BigInt>> {
-    window_snapshot(enumeration::windows())
+    enumeration::windows()
+      .map(window_snapshot)
+      .map_err(map_win32_error)
   }
 
   #[napi]
   pub fn enum_child_windows(
-    #[napi(ts_arg_type = "bigint | null")] parent: Option<Unknown>,
+    #[napi(ts_arg_type = "bigint | number | DynWin32Resource<'HWND'> | null")] parent: Option<
+      Unknown,
+    >,
   ) -> napi::Result<Vec<BigInt>> {
-    let parent = parent
-      .as_ref()
-      .map(|v| extract_handle_bits(v, false))
-      .transpose()?
-      .unwrap_or(0);
-    window_snapshot(enumeration::child_windows(parent))
+    with_enum_handle(
+      parent,
+      dynwinrt::win32::Cleanup::DestroyWindow,
+      enumeration::child_windows,
+    )
+    .map(window_snapshot)
   }
 
   #[napi]
   pub fn enum_thread_windows(thread_id: f64) -> napi::Result<Vec<BigInt>> {
-    window_snapshot(enumeration::thread_windows(crate::js_numbers::js_u32(
-      thread_id, "threadId",
-    )?))
+    enumeration::thread_windows(crate::js_numbers::js_u32(thread_id, "threadId")?)
+      .map(window_snapshot)
+      .map_err(map_win32_error)
   }
 
   #[napi]
   pub fn enum_display_monitors(
-    #[napi(ts_arg_type = "bigint | null")] hdc: Option<Unknown>,
+    #[napi(ts_arg_type = "bigint | number | DynWin32Resource<'HDC'> | null")] hdc: Option<Unknown>,
     clip: Option<Vec<f64>>,
   ) -> napi::Result<Vec<DynWin32MonitorSnapshot>> {
     use crate::js_numbers::js_i32;
     use windows::Win32::Foundation::RECT;
-    let hdc = hdc
-      .as_ref()
-      .map(|v| extract_handle_bits(v, false))
-      .transpose()?
-      .unwrap_or(0);
     let clip = match clip.as_deref() {
       None => None,
       Some([left, top, right, bottom]) => Some(RECT {
@@ -1608,17 +1625,18 @@ impl DynWin32 {
       Some(_) => return Err(napi::Error::from_reason("Expected four RECT coordinates")),
     };
     Ok(
-      enumeration::display_monitors(hdc, clip)
-        .map_err(map_win32_error)?
-        .into_iter()
-        .map(|(handle, rect)| DynWin32MonitorSnapshot {
-          monitor: BigInt::from(handle as u64),
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-        })
-        .collect(),
+      with_enum_handle(hdc, dynwinrt::win32::Cleanup::DeleteDC, |bits| {
+        enumeration::display_monitors(bits, clip)
+      })?
+      .into_iter()
+      .map(|(handle, rect)| DynWin32MonitorSnapshot {
+        monitor: BigInt::from(handle as u64),
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+      })
+      .collect(),
     )
   }
 

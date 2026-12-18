@@ -29,6 +29,7 @@ from win32.windows.win32.graphics.gdi import (
     RECT,
     RECT_ALIGNMENT,
     RECT_SIZE,
+    create_compatible_dc,
     create_devmodea,
     create_devmodew,
     create_monitorinfo,
@@ -133,7 +134,7 @@ from win32.windows.win32.ui.windows_and_messaging import (
 )
 
 
-def check_enumeration(key: HKEY, dc: HDC) -> None:
+def check_enumeration(key: HKEY, dc: HDC, parent: DynWin32Resource[HWND]) -> None:
     hwnd = assert_type(enum_windows()[0], HWND)
     get_window_text_w(hwnd, bytearray(128))
     get_window_rect(enum_child_windows(hwnd)[0], WindowRect())
@@ -141,6 +142,11 @@ def check_enumeration(key: HKEY, dc: HDC) -> None:
     monitor, rect = enum_display_monitors(None, None)[0]
     get_monitor_info_w(assert_type(monitor, HMONITOR), MONITORINFO(cb_size=MONITORINFO.SIZE))
     enum_display_monitors(dc, assert_type(rect, RECT))
+    enum_child_windows(parent)
+    managed_dc = create_compatible_dc(None)
+    enum_display_monitors(managed_dc, None)
+    enum_child_windows(managed_dc)  # type: ignore[arg-type]
+    enum_display_monitors(parent, None)  # type: ignore[arg-type]
     enum_child_windows(key)  # type: ignore[arg-type]
     enum_display_monitors(key, None)  # type: ignore[arg-type]
     enum_child_windows(monitor)  # type: ignore[arg-type]

@@ -36,7 +36,7 @@ import {
   createMONITORINFO,
   createPOINT,
   createRECT,
-  enumDisplayMonitors, getMonitorInfoW, type HMONITOR, type HDC,
+  createCompatibleDC, enumDisplayMonitors, getMonitorInfoW, type HMONITOR, type HDC,
   ptInRect,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import {
@@ -57,7 +57,7 @@ import {
 } from "../e2e_generated/win32/win32/windows/win32/system/pipes/Apis.js";
 import { createStartupInfoW, getCurrentThreadId } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
 
-function checkEnumeration(key: HKEY, dc: HDC) {
+function checkEnumeration(key: HKEY, dc: HDC, parent: DynWin32Resource<'HWND'>) {
   const hwnd: HWND = enumWindows()[0];
   getWindowTextW(hwnd, Buffer.alloc(128));
   getWindowRect(enumChildWindows(hwnd)[0], new WindowRect());
@@ -66,6 +66,13 @@ function checkEnumeration(key: HKEY, dc: HDC) {
   const handle: HMONITOR = monitor;
   getMonitorInfoW(handle, new MONITORINFO({ cbSize: MONITORINFO.byteSize }));
   enumDisplayMonitors(dc, rect);
+  enumChildWindows(parent);
+  const managedDC = createCompatibleDC(null);
+  enumDisplayMonitors(managedDC, null);
+  // @ts-expect-error Managed device contexts cannot be used as windows.
+  enumChildWindows(managedDC);
+  // @ts-expect-error Managed windows cannot be used as device contexts.
+  enumDisplayMonitors(parent, null);
   // @ts-expect-error Registry keys are not window handles.
   enumChildWindows(key);
   // @ts-expect-error Registry keys are not display device contexts.

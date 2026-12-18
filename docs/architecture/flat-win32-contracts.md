@@ -132,7 +132,10 @@ return borrowed `HWND` values. `enumDisplayMonitors(hdc, clip)` returns
 `{ monitor, rect }` entries in JavaScript and `enum_display_monitors(hdc, clip)`
 returns `(HMONITOR, RECT)` pairs in Python. Pass `null`/`None` for both arguments
 to enumerate the virtual desktop, or supply a borrowed `HDC` and/or a GDI
-`RECT` to restrict the region. A snapshot does not keep windows or monitors alive.
+`RECT` to restrict the region. Managed `HWND` and `HDC` inputs are leased for
+the native call, which runs without the Python GIL. Closed resources and
+mismatched cleanup kinds are rejected before dispatch. A snapshot does not
+keep windows or monitors alive.
 
 Only these four pinned user32 exports have a `synchronous-enumeration`
 contract. Rust supplies the callback and context, copies each rectangle before

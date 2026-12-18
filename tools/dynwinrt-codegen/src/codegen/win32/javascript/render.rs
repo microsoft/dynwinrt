@@ -412,7 +412,7 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                 (
                     "hdc, clip",
                     format!(
-                        "DynWin32.enumDisplayMonitors(hdc, clip === null ? null : [clip.left, clip.top, clip.right, clip.bottom]).map(({{ monitor, ...bounds }}) => ({{ monitor, rect: new {rect}(bounds) }}))"
+                        "DynWin32.enumDisplayMonitors(hdc, clip == null ? null : [clip.left, clip.top, clip.right, clip.bottom]).map(({{ monitor, ...bounds }}) => ({{ monitor, rect: new {rect}(bounds) }}))"
                     ),
                 )
             }
@@ -1523,12 +1523,15 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
     for f in &apis.enumerations {
         let signature = match f.kind {
             EnumerationKind::Windows => "(): HWND[]".into(),
-            EnumerationKind::ChildWindows => "(parent: HWND | null): HWND[]".into(),
+            EnumerationKind::ChildWindows => {
+                format!("(parent: {} | null): HWND[]", handle_input_dts_type("HWND"))
+            }
             EnumerationKind::ThreadWindows => "(threadId: number): HWND[]".into(),
             EnumerationKind::DisplayMonitors => {
                 let rect = native_layouts.symbol(f.rect.as_ref().expect("validated monitor RECT"));
                 format!(
-                    "(hdc: HDC | null, clip: {rect} | null): {{ readonly monitor: HMONITOR; readonly rect: {rect} }}[]"
+                    "(hdc: {} | null, clip: {rect} | null): {{ readonly monitor: HMONITOR; readonly rect: {rect} }}[]",
+                    handle_input_dts_type("HDC")
                 )
             }
         };

@@ -29,6 +29,7 @@ try {
 
 const monitors = gdi.enumDisplayMonitors(null, null);
 assert.ok(monitors.length);
+assert.ok(gdi.enumDisplayMonitors(null, undefined).length);
 const bounds = r => [r.left, r.top, r.right, r.bottom];
 for (const { monitor, rect } of monitors) {
   assert.ok(rect instanceof gdi.RECT && rect.right > rect.left && rect.bottom > rect.top);
@@ -41,7 +42,36 @@ assert.deepEqual(gdi.enumDisplayMonitors(null, new gdi.RECT()), []);
 const dc = gdi.getDC(null);
 assert.ok(dc);
 try {
-  assert.ok(gdi.enumDisplayMonitors(dc, null).length);
+  // The desktop DC can have an empty visible region on a locked desktop.
+  const region = gdi.getClipBox(dc, new gdi.RECT());
+  assert.notEqual(region, 0);
+  assert.equal(gdi.enumDisplayMonitors(dc, null).length === 0, region === 1 /* NULLREGION */);
 } finally {
   assert.ok(gdi.releaseDC(null, dc));
+}
+
+// A memory DC is not a display DC. Preserve user32's native outcome for both forms.
+function memoryDCOutcome(dc) {
+  try {
+    return gdi.enumDisplayMonitors(dc, null).map(({ monitor, rect }) => [monitor, bounds(rect)]);
+  } catch (error) {
+    assert.match(error.message, /EnumDisplayMonitors failed \(LastError \d+\)/);
+    return error.message;
+  }
+}
+const memoryDC = gdi.createCompatibleDC(null);
+assert.ok(memoryDC);
+try {
+  assert.deepEqual(memoryDCOutcome(memoryDC), memoryDCOutcome(memoryDC.value));
+  assert.throws(() => ui.enumChildWindows(memoryDC), /cleanup kind/);
+} finally {
+  memoryDC.close();
+}
+assert.throws(() => gdi.enumDisplayMonitors(memoryDC, null), /closed/);
+const menu = ui.createPopupMenu().result;
+assert.ok(menu);
+try {
+  assert.throws(() => gdi.enumDisplayMonitors(menu, null), /cleanup kind/);
+} finally {
+  menu.close();
 }
