@@ -96,6 +96,26 @@ impl MessageWindow {
             .map_err(map_win32_error)
     }
 
+    fn register_hot_key(
+        &self,
+        py: Python<'_>,
+        hotkey_id: &Bound<'_, PyAny>,
+        modifiers: &Bound<'_, PyAny>,
+        vk: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let id = parse_i32(hotkey_id, "hotkey_id")?;
+        let modifiers = parse_u32(modifiers, "modifiers")?;
+        let vk = parse_u32(vk, "vk")?;
+        py.detach(|| self.inner().register_hot_key(id, modifiers, vk))
+            .map_err(map_win32_error)
+    }
+
+    fn unregister_hot_key(&self, py: Python<'_>, hotkey_id: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = parse_i32(hotkey_id, "hotkey_id")?;
+        py.detach(|| self.inner().unregister_hot_key(id))
+            .map_err(map_win32_error)
+    }
+
     fn track_popup_menu(
         &self,
         py: Python<'_>,

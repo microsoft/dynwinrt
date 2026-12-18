@@ -32,6 +32,8 @@ export declare class DynWin32MessageWindow extends _WindowBase {
   subscribe(messageId: number): void
   unsubscribe(messageId: number): void
   registerWindowMessage(name: string): number
+  registerHotKey(id: number, modifiers: number, vk: number): void
+  unregisterHotKey(id: number): void
   postMessage(messageId: number, wParam?: bigint, lParam?: bigint): void
   /** Track at screen coordinates and resolve to the selected command ID, or zero on dismissal. */
   trackPopupMenu(menu: import('./index.js').DynWin32Resource<'HMENU'>, x: number, y: number, flags?: number): Promise<number>

@@ -59,6 +59,10 @@ class DynWin32MessageWindow {
   subscribe(id) { native.win32WindowSubscription(windows.get(this).window, checkedMessage(id), true) }
   unsubscribe(id) { native.win32WindowSubscription(windows.get(this).window, checkedMessage(id), false) }
   registerWindowMessage(name) { return native.win32WindowRegister(windows.get(this).window, name) }
+  registerHotKey(id, modifiers, vk) {
+    native.win32WindowRegisterHotKey(windows.get(this).window, id, modifiers, vk)
+  }
+  unregisterHotKey(id) { native.win32WindowUnregisterHotKey(windows.get(this).window, id) }
   postMessage(id, wParam = 0n, lParam = 0n) {
     native.win32WindowPost(windows.get(this).window, checkedMessage(id), wParam, lParam)
   }
