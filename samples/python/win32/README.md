@@ -52,6 +52,10 @@ access, package identity, or Windows App SDK initialization.
   `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`), containing
   `Windows.Win32.winmd`.
 
+For the tray sample, build `dynwinrt` and `dynwinrt-codegen` from the same
+checkout with tray support, then rerun `generate.ps1`. The published
+`0.1.0rc26` pair lacks the message window and generated notification flags.
+
 Restore the pinned Win32Metadata package if it is not already installed:
 
 ```powershell
@@ -79,15 +83,14 @@ From `samples\python\win32`:
 .\run.ps1 -Python ..\..\..\bindings\py\.venv\Scripts\python.exe -Sample tray --seconds 10
 ```
 
-If you installed `dynwinrt` and `dynwinrt-codegen` from PyPI into your active
-interpreter, you can omit `-Codegen` and `-Python` (and omit `-Win32Winmd` when
+For the default app, you can omit `-Codegen` and `-Python` if you installed
+both packages from PyPI into your active interpreter. Omit `-Win32Winmd` when
 `DYNWINRT_WIN32_WINMD` is set or `Microsoft.Windows.SDK.Win32Metadata`
-`71.0.14-preview` is in `$env:USERPROFILE\.nuget\packages`):
+`71.0.14-preview` is in `$env:USERPROFILE\.nuget\packages`:
 
 ```powershell
 .\generate.ps1
 .\run.ps1
-.\run.ps1 -Sample tray
 ```
 
 To install the emitted wheel manually in PowerShell (note PowerShell does not
