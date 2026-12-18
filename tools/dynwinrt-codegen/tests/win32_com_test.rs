@@ -95,7 +95,7 @@ const runtime = {{
   WinGuid: {{parse: value => value}},
 }};
 const comRuntime = {{}};
-vm.runInNewContext({}, {{exports: comRuntime, require: (spec) => spec === 'node:util' ? require('node:util') : runtime}});
+vm.runInNewContext({}, {{exports: comRuntime, require: require('./tests/com/support.cjs')(runtime)}});
 const output = {{}};
 vm.runInNewContext({}, {{exports: output, require: (spec) => spec.endsWith('_com_runtime.js') ? comRuntime : runtime}});
 const dialog = Object.create(output.IFileDialog.prototype);
@@ -267,9 +267,7 @@ fn file_dialog_events_and_drop_target_project_safe_javascript_sinks() {
         .find(|(path, _)| path == "_com_runtime.js")
         .map(|(_, content)| content.as_str())
         .expect("_com_runtime.js must be emitted");
-    assert!(
-        runtime_js.contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
-    );
+    assert!(runtime_js.contains("@microsoft/dynwinrt/com-support/v1"));
     assert!(!output.js.contains("interface_in1"));
     assert!(
         output
@@ -5956,7 +5954,7 @@ const stubUnsafe = {{
 }};
 
 const comRuntime = {{}};
-new Function('exports', 'require', runtimeJs)(comRuntime, () => stubUnsafe);
+new Function('exports', 'require', runtimeJs)(comRuntime, require('./tests/com/support.cjs')(stubUnsafe));
 
 // Pre-P3 caller contract: _createLazyInterface returns [get, proxy] with proxy.method(slot).invoke(...)
 let legacyInit = 0;
@@ -7238,7 +7236,7 @@ const nativeRuntime = {{
 const comRuntime = {{}};
 vm.runInNewContext({runtime_js}, {{
   exports: comRuntime,
-  require: (spec) => spec === 'node:util' ? require('node:util') : nativeRuntime,
+  require: require('./tests/com/support.cjs')(nativeRuntime),
 }});
 assert.equal(comRuntime._OWNED, undefined, '_com_runtime.js must not export an IID-bypass token');
 assert.equal(comRuntime._wrapOwned, undefined, '_com_runtime.js must not export unverified _wrapOwned');

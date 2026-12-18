@@ -82,8 +82,8 @@ fn renderer_api_accepts_only_projected_ir() {
         .find(|(path, _)| path == "_com_runtime.js")
         .map(|(_, content)| content.as_str())
         .expect("_com_runtime.js must be emitted");
-    assert!(runtime_js.contains("DynCom.bindComObject"));
-    assert!(runtime_js.contains("Symbol.dispose"));
+    assert!(runtime_js.contains("@microsoft/dynwinrt/com-support/v1"));
+    assert!(!runtime_js.contains("DynCom.bindComObject"));
     assert!(!runtime_js.contains("exports._OWNED"));
     assert!(!runtime_js.contains("exports._wrapOwned"));
     assert!(!runtime_js.contains("exports._pendingOwnedIid"));
@@ -210,9 +210,7 @@ fn renderer_serializes_validated_com_sink_plan() {
         .find(|(path, _)| path == "_com_runtime.js")
         .map(|(_, content)| content.as_str())
         .expect("_com_runtime.js must be emitted");
-    assert!(
-        runtime_js.contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
-    );
+    assert!(runtime_js.contains("createComSupport("));
     assert!(
         output
             .dts
@@ -3867,7 +3865,7 @@ const stubRuntime = {{
 }};
 
 const comRuntime = {{}};
-new Function('exports', 'require', {})(comRuntime, () => stubRuntime);
+new Function('exports', 'require', {})(comRuntime, require('./tests/com/support.cjs')(stubRuntime));
 
 // 1. Existing _com_runtime.js _createLazyInterface preserves [get, proxy] for pre-P3 modules.
 let legacyFactoryCalls = 0;

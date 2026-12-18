@@ -192,6 +192,8 @@ m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
+m_root._require_runtime_contract = lambda lo, hi, caps: None
+m_com.__path__ = ['../../bindings/py/python/dynwinrt/com']
 
 class IndexOnly:
     def __init__(self, n): self._n = n
@@ -1193,6 +1195,8 @@ m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
+m_root._require_runtime_contract = lambda lo, hi, caps: None
+m_com.__path__ = ['../../bindings/py/python/dynwinrt/com']
 
 from com.tests.com.i_fake_dispatch import IFakeDispatch
 disp = IFakeDispatch._from_com_native(_FakeValue())
@@ -1653,6 +1657,8 @@ m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
+m_root._require_runtime_contract = lambda lo, hi, caps: None
+m_com.__path__ = ['../../bindings/py/python/dynwinrt/com']
 
 from com.tests.com.i_pod_parallel import IPodParallel, MyPod, create_my_pod_array
 obj = IPodParallel._from_com_native(_FakeValue('obj'))
@@ -1993,6 +1999,8 @@ m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
+m_root._require_runtime_contract = lambda lo, hi, caps: None
+m_com.__path__ = ['../../bindings/py/python/dynwinrt/com']
 
 from com.tests.com.i_pod_len_shadow import IPodLenShadow, create_len_pod_array
 obj = IPodLenShadow._from_com_native(_FakeValue('obj'))
@@ -2522,6 +2530,8 @@ m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
+m_root._require_runtime_contract = lambda lo, hi, caps: None
+m_com.__path__ = ['../../bindings/py/python/dynwinrt/com']
 
 import com.tests.com.i_fast_probe as mod
 obj = mod.IFastProbe._from_com_native(_FakeValue('obj'))

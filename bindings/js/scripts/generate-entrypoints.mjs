@@ -27,6 +27,18 @@ ${support}
 module.exports = { ${supportExports} }
 `)
 writeFileSync(join(distDir, 'winrt-support-v1.d.ts'), readFileSync(join(packageDir, 'runtime', 'winrt-support-v1.d.ts')))
+const comSupport = readFileSync(join(packageDir, 'runtime', 'com-support-v1.js'), 'utf8')
+writeFileSync(join(distDir, 'com-support-v1.cjs'), `'use strict'
+${comSupport}
+module.exports = { createComSupport }
+`)
+writeFileSync(join(distDir, 'com-support-v1.mjs'), `import support from './com-support-v1.cjs'
+export const { createComSupport } = support
+`)
+writeFileSync(join(distDir, 'com-support-v1.esm.mjs'), `${comSupport}
+export { createComSupport }
+`)
+writeFileSync(join(distDir, 'com-support-v1.d.ts'), readFileSync(join(packageDir, 'runtime', 'com-support-v1.d.ts')))
 const loader = readFileSync(join(distDir, 'index.js'), 'utf8')
 const nativeExports = [
   ...loader.matchAll(/^module\.exports\.([A-Za-z_$][\w$]*) = nativeBinding\.\1$/gm),

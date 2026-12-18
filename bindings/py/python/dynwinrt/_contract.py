@@ -9,6 +9,22 @@ from collections.abc import Collection
 from importlib import import_module
 from typing import Final
 
+__all__ = ["RUNTIME_ABI_VERSION", "RUNTIME_CAPABILITIES", "_require_runtime_contract"]
+
+
+def _supports_com_projection_v1(native: object) -> bool:
+    com = getattr(native, "_com", None)
+    required = (
+        "DynComValue",
+        "DynComInterface",
+        "DynComMethodHandle",
+        "DynComBorrowedCopyPlan",
+        "DynComAsync",
+        "create_object_handle",
+        "create_sink_handle",
+    )
+    return all(callable(getattr(com, name, None)) for name in required)
+
 
 def _supports_projection_v1(native: object) -> bool:
     # Check the extension itself, without importing the projection or probing
@@ -104,16 +120,25 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "collection-views",
     }
     | (
+        {"com-projection-support-v1"}
+        if _supports_com_projection_v1(_native)
+        else set[str]()
+    )
+    | (
         {"uncounted-fill"}
         if callable(getattr(getattr(_native, "DynWinRTMethodSig", None), "without_fill_count", None))
-        else set()
+        else set[str]()
     )
     | (
         {"projection-support-v1"}
         if _supports_projection_v1(_native)
-        else set()
+        else set[str]()
     )
 )
+
+
+def _is_abi_bound(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int)
 
 
 def _require_runtime_contract(
@@ -123,10 +148,8 @@ def _require_runtime_contract(
 ) -> None:
     """Validate that this dynwinrt runtime satisfies a generated package's ABI contract."""
     if (
-        isinstance(min_abi, bool)
-        or isinstance(max_abi_exclusive, bool)
-        or not isinstance(min_abi, int)
-        or not isinstance(max_abi_exclusive, int)
+        not _is_abi_bound(min_abi)
+        or not _is_abi_bound(max_abi_exclusive)
         or min_abi < 0
         or min_abi >= max_abi_exclusive
     ):
