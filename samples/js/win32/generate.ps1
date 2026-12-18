@@ -65,7 +65,8 @@ $targets = @(
     "Windows.Win32.Security.Cryptography.Apis",
     "Windows.Win32.System.Pipes.Apis",
     "Windows.Win32.System.Threading.Apis",
-    "Windows.Win32.UI.Shell.Apis"
+    "Windows.Win32.UI.Shell.Apis",
+    "Windows.Win32.UI.WindowsAndMessaging.Apis"
 ) -join ","
 
 & $codegenCommand generate `

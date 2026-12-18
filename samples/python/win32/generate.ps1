@@ -67,6 +67,7 @@ $targets = @(
     "Windows.Win32.System.Threading.Apis",
     "Windows.Win32.Security.Cryptography.Apis",
     "Windows.Win32.UI.Shell.Apis",
+    "Windows.Win32.UI.WindowsAndMessaging.Apis",
     "Windows.Win32.System.Com.IMalloc",
     "Windows.Win32.UI.Shell.IShellLinkW"
 ) -join ","

@@ -12,6 +12,7 @@ native call signatures are required.
 | [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Generated `Apis` constants (`HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, `WIN32_ERROR.ERROR_SUCCESS`), size probing, UTF-16 buffer decoding, and deterministic `HKEY` cleanup. |
 | [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | Generated file enums, IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
 | [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `SetHandleInformation`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`SetHandleInformation` non-inheritable parent ends + `STARTUPINFOW` `stdInput`/`stdOutput`/`stdError` handle leases), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
+| [tray-icon.mjs](tray-icon.mjs) | `Shell_NotifyIconW`, `LoadIconW`, `CopyIcon`, `CreatePopupMenu` | Stock or private icons, version 4 callbacks, balloon notifications, a right-click menu, and Explorer restart recovery. |
 
 None of the samples requires administrator privileges, network access at
 runtime, package identity, or WinAppSDK initialization. Application code uses
@@ -20,6 +21,7 @@ the generated safe wrappers, not the manual unsafe Win32 entrypoint.
 ## Prerequisites
 
 - Windows 10 or later with a 64-bit Node.js 18+ process (x64 or ARM64).
+  The tray sample uses `util.parseArgs` (Node.js 18.3+).
   Flat Win32 invocation is not supported in a 32-bit process.
 - Rust with the Windows MSVC build tools/SDK, PowerShell, and NuGet.
 - `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview`, containing
@@ -69,6 +71,7 @@ npm run system-info
 npm run registry
 npm run overlapped-file
 npm run desktop-scenarios
+npm run tray-icon -- --seconds 10
 Pop-Location
 ```
 
@@ -76,7 +79,7 @@ Generated files and `node_modules` are local artifacts and are not tracked.
 
 ## Generated modules
 
-The eight namespaces are kept in separate directories:
+The nine namespaces are kept in separate directories:
 
 ```text
 generated\
@@ -90,6 +93,7 @@ generated\
     windows\win32\system\system-information\
     windows\win32\system\threading\
     windows\win32\ui\shell\
+    windows\win32\ui\windows-and-messaging\
 ```
 
 Each namespace contains `Apis.js`, `Apis.d.ts`, namespace indexes, and any
@@ -180,6 +184,70 @@ Piped child stdout: dynwinrt-win32-js
 Known folder (Profile): C:\Users\example
 Known folder (Desktop): C:\Users\example\Desktop
 ```
+
+### Tray icon
+
+Start with [tray-icon.mjs](tray-icon.mjs). The sample-local
+[TrayIcon helper](tray-icon-helper.mjs) owns the Win32 resources. The caller
+chooses the actions and how long to run:
+
+```js
+import { TrayIcon } from "./tray-icon-helper.mjs";
+
+const tray = new TrayIcon({
+  tooltip: "dynwinrt JavaScript tray sample",
+  onClick: () => console.log("Tray icon clicked."),
+  menu: [
+    { label: "Update tooltip", onClick: () => tray.setTooltip(`Updated at ${new Date().toISOString()}`) },
+    { label: "Exit", onClick: () => tray.close() },
+  ],
+});
+
+const timer = setTimeout(() => tray.close(), 30_000);
+try {
+  await tray.show();
+} finally {
+  clearTimeout(timer);
+}
+```
+
+`show()` waits until the tray closes and cleanup finishes. The message window
+alone does not keep Node running, so a standalone script needs a timer or
+another active event source. `onClick` handles selection by mouse or keyboard,
+not the accompanying button-up event.
+
+`npm run tray-icon` shows an information icon for 10 seconds by default.
+Look in the notification area overflow if it is hidden. Right-click and choose
+**Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
+stop early. Windows notification settings can suppress the balloon.
+Use `npm run tray-icon -- --seconds 0` to add and remove the icon without waiting.
+
+To load your own `.ico` with `loadIconFromFile` instead of copying the stock
+icon, pass `--icon` with an existing file:
+
+```powershell
+npm run tray-icon -- --icon "C:\Icons\app.ico" --seconds 30
+```
+
+Example output after choosing **Update tooltip** and then **Exit**:
+
+```text
+Tray icon added (version 4).
+WM_CONTEXTMENU (1510, 1030)
+Tooltip updated.
+WM_CONTEXTMENU (1510, 1030)
+NIM_DELETE: true
+```
+
+The sample uses generated notification flags and decodes `WM_APP + 1` with
+`loword` and `hiword`. `signedLoword` and `signedHiword` preserve negative
+screen coordinates. `win.trackPopupMenu` runs on the window's thread and
+returns a Promise, so the synchronous callback does not block Node.
+
+`TaskbarCreated` restores the icon, current tooltip, and version after Explorer
+restarts. On exit, timeout, or Ctrl+C the sample requests deletion and closes
+the window to dismiss any open menu before destroying it. If `NIM_ADD` fails,
+the sample explains that an interactive Explorer taskbar may be unavailable.
 
 ## Common setup issues
 
