@@ -116,6 +116,188 @@ fn cleanups() -> Vec<CleanupCall> {
 }
 
 #[cfg(target_pointer_width = "64")]
+fn com_factory_plan(dll: &str, entry: &str, iid: u128, extra_output: bool) -> CallPlan {
+    let mut parameters = vec![Parameter::output(Type::Pointer, Cleanup::None)];
+    if extra_output {
+        parameters.push(Parameter::output(Type::U32, Cleanup::None));
+    }
+    let spec = CallPlanSpec {
+        dll: dll.into(),
+        entry_point: entry.into(),
+        parameter_aggregates: vec![None; parameters.len()],
+        parameters,
+        return_type: Some(Type::I32),
+        return_cleanup: Cleanup::None,
+        success_rule: SuccessRule::HResultSucceeded,
+        capture_last_error: false,
+        calling_convention: CallingConvention::System,
+        return_aggregate: None,
+    };
+    let mut contract = contract::resolve(&spec, &CallContract::default()).unwrap();
+    let output = contract
+        .results
+        .iter_mut()
+        .find(|r| r.target == ResultTarget::Parameter { index: 0 })
+        .unwrap();
+    output.on_success = ResultPolicy::delivered(ResultOwnership::OwnedCom {
+        iid: iid.to_be_bytes(),
+    });
+    output.on_failure = ResultPolicy::Undefined {};
+    Arc::try_unwrap(unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap()).unwrap()
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn com_factory_transfers_once_and_unwinds_before_delivery() {
+    use windows_core::{GUID, IUnknown, IUnknown_Vtbl, Interface};
+    #[repr(C)]
+    struct Tracked {
+        vtable: &'static IUnknown_Vtbl,
+        adds: Cell<u32>,
+        releases: Cell<u32>,
+    }
+    unsafe extern "system" fn query(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        unsafe {
+            if *iid != IUnknown::IID {
+                *out = std::ptr::null_mut();
+                return HRESULT(0x80004002u32 as i32);
+            }
+            add(this);
+            *out = this;
+        }
+        HRESULT(0)
+    }
+    unsafe extern "system" fn add(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<Tracked>() };
+        obj.adds.set(obj.adds.get() + 1);
+        1 + obj.adds.get() - obj.releases.get()
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<Tracked>() };
+        obj.releases.set(obj.releases.get() + 1);
+        1 + obj.adds.get() - obj.releases.get()
+    }
+    static VTABLE: IUnknown_Vtbl = IUnknown_Vtbl {
+        QueryInterface: query,
+        AddRef: add,
+        Release: release,
+    };
+    thread_local! {
+        static OBJECT: Tracked = const { Tracked { vtable: &VTABLE, adds: Cell::new(0), releases: Cell::new(0) } };
+        static STATUS: Cell<i32> = const { Cell::new(1) };
+    }
+    unsafe extern "system" fn produce(out: *mut *mut c_void, next: *mut u32) -> i32 {
+        let status = STATUS.get();
+        unsafe {
+            *out = match status {
+                0 => std::ptr::null_mut(),
+                1 => OBJECT.with(|obj| {
+                    let ptr = std::ptr::from_ref(obj).cast_mut().cast();
+                    add(ptr);
+                    ptr
+                }),
+                _ => std::ptr::dangling_mut(),
+            };
+            *next = 42;
+        }
+        status
+    }
+    let counts = || OBJECT.with(|obj| (obj.adds.get(), obj.releases.get()));
+    let mut plan = com_factory_plan(
+        "kernel32.dll",
+        "GetLastError",
+        IUnknown::IID.to_u128(),
+        true,
+    );
+    plan.function = produce as *const () as usize;
+    let mut result = unsafe { plan.invoke(&[]) }.unwrap();
+    assert!(matches!(
+        result.outputs[..],
+        [Value::ComObject, Value::U32(42)]
+    ));
+    let object = result.take_com_object(0).unwrap();
+    assert!(result.take_com_object(0).is_none());
+    drop(result);
+    assert_eq!(counts(), (1, 0));
+    drop(object);
+    assert_eq!(counts(), (1, 1));
+    for index in [0, 1] {
+        fail_decode(ResultTarget::Parameter { index });
+        assert!(unsafe { plan.invoke(&[]) }.is_err());
+        assert_eq!(counts(), (2 + index as u32, 2 + index as u32));
+    }
+    STATUS.set(0);
+    let mut result = unsafe { plan.invoke(&[]) }.unwrap();
+    assert!(matches!(result.outputs[0], Value::Null));
+    assert!(result.take_com_object(0).is_none());
+    reset();
+    STATUS.set(0x80004005u32 as i32);
+    let mut result = unsafe { plan.invoke(&[]) }.unwrap();
+    assert!(!result.succeeded);
+    assert!(matches!(result.outputs[0], Value::Unavailable));
+    assert!(!decoded_outputs().contains(&0));
+    assert!(result.take_com_object(0).is_none());
+    assert_eq!(counts(), (3, 3));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn media_foundation_com_factories_retain_until_last_view_drops() {
+    use subsystem::{SubsystemKind::MediaFoundation, lease_count};
+    use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
+    use windows_core::{IUnknown, Interface};
+    crate::test_apartment::initialize_mta();
+    let sample = com_factory_plan(
+        "mfplat.dll",
+        "MFCreateSample",
+        IMFSample::IID.to_u128(),
+        false,
+    );
+    let media_type = com_factory_plan(
+        "mfplat.dll",
+        "MFCreateMediaType",
+        IMFMediaType::IID.to_u128(),
+        false,
+    );
+    assert!(unsafe { sample.invoke(&[]) }.is_err());
+    let context = subsystem::initialize("mediaFoundation").unwrap();
+    let sample = unsafe { sample.invoke(&[]) }
+        .unwrap()
+        .take_com_object(0)
+        .unwrap();
+    let media_type = unsafe { media_type.invoke(&[]) }
+        .unwrap()
+        .take_com_object(0)
+        .unwrap();
+    context.close().unwrap();
+    assert_eq!(lease_count(MediaFoundation), 2);
+    let queried = crate::com::query_interface(&sample, &IUnknown::IID).unwrap();
+    let direct = crate::ComObject::query_interface(&media_type, &IUnknown::IID).unwrap();
+    assert!(queried.factory_origin() && direct.factory_origin());
+    let inherited = crate::ComObject::new(queried.as_unknown().clone())
+        .with_subsystem_retention(queried.subsystem_retention());
+    let alias = crate::com::query_interface(&inherited, &IUnknown::IID).unwrap();
+    assert!(!alias.factory_origin());
+    assert!(alias.subsystem_retention().is_some());
+    drop((inherited, alias));
+    let sample = crate::WinRTValue::Object(sample);
+    let view = sample.cast(&IUnknown::IID).unwrap();
+    drop(sample);
+    assert_eq!(lease_count(MediaFoundation), 2);
+    drop(view);
+    drop(media_type);
+    assert_eq!(lease_count(MediaFoundation), 2);
+    drop(queried);
+    assert_eq!(lease_count(MediaFoundation), 1);
+    drop(direct);
+    assert_eq!(lease_count(MediaFoundation), 0);
+}
+
+#[cfg(target_pointer_width = "64")]
 fn policy(plan: Arc<CallPlan>, rule: SuccessRule, cleanup: Cleanup) -> Arc<CallPlan> {
     let mut plan = Arc::try_unwrap(plan).unwrap();
     plan.success_rule = rule;

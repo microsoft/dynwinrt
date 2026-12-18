@@ -294,6 +294,13 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    pub fn com_output_name(&self) -> Option<&str> {
+        let Self::ComInterface { name, .. } = self else {
+            return None;
+        };
+        name.strip_prefix("IMF").or_else(|| name.strip_prefix('I'))
+    }
+
     pub fn handle_name(&self) -> Option<String> {
         match self {
             Self::Handle { name, .. } => Some(name.clone()),
@@ -316,6 +323,7 @@ pub struct ParameterContract {
     pub null_null_terminated: bool,
     pub cleanup: Cleanup,
     pub raw_handle_input: bool,
+    pub call_scoped_com_input: bool,
     pub consumes_resource: bool,
     pub resource_cleanup: Cleanup,
     pub buffer: Option<BufferContract>,
@@ -668,6 +676,7 @@ pub enum LoweredInput {
     ComInterface {
         surface_index: usize,
         iid: String,
+        call_scoped: bool,
     },
     StringPointerPointer {
         surface_index: usize,
@@ -679,6 +688,7 @@ pub enum LoweredInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoweredResultDelivery {
     Value,
+    OwnedCom,
     Resource { handle_name: Option<String> },
     ResourceOrHandle { handle_name: Option<String> },
     OwnedString { nullable: bool },

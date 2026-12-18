@@ -1227,7 +1227,7 @@ impl Drop for SubsystemContext {
 /// Owned reference-counted retention of an already-active Win32 subsystem.
 /// Keeps the subsystem initialized (preventing final `WSACleanup`, etc.) while
 /// an owned resource depending on that subsystem remains open.
-pub(crate) struct SubsystemRetention {
+pub struct SubsystemRetention {
     registry: Arc<SubsystemRegistry>,
     kind: SubsystemKind,
 }

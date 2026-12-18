@@ -215,9 +215,14 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
                 scalar: *scalar,
                 nullable: *nullable,
             },
-            LoweredInput::ComInterface { surface_index, iid } => InputExpression::ComInterface {
+            LoweredInput::ComInterface {
+                surface_index,
+                iid,
+                call_scoped,
+            } => InputExpression::ComInterface {
                 parameter_index: *surface_index,
                 iid: iid.clone(),
+                call_scoped: *call_scoped,
             },
             LoweredInput::StringPointerPointer {
                 surface_index,
@@ -1044,6 +1049,7 @@ fn project_result(
 ) -> (SurfaceType, Conversion) {
     match delivery {
         LoweredResultDelivery::OwnedString { .. } => (value_surface, Conversion::OwnedString),
+        LoweredResultDelivery::OwnedCom => (value_surface, Conversion::OwnedCom),
         LoweredResultDelivery::ResourceOrHandle { handle_name } => (
             SurfaceType::ResourceOrHandle(handle_name.clone()),
             Conversion::ResourceOrHandle,
@@ -1217,6 +1223,9 @@ fn unique_name(mut name: String, used: &mut BTreeSet<String>) -> String {
 }
 
 fn output_name(parameter: &ParameterContract) -> String {
+    if let Some(name) = parameter.typ.com_output_name() {
+        return safe_identifier(camel_case(name));
+    }
     if matches!(parameter.typ, ValueType::OwnedStringOut(_)) {
         for prefix in ["lplpsz", "ppsz", "lpsz", "psz"] {
             if let Some(rest) = parameter.name.strip_prefix(prefix) {

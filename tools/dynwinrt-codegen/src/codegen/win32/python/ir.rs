@@ -72,6 +72,7 @@ pub enum PyConversion {
     ToResource,
     ToResourceOrHandle,
     ToOwnedString,
+    ToOwnedCom,
     ToNativeAggregate,
 }
 
@@ -102,6 +103,7 @@ pub enum PyInputExpression {
     ComInterface {
         parameter_index: usize,
         iid: String,
+        call_scoped: bool,
     },
     StringPointerPointer {
         parameter_index: usize,

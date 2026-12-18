@@ -79,6 +79,15 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         let py_proj = win32::project_apis_py(raw);
         js_complete += js_proj.complete_count();
         py_complete += py_proj.complete_count();
+        assert!(
+            py_proj
+                .omitted
+                .iter()
+                .map(|item| &item.identity)
+                .eq(js_proj.omitted.iter().map(|item| &item.identity)),
+            "Python omitted different Win32 exports than JS in {}",
+            raw.namespace
+        );
         assert_eq!(
             py_proj.complete_count(),
             js_proj.complete_count(),
@@ -153,7 +162,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         generated_files.push(pyi_path);
     }
 
-    assert_eq!((py_namespaces, py_complete), (182, 9_508));
+    assert_eq!((py_namespaces, py_complete), (182, 9_516));
     assert_eq!(
         (py_namespaces, py_complete, py_pods, py_constants),
         (js_namespaces, js_complete, js_pods, js_constants),

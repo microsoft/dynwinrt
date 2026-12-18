@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
-import { DynCom, DynWinRtValue, initializeCom } from '../dist/com-unsafe.js'
+import { DynCom, DynComMethodSig, DynWinRtValue, initializeCom } from '../dist/com-unsafe.js'
 import { DynWinRtType, WinGuid } from '../dist/winrt.js'
 import {
   DynWin32,
@@ -1148,7 +1148,11 @@ test('Win32 COM inputs borrow an exact IID and retain the independent reference'
     t.throws(() => DynWin32.comObject(object, '00000000-0000-0000-0000-000000000000'), {
       message: /required Win32 interface/,
     })
-    const borrowed = DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119')
+    const borrowed = DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119', false, true)
+    if (false) {
+      // @ts-expect-error The call-scoped borrow opt-in is boolean.
+      DynWin32.comObject(object, '22f03340-547d-101b-8e65-08002b2bd119', false, 'true')
+    }
     const spoofed = Object.setPrototypeOf(DynWin32.createNativeStruct(pointDescriptor()), DynWinRtValue.prototype)
     t.throws(() => DynWin32.comObject(spoofed, '00000000-0000-0000-c000-000000000046'), {
       message: /not managed COM references/,
@@ -1174,7 +1178,50 @@ test('Win32 COM inputs borrow an exact IID and retain the independent reference'
       returnType: 'bool32',
     })
     t.true(DynWin32.toBoolean(connected.invoke([borrowed]).returnValue!))
+    DynWin32.releaseComInput(borrowed)
+    t.throws(() => connected.invoke([borrowed]), { message: /released/ })
+    t.throws(() => DynWin32Unsafe.pointerAddress(borrowed), { message: /released/ })
   } finally {
+    object.release()
+  }
+})
+
+test.serial('Win32 protects a borrowed COM input during a synchronous SetSite callback', (t) => {
+  initializeCom(0)
+  const iid = '00000000-0000-0000-c000-000000000046'
+  const iface = DynCom.registerIUnknownInterface(
+    'Tests.IObjectWithSite',
+    WinGuid.parse('fc4801a3-2ba9-11cf-a229-00aa003d7352'),
+  )
+    .addMethodAt(3, 'SetSite', new DynComMethodSig().addIn(DynCom.pointerType()))
+    .addMethodAt(4, 'GetSite', new DynComMethodSig().addIn(DynCom.pointerType()).addIn(DynCom.pointerType()))
+  const object = DynCom.createErrorInfo()
+  const site = DynWin32.comObject(object, iid)
+  let called = false
+  const sink = DynCom.createComObject([iface], (_iid, slot) => {
+    if (slot !== 3) return -2147467263 // E_NOTIMPL
+    called = true
+    t.throws(() => DynWin32.releaseComInput(site), { message: /active native call/ })
+    return 0
+  })
+  const receiver = DynWin32.comObject(sink, iid)
+  try {
+    const setSite = DynWin32Function.bind({
+      dll: 'shlwapi.dll',
+      entryPoint: 'IUnknown_SetSite',
+      parameters: [
+        { type: 'pointer', direction: 'in' },
+        { type: 'pointer', direction: 'in' },
+      ],
+      returnType: 'i32',
+    })
+    t.is(DynWin32.toNumber(setSite.invoke([receiver, site]).returnValue!), 0)
+    t.true(called)
+    t.true(DynWin32Unsafe.pointerAddress(site) > 0n)
+  } finally {
+    DynWin32.releaseComInput(site)
+    DynWin32.releaseComInput(receiver)
+    sink.release()
     object.release()
   }
 })

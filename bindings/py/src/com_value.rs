@@ -40,7 +40,7 @@ use crate::com_automation::{
     variant_has_com_interfaces_off_gil,
 };
 use crate::com_borrowed::{
-    OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
+    ExtractionContext, OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
 };
 use crate::com_input::{
     encode_pstr, encode_pwstr, parse_bool_strict, parse_char16, parse_f32_strict, parse_f64_strict,
@@ -974,7 +974,8 @@ impl Drop for ComValueInner {
                         return;
                     }
                     Ok(ComValueHolder(dynwinrt::com::Value::Buffer(buf)))
-                        if buf.has_com_values() =>
+                        if buf.has_com_values()
+                            && !context_slots.iter().any(|slot| slot.subsystem.is_some()) =>
                     {
                         if let Ok(com_values) = buf.into_com_values() {
                             let mut raw_ptrs = Vec::new();
@@ -1589,6 +1590,12 @@ impl ComValueInner {
             }
         };
         if !slots.is_empty() {
+            if slots.iter().any(|slot| slot.subsystem.is_some()) {
+                drop_detached_if_attached(NativeSend((arg, slots, pin)));
+                return Err(PyValueError::new_err(format!(
+                    "{operation}: cannot transfer a subsystem-dependent COM reference to a callback output"
+                )));
+            }
             let idle_res = crate::com_borrowed::ensure_slots_idle_py(&slots);
             drop_detached_if_attached(NativeSend(slots));
             idle_res?;
@@ -1957,6 +1964,91 @@ impl AdoptedInvokeOutput {
         }
     }
 
+    fn into_retained_value(
+        self,
+        subsystem: &Arc<dynwinrt::win32::subsystem::SubsystemRetention>,
+    ) -> PyResult<DynComValue> {
+        match self {
+            Self::Com(Some(object), slot) => {
+                let object = dynwinrt::ComObject::new(object)
+                    .with_subsystem_retention(Some(subsystem.clone()));
+                match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(object, slot),
+                    None => DynComValue::from_com_object(object),
+                }
+            }
+            Self::Plain(
+                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)),
+                _,
+                slot,
+            ) => {
+                let object = object.with_subsystem_retention(Some(subsystem.clone()));
+                match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(object, slot),
+                    None => DynComValue::from_com_object(object),
+                }
+            }
+            Self::Plain(value, true, None) => {
+                // Native containers hold bare interface pointers. Capture their identities
+                // while the call is still pinned, before publishing any alias to Python.
+                let (value, captured) =
+                    run_detached_if_attached(NativeSend(value), |NativeSend(value)| {
+                        let owner = ComOwner::current();
+                        let captured = match &value {
+                            dynwinrt::com::Value::Variant(v) => {
+                                capture_variant_context_slots_off_gil(v, owner)
+                                    .map(|slots| (ComValueKind::Variant, slots))
+                            }
+                            dynwinrt::com::Value::SafeArray(sa) => {
+                                capture_safearray_context_slots_off_gil(sa, owner)
+                                    .map(|slots| (ComValueKind::SafeArray, slots))
+                            }
+                            dynwinrt::com::Value::Buffer(buf) if buf.has_com_values() => {
+                                buf.clone().into_com_values().ok().map(|values| {
+                                    let slots = values
+                                        .iter()
+                                        .filter_map(|v| match v {
+                                            dynwinrt::WinRTValue::Object(obj) => Some(
+                                                OwnedContextSlot::for_object_off_gil(obj, owner),
+                                            ),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    (ComValueKind::Buffer, slots)
+                                })
+                            }
+                            dynwinrt::com::Value::Buffer(buf) if buf.has_variants() => {
+                                buf.clone().into_variants().ok().and_then(|values| {
+                                    let mut slots = Vec::new();
+                                    for v in values {
+                                        slots.extend(capture_variant_context_slots_off_gil(
+                                            &v, owner,
+                                        )?);
+                                    }
+                                    Some((ComValueKind::Buffer, slots))
+                                })
+                            }
+                            _ => None,
+                        };
+                        NativeSend((value, captured))
+                    })
+                    .0;
+                let Some((kind, mut slots)) = captured.filter(|(_, slots)| !slots.is_empty())
+                else {
+                    drop_detached_if_attached(NativeSend(value));
+                    return Err(PyValueError::new_err(
+                        "Cannot verify subsystem-dependent COM output container",
+                    ));
+                };
+                for slot in &mut slots {
+                    slot.subsystem = Some(subsystem.clone());
+                }
+                DynComValue::new_apartment_bound_with_slots(value, kind, slots)
+            }
+            other => other.into_dyn_com_value(),
+        }
+    }
+
     fn into_dyn_com_value(self) -> PyResult<DynComValue> {
         match self {
             Self::Bstr(None) => Ok(DynComValue::new_scalar(
@@ -2161,10 +2253,16 @@ impl DynComValue {
 
     pub(crate) fn from_com_object_with_slot(
         object: impl Into<dynwinrt::ComObject>,
-        slot: OwnedContextSlot,
+        mut slot: OwnedContextSlot,
     ) -> PyResult<Self> {
+        let object = object.into();
+        if let Some(retention) = object.subsystem_retention() {
+            slot.subsystem = Some(retention);
+            slot.factory_origin = object.factory_origin();
+        }
+        let object = object.with_subsystem_lease(slot.subsystem.clone(), slot.factory_origin);
         Self::new_apartment_bound_with_slots(
-            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object.into())),
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)),
             ComValueKind::ComObject,
             vec![slot],
         )
@@ -2193,6 +2291,7 @@ impl DynComValue {
             Option<OwnedContextSlot>,
         )>,
         contracts: &[PyOutputContract],
+        subsystem: Option<&Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
     ) -> PyResult<Vec<Self>> {
         let adopted: Vec<AdoptedInvokeOutput> = results
             .into_iter()
@@ -2205,7 +2304,11 @@ impl DynComValue {
         let mut out = Vec::with_capacity(adopted.len());
         let mut iter = adopted.into_iter();
         while let Some(item) = iter.next() {
-            match item.into_dyn_com_value() {
+            let result = match subsystem {
+                Some(subsystem) => item.into_retained_value(subsystem),
+                None => item.into_dyn_com_value(),
+            };
+            match result {
                 Ok(val) => out.push(val),
                 Err(err) => {
                     let rest: Vec<AdoptedInvokeOutput> = iter.collect();
@@ -2596,8 +2699,9 @@ impl DynComValue {
                             ))
                         })?;
                     slot.ensure_tracked_idle_off_gil(borrowed)?;
-                    let detached =
-                        DetachedValue::resolve(dynwinrt::WinRTValue::object(borrowed.clone()))?;
+                    let object = dynwinrt::ComObject::new(borrowed.clone())
+                        .with_subsystem_lease(slot.subsystem.clone(), slot.factory_origin);
+                    let detached = DetachedValue::resolve(dynwinrt::WinRTValue::Object(object))?;
                     Ok::<NativeSend<(DetachedValue, OwnedContextSlot)>, dynwinrt::Error>(
                         NativeSend((detached, slot)),
                     )
@@ -4088,7 +4192,19 @@ impl DynComValue {
         };
         let mut out = Vec::with_capacity(com_values.len());
         let mut iter = com_values.into_iter();
+        let mut slots = context_slots.iter();
         while let Some(item) = iter.next() {
+            let slot = matches!(&item, dynwinrt::WinRTValue::Object(_))
+                .then(|| slots.next())
+                .flatten();
+            let item = match (item, slot) {
+                (dynwinrt::WinRTValue::Object(object), Some(slot)) if slot.subsystem.is_some() => {
+                    dynwinrt::WinRTValue::Object(
+                        object.with_subsystem_retention(slot.subsystem.clone()),
+                    )
+                }
+                (item, _) => item,
+            };
             match DynComValue::from_com_winrt_value(item) {
                 Ok(v) => out.push(v),
                 Err(err) => {
@@ -4249,7 +4365,7 @@ impl DynComValue {
                 py,
                 had_owner,
                 captured,
-                &[],
+                &ExtractionContext::new(&[]),
                 "DynComValue.take_variant()",
             ) {
                 Ok(slots) => slots,
@@ -4342,7 +4458,7 @@ impl DynComValue {
                 py,
                 had_owner,
                 captured,
-                &[],
+                &ExtractionContext::new(&[]),
                 "DynComValue.take_safe_array()",
             ) {
                 Ok(slots) => slots,
@@ -4757,13 +4873,14 @@ impl DynComValue {
             };
 
         let mut out: Vec<DynComVariant> = Vec::with_capacity(extracted.len());
+        let context = ExtractionContext::new(&old_slots);
         let mut iter = extracted.into_iter();
         while let Some((var, has_com, captured)) = iter.next() {
             let slots = match resolve_extracted_context_slots(
                 py,
                 has_com,
                 captured,
-                &old_slots,
+                &context,
                 "DynComValue.take_variant_list()",
             ) {
                 Ok(slots) => slots,

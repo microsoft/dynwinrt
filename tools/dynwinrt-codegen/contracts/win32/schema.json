@@ -306,6 +306,22 @@
           ],
           "properties": {
             "kind": {
+              "const": "call-scoped-com-input"
+            },
+            "parameter": {
+              "const": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameter"
+          ],
+          "properties": {
+            "kind": {
               "const": "raw-handle-input"
             },
             "parameter": {
@@ -362,6 +378,24 @@
           "properties": {
             "kind": {
               "const": "null-pointer-only"
+            },
+            "parameter": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1023
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameter"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reserved-zero"
             },
             "parameter": {
               "type": "integer",
@@ -1116,6 +1150,33 @@
     "functionEntry": {
       "type": "object",
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "contracts": {
+            "contains": {
+              "properties": {
+                "kind": { "const": "call-scoped-com-input" }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "selector": {
+            "const": {
+              "architectures": 7,
+              "callingConvention": "system",
+              "container": "Apis",
+              "dll": "OLE32.dll",
+              "entryPoint": "CoIsHandlerConnected",
+              "name": "CoIsHandlerConnected",
+              "namespace": "Windows.Win32.System.Com",
+              "sourceFingerprint": "E7DC936C69E3F3825D92DA3D73E483F3B573F95379C31C9E56CEBDAC08FDD83B"
+            }
+          }
+        }
+      },
       "required": [
         "id",
         "evidence",

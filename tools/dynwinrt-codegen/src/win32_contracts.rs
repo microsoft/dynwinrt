@@ -204,6 +204,9 @@ pub(crate) enum FunctionEffect {
     RawHandleInput {
         parameter: usize,
     },
+    CallScopedComInput {
+        parameter: usize,
+    },
     ReturnStatus {
         #[serde(deserialize_with = "string_enum")]
         status: StatusMeaning,
@@ -212,6 +215,9 @@ pub(crate) enum FunctionEffect {
         parameter: usize,
     },
     NullPointerOnly {
+        parameter: usize,
+    },
+    ReservedZero {
         parameter: usize,
     },
     CallContract {
@@ -255,6 +261,7 @@ impl FunctionEffect {
             Self::OwnedReturn { .. } | Self::BorrowedReturn {} => "return".into(),
             Self::OwnedOutput { parameter, .. }
             | Self::RawHandleInput { parameter }
+            | Self::CallScopedComInput { parameter }
             | Self::ConsumedInput { parameter, .. }
             | Self::BorrowedResourceInput { parameter, .. } => {
                 format!("ownership:{parameter}")
@@ -262,6 +269,7 @@ impl FunctionEffect {
             Self::ReturnStatus { .. } => "return-status".into(),
             Self::MutableString { parameter } => format!("mutable-string:{parameter}"),
             Self::NullPointerOnly { parameter } => format!("null-pointer:{parameter}"),
+            Self::ReservedZero { parameter } => format!("reserved-zero:{parameter}"),
             Self::CallContract { .. } => "call-contract".into(),
             Self::ResultContract { contract } => match contract.target {
                 ResultTarget::Return {} => "result:return".into(),
@@ -661,6 +669,12 @@ impl FunctionPolicy<'_> {
             .or_else(|| self.result_cleanup(ResultTarget::Parameter { index }))
     }
 
+    pub fn call_scoped_com_input(&self, index: usize) -> bool {
+        self.effects().any(|effect| {
+            matches!(effect, FunctionEffect::CallScopedComInput { parameter } if *parameter == index)
+        })
+    }
+
     pub fn raw_handle_input(&self, index: usize) -> bool {
         self.effects().any(|effect| {
             matches!(effect, FunctionEffect::RawHandleInput { parameter } if *parameter == index)
@@ -786,10 +800,18 @@ impl FunctionPolicy<'_> {
                             .into(),
                     );
                 }
+                FunctionEffect::ReservedZero { parameter } => {
+                    let input = result
+                        .parameters
+                        .get_mut(*parameter)
+                        .ok_or("win32.contract-conflict: missing reserved parameter")?;
+                    input.reserved = true;
+                }
                 FunctionEffect::OwnedReturn { .. }
                 | FunctionEffect::BorrowedReturn {}
                 | FunctionEffect::OwnedOutput { .. }
                 | FunctionEffect::RawHandleInput { .. }
+                | FunctionEffect::CallScopedComInput { .. }
                 | FunctionEffect::ConsumedInput { .. }
                 | FunctionEffect::BorrowedResourceInput { .. }
                 | FunctionEffect::ReturnStatus { .. }
@@ -1042,6 +1064,25 @@ impl Registry {
                     }
                 }
                 let positions: Vec<usize> = match effect {
+                    FunctionEffect::CallScopedComInput { parameter } => {
+                        if *parameter != 0
+                            || selector.namespace != "Windows.Win32.System.Com"
+                            || selector.container != "Apis"
+                            || selector.name != "CoIsHandlerConnected"
+                            || selector.dll != "OLE32.dll"
+                            || selector.entry_point != "CoIsHandlerConnected"
+                            || selector.calling_convention != "system"
+                            || selector.architectures != 7
+                            || selector.source_fingerprint
+                                != "E7DC936C69E3F3825D92DA3D73E483F3B573F95379C31C9E56CEBDAC08FDD83B"
+                        {
+                            return Err(format!(
+                                "win32.contract-conflict: unaudited call-scoped COM input {}",
+                                entry.id
+                            ));
+                        }
+                        vec![*parameter]
+                    }
                     FunctionEffect::CountedBuffer {
                         parameter,
                         count_parameter,
@@ -1053,6 +1094,7 @@ impl Registry {
                     | FunctionEffect::ConsumedInput { parameter, .. }
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter }
+                    | FunctionEffect::ReservedZero { parameter }
                     | FunctionEffect::NullPointerOnly { parameter } => vec![*parameter],
                     FunctionEffect::SynchronousEnumeration {
                         operation,
@@ -1437,6 +1479,28 @@ impl Registry {
                             handle_out || string_out || opaque_handle_out
                         })
                     }
+                    FunctionEffect::CallScopedComInput { parameter } => {
+                        raw.parameters.len() == 1
+                            && raw.parameters.get(*parameter).is_some_and(|p| {
+                                p.name == "pUnk"
+                                    && p.direction == RawDirection::In
+                                    && p.typ.pointer_depth == 0
+                                    && !p.nullable
+                                    && !p.reserved
+                                    && p.buffer.is_none()
+                                    && p.free_with.is_none()
+                                    && matches!(
+                                        &p.typ.base,
+                                        RawBaseType::Named {
+                                            namespace,
+                                            name,
+                                            kind: RawNamedKind::ComInterface { iid },
+                                        } if namespace == "Windows.Win32.System.Com"
+                                            && name == "IUnknown"
+                                            && iid == "00000000-0000-0000-c000-000000000046"
+                                    )
+                            })
+                    }
                     FunctionEffect::RawHandleInput { parameter } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {
                             p.direction == RawDirection::In
@@ -1511,6 +1575,16 @@ impl Registry {
                                         ..
                                     }
                                 )
+                        })
+                    }
+                    FunctionEffect::ReservedZero { parameter } => {
+                        raw.parameters.get(*parameter).is_some_and(|p| {
+                            p.direction == RawDirection::In
+                                && p.typ.pointer_depth == 0
+                                && p.typ.base == RawBaseType::Scalar(RawScalar::U32)
+                                && !p.nullable
+                                && p.buffer.is_none()
+                                && p.free_with.is_none()
                         })
                     }
                     FunctionEffect::NullPointerOnly { parameter } => {

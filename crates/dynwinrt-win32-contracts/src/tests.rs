@@ -39,6 +39,40 @@ fn registry_shape() -> SignatureShape {
 }
 
 #[test]
+fn owned_com_requires_success_only_fixed_iid_pointer_output() {
+    let mut shape = registry_shape();
+    shape.success_rule = SuccessRule::HResultSucceeded;
+    shape.parameters[2].typ = NativeType::Pointer;
+    shape.parameters[2].cleanup = Cleanup::None;
+    let mut contract = CallContract::default().upgrade_metadata(&shape).unwrap();
+    contract.results[1].on_success = ResultPolicy::Defined {
+        ownership: ResultOwnership::OwnedCom { iid: [1; 16] },
+        delivery: Delivery::Deliver,
+    };
+    contract.results[1].on_failure = ResultPolicy::Undefined {};
+    CallContract::decode(&serde_json::to_string(&contract).unwrap())
+        .unwrap()
+        .validate_signature(&shape)
+        .unwrap();
+    shape.parameters[2].direction = Direction::InOut;
+    assert!(contract.validate_signature(&shape).is_err());
+    shape.parameters[2].direction = Direction::Out;
+    shape.parameters[2].cleanup = Cleanup::CloseHandle;
+    assert!(contract.validate_signature(&shape).is_err());
+    shape.parameters[2].cleanup = Cleanup::None;
+    shape.success_rule = SuccessRule::Always;
+    assert!(contract.validate_signature(&shape).is_err());
+    contract.results[1].on_failure = contract.results[1].on_success;
+    assert!(contract.validate_structure().is_err());
+    contract.results[1].on_failure = ResultPolicy::Undefined {};
+    contract.results[1].on_success = ResultPolicy::Defined {
+        ownership: ResultOwnership::OwnedCom { iid: [0; 16] },
+        delivery: Delivery::Deliver,
+    };
+    assert!(contract.validate_structure().is_err());
+}
+
+#[test]
 fn parent_retention_requires_versioned_borrow_and_success_only_ownership() {
     let mut shape = registry_shape();
     let mut contract = CallContract::default().upgrade_metadata(&shape).unwrap();

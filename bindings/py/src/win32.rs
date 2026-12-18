@@ -64,7 +64,7 @@ use crate::com_input::{
     parse_i16, parse_i32, parse_i64, parse_isize, parse_u8, parse_u16, parse_u32, parse_u64,
     parse_usize,
 };
-use crate::com_value::{ComInvocationPin, DynComValue, RawComPtr};
+use crate::com_value::{ComInvocationPin, ComOwner, DynComValue, RawComPtr};
 use crate::runtime::{DynWinRTValue, WinGUID, detach_native};
 use crate::win32_error::{
     map_win32_error, map_win32_windows_error, raise_call_error, register_error_types,
@@ -3281,6 +3281,7 @@ impl DynWin32Value {
 pub(crate) struct DynWin32CallResult {
     return_value: ManuallyDrop<Option<dynwinrt::win32::Value>>,
     outputs: ManuallyDrop<Vec<dynwinrt::win32::Value>>,
+    com_outputs: Vec<(usize, Py<DynComValue>)>,
     last_error: Option<u32>,
     succeeded: bool,
 }
@@ -3305,13 +3306,34 @@ impl Drop for DynWin32CallResult {
 }
 
 impl DynWin32CallResult {
-    fn from_core(result: dynwinrt::win32::CallResult) -> Self {
-        Self {
+    fn from_core(py: Python<'_>, mut result: dynwinrt::win32::CallResult) -> PyResult<Self> {
+        // Only the apartment-aware Python carrier may survive this synchronous call.
+        let mut com_outputs = Vec::new();
+        for index in 0..result.outputs.len() {
+            if matches!(result.outputs[index], dynwinrt::win32::Value::ComObject) {
+                let managed = result
+                    .take_com_object(index)
+                    .ok_or_else(|| {
+                        PyRuntimeError::new_err("Missing owned COM reference for Win32 output")
+                    })
+                    .and_then(DynComValue::from_com_object)
+                    .and_then(|value| Py::new(py, value));
+                match managed {
+                    Ok(value) => com_outputs.push((index, value)),
+                    Err(err) => {
+                        drop_detached_if_attached(NativeSend(result));
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(Self {
             return_value: ManuallyDrop::new(result.return_value),
             outputs: ManuallyDrop::new(result.outputs),
+            com_outputs,
             last_error: result.last_error,
             succeeded: result.succeeded,
-        }
+        })
     }
 }
 
@@ -3325,8 +3347,16 @@ impl DynWin32CallResult {
     #[getter]
     fn outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let mut items = Vec::with_capacity(self.outputs.len());
-        for value in self.outputs.iter() {
-            items.push(Py::new(py, DynWin32Value::plain(value.clone()))?);
+        for (index, value) in self.outputs.iter().enumerate() {
+            let owner = self
+                .com_outputs
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, object)| Win32ValueOwner::Com(object.clone_ref(py)));
+            items.push(Py::new(
+                py,
+                DynWin32Value::with_owner(value.clone(), owner),
+            )?);
         }
         PyTuple::new(py, items)
     }
@@ -3478,6 +3508,14 @@ impl DynWin32Function {
         let arg_refs = Self::extract_args(args)?;
         for arg in &arg_refs {
             arg.ensure_live()?;
+            if matches!(&*arg.value, dynwinrt::win32::Value::ComObject) {
+                return Err(PyTypeError::new_err(
+                    "Use DynWin32.com_object() to query a Win32 COM input",
+                ));
+            }
+        }
+        if self.plan.has_com_outputs() {
+            ComOwner::require_initialized()?;
         }
 
         // Fast path: pure scalar/handle/resource arguments with zero owners.
@@ -3494,10 +3532,10 @@ impl DynWin32Function {
                     },
                     None => None,
                 };
-                unsafe { plan.invoke(&values) }.map_err(Ok)
+                unsafe { plan.invoke(&values) }.map(NativeSend).map_err(Ok)
             });
             return match outcome {
-                Ok(result) => Ok(result),
+                Ok(NativeSend(result)) => Ok(result),
                 Err(Ok(call_err)) => Err(raise_call_error(py, &self.context_prefix(), call_err)),
                 Err(Err(sub_err)) => Err(map_win32_error(sub_err)),
             };
@@ -3669,6 +3707,11 @@ impl DynWin32Function {
                         .bind(py)
                         .get()
                         .pin_receiver_with_context("DynWin32Function.invoke()")?;
+                    if slot.subsystem.is_some() && !self.plan.allows_subsystem_com_input(index) {
+                        return Err(PyValueError::new_err(
+                            "Cannot pass a subsystem-dependent COM input to this Win32 export",
+                        ));
+                    }
                     com_pins.push((RawComPtr(raw_ptr), pin, slot));
                     values.push(dynwinrt::win32::Value::Pointer(raw_ptr));
                 }
@@ -3688,7 +3731,7 @@ impl DynWin32Function {
                 let _sub_guard = match &subsystem {
                     Some((ctx, kind)) => match ctx.call_guard(*kind) {
                         Ok(guard) => Some(guard),
-                        Err(err) => return (Err(Err(err)), staged_outputs),
+                        Err(err) => return NativeSend((Err(Err(err)), staged_outputs)),
                     },
                     None => None,
                 };
@@ -3703,7 +3746,7 @@ impl DynWin32Function {
                             Ok(ptr) => ptr,
                             Err(err) => {
                                 drop(agg_guards);
-                                return (Err(Err(err)), staged_outputs);
+                                return NativeSend((Err(Err(err)), staged_outputs));
                             }
                         }
                     } else {
@@ -3721,8 +3764,9 @@ impl DynWin32Function {
                 }
                 let res = unsafe { plan.invoke(&values) }.map_err(Ok);
                 drop(agg_guards);
-                (res, staged_outputs)
+                NativeSend((res, staged_outputs))
             })
+            .0
         } else {
             detach_native(
                 py,
@@ -3838,7 +3882,10 @@ impl DynWin32Function {
 
         match outcome {
             Ok(result) => {
-                commit_result?;
+                if let Err(err) = commit_result {
+                    drop_detached_if_attached(NativeSend(result));
+                    return Err(err);
+                }
                 Ok(result)
             }
             Err(Ok(call_err)) => Err(raise_call_error(py, &self.context_prefix(), call_err)),
@@ -3871,7 +3918,7 @@ impl DynWin32Function {
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<DynWin32CallResult> {
         let result = self.invoke_core(py, args, None)?;
-        Ok(DynWin32CallResult::from_core(result))
+        DynWin32CallResult::from_core(py, result)
     }
 
     #[pyo3(signature = (args = None))]
@@ -3940,7 +3987,7 @@ impl DynWin32Function {
     ) -> PyResult<DynWin32CallResult> {
         let kind = SubsystemKind::parse(subsystem).map_err(map_win32_error)?;
         let result = self.invoke_core(py, args, Some((context.clone_inner(), kind)))?;
-        Ok(DynWin32CallResult::from_core(result))
+        DynWin32CallResult::from_core(py, result)
     }
 
     fn __repr__(&self) -> String {
@@ -4199,12 +4246,13 @@ impl DynWin32 {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (value, iid, nullable = false))]
+    #[pyo3(signature = (value, iid, nullable = false, allow_subsystem = false))]
     fn com_object(
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
         iid: &Bound<'_, PyAny>,
         nullable: bool,
+        allow_subsystem: bool,
     ) -> PyResult<DynWin32Value> {
         if value.is_none() {
             return if nullable {
@@ -4265,6 +4313,11 @@ impl DynWin32 {
             .bind(py)
             .get()
             .pin_receiver_with_context("DynWin32.com_object()")?;
+        if !allow_subsystem && slot.subsystem.is_some() {
+            return Err(PyValueError::new_err(
+                "A subsystem-dependent COM input requires a call-scoped Win32 borrow",
+            ));
+        }
         let (queried, slot) = detach_native(
             py,
             (RawComPtr(raw_obj), pin, slot),
@@ -4737,6 +4790,26 @@ impl DynWin32 {
     }
 
     #[staticmethod]
+    fn to_com_object(py: Python<'_>, value: &DynWin32Value) -> PyResult<Option<Py<DynComValue>>> {
+        value.ensure_live()?;
+        if matches!(&*value.value, dynwinrt::win32::Value::Null) {
+            return Ok(None);
+        }
+        let owner = value
+            .owner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match (&*value.value, owner.as_ref()) {
+            (dynwinrt::win32::Value::ComObject, Some(Win32ValueOwner::Com(object))) => {
+                Ok(Some(object.clone_ref(py)))
+            }
+            _ => Err(PyTypeError::new_err(
+                "Win32 value is not an owned COM output",
+            )),
+        }
+    }
+
+    #[staticmethod]
     fn to_resource(value: &DynWin32Value) -> PyResult<Option<DynWin32Resource>> {
         value.ensure_live()?;
         if matches!(
@@ -5123,6 +5196,11 @@ mod tests {
     fn discarded_and_unavailable_value_conversions_fail_closed() {
         Python::initialize();
         Python::attach(|py| {
+            let null = DynWin32Value::plain(dynwinrt::win32::Value::Null);
+            assert!(DynWin32::to_com_object(py, &null).unwrap().is_none());
+            let orphan = DynWin32Value::plain(dynwinrt::win32::Value::ComObject);
+            assert!(DynWin32::to_com_object(py, &orphan).is_err());
+            assert!(DynWin32::to_int(py, &orphan).is_err());
             let discarded = DynWin32Value::plain(dynwinrt::win32::Value::Discarded);
             assert!(DynWin32::is_unavailable(&discarded));
             assert!(DynWin32::to_resource(&discarded).unwrap().is_none());

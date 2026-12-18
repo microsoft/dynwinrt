@@ -535,7 +535,7 @@ fn bench_input_type(c: &mut Criterion) {
     });
     g.bench_function("object/dynamic", |b| {
         let obj = WinRTValue::query_interface(
-            &dummy_obj.cast().unwrap(),
+            &dummy_obj.cast::<windows::core::IUnknown>().unwrap(),
             &windows::core::IInspectable::IID,
         )
         .unwrap();

@@ -414,6 +414,15 @@ enum RawPointerKind {
 
 fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result<IUnknown> {
   value.ensure_existing_com_apartment()?;
+  if value
+    .com_binding()
+    .is_some_and(|binding| binding.retains_subsystem())
+    || value.subsystem_retention().is_some()
+  {
+    return Err(napi::Error::from_reason(format!(
+      "{context}: cannot detach a subsystem-dependent COM reference"
+    )));
+  }
   value
     .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason(format!("{context}: expected a live interface object")))
