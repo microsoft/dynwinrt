@@ -726,10 +726,24 @@ subpaths:
   utility initialization. Never imported by Tier 1 or safe generated Win32
   modules.
 
+On `@microsoft/dynwinrt/win32`, `readClipboardText(ownerHwnd?)` returns a
+string (including `''`) or `null` when text is unavailable. `writeClipboardText(text, ownerHwnd?)`
+replaces **all formats**; `clearClipboard(ownerHwnd?)` removes them. Pass a
+live `window.hwnd`, a managed HWND, or omit the owner. These synchronous
+helpers reject embedded NUL on write, malformed UTF-16, and blocks over
+64 MiB including the terminator. A failed write after emptying can lose the old contents.
+
 The safe `/win32` entrypoint also exposes `DynWin32MessageWindow` and helpers
 for tray applications. `loword` and `hiword` extract bits 0–15 and 16–31;
 `signedLoword` and `signedHiword` interpret them as signed screen coordinates.
 All four accept a `bigint` or safe integer and return a `number`.
+
+For global hotkeys, call `win.subscribe(0x0312)` (`WM_HOTKEY`), then
+`win.registerHotKey(1, 0x4007, 0x87)` (Ctrl+Alt+Shift+F24, no repeat).
+The callback receives `wParam === 1n`, with modifiers in `loword(lParam)`
+and the virtual key in `hiword(lParam)`. Registration runs synchronously on
+the window's pump and throws on conflicts. Use a unique ID from 0 to `0xbfff`;
+`win.unregisterHotKey(1)` or `win.close()` releases the shortcut.
 
 ```js
 import { loadIconFromFile, signedLoword, signedHiword } from '@microsoft/dynwinrt/win32'

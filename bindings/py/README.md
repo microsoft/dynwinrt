@@ -1704,12 +1704,30 @@ isolated layers:
 | `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
+### Text clipboard
+
+On `dynwinrt.win32`, `read_clipboard_text(owner_hwnd=None)` returns a `str`
+(including `""`) or `None` when text is unavailable. `write_clipboard_text(text, owner_hwnd=None)`
+replaces **all formats**; `clear_clipboard(owner_hwnd=None)` removes them.
+Pass a live `window.hwnd`, a managed HWND, or omit the owner. Calls release
+the GIL but are synchronous. Embedded NUL on write, malformed UTF-16, and
+blocks over 64 MiB including the terminator are rejected. A failed write
+after emptying can lose the old contents.
+
 ### Message windows, tray icons, and popup menus
 
 `dynwinrt.win32.loword` and `hiword` extract unsigned 16-bit words from bits
 0–15 and 16–31 of a Python integer. `signed_loword` and `signed_hiword`
 sign-extend each word, so negative screen coordinates work on multi-monitor
 desktops. All four reject booleans and non-integers.
+
+Inside `with DynWin32MessageWindow() as window:`, call `window.subscribe(0x0312)`
+(`WM_HOTKEY`), then `window.register_hot_key(1, 0x4007, 0x87)` for
+Ctrl+Alt+Shift+F24 without repeat. Registration waits without the GIL and
+raises `OSError` on conflict. The message carries the ID in `wparam`, modifiers
+in `loword(lparam)` and the virtual key in `hiword(lparam)`. Use unique IDs
+from 0 to `0xbfff`. Call `window.unregister_hot_key(1)` or exit the context
+to release the shortcut.
 
 `load_icon_from_file(path, width=0, height=0)` accepts a string or text
 `os.PathLike` naming an `.ico` file. Both dimensions defaulting to zero

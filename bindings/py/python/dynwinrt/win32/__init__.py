@@ -150,6 +150,12 @@ class DynWin32MessageWindow:
     def register_window_message(self, name: str) -> int:
         return self._window.register_window_message(name)
 
+    def register_hot_key(self, hotkey_id: int, modifiers: int, vk: int) -> None:
+        self._window.register_hot_key(hotkey_id, modifiers, vk)
+
+    def unregister_hot_key(self, hotkey_id: int) -> None:
+        self._window.unregister_hot_key(hotkey_id)
+
     def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None:
         self._window.post_message(message_id, wparam, lparam)
 
@@ -226,6 +232,9 @@ DynWin32CallError = _native_win32.DynWin32CallError
 DynWin32CleanupFailure = _native_win32.DynWin32CleanupFailure
 DynWin32Value = _native_win32.DynWin32Value
 
+read_clipboard_text = _native_win32.read_clipboard_text
+write_clipboard_text = _native_win32.write_clipboard_text
+clear_clipboard = _native_win32.clear_clipboard
 init_winsock = _native_win32.init_winsock
 init_gdi_plus = _native_win32.init_gdi_plus
 init_media_foundation = _native_win32.init_media_foundation
@@ -278,6 +287,9 @@ __all__ = [
     "signed_loword",
     "signed_hiword",
     "load_icon_from_file",
+    "read_clipboard_text",
+    "write_clipboard_text",
+    "clear_clipboard",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",

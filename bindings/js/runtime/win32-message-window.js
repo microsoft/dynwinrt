@@ -22,6 +22,13 @@ module.exports.loadIconFromFile = function loadIconFromFile(path, width = 0, hei
   return runtime.loadIconFromFile(path, width, height)
 }
 
+module.exports.readClipboardText = (ownerHwnd) => native.win32ReadClipboardText(ownerHwnd) ?? null
+module.exports.writeClipboardText = (text, ownerHwnd) => {
+  if (typeof text !== 'string') throw new TypeError('Expected clipboard text to be a string')
+  native.win32WriteClipboardText(text, ownerHwnd)
+}
+module.exports.clearClipboard = (ownerHwnd) => native.win32ClearClipboard(ownerHwnd)
+
 function checkedMessage(id) {
   if (!Number.isInteger(id) || id < 0 || id > 0xffff) throw new RangeError('Invalid window message ID')
   return id
@@ -59,6 +66,10 @@ class DynWin32MessageWindow {
   subscribe(id) { native.win32WindowSubscription(windows.get(this).window, checkedMessage(id), true) }
   unsubscribe(id) { native.win32WindowSubscription(windows.get(this).window, checkedMessage(id), false) }
   registerWindowMessage(name) { return native.win32WindowRegister(windows.get(this).window, name) }
+  registerHotKey(id, modifiers, vk) {
+    native.win32WindowRegisterHotKey(windows.get(this).window, id, modifiers, vk)
+  }
+  unregisterHotKey(id) { native.win32WindowUnregisterHotKey(windows.get(this).window, id) }
   postMessage(id, wParam = 0n, lParam = 0n) {
     native.win32WindowPost(windows.get(this).window, checkedMessage(id), wParam, lParam)
   }
