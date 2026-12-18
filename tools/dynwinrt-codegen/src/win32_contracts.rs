@@ -30,6 +30,66 @@ fn text_sha256(text: &str) -> String {
     sha256(text.replace("\r\n", "\n").as_bytes())
 }
 
+pub(crate) fn supports_null_only(raw: &RawFunction, index: usize) -> bool {
+    use crate::win32_metadata::{RawBaseType, RawConstness, RawDirection, RawNamedKind};
+
+    let Some(p) = raw.parameters.get(index) else {
+        return false;
+    };
+    if p.buffer.is_some() || p.free_with.is_some() {
+        return false;
+    }
+    let standard_null = p.direction == RawDirection::In
+        && p.nullable
+        && (p.typ.pointer_depth > 0
+            || matches!(
+                p.typ.base,
+                RawBaseType::Named {
+                    kind: RawNamedKind::DataPointer
+                        | RawNamedKind::StringPointer { .. }
+                        | RawNamedKind::FunctionPointer
+                        | RawNamedKind::ComInterface { .. },
+                    ..
+                }
+            ));
+    let opaque_borrowed = matches!(
+        p.typ.base,
+        RawBaseType::Named {
+            kind: RawNamedKind::OpaquePointerHandle,
+            ..
+        }
+    ) && p.typ.pointer_depth == 1
+        && matches!(p.direction, RawDirection::In | RawDirection::InOut);
+    if standard_null || opaque_borrowed {
+        return true;
+    }
+
+    // The pinned GDI+ imports lack Optional. Their SDK contracts allow NULL
+    // only in these slots; neither type is generally nullable.
+    if raw.namespace != "Windows.Win32.Graphics.GdiPlus" || p.direction != RawDirection::In {
+        return false;
+    }
+    let RawBaseType::Named {
+        namespace,
+        name,
+        kind,
+    } = &p.typ.base
+    else {
+        return false;
+    };
+    match (raw.name.as_str(), index, p.typ.pointer_depth, kind) {
+        ("GdipCreateBitmapFromHBITMAP", 1, 0, RawNamedKind::Handle { .. }) => {
+            namespace == "Windows.Win32.Graphics.Gdi" && name == "HPALETTE"
+        }
+        ("GdipSaveImageToFile", 3, 1, RawNamedKind::NativeStruct { .. }) => {
+            namespace == &raw.namespace
+                && name == "EncoderParameters"
+                && p.typ.constness == RawConstness::Const
+        }
+        _ => false,
+    }
+}
+
 fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1588,30 +1648,7 @@ impl Registry {
                         })
                     }
                     FunctionEffect::NullPointerOnly { parameter } => {
-                        raw.parameters.get(*parameter).is_some_and(|p| {
-                            let standard_null = p.direction == RawDirection::In
-                                && p.nullable
-                                && (p.typ.pointer_depth > 0
-                                    || matches!(
-                                        p.typ.base,
-                                        RawBaseType::Named {
-                                            kind: RawNamedKind::DataPointer
-                                                | RawNamedKind::StringPointer { .. }
-                                                | RawNamedKind::FunctionPointer
-                                                | RawNamedKind::ComInterface { .. },
-                                            ..
-                                        }
-                                    ));
-                            let opaque_borrowed = matches!(
-                                p.typ.base,
-                                RawBaseType::Named {
-                                    kind: RawNamedKind::OpaquePointerHandle,
-                                    ..
-                                }
-                            ) && p.typ.pointer_depth == 1
-                                && matches!(p.direction, RawDirection::In | RawDirection::InOut);
-                            p.buffer.is_none() && (standard_null || opaque_borrowed)
-                        })
+                        supports_null_only(raw, *parameter)
                     }
                     FunctionEffect::CountedBuffer {
                         parameter,

@@ -115,9 +115,10 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       `FreeWith` string outputs, generalized IOCP async file I/O,
       `Shell_NotifyIconW` with `NOTIFYICONDATAW` and owned icon copies,
       GDI+ offscreen drawing with parent-image retention and pixel readback,
+      scoped GDI bitmap selection, bounded desktop capture and GDI+ PNG export,
       bounded window and monitor snapshots, eight fixed-IID Classic COM
       factories, deterministic `win32-census`
-      (`9,516 / 18,321`, 51.94%, 522 POD structs, 71,626
+      (`9,518 / 18,321`, 51.95%, 522 POD structs, 71,626
       constants across 182 namespaces), and stock-Windows JS + Python E2E
       (`-Lang win32,win32-py`) on x64 and native ARM64.
       See [Win32 architecture and tests](../architecture/flat-win32-contracts.md).

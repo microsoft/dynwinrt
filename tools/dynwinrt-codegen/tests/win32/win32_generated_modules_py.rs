@@ -162,7 +162,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         generated_files.push(pyi_path);
     }
 
-    assert_eq!((py_namespaces, py_complete), (182, 9_516));
+    assert_eq!((py_namespaces, py_complete), (182, 9_518));
     assert_eq!(
         (py_namespaces, py_complete, py_pods, py_constants),
         (js_namespaces, js_complete, js_pods, js_constants),
@@ -242,7 +242,7 @@ print(f"ast.parse OK across {count} generated Python/stub files")
     fs::write(
         &check_file,
         r#"from __future__ import annotations
-from dynwinrt.win32 import DynWin32Resource
+from dynwinrt.win32 import DynWin32Resource, init_gdi_plus
 from win32.windows.win32.system.registry import (
     HKEY_LOCAL_MACHINE,
     REG_SAM_FLAGS,
@@ -256,7 +256,8 @@ from win32.windows.win32.ui.shell import (
     NOTIFY_ICON_STATE,
     create_notify_icon_data_w,
 )
-from win32.windows.win32.graphics.gdi import POINT, RECT, get_dc, pt_in_rect
+from win32.windows.win32.graphics.gdi import POINT, RECT, create_bitmap, get_dc, pt_in_rect
+from win32.windows.win32.graphics.gdi_plus import gdip_create_bitmap_from_hbitmap, gdip_save_image_to_file
 from win32.windows.win32.security.cryptography import create_crypt_integer_blob
 from win32.windows.win32.system.threading import (
     STARTUPINFOW_FLAGS,
@@ -273,6 +274,13 @@ if isinstance(_res.key, DynWin32Resource):
 _rect = RECT(left=0, top=0, right=10, bottom=10)
 _pt = POINT(x=5, y=5)
 _inside: bool = pt_in_rect(_rect, _pt)
+_hbm = create_bitmap(2, 2, 1, 32)
+if _hbm:
+    with init_gdi_plus() as _ctx:
+        _image = gdip_create_bitmap_from_hbitmap(_ctx, _hbm).bitmap
+        if _image:
+            gdip_save_image_to_file(_ctx, _image, "test.png", bytes(16))
+            gdip_save_image_to_file(_ctx, _image, "test.png", "png")  # type: ignore[arg-type]
 _si = create_startup_info_w(flags=STARTUPINFOW_FLAGS.STARTF_USESHOWWINDOW)
 tray_flags: NOTIFY_ICON_DATA_FLAGS = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_TIP
 create_notify_icon_data_w(

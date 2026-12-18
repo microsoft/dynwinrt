@@ -225,6 +225,8 @@ class Win32Subsystem(_StrEnum):
 
 DynWin32 = _native_win32.DynWin32
 DynWin32Resource = _native_win32.DynWin32Resource
+DynWin32SelectedBitmap = _native_win32.DynWin32SelectedBitmap
+DynWin32BitmapBgra = _native_win32.DynWin32BitmapBgra
 DynWin32NativeStruct = _native_win32.DynWin32NativeStruct
 DynWin32SubsystemContext = _native_win32.DynWin32SubsystemContext
 DynWin32OverlappedOperation = _native_win32.DynWin32OverlappedOperation
@@ -233,6 +235,8 @@ DynWin32CleanupFailure = _native_win32.DynWin32CleanupFailure
 DynWin32Value = _native_win32.DynWin32Value
 
 read_clipboard_text = _native_win32.read_clipboard_text
+select_bitmap = DynWin32.select_bitmap
+read_bitmap_bgra = DynWin32.read_bitmap_bgra
 write_clipboard_text = _native_win32.write_clipboard_text
 clear_clipboard = _native_win32.clear_clipboard
 init_winsock = _native_win32.init_winsock
@@ -291,6 +295,10 @@ __all__ = [
     "write_clipboard_text",
     "clear_clipboard",
     "DynWin32Resource",
+    "DynWin32SelectedBitmap",
+    "DynWin32BitmapBgra",
+    "select_bitmap",
+    "read_bitmap_bgra",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",
     "DynWin32OverlappedOperation",

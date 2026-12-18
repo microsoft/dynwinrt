@@ -1704,6 +1704,19 @@ isolated layers:
 | `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
+### Bitmap capture and PNG export
+
+Use `with dynwinrt.win32.select_bitmap(dc, bitmap):` around `bit_blt` with a
+managed memory DC and compatible bitmap. After context exit, call
+`dynwinrt.win32.read_bitmap_bgra(dc, bitmap)` for `width`, `height`, `stride`
+and top-down `pixels` (`bytes`, BGRA with reserved alpha, 256 MiB limit).
+Pair `get_dc(None)` with `release_dc(None, screen)` in `finally`. GDI+ requires
+a **never-selected** source for `gdip_create_bitmap_from_hbitmap`; use
+`set_bitmap_bits` to copy captured pixels into a fresh 32-bit bitmap first.
+Use `gdip_save_image_to_file` with the PNG
+encoder CLSID `557CF406-1A04-11D3-9A73-0000F81EF32E` and no encoder parameters.
+See the [round trip](../../tests/e2e/runners/win32_py/screenshot_png.py).
+
 ### Text clipboard
 
 On `dynwinrt.win32`, `read_clipboard_text(owner_hwnd=None)` returns a `str`

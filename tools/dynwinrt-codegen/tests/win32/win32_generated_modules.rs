@@ -139,7 +139,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_516, 18_321, 182, 71_626, 522),
+        (9_518, 18_321, 182, 71_626, 522),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
     );
     let gdiplus_dts = fs::read_to_string(
@@ -154,7 +154,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
         "gdipCreateFromHDC2",
         "gdipCreateFromHWND",
         "gdipCreateFromHWNDICM",
-        "gdipCreateBitmapFromHBITMAP",
+        "gdipSaveImageToStream",
         "gdipCreateCachedBitmap",
         "gdipCreateBitmapFromStream",
         "gdipGetGenericFontFamilySansSerif",
@@ -361,7 +361,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84682, 'the pinned Apis module export census must not regress');
+  assert.equal(namespaceExports, 84684, 'the pinned Apis module export census must not regress');
   const enumModules = modules.filter(file => basename(file) !== 'Apis.js').length;
   assert.equal(enumModules, 732, 'the pinned enum module census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} Apis exports and ${enumModules} enums without native calls`);
@@ -424,6 +424,7 @@ import {{ STARTUPINFOW_FLAGS }} from {startup_flags:?}
 import {{ convertSidToStringSidW }} from {auth:?}
 import {{ stringFromCLSID }} from {com_mod:?}
 import {{ gdipCreateMatrix, gdipIsMatrixIdentity, gdipDeleteMatrix, gdipCreatePath, gdipAddPathLine, gdipGetPointCount, gdipDeletePath, gdipCreateSolidFill, gdipGetSolidFillColor, gdipDeleteBrush, gdipCreatePen1, gdipDeletePen, gdipCreateBitmapFromScan0, gdipGetImageWidth, gdipDisposeImage, gdipCreateFontFamilyFromName, gdipDeleteFontFamily, gdipDeleteGraphics }} from {gdiplus:?}
+import {{ gdipCreateBitmapFromHBITMAP, gdipSaveImageToFile }} from {gdiplus:?}
 import {{ FillMode }} from {fill_mode:?}
 import {{ Unit }} from {gdip_unit:?}
 
@@ -515,7 +516,6 @@ if (dc) {{
   deleteDC(dc)
 }}
 const rawBmp: DynWin32Resource<'HBITMAP'> | null = createBitmap(2, 2, 1, 1)
-if (rawBmp) deleteObject(rawBmp)
 
 const mapping: DynWin32Resource<'HANDLE'> | null = createFileMappingW(-1n, null, PAGE_PROTECTION_FLAGS.PAGE_READWRITE, 0, 4096, null).result
 if (mapping) {{
@@ -532,6 +532,16 @@ if (iconCopy) destroyIcon(iconCopy)
 // W9-7b: Expanded builders, FreeWith PWSTR* outputs, and GDI+ opaque marker-struct pointer handles
 declare const pipeHandle: DynWin32Resource<'HANDLE'>
 declare const gdiplusContext: DynWin32SubsystemContext
+if (rawBmp) {{
+  const image = gdipCreateBitmapFromHBITMAP(gdiplusContext, rawBmp).bitmap
+  if (image) {{
+    gdipSaveImageToFile(gdiplusContext, image, 'test.png', new Uint8Array(16))
+    // @ts-expect-error CLSID is a native GUID buffer, not a string
+    gdipSaveImageToFile(gdiplusContext, image, 'test.png', 'png')
+    gdipDisposeImage(gdiplusContext, image)
+  }}
+  deleteObject(rawBmp)
+}}
 const startup = createStartupInfoW({{
   flags: 0x100,
   showWindow: 0,

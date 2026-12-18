@@ -117,6 +117,10 @@ __all__ = [
     "write_clipboard_text",
     "clear_clipboard",
     "DynWin32Resource",
+    "DynWin32SelectedBitmap",
+    "DynWin32BitmapBgra",
+    "select_bitmap",
+    "read_bitmap_bgra",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",
     "DynWin32OverlappedOperation",
@@ -158,6 +162,33 @@ class DynWin32Resource(Generic[_HandleT_co]):
         _traceback: TracebackType | None,
     ) -> bool: ...
     def __repr__(self) -> str: ...
+
+
+@final
+class DynWin32SelectedBitmap:
+    @property
+    def restored(self) -> bool: ...
+    def restore(self) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> DynWin32SelectedBitmap: ...
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> bool: ...
+
+
+@final
+class DynWin32BitmapBgra:
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def stride(self) -> int: ...
+    @property
+    def pixels(self) -> bytes: ...
 
 
 @final
@@ -360,6 +391,14 @@ class DynWin32Value:
 @final
 class DynWin32:
     @staticmethod
+    def select_bitmap(
+        dc: DynWin32Resource[HDC], bitmap: DynWin32Resource[HBITMAP]
+    ) -> DynWin32SelectedBitmap: ...
+    @staticmethod
+    def read_bitmap_bgra(
+        dc: HDC | DynWin32Resource[HDC], bitmap: DynWin32Resource[HBITMAP]
+    ) -> DynWin32BitmapBgra: ...
+    @staticmethod
     def enum_windows() -> list[HWND]: ...
     @staticmethod
     def enum_child_windows(parent: HWND | DynWin32Resource[HWND] | None) -> list[HWND]: ...
@@ -534,6 +573,9 @@ class DynWin32:
     @staticmethod
     def is_unavailable(value: DynWin32Value) -> bool: ...
 
+
+select_bitmap = DynWin32.select_bitmap
+read_bitmap_bgra = DynWin32.read_bitmap_bgra
 
 def init_winsock() -> DynWin32SubsystemContext: ...
 def init_gdi_plus() -> DynWin32SubsystemContext: ...

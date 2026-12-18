@@ -12,17 +12,22 @@ from dynwinrt import DynWinRTValue
 from dynwinrt.com import project_as
 from dynwinrt.com.abi import DynComValue
 from dynwinrt.win32 import (
+    DynWin32,
     DynWin32MessageWindow,
     DynWin32Resource,
+    DynWin32SelectedBitmap,
     DynWin32SubsystemContext,
     HANDLE,
     HICON,
     HMENU,
     HKEY,
     HDC,
+    HRGN,
     HWND,
     HMONITOR,
     SOCKET,
+    read_bitmap_bgra,
+    select_bitmap,
 )
 from win32.windows.win32.graphics.gdi import (
     DEVMODEA,
@@ -32,6 +37,10 @@ from win32.windows.win32.graphics.gdi import (
     RECT,
     RECT_ALIGNMENT,
     RECT_SIZE,
+    ROP_CODE,
+    bit_blt,
+    create_bitmap,
+    create_compatible_bitmap,
     create_compatible_dc,
     create_devmodea,
     create_devmodew,
@@ -41,6 +50,7 @@ from win32.windows.win32.graphics.gdi import (
     enum_display_monitors,
     get_monitor_info_w,
     pt_in_rect,
+    set_bitmap_bits,
 )
 import win32.windows.win32.graphics.gdi_plus as drawing
 from win32.windows.win32.graphics.gdi_plus import (
@@ -177,6 +187,37 @@ def check_com_factories(path: str) -> None:
     create_anti_moniker(1)  # type: ignore[call-arg]
     mf_create_sample()  # type: ignore[call-arg]
     mf_create_media_type(opened.stream)  # type: ignore[arg-type]
+
+
+def check_screenshot(screen: HDC, region: DynWin32Resource[HRGN], encoder: bytes) -> None:
+    dc = create_compatible_dc(screen)
+    bitmap = create_compatible_bitmap(screen, 2, 2)
+    fresh = create_bitmap(2, 2, 1, 32)
+    if not dc or not bitmap or not fresh:
+        return
+    with select_bitmap(dc, bitmap) as selection:
+        assert_type(selection, DynWin32SelectedBitmap)
+        assert_type(selection.restored, bool)
+        assert_type(bit_blt(dc, 0, 0, 2, 2, screen, 0, 0, ROP_CODE.SRCCOPY).result, bool)
+    DynWin32.select_bitmap(dc, bitmap).restore()
+    capture = read_bitmap_bgra(screen, bitmap)
+    assert_type(capture.width, int)
+    assert_type(capture.height, int)
+    assert_type(capture.stride, int)
+    assert_type(capture.pixels, bytes)
+    assert_type(DynWin32.read_bitmap_bgra(dc, bitmap).pixels, bytes)
+    select_bitmap(screen, bitmap)  # type: ignore[arg-type]
+    select_bitmap(dc, region)  # type: ignore[arg-type]
+    read_bitmap_bgra(screen, bitmap.value)  # type: ignore[arg-type]
+    with init_gdi_plus() as ctx:
+        set_bitmap_bits(fresh, capture.pixels)
+        image = drawing.gdip_create_bitmap_from_hbitmap(ctx, fresh).bitmap
+        drawing.gdip_create_bitmap_from_hbitmap(ctx, fresh, 1)  # type: ignore[call-arg]
+        drawing.gdip_create_bitmap_from_hbitmap(ctx, region)  # type: ignore[arg-type]
+        drawing.gdip_create_bitmap_from_hbitmap(ctx, fresh.value)  # type: ignore[arg-type]
+        if image:
+            assert_type(drawing.gdip_save_image_to_file(ctx, image, "test.png", encoder).status, int)
+            drawing.gdip_save_image_to_file(ctx, image, "test.png", encoder, b"")  # type: ignore[call-arg]
 
 
 def check_enumeration(key: HKEY, dc: HDC, parent: DynWin32Resource[HWND]) -> None:
