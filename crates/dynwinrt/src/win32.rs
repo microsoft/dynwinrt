@@ -62,8 +62,11 @@ pub use result_cleanup::{CallError, CleanupFailure};
 #[path = "win32_module.rs"]
 pub mod module;
 use module::SystemModule;
+#[path = "win32_clipboard.rs"]
+mod clipboard;
 #[path = "win32_message_window.rs"]
 pub mod message_window;
+pub use clipboard::{clear_clipboard, read_clipboard_text, write_clipboard_text};
 #[cfg(not(all(windows, target_pointer_width = "32")))]
 use module::is_bare_system_module_name;
 

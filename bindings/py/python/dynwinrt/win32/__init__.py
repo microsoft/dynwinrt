@@ -226,6 +226,9 @@ DynWin32CallError = _native_win32.DynWin32CallError
 DynWin32CleanupFailure = _native_win32.DynWin32CleanupFailure
 DynWin32Value = _native_win32.DynWin32Value
 
+read_clipboard_text = _native_win32.read_clipboard_text
+write_clipboard_text = _native_win32.write_clipboard_text
+clear_clipboard = _native_win32.clear_clipboard
 init_winsock = _native_win32.init_winsock
 init_gdi_plus = _native_win32.init_gdi_plus
 init_media_foundation = _native_win32.init_media_foundation
@@ -278,6 +281,9 @@ __all__ = [
     "signed_loword",
     "signed_hiword",
     "load_icon_from_file",
+    "read_clipboard_text",
+    "write_clipboard_text",
+    "clear_clipboard",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",

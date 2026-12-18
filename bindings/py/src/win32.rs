@@ -1254,6 +1254,59 @@ pub(crate) struct DynWin32Resource {
     inner: ManuallyDrop<Arc<OwnedResource>>,
 }
 
+fn with_clipboard_owner<T: Send>(
+    py: Python<'_>,
+    owner: Option<&Bound<'_, PyAny>>,
+    call: impl FnOnce(Option<usize>) -> dynwinrt::Result<T> + Send,
+) -> PyResult<T> {
+    let lease;
+    let hwnd = match owner {
+        None => None,
+        Some(value) => match value.cast::<DynWin32Resource>() {
+            Ok(resource) => {
+                lease = resource
+                    .get()
+                    .inner()
+                    .lease(Cleanup::DestroyWindow)
+                    .map_err(map_win32_error)?;
+                Some(lease.raw())
+            }
+            Err(_) => Some(parse_win32_handle_int(value, "owner_hwnd")?),
+        },
+    };
+    py.detach(move || call(hwnd)).map_err(map_win32_error)
+}
+
+#[pyfunction(signature = (owner_hwnd=None))]
+fn read_clipboard_text(
+    py: Python<'_>,
+    owner_hwnd: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<String>> {
+    with_clipboard_owner(py, owner_hwnd, dynwinrt::win32::read_clipboard_text)?
+        .map(|units| {
+            String::from_utf16(&units)
+                .map_err(|_| PyValueError::new_err("Invalid clipboard UTF-16"))
+        })
+        .transpose()
+}
+
+#[pyfunction(signature = (text, owner_hwnd=None))]
+fn write_clipboard_text(
+    py: Python<'_>,
+    text: &str,
+    owner_hwnd: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let units: Vec<_> = text.encode_utf16().collect();
+    with_clipboard_owner(py, owner_hwnd, |hwnd| {
+        dynwinrt::win32::write_clipboard_text(&units, hwnd)
+    })
+}
+
+#[pyfunction(signature = (owner_hwnd=None))]
+fn clear_clipboard(py: Python<'_>, owner_hwnd: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    with_clipboard_owner(py, owner_hwnd, dynwinrt::win32::clear_clipboard)
+}
+
 #[pyfunction]
 fn load_icon_from_file(
     py: Python<'_>,
@@ -4976,6 +5029,9 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
     m.add_class::<crate::win32_message_window::MessageWindow>()?;
 
     m.add_function(wrap_pyfunction!(load_icon_from_file, &m)?)?;
+    m.add_function(wrap_pyfunction!(read_clipboard_text, &m)?)?;
+    m.add_function(wrap_pyfunction!(write_clipboard_text, &m)?)?;
+    m.add_function(wrap_pyfunction!(clear_clipboard, &m)?)?;
     m.add_function(wrap_pyfunction!(init_winsock, &m)?)?;
     m.add_function(wrap_pyfunction!(init_gdi_plus, &m)?)?;
     m.add_function(wrap_pyfunction!(init_media_foundation, &m)?)?;

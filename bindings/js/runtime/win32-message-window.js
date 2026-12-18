@@ -22,6 +22,13 @@ module.exports.loadIconFromFile = function loadIconFromFile(path, width = 0, hei
   return runtime.loadIconFromFile(path, width, height)
 }
 
+module.exports.readClipboardText = (ownerHwnd) => native.win32ReadClipboardText(ownerHwnd) ?? null
+module.exports.writeClipboardText = (text, ownerHwnd) => {
+  if (typeof text !== 'string') throw new TypeError('Expected clipboard text to be a string')
+  native.win32WriteClipboardText(text, ownerHwnd)
+}
+module.exports.clearClipboard = (ownerHwnd) => native.win32ClearClipboard(ownerHwnd)
+
 function checkedMessage(id) {
   if (!Number.isInteger(id) || id < 0 || id > 0xffff) throw new RangeError('Invalid window message ID')
   return id

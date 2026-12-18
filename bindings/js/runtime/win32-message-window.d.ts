@@ -12,6 +12,14 @@ export declare function loadIconFromFile(
   height?: number,
 ): import('./index.js').DynWin32Resource<'HICON'>
 
+type ClipboardOwner = import('./win32-handles.js').DynWin32HandleInput<'HWND'> | null
+/** Return null if Unicode text is unavailable. */
+export declare function readClipboardText(ownerHwnd?: ClipboardOwner): string | null
+/** Replace all clipboard formats with Unicode text. */
+export declare function writeClipboardText(text: string, ownerHwnd?: ClipboardOwner): void
+/** Remove all clipboard formats. */
+export declare function clearClipboard(ownerHwnd?: ClipboardOwner): void
+
 export interface DynWin32WindowMessage {
   readonly hwnd: import('./win32-handles.js').DynWin32Handle<'HWND'>
   readonly message: number

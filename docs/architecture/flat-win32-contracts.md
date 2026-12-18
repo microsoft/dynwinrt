@@ -12,6 +12,25 @@ separate from WinRT activation and Classic COM vtables.
 > codegen versions, regenerate Win32 bindings when upgrading, and validate the
 > APIs you rely on in your target environment.
 
+## Text clipboard
+
+The safe Win32 helpers copy `CF_UNICODETEXT` under a scoped clipboard lock.
+Reads borrow the system HGLOBAL and stop at NUL or `GlobalSize` (64 MiB
+maximum). Writes prepare and unlock movable, zero-initialized storage before
+emptying the clipboard. Only successful `SetClipboardData` transfers ownership;
+a failure after emptying can leave the clipboard empty. Clear removes all formats.
+
+The optional HWND is borrowed, with a resource lease for managed windows.
+Ownerless writes use a temporary hidden window because `EmptyClipboard` after
+`OpenClipboard(NULL)` can prevent setting data. Only access-denied opens retry
+(four 5 ms waits). Calls are synchronous; delayed rendering by another app can
+still block. Python releases the GIL. No pointers or allocation handles escape.
+
+Run mutation tests only on a disposable clipboard, one suite at a time.
+Set `DYNWINRT_TEST_CLIPBOARD=1` for JS and Python, or run
+`cargo test -p dynwinrt live_clipboard_round_trip -- --ignored` for Rust.
+Tests restore prior text, not other formats.
+
 ## Controlled message windows
 
 `DynWin32MessageWindow` lives on `@microsoft/dynwinrt/win32` and
