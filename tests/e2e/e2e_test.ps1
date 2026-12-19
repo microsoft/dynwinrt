@@ -342,6 +342,20 @@ if ("com" -in $Lang -or "win32" -in $Lang) {
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM factory interface generation failed"; exit 1 }
 }
 
+$uiaWmiClasses = @(
+    # CUIAutomation has no projected default interface. Activate it by CLSID.
+    "Windows.Win32.UI.Accessibility.IUIAutomation",
+    "Windows.Win32.UI.Accessibility.IUIAutomationElement",
+    "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
+    "Windows.Win32.System.Wmi.WbemLocator",
+    "Windows.Win32.System.Wmi.WbemContext",
+    "Windows.Win32.System.Com.IClientSecurity",
+    "Windows.Win32.System.Wmi.IWbemLocator",
+    "Windows.Win32.System.Wmi.IWbemServices",
+    "Windows.Win32.System.Wmi.IEnumWbemClassObject",
+    "Windows.Win32.System.Wmi.IWbemClassObject"
+)
+
 if ("com" -in $Lang) {
     Write-Host "`n--- Generate (Classic COM) ---" -ForegroundColor Yellow
     $winrtRuntimeImport = "../../../../../bindings/js/dist/winrt.js"
@@ -386,9 +400,14 @@ if ("com" -in $Lang) {
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
 
+    $automationClasses = @(
+        "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Ole.IEnumVARIANT",
+        "Windows.Win32.System.Wmi.IWbemContext"
+    ) + $uiaWmiClasses
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name "Windows.Win32.System.Com.IDispatch,Windows.Win32.System.Ole.IEnumVARIANT,Windows.Win32.System.Wmi.IWbemContext" `
+        --class-name ($automationClasses -join ",") `
         --output $comAutomationDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Automation generation failed"; exit 1 }
@@ -462,7 +481,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Media.Audio.IAudioCaptureClient",
         "Windows.Win32.Media.MediaFoundation.IMFMediaBuffer",
         "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync"
-    ) + $factoryInterfaces
+    ) + $factoryInterfaces + $uiaWmiClasses
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --class-name ($comPyClasses -join ",") `
@@ -632,6 +651,7 @@ if ("com" -in $Lang) {
         "sequential-stream-buffer.mjs",
         "automation-values.mjs",
         "automation-dispatch.mjs",
+        "uia-wmi.mjs",
         "com-infrastructure.mjs",
         "dtm.mjs",
         "smtc.mjs",
@@ -686,6 +706,7 @@ if ("com-py" -in $Lang) {
         "property_store.py",
         "stream.py",
         "automation_dispatch.py",
+        "uia_wmi.py",
         "data_object.py",
         "wic_imaging_factory.py",
         "shell_dialogs.py",

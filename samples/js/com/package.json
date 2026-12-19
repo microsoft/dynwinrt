@@ -1,0 +1,13 @@
+{
+  "name": "dynwinrt-com-samples",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "uia": "node uia-inspector.mjs",
+    "wmi": "node wmi-system-info.mjs",
+    "shell": "node shell-shortcut.mjs"
+  },
+  "dependencies": {
+    "@microsoft/dynwinrt": "file:../../../bindings/js"
+  }
+}
