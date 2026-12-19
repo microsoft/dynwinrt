@@ -38,12 +38,14 @@ def test_installed_public_stubs_include_auto_init():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_installed_com_variant_scalar_types(tmp_path):
+def test_installed_com_variant_and_medium_types(tmp_path):
     consumer = tmp_path / "variant_consumer.py"
     consumer.write_text(
         """
 from typing import assert_type
-from dynwinrt.com import DynComVariant
+from dynwinrt import WinGUID
+from dynwinrt.com import DynComFormatEtc, DynComPropVariant, DynComStgMedium, DynComVariant
+from dynwinrt.com.abi import DynComValue
 
 assert_type(DynComVariant.from_date(-1.25).to_date(), float)
 assert_type(DynComVariant.from_currency(12345).to_currency(), int)
@@ -58,6 +60,17 @@ DynComVariant.from_currency(1.25)  # type: ignore[arg-type]
 DynComVariant.from_decimal(1, 0, 0, 0)  # type: ignore[arg-type]
 DynComVariant.from_error("missing")  # type: ignore[arg-type]
 wrong: tuple[int, int, bool, int] = decimal.to_decimal()  # type: ignore[assignment]
+
+assert_type(DynComFormatEtc.file(13).tymed, int)
+assert_type(DynComFormatEtc.stream(13, 1, -1), DynComFormatEtc)
+assert_type(DynComStgMedium.from_owned_file("path").file_path, str)
+assert_type(DynComStgMedium.from_stream(DynComValue.null_value()).to_stream(), DynComValue)
+assert_type(DynComPropVariant.from_u8_vector(b"abc").to_u8_vector(), list[int])
+assert_type(DynComPropVariant.from_guid_vector([]).to_guid_vector(), list[WinGUID])
+assert_type(DynComPropVariant.from_str_vector(["ok"]).to_str_vector(), list[str])
+DynComStgMedium.from_stream(123)  # type: ignore[arg-type]
+DynComStgMedium.from_owned_file(b"path")  # type: ignore[arg-type]
+DynComPropVariant.from_u32_vector(["bad"])  # type: ignore[list-item]
 """,
         encoding="utf-8",
     )

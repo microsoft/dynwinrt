@@ -706,6 +706,27 @@ Use the matching accessor; these values do not coerce to ordinary numeric tags:
 | `decimal(2, true, 0, 123n)` | `toDecimal()` | `DynComDecimal`: scale 0–28, boolean sign (`true` is negative), unsigned 32-bit `hi32` number and unsigned 64-bit `lo64` bigint forming the 96-bit magnitude. |
 | `error(-1)` or `missing()` | `toError()` | Signed 32-bit SCODE. `missing()` is `VT_ERROR` with `DISP_E_PARAMNOTFOUND` for an omitted Automation argument. |
 
+`DynComPropVariant` vector constructors take arrays. Use `toNumbers()` for
+`i8Vector` through `u32Vector` and `f32Vector`/`f64Vector`, `toBigints()` for
+`i64Vector`, `u64Vector` and `filetimeVector`, `toBools()` for `boolVector`,
+and `toStrings()` for `stringVector`. `guidVector` accepts `WinGuid[]`;
+`toGuids()` returns `WinGuid[]` and `toGuidStrings()` returns strings.
+The accessors copy the elements and reject mismatched tags.
+
+Match `DynComFormatEtc.hglobal`, `.file` or `.stream` (clipboard format,
+optional aspect and index) with the corresponding `DynComStgMedium`:
+
+| Constructor | `tymed` | Accessor |
+| --- | --- | --- |
+| `hglobal(bytes)` | 1 | `toBuffer()` returns a copy. |
+| `fromOwnedFile(absolutePath)` | 2 | `filePath()` returns the owned path. **Final release deletes the file.** Only transfer a disposable file you own. |
+| `fromStream(value)` | 4 | `toStream()` returns an independently owned `DynWinRtValue` for `IStream`. Use and release it on the owning COM apartment thread. |
+
+Use `using` or call `release()`/`dispose()` on the medium before leaving the
+apartment. A stream source must be an apartment-bound managed COM value without
+a subsystem dependency. `GetDataHere` remains limited to caller-owned HGLOBAL
+storage. `SetData` borrows the medium without transferring ownership.
+
 Generated safe COM bindings emit typed POD wrapper classes with named field
 accessors, live nested/array sub-views, and read-only `cbStruct` enforcement,
 and implement `release()`, `dispose()`, and `[Symbol.dispose]()` (`using`).

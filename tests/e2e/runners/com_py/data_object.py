@@ -13,6 +13,10 @@ from uuid import UUID
 
 from _helpers import make_capsule, setup_generated_imports, temp_directory
 
+CLSID_STD_OLE_LINK = "00000300-0000-0000-c000-000000000046"
+CLSID_WIC_IMAGING_FACTORY = "cacaf262-9370-4615-a13b-9f5539da4c0a"
+OLE_E_NOTRUNNING = 0x80040005
+GENERIC_READ = 0x80000000
 CF_HDROP = 15
 DATADIR_GET = 1
 DATA_S_SAMEFORMATETC = 0x00040130
@@ -142,7 +146,18 @@ def main() -> None:
         from_capsule,
         project_as,
     )
-    from com import IDataObject
+    from dynwinrt.com.abi import co_create_instance
+    from com import IDataObject, IStream, IWICImagingFactory, IWICStream
+
+    def check_disconnected(data: IDataObject, fmt: DynComFormatEtc, medium: DynComStgMedium) -> None:
+        # No linked source or clipboard: both calls must fail without consuming the medium.
+        for call in (lambda: data.set_data(fmt, medium), lambda: data.get_data(fmt)):
+            try:
+                call()
+            except OSError as exc:
+                assert exc.winerror is not None and exc.winerror & 0xFFFFFFFF == OLE_E_NOTRUNNING, exc
+            else:
+                raise AssertionError("Expected OLE_E_NOTRUNNING on an unbound OLE link")
 
     with ComApartment(COINIT_APARTMENTTHREADED), temp_directory() as td:
         sample_file = td / "dynwinrt_data_object.txt"
@@ -179,6 +194,32 @@ def main() -> None:
 
                 with data_obj.enum_format_etc(DATADIR_GET) as enum_fmt:
                     assert not enum_fmt.is_null()
+
+        path = td / "medium-東京.bin"
+        payload = b"dynwinrt WIC stream"
+        path.write_bytes(payload)
+        with (
+            co_create_instance(CLSID_STD_OLE_LINK, IDataObject.IID) as raw_data,
+            project_as(raw_data, IDataObject) as data,
+            co_create_instance(CLSID_WIC_IMAGING_FACTORY, IWICImagingFactory.IID) as raw_factory,
+            project_as(raw_factory, IWICImagingFactory) as factory,
+        ):
+            with factory.create_stream() as raw_source, project_as(raw_source, IWICStream) as source:
+                source.initialize_from_filename(str(path), GENERIC_READ)
+                stream_medium = DynComStgMedium.from_stream(raw_source)
+            with stream_medium, DynComFormatEtc.stream(0x204) as fmt_stream:
+                assert stream_medium.tymed == 4
+                check_disconnected(data, fmt_stream, stream_medium)
+                raw_stream = stream_medium.to_stream()
+            with raw_stream, project_as(raw_stream, IStream) as stream:
+                assert stream.read(len(payload)) == (0, payload)
+
+            with DynComStgMedium.from_owned_file(str(path)) as file_medium, DynComFormatEtc.file(0x202) as fmt_file:
+                assert file_medium.tymed == 2
+                check_disconnected(data, fmt_file, file_medium)
+                assert file_medium.file_path == str(path)
+                assert path.read_bytes() == payload
+            assert not path.exists()
 
     print("data-object ok")
 
