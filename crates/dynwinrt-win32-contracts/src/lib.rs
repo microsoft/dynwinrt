@@ -23,6 +23,50 @@ pub const MAX_CONTRACT_BYTES: usize = 1024 * 1024;
 pub const MAX_PARAMETERS: usize = 1024;
 pub type Result<T> = std::result::Result<T, ContractError>;
 
+/// Audited REFIID inputs and their paired, otherwise untyped, +1 outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComFactory {
+    pub input: usize,
+    pub output: usize,
+    pub interface: &'static str,
+    pub iid: [u8; 16],
+}
+
+impl ComFactory {
+    pub fn lookup(dll: &str, entry_point: &str) -> Option<Self> {
+        let (module, input, output, interface, iid) = match entry_point {
+            "SHCreateItemFromParsingName" => (
+                "shell32.dll",
+                2,
+                3,
+                "IShellItem",
+                0x43826d1e_e718_42ee_bc55_a1e261c37bfe_u128,
+            ),
+            "D2D1CreateFactory" => (
+                "d2d1.dll",
+                1,
+                3,
+                "ID2D1Factory",
+                0x06152247_6f50_465a_9245_118bfd3b6007,
+            ),
+            "DWriteCreateFactory" => (
+                "dwrite.dll",
+                1,
+                2,
+                "IDWriteFactory",
+                0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48,
+            ),
+            _ => return None,
+        };
+        dll.eq_ignore_ascii_case(module).then_some(Self {
+            input,
+            output,
+            interface,
+            iid: iid.to_be_bytes(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractError(String);
 

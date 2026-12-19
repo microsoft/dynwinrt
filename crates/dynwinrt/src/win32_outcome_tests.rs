@@ -116,11 +116,14 @@ fn cleanups() -> Vec<CleanupCall> {
 }
 
 #[cfg(target_pointer_width = "64")]
-fn com_factory_plan(dll: &str, entry: &str, iid: u128, extra_output: bool) -> CallPlan {
-    let mut parameters = vec![Parameter::output(Type::Pointer, Cleanup::None)];
-    if extra_output {
-        parameters.push(Parameter::output(Type::U32, Cleanup::None));
-    }
+fn com_factory_descriptor(
+    dll: &str,
+    entry: &str,
+    iid: u128,
+    mut parameters: Vec<Parameter>,
+) -> (CallPlanSpec, CallContract) {
+    let index = parameters.len();
+    parameters.push(Parameter::output(Type::Pointer, Cleanup::None));
     let spec = CallPlanSpec {
         dll: dll.into(),
         entry_point: entry.into(),
@@ -137,13 +140,113 @@ fn com_factory_plan(dll: &str, entry: &str, iid: u128, extra_output: bool) -> Ca
     let output = contract
         .results
         .iter_mut()
-        .find(|r| r.target == ResultTarget::Parameter { index: 0 })
+        .find(|r| r.target == ResultTarget::Parameter { index })
         .unwrap();
     output.on_success = ResultPolicy::delivered(ResultOwnership::OwnedCom {
         iid: iid.to_be_bytes(),
     });
     output.on_failure = ResultPolicy::Undefined {};
-    Arc::try_unwrap(unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap()).unwrap()
+    (spec, contract)
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn owned_com_rejects_unaudited_exports_and_factory_descriptor_drift() {
+    let (spec, contract) = com_factory_descriptor(
+        "DWrite.dll",
+        "DWriteCreateFactory",
+        0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48,
+        vec![
+            Parameter::input(Type::I32, false),
+            Parameter::input(Type::Pointer, false),
+        ],
+    );
+    assert!(unsafe { CallPlan::new(spec.clone()) }.is_err());
+    let reject = |spec, contract| {
+        let error = unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap_err();
+        assert!(
+            error.message().contains("audited Win32 factory"),
+            "{error:?}"
+        );
+    };
+    let mut altered = spec.clone();
+    altered.dll = "kernel32.dll".into();
+    reject(altered, contract.clone());
+    let mut altered = spec.clone();
+    altered.dll = "kernel32.dll".into();
+    altered.entry_point = "GetLastError".into();
+    reject(altered, contract.clone());
+    let mut altered = spec.clone();
+    altered.parameters[1].nullable = true;
+    reject(altered, contract.clone());
+    let mut altered = spec.clone();
+    altered.parameters[0].typ = Type::U32;
+    reject(altered, contract.clone());
+    let mut altered = spec.clone();
+    altered.calling_convention = CallingConvention::Cdecl;
+    reject(altered, contract.clone());
+    let (other, forged) = com_factory_descriptor("ole32.dll", "CreateAntiMoniker", 1, vec![]);
+    reject(other, forged);
+    let mut forged = contract;
+    let output = forged
+        .results
+        .iter_mut()
+        .find(|r| r.target == ResultTarget::Parameter { index: 2 })
+        .unwrap();
+    output.on_success = ResultPolicy::delivered(ResultOwnership::OwnedCom {
+        iid: 0xc40a00f2_b93a_4d80_ae8c_5a1c634f58e4_u128.to_be_bytes(),
+    });
+    reject(spec, forged);
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn refiid_factory_dispatches_private_guid_and_ignores_poison_on_failure() {
+    use windows_core::GUID;
+    const IID: u128 = 0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48;
+    unsafe extern "system" fn fail(kind: i32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        DISPATCHES.set(DISPATCHES.get() + 1);
+        unsafe { *out = std::ptr::dangling_mut() };
+        if kind == 0 && iid.is_aligned() && unsafe { iid.read() }.to_u128() == IID {
+            0x80004005u32 as i32
+        } else {
+            0x80070057u32 as i32
+        }
+    }
+    crate::test_apartment::initialize_mta();
+    let (spec, contract) = com_factory_descriptor(
+        "DWrite.dll",
+        "DWriteCreateFactory",
+        IID,
+        vec![
+            Parameter::input(Type::I32, false),
+            Parameter::input(Type::Pointer, false),
+        ],
+    );
+    let mut plan =
+        Arc::try_unwrap(unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap()).unwrap();
+    let mut spoofed = GUID::zeroed();
+    let args = [
+        Value::I32(0),
+        Value::Pointer(std::ptr::from_mut(&mut spoofed).cast()),
+    ];
+    let mut result = unsafe { plan.invoke(&args) }.unwrap();
+    let factory = result.take_com_object(0).unwrap();
+    assert!(!factory.factory_origin());
+    assert!(factory.subsystem_retention().is_none());
+    drop(factory);
+    plan.function = fail as *const () as usize;
+    reset();
+    assert!(unsafe { plan.invoke(&[Value::I32(0), Value::Null]) }.is_err());
+    assert_eq!(DISPATCHES.get(), 0);
+    let mut result = unsafe { plan.invoke(&args) }.unwrap();
+    assert_eq!(DISPATCHES.get(), 1);
+    assert!(
+        matches!(result.return_value, Some(Value::I32(status)) if status == 0x80004005u32 as i32)
+    );
+    assert!(matches!(result.outputs[..], [Value::Unavailable]));
+    assert!(result.take_com_object(0).is_none());
+    assert!(decoded_outputs().is_empty());
 }
 
 #[test]
@@ -207,13 +310,30 @@ fn com_factory_transfers_once_and_unwinds_before_delivery() {
         status
     }
     let counts = || OBJECT.with(|obj| (obj.adds.get(), obj.releases.get()));
-    let mut plan = com_factory_plan(
-        "kernel32.dll",
-        "GetLastError",
-        IUnknown::IID.to_u128(),
-        true,
+    crate::test_apartment::initialize_mta();
+    let plan = super::tests::fake_plan(
+        produce as *const () as usize,
+        vec![
+            Parameter::output(Type::Pointer, Cleanup::None),
+            Parameter::output(Type::U32, Cleanup::None),
+        ],
+        Some(Type::I32),
+        vec![None; 2],
+        None,
     );
-    plan.function = produce as *const () as usize;
+    let mut plan =
+        Arc::try_unwrap(policy(plan, SuccessRule::HResultSucceeded, Cleanup::None)).unwrap();
+    let output = plan
+        .contract
+        .results
+        .iter_mut()
+        .find(|r| r.target == ResultTarget::Parameter { index: 0 })
+        .unwrap();
+    output.on_success = ResultPolicy::delivered(ResultOwnership::OwnedCom {
+        iid: IUnknown::IID.to_u128().to_be_bytes(),
+    });
+    output.on_failure = ResultPolicy::Undefined {};
+    plan.recompute_fast_flags();
     let mut result = unsafe { plan.invoke(&[]) }.unwrap();
     assert!(matches!(
         result.outputs[..],
@@ -251,18 +371,12 @@ fn media_foundation_com_factories_retain_until_last_view_drops() {
     use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
     use windows_core::{IUnknown, Interface};
     crate::test_apartment::initialize_mta();
-    let sample = com_factory_plan(
-        "mfplat.dll",
-        "MFCreateSample",
-        IMFSample::IID.to_u128(),
-        false,
-    );
-    let media_type = com_factory_plan(
-        "mfplat.dll",
-        "MFCreateMediaType",
-        IMFMediaType::IID.to_u128(),
-        false,
-    );
+    let bind = |entry, iid| {
+        let (spec, contract) = com_factory_descriptor("mfplat.dll", entry, iid, vec![]);
+        unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap()
+    };
+    let sample = bind("MFCreateSample", IMFSample::IID.to_u128());
+    let media_type = bind("MFCreateMediaType", IMFMediaType::IID.to_u128());
     assert!(unsafe { sample.invoke(&[]) }.is_err());
     let context = subsystem::initialize("mediaFoundation").unwrap();
     let sample = unsafe { sample.invoke(&[]) }

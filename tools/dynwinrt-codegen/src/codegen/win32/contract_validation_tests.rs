@@ -128,6 +128,9 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
         (json!({"kind":"call-scoped-com-input","parameter":0}), |e| {
             matches!(e, FunctionEffect::CallScopedComInput { parameter: 0 })
         }),
+        (json!({"kind":"fixed-com-iid","parameter":1}), |e| {
+            matches!(e, FunctionEffect::FixedComIid { parameter: 1 })
+        }),
         (json!({"kind":"return-status","status":"zero"}), |e| {
             matches!(
                 e,

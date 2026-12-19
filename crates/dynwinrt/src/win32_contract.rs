@@ -144,6 +144,100 @@ pub(super) fn resolve_with_pointees(
         .map_err(|error| invalid_argument(&error.to_string()))
 }
 
+/// The wire contract validates ownership and HRESULT policy, not the export
+/// that is allowed to hand us an IUnknown-rooted reference.
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+pub(super) fn validate_com_factory(
+    spec: &CallPlanSpec,
+    contract: &CallContract,
+    pointees: &[Option<Arc<NativeAggregatePointerLayout>>],
+) -> Result<Option<(usize, windows_core::GUID)>> {
+    use super::{CallingConvention, Parameter};
+
+    let entry = spec.entry_point.as_str();
+    let factory = protocol::ComFactory::lookup(&spec.dll, entry);
+    let Some((target, iid)) = contract
+        .results
+        .iter()
+        .find_map(|result| match result.on_success {
+            ResultPolicy::Defined {
+                ownership: ResultOwnership::OwnedCom { iid },
+                ..
+            } => Some((result.target, iid)),
+            _ => None,
+        })
+    else {
+        if factory.is_some() {
+            return Err(invalid_argument(
+                "Audited REFIID factory requires owned COM output",
+            ));
+        }
+        return Ok(None);
+    };
+
+    const PTR: Parameter = Parameter::input(Type::Pointer, false);
+    const OPTIONAL: Parameter = Parameter::input(Type::Pointer, true);
+    const DWORD: Parameter = Parameter::input(Type::U32, false);
+    const ENUM: Parameter = Parameter::input(Type::I32, false);
+    const BOOL: Parameter = Parameter::input(Type::Bool32, false);
+    const OUT: Parameter = Parameter::output(Type::Pointer, Cleanup::None);
+    const STREAM: u128 = 0x0000000c_0000_0000_c000_000000000046;
+    const BIND_CTX: u128 = 0x0000000e_0000_0000_c000_000000000046;
+    const MONIKER: u128 = 0x0000000f_0000_0000_c000_000000000046;
+    const SAMPLE: u128 = 0xc40a00f2_b93a_4d80_ae8c_5a1c634f58e4;
+    const MEDIA_TYPE: u128 = 0x44ae0fa8_ea31_4109_8d2e_4cae4997c555;
+
+    let mismatch =
+        || invalid_argument("Owned COM requires an audited Win32 factory signature and IID");
+    let (parameters, expected, refiid): (&[Parameter], _, _) = if let Some(factory) = factory {
+        let parameters: &[Parameter] = match entry {
+            "SHCreateItemFromParsingName" => &[PTR, OPTIONAL, PTR, OUT],
+            "D2D1CreateFactory" => &[ENUM, PTR, OPTIONAL, OUT],
+            "DWriteCreateFactory" => &[ENUM, PTR, OUT],
+            _ => return Err(mismatch()),
+        };
+        if factory.output != parameters.len() - 1 || parameters.get(factory.input) != Some(&PTR) {
+            return Err(mismatch());
+        }
+        let guid = windows_core::GUID::from_u128(u128::from_be_bytes(factory.iid));
+        (parameters, factory.iid, Some((factory.input, guid)))
+    } else {
+        let (dll, parameters, expected): (_, &[Parameter], _) = match entry {
+            "SHCreateStreamOnFileW" => ("shlwapi.dll", &[PTR, DWORD, OUT], STREAM),
+            "SHCreateStreamOnFileEx" => (
+                "shlwapi.dll",
+                &[PTR, DWORD, DWORD, BOOL, OPTIONAL, OUT],
+                STREAM,
+            ),
+            "CreateBindCtx" => ("ole32.dll", &[DWORD, OUT], BIND_CTX),
+            "CreateAntiMoniker" => ("ole32.dll", &[OUT], MONIKER),
+            "CreateFileMoniker" => ("ole32.dll", &[PTR, OUT], MONIKER),
+            "CreateItemMoniker" => ("ole32.dll", &[PTR, PTR, OUT], MONIKER),
+            "MFCreateSample" => ("mfplat.dll", &[OUT], SAMPLE),
+            "MFCreateMediaType" => ("mfplat.dll", &[OUT], MEDIA_TYPE),
+            _ => return Err(mismatch()),
+        };
+        if !spec.dll.eq_ignore_ascii_case(dll) {
+            return Err(mismatch());
+        }
+        (parameters, expected.to_be_bytes(), None)
+    };
+    if iid != expected
+        || target
+            != (ResultTarget::Parameter {
+                index: parameters.len() - 1,
+            })
+        || spec.parameters != parameters
+        || spec.calling_convention != CallingConvention::System
+        || spec.return_aggregate.is_some()
+        || spec.parameter_aggregates.iter().any(Option::is_some)
+        || pointees.iter().any(Option::is_some)
+    {
+        return Err(mismatch());
+    }
+    Ok(refiid)
+}
+
 fn native_type(typ: Type) -> protocol::NativeType {
     match typ {
         Type::Bool32 => protocol::NativeType::Bool32,

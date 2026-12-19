@@ -193,7 +193,11 @@ pub(crate) fn count_buffer_relations(
 }
 
 pub(crate) fn should_surface_input(parameter: &ParameterContract, is_buffer_count: bool) -> bool {
-    if parameter.reserved || is_buffer_count || matches!(parameter.typ, ValueType::NullPointer) {
+    if parameter.reserved
+        || parameter.fixed_iid.is_some()
+        || is_buffer_count
+        || matches!(parameter.typ, ValueType::NullPointer)
+    {
         return false;
     }
     parameter.buffer.is_some()
@@ -379,7 +383,13 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
         };
 
         if matches!(runtime.direction, Direction::In | Direction::InOut) {
-            let expression = if parameter.reserved {
+            let expression = if let Some(mut iid) = parameter.fixed_iid {
+                // GUID memory order is little-endian for Data1, Data2 and Data3 only.
+                iid[..4].reverse();
+                iid[4..6].reverse();
+                iid[6..8].reverse();
+                LoweredInput::FixedIid(iid)
+            } else if parameter.reserved {
                 if runtime.abi == AbiType::Pointer {
                     LoweredInput::NullPointer
                 } else {

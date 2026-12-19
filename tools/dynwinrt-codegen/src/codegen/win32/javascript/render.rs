@@ -1238,6 +1238,9 @@ fn render_input(
             format!("DynWin32.{}({argument})", abi_name(*abi))
         }
         InputExpression::NullPointer => "DynWin32.nullPointer()".into(),
+        InputExpression::FixedIid(bytes) => {
+            format!("DynWin32.alignedDataPointer(Buffer.from({bytes:?}), 4, false)")
+        }
         InputExpression::Zero(abi) => render_zero(*abi),
         InputExpression::NativeAggregate {
             parameter_index,

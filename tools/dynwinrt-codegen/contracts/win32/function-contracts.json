@@ -270,6 +270,132 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.direct2d.apis.d2d1createfactory.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "d2d1.dll",
+        "entryPoint": "D2D1CreateFactory",
+        "name": "D2D1CreateFactory",
+        "namespace": "Windows.Win32.Graphics.Direct2D",
+        "sourceFingerprint": "2F7422B7D505E66046F5666907F5259F80A5460942EC9790577073209686886B"
+      },
+      "contracts": [
+        {
+          "kind": "fixed-com-iid",
+          "parameter": 1
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 3
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  6,
+                  21,
+                  34,
+                  71,
+                  111,
+                  80,
+                  70,
+                  90,
+                  146,
+                  69,
+                  17,
+                  139,
+                  253,
+                  59,
+                  96,
+                  7
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/d2d1/nf-d2d1-d2d1createfactory"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.directwrite.apis.dwritecreatefactory.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "DWrite.dll",
+        "entryPoint": "DWriteCreateFactory",
+        "name": "DWriteCreateFactory",
+        "namespace": "Windows.Win32.Graphics.DirectWrite",
+        "sourceFingerprint": "DE3E52B644CB8DB7C7480D4881C3D3AB9EC8E4186D91F8FB3B010EA0C9CDE7B5"
+      },
+      "contracts": [
+        {
+          "kind": "fixed-com-iid",
+          "parameter": 1
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 2
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  184,
+                  89,
+                  238,
+                  90,
+                  216,
+                  56,
+                  75,
+                  91,
+                  162,
+                  232,
+                  26,
+                  220,
+                  125,
+                  147,
+                  219,
+                  72
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-dwritecreatefactory"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.graphics.gdi.apis.createbitmap.v1",
       "selector": {
         "architectures": 7,
@@ -12134,6 +12260,69 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.apis.shcreateitemfromparsingname.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHELL32.dll",
+        "entryPoint": "SHCreateItemFromParsingName",
+        "name": "SHCreateItemFromParsingName",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "17C31126BCEA3657F94E70C20806E0D40DA559E41D94CECBDD0A1A8017AD0C23"
+      },
+      "contracts": [
+        {
+          "kind": "fixed-com-iid",
+          "parameter": 2
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 3
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned-com",
+                "iid": [
+                  67,
+                  130,
+                  109,
+                  30,
+                  231,
+                  24,
+                  66,
+                  238,
+                  188,
+                  85,
+                  161,
+                  226,
+                  97,
+                  195,
+                  123,
+                  254
+                ]
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateitemfromparsingname"
         }
       ]
     },

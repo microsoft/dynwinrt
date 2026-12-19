@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import assert_type
 
-from com import IStream
+from com import IShellItem, IStream, SIGDN
 from dynwinrt import DynWinRTValue
 from dynwinrt.com import project_as
 from dynwinrt.com.abi import DynComValue
@@ -29,6 +29,8 @@ from dynwinrt.win32 import (
     read_bitmap_bgra,
     select_bitmap,
 )
+from win32.windows.win32.graphics.direct2_d import D2D1_FACTORY_OPTIONS, d2_d1_create_factory
+from win32.windows.win32.graphics.direct_write import d_write_create_factory
 from win32.windows.win32.graphics.gdi import (
     DEVMODEA,
     DEVMODEW,
@@ -131,6 +133,7 @@ from win32.windows.win32.system.threading import (
     take_process_information_process,
 )
 from win32.windows.win32.ui.shell import (
+    sh_create_item_from_parsing_name,
     sh_create_stream_on_file_ex,
     sh_create_stream_on_file_w,
     NOTIFY_ICON_DATA_FLAGS as NIF,
@@ -164,6 +167,20 @@ from win32.windows.win32.ui.windows_and_messaging import (
 def check_com_factories(path: str) -> None:
     mf = init_media_foundation()
     opened = sh_create_stream_on_file_w(path, 0x10)
+    shell = sh_create_item_from_parsing_name(path, None)
+    d2d = d2_d1_create_factory(0, D2D1_FACTORY_OPTIONS(debug_level=0))
+    write = d_write_create_factory(0)
+    assert_type(shell.status, int)
+    assert_type(shell.shell_item, DynComValue | None)
+    assert_type(sh_create_item_from_parsing_name(path, create_bind_ctx().bind_ctx).shell_item, DynComValue | None)
+    assert_type(d2d.status, int)
+    assert_type(d2d.factory, DynComValue | None)
+    assert_type(d2_d1_create_factory(0, None).factory, DynComValue | None)
+    assert_type(write.status, int)
+    assert_type(write.factory, DynComValue | None)
+    if shell.shell_item is not None:
+        with project_as(shell.shell_item, IShellItem) as item:
+            assert_type(item.get_display_name(SIGDN.SIGDN_FILESYSPATH), str)
     assert_type(opened.status, int)
     assert_type(opened.stream, DynComValue | None)
     assert_type(sh_create_stream_on_file_ex(path, 0x1012, 0x80, True).stream, DynComValue | None)
@@ -179,6 +196,19 @@ def check_com_factories(path: str) -> None:
             with project_as(stream, IStream) as reader:
                 assert_type(reader.read(16), tuple[int, bytes])
     opened.stream.release()  # type: ignore[union-attr]
+    shell.shell_item.release()  # type: ignore[union-attr]
+    d2d.factory.release()  # type: ignore[union-attr]
+    write.factory.release()  # type: ignore[union-attr]
+    sh_create_item_from_parsing_name(None, None)  # type: ignore[arg-type]
+    sh_create_item_from_parsing_name(path, 1)  # type: ignore[arg-type]
+    sh_create_item_from_parsing_name(path)  # type: ignore[call-arg]
+    d2_d1_create_factory(0, RECT())  # type: ignore[arg-type]
+    d2_d1_create_factory(0)  # type: ignore[call-arg]
+    d_write_create_factory(None)  # type: ignore[arg-type]
+    # The projection supplies the IID, not the caller.
+    sh_create_item_from_parsing_name(path, None, "iid")  # type: ignore[call-arg]
+    d2_d1_create_factory(0, None, "iid")  # type: ignore[call-arg]
+    d_write_create_factory(0, "iid")  # type: ignore[call-arg]
     sh_create_stream_on_file_w(1, 0)  # type: ignore[arg-type]
     sh_create_stream_on_file_ex(path, 0x10, 0, False, 1)  # type: ignore[call-arg]
     create_bind_ctx(1)  # type: ignore[call-arg]

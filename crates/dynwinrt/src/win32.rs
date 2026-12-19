@@ -1040,6 +1040,7 @@ pub struct CallPlan {
     parameter_pointees: Vec<Option<Arc<NativeAggregatePointerLayout>>>,
     return_aggregate: Option<Arc<NativeAggregateLayout>>,
     contract: CallContract,
+    factory_refiid: Option<(usize, windows_core::GUID)>,
     legacy_surface: contract::LegacySurface,
     has_resources: bool,
     has_aggregates: bool,
@@ -1214,6 +1215,7 @@ impl CallPlan {
             }
             let legacy_surface = contract::LegacySurface::new(&spec, &contract);
             let contract = contract::resolve_with_pointees(&spec, &contract, &pointees)?;
+            let factory_refiid = contract::validate_com_factory(&spec, &contract, &pointees)?;
             spec.return_cleanup.resolve()?;
             for parameter in &spec.parameters {
                 parameter.cleanup.resolve()?;
@@ -1371,6 +1373,7 @@ impl CallPlan {
                 parameter_pointees: pointees,
                 return_aggregate: spec.return_aggregate,
                 contract,
+                factory_refiid,
                 legacy_surface,
                 has_resources,
                 has_aggregates,
@@ -1678,6 +1681,14 @@ impl CallPlan {
                 self.input_count,
                 args.len()
             )));
+        }
+        let factory_refiid = self.factory_refiid;
+        if let Some((index, _)) = factory_refiid
+            && !matches!(args[index], Value::Pointer(pointer) if !pointer.is_null())
+        {
+            return Err(invalid_argument(
+                "Factory REFIID requires a non-null pointer input",
+            ));
         }
         let any_arg_resource = args.iter().any(|value| matches!(value, Value::Resource(_)));
         let any_arg_aggregate_ptr = args
@@ -2174,6 +2185,13 @@ impl CallPlan {
                     }
                 }
             }
+        }
+        // Never read or dispatch caller-controlled REFIID bytes. Use a native,
+        // aligned GUID that remains private to this invocation through ffi_call.
+        if let Some((index, guid)) = &factory_refiid {
+            input_storage.as_mut_slice()[*index] = Some(AbiValue::Pointer(
+                std::ptr::from_ref(guid).cast_mut().cast(),
+            ));
         }
         let input_storage_slice = input_storage.as_slice();
         let mut output_pointers = InlineSlice::<*mut c_void, INLINE_WIN32_OUTPUTS>::filled_with(

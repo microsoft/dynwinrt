@@ -1868,6 +1868,13 @@ overlapped I/O, it requests cancellation and wakes the affected tasks. Keep
 the loop running until those tasks finish so they can confirm native cleanup
 before you close their handles.
 
+`sh_create_item_from_parsing_name(path, bind_ctx)` returns `status` and
+`shell_item`. Pass a borrowed `IBindCtx` or `None` for the context.
+`d2_d1_create_factory(type, options)` and `d_write_create_factory(type)`
+return `status` and `factory`; pass `D2D1_FACTORY_OPTIONS` or `None` for
+options. The projection supplies the IID for `IShellItem`, `ID2D1Factory`
+or `IDWriteFactory`. No Media Foundation context is needed.
+
 Call fixed-IID COM factories such as `CreateBindCtx` and `SHCreateStreamOnFileW`
 inside an initialized COM apartment (for example, `with dynwinrt.com.ComApartment():`).
 The interface output is a managed `DynComValue` or `None`, not an integer.

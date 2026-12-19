@@ -323,12 +323,20 @@ foreach ($l in @($Lang | Where-Object { $_ -in @("py", "ts") })) {
 }
 
 # The flat Win32 factory tests also consume generated Classic COM projections.
-$factoryInterfaces = "Windows.Win32.System.Com.IStream,Windows.Win32.System.Com.IBindCtx,Windows.Win32.Media.MediaFoundation.IMFSample"
+$factoryInterfaces = @(
+    "Windows.Win32.System.Com.IStream",
+    "Windows.Win32.System.Com.IBindCtx",
+    "Windows.Win32.Media.MediaFoundation.IMFSample",
+    "Windows.Win32.UI.Shell.IShellItem",
+    "Windows.Win32.Graphics.Direct2D.ID2D1Factory",
+    "Windows.Win32.Graphics.DirectWrite.IDWriteFactory",
+    "Windows.Win32.Graphics.DirectWrite.IDWriteFontCollection"
+)
 if ("com" -in $Lang -or "win32" -in $Lang) {
     $comRuntimeImport = "../../../../../../bindings/js/dist/com.js"
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name $factoryInterfaces `
+        --class-name ($factoryInterfaces -join ",") `
         --output $comStreamDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM factory interface generation failed"; exit 1 }
@@ -431,13 +439,11 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.IShellItem2",
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
-        "Windows.Win32.System.Com.IStream",
         "Windows.Win32.System.Com.IDispatch",
         "Windows.Win32.System.Com.IDataObject",
         "Windows.Win32.System.Com.IMalloc",
         "Windows.Win32.System.Com.IClassFactory",
         "Windows.Win32.System.Com.IErrorInfo",
-        "Windows.Win32.System.Com.IBindCtx",
         "Windows.Win32.System.Com.IEnumString",
         "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
         "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
@@ -453,9 +459,8 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Media.Audio.IAudioRenderClient",
         "Windows.Win32.Media.Audio.IAudioCaptureClient",
         "Windows.Win32.Media.MediaFoundation.IMFMediaBuffer",
-        "Windows.Win32.Media.MediaFoundation.IMFSample",
         "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync"
-    )
+    ) + $factoryInterfaces
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --class-name ($comPyClasses -join ",") `
@@ -472,7 +477,7 @@ if ("com-py" -in $Lang) {
 } elseif ("win32-py" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name $factoryInterfaces `
+        --class-name ($factoryInterfaces -join ",") `
         --lang py `
         --output $comPyBindingsDir
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python factory interface generation failed"; exit 1 }
@@ -484,6 +489,8 @@ $win32Namespaces = @(
     "Windows.Win32.System.SystemInformation",
     "Windows.Win32.System.LibraryLoader",
     "Windows.Win32.Graphics.Gdi",
+    "Windows.Win32.Graphics.Direct2D",
+    "Windows.Win32.Graphics.DirectWrite",
     "Windows.Win32.System.Threading",
     "Windows.Win32.System.Com",
     "Windows.Win32.Networking.Ldap",
