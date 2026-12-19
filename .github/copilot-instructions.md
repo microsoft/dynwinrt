@@ -61,6 +61,15 @@ cargo run -p dynwinrt-codegen -- generate --namespace Windows.Foundation --class
 .\tests\e2e\e2e_test.ps1 -SkipBuild -Lang py
 ```
 
+## Testing Layers
+
+Test each invariant at the lowest layer that can observe it. Add another layer only when it exercises a distinct boundary.
+
+- **Core Rust (`crates/dynwinrt`)**: native ABI layout, ownership and drop order, failure rollback, bounds, threading and reentrancy.
+- **Codegen (`tools/dynwinrt-codegen`)**: metadata parsing, fail-closed contract validation, IR and projection rules, and focused declaration and type checks. Avoid duplicating live JS/Python E2E scripts in Rust string fixtures.
+- **Language bindings (`bindings/js/__test__`, `bindings/py/tests`)**: host argument validation, `using`/`with`, GC and GIL behavior, export partitioning and `stubtest`.
+- **Live E2E (`tests/e2e/`)**: generate bindings, call real Windows APIs and strictly type-check consumers.
+
 ## E2E Testing
 
 The E2E test framework validates the full pipeline: reading .winmd metadata → generating code → calling real Windows APIs.

@@ -475,6 +475,80 @@ assert type(bound2) is FullP5Handle
     run_python(&common::resolve_python(), &script, None);
 }
 
+fn check_lazy_exports(
+    fixture: &Fixture,
+    package: &Path,
+    namespace: &str,
+    positive: &Path,
+    negative: &Path,
+    missing: &[&str],
+) {
+    let stubs = stage_runtime_stubs(fixture);
+    let paths = [package.parent().unwrap(), &stubs];
+    let initializers = [
+        package.join("__init__.py"),
+        package.join(namespace).join("__init__.py"),
+    ];
+    let check_missing = |errors: Vec<String>| {
+        for name in missing {
+            assert!(
+                errors.iter().any(|e| e.contains(name)),
+                "expected {name}: {errors:?}"
+            );
+        }
+    };
+    if let Some(python) = common::resolve_mypy() {
+        let mypy = || {
+            let mut command = Command::new(&python);
+            command
+                .args([
+                    "-m",
+                    "mypy",
+                    "--strict",
+                    "--follow-imports=silent",
+                    "--cache-dir",
+                ])
+                .arg(package.parent().unwrap().join(".mypy_cache"))
+                .env("MYPYPATH", std::env::join_paths(paths).unwrap());
+            command
+        };
+        // Keep direct source checks separate: consumer imports must still select
+        // the .pyi when present, rather than an explicitly supplied .py root.
+        let init = mypy().args(&initializers).output().unwrap();
+        assert!(
+            init.status.success(),
+            "mypy failed on lazy initializers:\n{}\n{}",
+            String::from_utf8_lossy(&init.stdout),
+            String::from_utf8_lossy(&init.stderr)
+        );
+        check_missing(crate::support::mypy_negative_errors(
+            mypy().arg(positive),
+            negative,
+        ));
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        let config = fixture.0.join("pyrightconfig.json");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "typeCheckingMode": "strict",
+                "extraPaths": paths,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        check_missing(crate::support::pyright_negative_errors(
+            Command::new(pyright)
+                .arg("--project")
+                .arg(config)
+                .args(&initializers)
+                .arg(positive)
+                .arg(negative),
+            negative,
+        ));
+    }
+}
+
 #[test]
 fn pep562_lazy_namespace_init_skips_siblings_supports_star_import_and_passes_strict_typecheck_both_modes()
  {
@@ -482,8 +556,6 @@ fn pep562_lazy_namespace_init_skips_siblings_supports_star_import_and_passes_str
         return;
     };
     let python = common::resolve_python();
-    let mypy_python = common::resolve_mypy();
-    let pyright = common::resolve_pyright();
 
     for no_pyi in [false, true] {
         let fixture = Fixture::new(if no_pyi {
@@ -643,113 +715,14 @@ _ = (DefinitelyNotExported, _bad_root, _bad_ns)
         )
         .unwrap();
 
-        let staged_stubs = stage_runtime_stubs(&fixture);
-        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
-        if let Some(ref mypy_py) = mypy_python {
-            let pos = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&pos_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy positive");
-            assert!(
-                pos.status.success(),
-                "mypy --strict positive failed (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            // Also check __init__.py files directly under mypy --strict!
-            let init_check = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("windows/foundation/__init__.py"))
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy on __init__.py");
-            assert!(
-                init_check.status.success(),
-                "mypy --strict failed on PEP 562 __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_check.stdout),
-                String::from_utf8_lossy(&init_check.stderr),
-            );
-
-            let neg = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&neg_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success()
-                    && neg_out.contains("DefinitelyNotOnRoot")
-                    && neg_out.contains("DefinitelyNotInNamespace"),
-                "mypy --strict MUST reject missing attributes on PEP 562 __init__.py (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
-
-        if let Some(ref pr) = pyright {
-            let extra_paths = vec![src_dir.clone(), staged_stubs.clone()];
-            fs::write(
-                fixture.0.join("pyrightconfig.json"),
-                serde_json::json!({
-                    "typeCheckingMode": "strict",
-                    "extraPaths": extra_paths,
-                })
-                .to_string(),
-            )
-            .unwrap();
-
-            let pos = Command::new(pr)
-                .arg("--project")
-                .arg(fixture.0.join("pyrightconfig.json"))
-                .arg(&pos_consumer)
-                .output()
-                .expect("run pyright positive");
-            assert!(
-                pos.status.success(),
-                "pyright strict positive failed (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            let init_pr = Command::new(pr)
-                .arg("--project")
-                .arg(fixture.0.join("pyrightconfig.json"))
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("windows/foundation/__init__.py"))
-                .output()
-                .expect("run pyright on __init__.py");
-            assert!(
-                init_pr.status.success(),
-                "pyright strict failed on PEP 562 __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_pr.stdout),
-                String::from_utf8_lossy(&init_pr.stderr),
-            );
-
-            let neg = Command::new(pr)
-                .arg("--project")
-                .arg(fixture.0.join("pyrightconfig.json"))
-                .arg(&neg_consumer)
-                .output()
-                .expect("run pyright negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success()
-                    && neg_out.contains("DefinitelyNotOnRoot")
-                    && neg_out.contains("DefinitelyNotInNamespace"),
-                "pyright strict MUST reject missing attributes on PEP 562 __init__.py (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
+        check_lazy_exports(
+            &fixture,
+            &pkg_dir,
+            "windows/foundation",
+            &pos_consumer,
+            &neg_consumer,
+            &["DefinitelyNotOnRoot", "DefinitelyNotInNamespace"],
+        );
     }
 }
 
@@ -1097,8 +1070,6 @@ fn pep562_init_internal_names_never_shadow_public_winrt_symbols_like_typing() {
     fs::write(&winmd, file.into_stream()).unwrap();
 
     let python = common::resolve_python();
-    let mypy_python = common::resolve_mypy();
-    let pyright = common::resolve_pyright();
 
     for no_pyi in [false, true] {
         let project = fixture.0.join(if no_pyi {
@@ -1221,108 +1192,14 @@ _ = _missing
         )
         .unwrap();
 
-        let staged_stubs = stage_runtime_stubs(&fixture);
-        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
-        if let Some(ref mypy_py) = mypy_python {
-            let pos = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&pos_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy shadow positive");
-            assert!(
-                pos.status.success(),
-                "mypy --strict positive failed for _typing enum (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            let init_check = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy on shadow __init__.py");
-            assert!(
-                init_check.status.success(),
-                "mypy --strict failed on shadow __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_check.stdout),
-                String::from_utf8_lossy(&init_check.stderr),
-            );
-
-            let neg = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&neg_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy shadow negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success() && neg_out.contains("NotARealShadowExport"),
-                "mypy --strict must reject missing attribute on shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
-
-        if let Some(ref pr) = pyright {
-            let pr_cfg = fixture.0.join(format!("pyright_shadow_{no_pyi}.json"));
-            fs::write(
-                &pr_cfg,
-                serde_json::json!({
-                    "typeCheckingMode": "strict",
-                    "extraPaths": [&src_dir, &staged_stubs],
-                })
-                .to_string(),
-            )
-            .unwrap();
-
-            let pos = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(&pos_consumer)
-                .output()
-                .expect("run pyright shadow positive");
-            assert!(
-                pos.status.success(),
-                "pyright strict positive failed for _typing enum (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            let init_pr = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
-                .output()
-                .expect("run pyright on shadow __init__.py");
-            assert!(
-                init_pr.status.success(),
-                "pyright strict failed on shadow __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_pr.stdout),
-                String::from_utf8_lossy(&init_pr.stderr),
-            );
-
-            let neg = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(&neg_consumer)
-                .output()
-                .expect("run pyright shadow negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success() && neg_out.contains("NotARealShadowExport"),
-                "pyright strict must reject missing attribute on shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
+        check_lazy_exports(
+            &fixture,
+            &pkg_dir,
+            "contoso/shadow",
+            &pos_consumer,
+            &neg_consumer,
+            &["NotARealShadowExport"],
+        );
     }
 }
 
@@ -1368,8 +1245,6 @@ fn pep562_init_qualifies_builtins_and_handles_root_first_and_namespace_first_sam
     fs::write(&winmd, file.into_stream()).unwrap();
 
     let python = common::resolve_python();
-    let mypy_python = common::resolve_mypy();
-    let pyright = common::resolve_pyright();
 
     for no_pyi in [false, true] {
         let project = fixture.0.join(if no_pyi {
@@ -1529,108 +1404,14 @@ _ = _missing
         )
         .unwrap();
 
-        let staged_stubs = stage_runtime_stubs(&fixture);
-        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
-        if let Some(ref mypy_py) = mypy_python {
-            let pos = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&pos_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy builtin positive");
-            assert!(
-                pos.status.success(),
-                "mypy --strict positive failed for getattr/second_enum (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            let init_check = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy on builtin __init__.py");
-            assert!(
-                init_check.status.success(),
-                "mypy --strict failed on builtin __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_check.stdout),
-                String::from_utf8_lossy(&init_check.stderr),
-            );
-
-            let neg = Command::new(mypy_py)
-                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
-                .arg(&neg_consumer)
-                .env("MYPYPATH", &mypy_path)
-                .output()
-                .expect("run mypy builtin negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success() && neg_out.contains("NotARealBuiltinShadowExport"),
-                "mypy --strict must reject missing attribute on builtin shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
-
-        if let Some(ref pr) = pyright {
-            let pr_cfg = fixture.0.join(format!("pyright_builtin_{no_pyi}.json"));
-            fs::write(
-                &pr_cfg,
-                serde_json::json!({
-                    "typeCheckingMode": "strict",
-                    "extraPaths": [&src_dir, &staged_stubs],
-                })
-                .to_string(),
-            )
-            .unwrap();
-
-            let pos = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(&pos_consumer)
-                .output()
-                .expect("run pyright builtin positive");
-            assert!(
-                pos.status.success(),
-                "pyright strict positive failed for getattr/second_enum (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&pos.stdout),
-                String::from_utf8_lossy(&pos.stderr),
-            );
-
-            let init_pr = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(pkg_dir.join("__init__.py"))
-                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
-                .output()
-                .expect("run pyright on builtin __init__.py");
-            assert!(
-                init_pr.status.success(),
-                "pyright strict failed on builtin __init__.py (no_pyi={no_pyi}):\n{}\n{}",
-                String::from_utf8_lossy(&init_pr.stdout),
-                String::from_utf8_lossy(&init_pr.stderr),
-            );
-
-            let neg = Command::new(pr)
-                .arg("--project")
-                .arg(&pr_cfg)
-                .arg(&neg_consumer)
-                .output()
-                .expect("run pyright builtin negative");
-            let neg_out = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&neg.stdout),
-                String::from_utf8_lossy(&neg.stderr)
-            );
-            assert!(
-                !neg.status.success() && neg_out.contains("NotARealBuiltinShadowExport"),
-                "pyright strict must reject missing attribute on builtin shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
-            );
-        }
+        check_lazy_exports(
+            &fixture,
+            &pkg_dir,
+            "contoso/shadow",
+            &pos_consumer,
+            &neg_consumer,
+            &["NotARealBuiltinShadowExport"],
+        );
     }
 }
 

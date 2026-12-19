@@ -404,51 +404,26 @@ def check_invalid(probe: ICollectionProjectionProbe) -> None:
     .unwrap();
 
     if let Some(mypy_python) = common::resolve_mypy() {
-        let mypy_out = Command::new(&mypy_python)
-            .args([
-                "-B",
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-incremental",
-                "--no-pretty",
-                "--show-error-codes",
-            ])
-            .arg(&py_pkg_dir)
-            .arg(&py_consumer)
-            .current_dir(dir.path())
-            .env(
-                "MYPYPATH",
-                common::python_fixture_mypy_path(dir.path(), true),
-            )
-            .output()
-            .expect("run mypy");
-        assert_success(&mypy_out, "mypy --strict");
-
-        let mypy_neg = Command::new(&mypy_python)
-            .args([
-                "-B",
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-incremental",
-                "--no-pretty",
-                "--show-error-codes",
-            ])
-            .arg(&py_negative_consumer)
-            .current_dir(dir.path())
-            .env(
-                "MYPYPATH",
-                common::python_fixture_mypy_path(dir.path(), true),
-            )
-            .output()
-            .expect("run negative mypy");
-        let mypy_neg_text = String::from_utf8_lossy(&mypy_neg.stdout);
-        assert_eq!(
-            mypy_neg.status.code(),
-            Some(1),
-            "expected mypy to reject invalid collection inputs:\n{mypy_neg_text}"
-        );
+        let mypy_neg_text = support::mypy_negative_errors(
+            Command::new(&mypy_python)
+                .args([
+                    "-B",
+                    "-m",
+                    "mypy",
+                    "--strict",
+                    "--no-incremental",
+                    "--show-error-codes",
+                ])
+                .arg(&py_pkg_dir)
+                .arg(&py_consumer)
+                .current_dir(dir.path())
+                .env(
+                    "MYPYPATH",
+                    common::python_fixture_mypy_path(dir.path(), true),
+                ),
+            &py_negative_consumer,
+        )
+        .join("\n");
         for line in [5, 6, 7, 8, 9] {
             assert!(
                 mypy_neg_text.contains(&format!("py_negative_consumer.py:{line}: error:")),
@@ -459,23 +434,14 @@ def check_invalid(probe: ICollectionProjectionProbe) -> None:
 
     if let Some(pyright) = common::resolve_pyright() {
         common::python_fixture_pyright_config_with_runtime(dir.path(), true);
-        let pyright_out = Command::new(&pyright)
-            .arg(&py_consumer)
-            .current_dir(dir.path())
-            .output()
-            .expect("run pyright");
-        assert_success(&pyright_out, "pyright");
-
-        let pyright_neg = Command::new(&pyright)
-            .arg(&py_negative_consumer)
-            .current_dir(dir.path())
-            .output()
-            .expect("run negative pyright");
-        let pyright_neg_text = String::from_utf8_lossy(&pyright_neg.stdout);
-        assert!(
-            !pyright_neg.status.success(),
-            "expected pyright to reject invalid collection inputs:\n{pyright_neg_text}"
-        );
+        let pyright_neg_text = support::pyright_negative_errors(
+            Command::new(&pyright)
+                .arg(&py_consumer)
+                .arg(&py_negative_consumer)
+                .current_dir(dir.path()),
+            &py_negative_consumer,
+        )
+        .join("\n");
         for line in [5, 6, 7, 8, 9] {
             assert!(
                 pyright_neg_text.contains(&format!("py_negative_consumer.py:{line}:")),

@@ -15,6 +15,60 @@ const LEGACY_WIN32_WINMD: &str = r"C:\s\win32metadata\Windows.Win32.winmd";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Run positive and negative consumers together, but never let an error in a
+/// generated module or a positive consumer satisfy a negative assertion.
+pub fn mypy_negative_errors(command: &mut Command, negative: &Path) -> Vec<String> {
+    let output = command
+        .arg(negative)
+        .arg("--no-pretty")
+        .output()
+        .expect("run mypy");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let mut errors = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        if let Some((location, _)) = line.split_once(": error:") {
+            let (file, _) = location.rsplit_once(':').expect("mypy file:line");
+            assert!(
+                Path::new(file) == negative || Path::new(file) == negative.file_name().unwrap(),
+                "unexpected mypy error: {line}\n{stdout}\n{stderr}"
+            );
+            errors.push(line.to_owned());
+        }
+    }
+    assert!(!errors.is_empty(), "{stdout}\n{stderr}");
+    errors
+}
+
+pub fn pyright_negative_errors(command: &mut Command, negative: &Path) -> Vec<String> {
+    let output = command.arg("--outputjson").output().expect("run pyright");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("invalid pyright report: {e}\n{stdout}\n{stderr}"));
+    let mut errors = Vec::new();
+    for diag in report["generalDiagnostics"].as_array().unwrap() {
+        if diag["severity"] == "error" {
+            let file = diag["file"].as_str().unwrap();
+            assert_eq!(
+                Path::new(file),
+                negative,
+                "unexpected pyright error: {diag}"
+            );
+            let line = diag["range"]["start"]["line"].as_u64().unwrap() + 1;
+            errors.push(format!(
+                "{file}:{line}: {} {}",
+                diag["message"], diag["rule"]
+            ));
+        }
+    }
+    assert!(!errors.is_empty(), "{stdout}\n{stderr}");
+    assert_eq!(report["summary"]["errorCount"], errors.len(), "{stdout}");
+    errors
+}
+
 /// Self-cleaning temporary directory for declaration tests.
 pub struct TempDir(pub PathBuf);
 
