@@ -824,6 +824,13 @@ pixels into a fresh 32-bit bitmap first. Use `gdipSaveImageToFile` with the PNG 
 `557CF406-1A04-11D3-9A73-0000F81EF32E` and no encoder parameters. See the
 [round trip](../../tests/e2e/runners/win32/screenshot-png.mjs).
 
+`shCreateItemFromParsingName(path, bindCtx)` returns `{ status, shellItem }`.
+Pass `createBindCtx().bindCtx` or `null` for the borrowed context.
+`d2D1CreateFactory(type, options)` and `dWriteCreateFactory(type)` return
+`{ status, factory }`; pass `D2D1_FACTORY_OPTIONS` or `null` for options.
+The projection supplies the IID for `IShellItem`, `ID2D1Factory` or
+`IDWriteFactory`. No Media Foundation context is needed.
+
 Fixed-IID COM factories such as `CreateBindCtx` and `SHCreateStreamOnFileW`
 require an initialized COM apartment on the calling thread (for example,
 `enterComApartment()` from `@microsoft/dynwinrt/com`). Their interface output

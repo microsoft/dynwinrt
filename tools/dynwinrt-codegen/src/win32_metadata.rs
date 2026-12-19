@@ -2404,6 +2404,24 @@ fn parse_function(
         });
     }
     let flags = import.flags();
+    if let Some(factory) = dynwinrt_win32_contracts::ComFactory::lookup(
+        import.import_scope().name(),
+        import.import_name(),
+    ) {
+        let target = map_named(index, namespace, factory.interface, &mut Vec::new());
+        if !matches!(target.base, RawBaseType::Named { kind: RawNamedKind::ComInterface { iid }, .. }
+            if iid.replace('-', "") == format!("{:032x}", u128::from_be_bytes(factory.iid)))
+        {
+            return Some(invalid_function(
+                namespace,
+                container,
+                method.name(),
+                import.import_scope().name(),
+                import.import_name(),
+                "missing or mismatched factory interface IID",
+            ));
+        }
+    }
     let mut function = RawFunction {
         namespace: namespace.to_string(),
         container: container.to_string(),

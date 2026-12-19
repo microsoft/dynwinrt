@@ -122,11 +122,11 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,518 complete projections (51.95%): 9,514 synchronous functions
-and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs and 71,626 constants. The 84,684 `Apis` exports include
+exports and 9,521 complete projections (51.97%): 9,517 synchronous functions
+and 4 asynchronous helpers. Across 183 supported namespaces, codegen emits
+523 typed POD structs and 71,635 constants. The 84,701 `Apis` exports include
 Unicode aliases, constants, POD wrappers, builders and helper functions;
-namespace indexes also expose 732 enum modules. The JS/TS and Python
+namespace indexes also expose 734 enum modules. The JS/TS and Python
 projections agree on the enum definitions. These are generation counts, not a claim
 that every API has been exercised against a live system.
 
@@ -165,7 +165,7 @@ their handles only during dispatch.
 | Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`OwnedWideString` / `OwnedAnsiString` for `PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
 | Resources | 33 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 10 additional Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DestroyMenu`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
 | Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `NOTIFYICONDATAW`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
-| Classic COM | Exact-IID borrowed inputs and eight audited fixed-IID owned output factories. |
+| Classic COM | Exact-IID borrowed inputs and eleven audited fixed-IID owned output factories. |
 | Asynchronous I/O | Pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing `ReadFile`, `WriteFile`, `ConnectNamedPipe` and `ReadDirectoryChangesW` via JS Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`). |
 | Subsystems | Lazy-loaded Winsock, GDI+, Media Foundation, and explicit unsafe MAPI utility contexts (`crates/dynwinrt/src/win32_subsystem.rs`) with resource-backed subsystem retention. |
 | Tooling | Three-layer entrypoints for both JS (`@microsoft/dynwinrt/win32{,/abi,/unsafe}`) and Python (`dynwinrt.win32{,.abi,.unsafe}`), strict `.d.ts` and `.pyi` declarations, deterministic `win32-census --json`, versioned manifests (`WIN32_MANIFEST_VERSION = 4`, `WIN32_PY_MANIFEST_VERSION = 1`), `--emit-wheel`, examples, and stock-Windows E2E (`-Lang win32` and `-Lang win32-py`). |
@@ -190,6 +190,9 @@ or `project_as(raw, IStream)`. Release each view independently with
 | `SHCreateStreamOnFileW`, `SHCreateStreamOnFileEx` | `IStream` | The optional [Ex template](https://learn.microsoft.com/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfileex) is reserved; the projection passes NULL. |
 | `CreateBindCtx` | `IBindCtx` | The projection supplies [reserved DWORD zero](https://learn.microsoft.com/windows/win32/api/objbase/nf-objbase-createbindctx). |
 | `CreateFileMoniker`, `CreateItemMoniker`, `CreateAntiMoniker` | `IMoniker` | No subsystem context. |
+| `SHCreateItemFromParsingName` | `IShellItem` | Pass a path and a borrowed `IBindCtx` or `null`/`None`. |
+| `D2D1CreateFactory` | `ID2D1Factory` | Pass a factory type and `D2D1_FACTORY_OPTIONS` or `null`/`None`. |
+| `DWriteCreateFactory` | `IDWriteFactory` | Pass a factory type. No subsystem context. |
 | `MFCreateSample`, `MFCreateMediaType` | `IMFSample`, `IMFMediaType` | Pass an open `initializeMediaFoundation()` / `init_media_foundation()` context. Closing it prevents new calls but defers shutdown until the last retained COM view releases its reference. |
 
 The v3 `owned-com` ownership tag records the fixed IID in canonical byte
@@ -201,6 +204,18 @@ captures each non-null +1 before fallible decoding and drops undelivered
 references. `CallResult::take_com_object` transfers it once by output index;
 the sendable `Value::ComObject` marker carries no address. COM references
 remain apartment-local and release before their subsystem guard.
+
+The `fixed-com-iid` effect pairs a required `const GUID*` input with an
+untyped `void**` output. The pinned metadata uses `void**` even for
+[DirectWrite](https://learn.microsoft.com/windows/win32/api/dwrite/nf-dwrite-dwritecreatefactory),
+whose header declares `IUnknown**`. Only the three Shell item, Direct2D and
+DirectWrite exports above have this effect. Codegen checks the interface IID
+in metadata and emits its GUID bytes instead of a public argument. The native
+plan checks the DLL, export, signature and owned IID, then passes a private
+aligned GUID rather than trusting the input buffer. None of these factories
+retains Media Foundation. Their managed results do not imply complete safe
+COM method coverage: the graphics tests use the explicitly generated
+`ID2D1FactoryUnsafe` and `IDWriteFactoryUnsafe` companions.
 
 Managed queries, interface results from an MF-backed receiver, and supported
 Automation copies retain the MF lifetime independently of the original wrapper.

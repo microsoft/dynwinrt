@@ -118,6 +118,75 @@ fn win32_fixed_iid_rejects_missing_or_mismatched_ownership() {
 }
 
 #[test]
+fn win32_refiid_factories_hide_only_the_audited_guid() {
+    use crate::codegen::win32::{
+        generate_apis_files, generate_apis_py_files,
+        test_support::{apis, project_with_policy},
+    };
+    let Some(path) = metadata() else { return };
+    let registry = Registry::builtin().unwrap();
+    for (namespace, name, field, py_field) in [
+        (
+            "Windows.Win32.UI.Shell",
+            "SHCreateItemFromParsingName",
+            "shellItem",
+            "shell_item",
+        ),
+        (
+            "Windows.Win32.Graphics.Direct2D",
+            "D2D1CreateFactory",
+            "factory",
+            "factory",
+        ),
+        (
+            "Windows.Win32.Graphics.DirectWrite",
+            "DWriteCreateFactory",
+            "factory",
+            "factory",
+        ),
+    ] {
+        let raw = metadata_function(&path, namespace, name);
+        let factory = dynwinrt_win32_contracts::ComFactory::lookup(&raw.dll, name).unwrap();
+        let projected = project_one(raw.clone());
+        assert_eq!(projected.subsystem, None);
+        assert_eq!(projected.parameters.len(), factory.output - 1);
+        assert!(matches!(
+            projected.inputs[factory.input],
+            InputExpression::FixedIid(_)
+        ));
+        let mut entry = registry.function_entry(&raw).unwrap().clone();
+        let project = |raw: &crate::win32_metadata::RawFunction, entry: &FunctionEntry| {
+            project_with_policy(
+                raw,
+                &FunctionPolicy {
+                    entry: Some(entry),
+                    subsystem: None,
+                    require_explicit_function_contract: false,
+                },
+            )
+        };
+        let mut drift = raw.clone();
+        drift.parameters[factory.input].typ.pointer_depth = 0;
+        assert!(project(&drift, &entry).is_err());
+        let mut drift = raw.clone();
+        drift.parameters[factory.output].typ.pointer_depth = 1;
+        assert!(project(&drift, &entry).is_err());
+        let FunctionEffect::ResultContract { contract } = &mut entry.contracts[1] else {
+            panic!("missing factory result contract")
+        };
+        contract.on_success = ResultPolicy::delivered(ResultOwnership::OwnedCom { iid: [1; 16] });
+        assert!(project(&raw, &entry).is_err());
+        entry.contracts.remove(0);
+        assert!(project(&raw, &entry).is_err());
+        let container = apis(vec![raw]);
+        let (js, _) = generate_apis_files(&container, "@test/runtime/win32");
+        let (py, _) = generate_apis_py_files(&container);
+        assert!(js.dts.contains(&format!("{field}: DynWinRtValue | null")));
+        assert!(py.pyi.contains(&format!("{py_field}: _DynComValue | None")));
+    }
+}
+
+#[test]
 fn win32_fixed_iid_factory_contracts() {
     use crate::codegen::win32::{generate_apis_files, generate_apis_py_files, test_support::apis};
     let Some(path) = metadata() else { return };

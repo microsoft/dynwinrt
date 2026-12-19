@@ -194,6 +194,7 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
                 abi: *abi,
             },
             LoweredInput::NullPointer => InputExpression::NullPointer,
+            LoweredInput::FixedIid(bytes) => InputExpression::FixedIid(*bytes),
             LoweredInput::Zero(abi) => InputExpression::Zero(*abi),
             LoweredInput::NativeAggregate {
                 surface_index,

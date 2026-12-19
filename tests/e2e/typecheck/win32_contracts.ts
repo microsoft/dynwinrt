@@ -7,6 +7,10 @@ import {
 } from "../../../bindings/js/dist/win32.js";
 import type { DynWinRtValue } from "../../../bindings/js/dist/winrt.js";
 import { IStream } from "../e2e_generated/com/stream/com/windows/win32/system/com/IStream.js";
+import { IShellItem } from "../e2e_generated/com/stream/com/windows/win32/ui/shell/IShellItem.js";
+import { SIGDN } from "../e2e_generated/com/stream/com/windows/win32/ui/shell/SIGDN.js";
+import { D2D1_FACTORY_OPTIONS, d2D1CreateFactory } from "../e2e_generated/win32/win32/windows/win32/graphics/direct2-d/Apis.js";
+import { dWriteCreateFactory } from "../e2e_generated/win32/win32/windows/win32/graphics/direct-write/Apis.js";
 import {
   initializeMediaFoundation, mfCreateMediaType, mfCreateSample,
 } from "../e2e_generated/win32/win32/windows/win32/media/media-foundation/Apis.js";
@@ -103,6 +107,7 @@ import {
 } from "../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
 import {
   shGetKnownFolderPath,
+  shCreateItemFromParsingName,
   shCreateStreamOnFileEx,
   shCreateStreamOnFileW,
   createNotifyIconDataW,
@@ -162,9 +167,25 @@ void checkScreenshot;
 function checkComFactories(path: string) {
   const mf = initializeMediaFoundation();
   const opened = shCreateStreamOnFileW(path, 0x10);
+  const shell = shCreateItemFromParsingName(path, null);
+  const d2d = d2D1CreateFactory(0, new D2D1_FACTORY_OPTIONS({ debugLevel: 0 }));
+  const write = dWriteCreateFactory(0);
+  const statuses: number[] = [shell.status, d2d.status, write.status];
+  void statuses;
+  if (shell.shellItem !== null) {
+    const item = IShellItem._fromNative(shell.shellItem);
+    const name: string = item.getDisplayName(SIGDN.SIGDN_FILESYSPATH);
+    void name;
+    item.release();
+  }
   const status: number = opened.status;
   const values: (DynWinRtValue | null)[] = [
     opened.stream,
+    shell.shellItem,
+    shCreateItemFromParsingName(path, createBindCtx().bindCtx).shellItem,
+    d2d.factory,
+    d2D1CreateFactory(0, null).factory,
+    write.factory,
     shCreateStreamOnFileEx(path, 0x1012, 0x80, true).stream,
     createBindCtx().bindCtx,
     createFileMoniker(path).moniker,
@@ -182,6 +203,30 @@ function checkComFactories(path: string) {
   for (const value of values) value?.release();
   // @ts-expect-error A failed HRESULT leaves the output unavailable.
   opened.stream.release();
+  // @ts-expect-error Shell HRESULT failures have no item.
+  shell.shellItem.release();
+  // @ts-expect-error Direct2D HRESULT failures have no factory.
+  d2d.factory.release();
+  // @ts-expect-error DirectWrite HRESULT failures have no factory.
+  write.factory.release();
+  // @ts-expect-error Parsing names are required strings.
+  shCreateItemFromParsingName(null, null);
+  // @ts-expect-error Bind contexts are managed, not addresses.
+  shCreateItemFromParsingName(path, 1n);
+  // @ts-expect-error Nullable bind context is not optional.
+  shCreateItemFromParsingName(path);
+  // @ts-expect-error A RECT is not D2D1_FACTORY_OPTIONS.
+  d2D1CreateFactory(0, new RECT({ left: 0, top: 0, right: 1, bottom: 1 }));
+  // @ts-expect-error Nullable factory options are not optional.
+  d2D1CreateFactory(0);
+  // @ts-expect-error Factory type is required.
+  dWriteCreateFactory(null);
+  // @ts-expect-error The projection supplies IID_IShellItem.
+  shCreateItemFromParsingName(path, null, "iid");
+  // @ts-expect-error The projection supplies IID_ID2D1Factory.
+  d2D1CreateFactory(0, null, "iid");
+  // @ts-expect-error The projection supplies IID_IDWriteFactory.
+  dWriteCreateFactory(0, "iid");
   // @ts-expect-error Path is not a numeric address.
   shCreateStreamOnFileW(1n, 0);
   // @ts-expect-error The reserved template slot cannot receive a caller-supplied pointer.

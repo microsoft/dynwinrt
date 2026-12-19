@@ -383,7 +383,7 @@ jobs:
             throw 'Flat Win32 census JSON drifted across consecutive runs'
           }
           $result = Get-Content $firstPath -Raw | ConvertFrom-Json
-          if ($result.eligible_functions -ne 18321 -or $result.complete_functions -ne 9518 -or $result.omission_reasons.callback -ne 394) {
+          if ($result.eligible_functions -ne 18321 -or $result.complete_functions -ne 9521 -or $result.omission_reasons.callback -ne 394) {
             throw "Flat Win32 coverage regressed: $($result.complete_functions)/$($result.eligible_functions)"
           }
           Write-Host "Flat Win32 coverage: $($result.complete_functions)/$($result.eligible_functions) (deterministic)"

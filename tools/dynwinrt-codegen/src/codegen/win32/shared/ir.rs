@@ -298,7 +298,10 @@ impl ValueType {
         let Self::ComInterface { name, .. } = self else {
             return None;
         };
-        name.strip_prefix("IMF").or_else(|| name.strip_prefix('I'))
+        match name.as_str() {
+            "ID2D1Factory" | "IDWriteFactory" => Some("Factory"),
+            _ => name.strip_prefix("IMF").or_else(|| name.strip_prefix('I')),
+        }
     }
 
     pub fn handle_name(&self) -> Option<String> {
@@ -324,6 +327,7 @@ pub struct ParameterContract {
     pub cleanup: Cleanup,
     pub raw_handle_input: bool,
     pub call_scoped_com_input: bool,
+    pub fixed_iid: Option<[u8; 16]>,
     pub consumes_resource: bool,
     pub resource_cleanup: Cleanup,
     pub buffer: Option<BufferContract>,
@@ -651,6 +655,7 @@ pub struct LoweredParameter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoweredInput {
+    FixedIid([u8; 16]),
     Surface {
         surface_index: usize,
         native_parameter_index: usize,

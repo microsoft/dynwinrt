@@ -189,6 +189,7 @@ pub(super) fn validate_function_with_policy(
     }
     let expanded = policy.apply_buffers(raw)?;
     let raw = &expanded;
+    let factory = policy.com_factory(raw)?;
     let calling_convention = match raw.calling_convention {
         RawCallingConvention::System => CallingConvention::System,
         RawCallingConvention::Cdecl => CallingConvention::Cdecl,
@@ -457,6 +458,17 @@ pub(super) fn validate_function_with_policy(
                     RawStringEncoding::Ansi => (StringEncoding::Ansi, AbiType::OwnedAnsiString),
                 };
                 (ValueType::OwnedStringOut(enc), abi, owned_cleanup)
+            } else if let Some(factory) = factory.filter(|f| f.output == parameter_index) {
+                // As for a typed interface out, one indirection is the COM reference itself.
+                effective_pointer_depth = 1;
+                (
+                    ValueType::ComInterface {
+                        name: factory.interface.into(),
+                        iid: format!("{:032x}", u128::from_be_bytes(factory.iid)),
+                    },
+                    AbiType::Pointer,
+                    Cleanup::None,
+                )
             } else if let RawBaseType::Named {
                 name,
                 kind: RawNamedKind::ComInterface { iid },
@@ -589,6 +601,7 @@ pub(super) fn validate_function_with_policy(
                 cleanup,
                 raw_handle_input,
                 call_scoped_com_input: policy.call_scoped_com_input(parameter_index),
+                fixed_iid: factory.filter(|f| f.input == parameter_index).map(|f| f.iid),
                 consumes_resource,
                 resource_cleanup,
                 buffer,

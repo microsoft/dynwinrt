@@ -139,7 +139,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_518, 18_321, 182, 71_626, 522),
+        (9_521, 18_321, 183, 71_635, 523),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
     );
     let gdiplus_dts = fs::read_to_string(
@@ -374,9 +374,9 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84684, 'the pinned Apis module export census must not regress');
+  assert.equal(namespaceExports, 84701, 'the pinned Apis module export census must not regress');
   const enumModules = modules.filter(file => basename(file) !== 'Apis.js').length;
-  assert.equal(enumModules, 732, 'the pinned enum module census must not regress');
+  assert.equal(enumModules, 734, 'the pinned enum module census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} Apis exports and ${enumModules} enums without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
