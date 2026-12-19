@@ -334,6 +334,70 @@ def test_variant_scalars_bstr_and_context_manager():
         assert vd.kind == "dispatch" and vd.to_interface() is None
 
 
+def test_variant_automation_scalars_survive_array_and_dispatch_copies():
+    parts = (28, True, (1 << 32) - 1, (1 << 64) - 1)
+    with (
+        DynComVariant.from_date(-1.25) as date,
+        DynComVariant.from_currency(-(1 << 63)) as currency,
+        DynComVariant.from_decimal(*parts) as decimal,
+        DynComVariant.from_error(-1) as error,
+        DynComVariant.missing() as missing,
+    ):
+        assert date.to_date() == -1.25
+        assert currency.to_currency() == -(1 << 63)
+        assert decimal.to_decimal() == parts
+        assert decimal.to_decimal()[1] is True
+        assert error.to_error() == -1
+        assert missing.to_error() == -2147352572  # DISP_E_PARAMNOTFOUND
+        with pytest.raises(TypeError):
+            date.to_float()
+        with pytest.raises(TypeError):
+            currency.to_int()
+        with pytest.raises(TypeError):
+            error.to_decimal()
+        with pytest.raises(TypeError):
+            decimal.to_error()
+        values = [date, currency, decimal, error, missing]
+        with DynComSafeArray.from_variant(values) as array, DynComDispatchParams(values) as params:
+            copies = [array.to_variants(), params.arguments()]
+
+    for group in copies:
+        assert [v.kind for v in group] == ["date", "currency", "decimal", "error", "error"]
+        assert [v.vt for v in group] == [7, 6, 14, 10, 10]
+        for item, expected in zip(group, [-1.25, -(1 << 63), parts, -1, -2147352572], strict=True):
+            with item:
+                assert item.vt == item.vartype
+                assert item.to_py() == item.to_python() == expected
+    with pytest.raises(RuntimeError):
+        decimal.to_decimal()
+
+
+def test_variant_automation_scalar_validation():
+    for invalid in (float("nan"), float("inf"), -657435, 2958466):
+        with pytest.raises(OSError):
+            DynComVariant.from_date(invalid)
+    with pytest.raises(TypeError):
+        DynComVariant.from_date(True)
+    with pytest.raises(TypeError):
+        DynComVariant.from_currency(1.5)  # type: ignore[arg-type]
+    with pytest.raises(OverflowError):
+        DynComVariant.from_currency(1 << 63)
+    with pytest.raises(OSError):
+        DynComVariant.from_decimal(29, False, 0, 0)
+    with pytest.raises(TypeError):
+        DynComVariant.from_decimal(0, 1, 0, 0)  # type: ignore[arg-type]
+    with pytest.raises(OverflowError):
+        DynComVariant.from_decimal(0, False, 1 << 32, 0)
+    with pytest.raises(OverflowError):
+        DynComVariant.from_decimal(0, False, 0, -1)
+    with pytest.raises(OverflowError):
+        DynComVariant.from_error(1 << 31)
+    with DynComVariant.from_i32(1) as ordinary:
+        for read in (ordinary.to_date, ordinary.to_currency, ordinary.to_decimal, ordinary.to_error):
+            with pytest.raises(TypeError):
+                read()
+
+
 # ======================================================================
 # 3. DynComSafeArrayBound & DynComSafeArray (1D, multi-dim, BSTR, interfaces)
 # ======================================================================

@@ -8,6 +8,7 @@ from __future__ import annotations
 from _helpers import setup_generated_imports
 
 CLSID_DOM_DOCUMENT_60 = "88d96a05-f192-11d4-a65f-0040963251e5"
+CLSID_WBEM_CONTEXT = "674b6698-ee92-11d0-ad71-00c04fd8fdff"
 IID_NULL = "00000000-0000-0000-0000-000000000000"
 DISPATCH_METHOD = 1
 DISPATCH_PROPERTYGET = 2
@@ -26,9 +27,32 @@ def main() -> None:
         DynComVariant,
     )
     from dynwinrt.com.abi import co_create_instance
-    from com import IDispatch
+    from com import IDispatch, IWbemContext
 
     with ComApartment(COINIT_APARTMENTTHREADED):
+        raw_context = co_create_instance(CLSID_WBEM_CONTEXT, IWbemContext.IID)
+        with IWbemContext.from_value(raw_context) as context:
+            raw_context.release()
+            for value, expected in [
+                (DynComVariant.from_date(-2.75), -2.75),
+                (DynComVariant.from_currency(-9007199254740993), -9007199254740993),
+                (DynComVariant.from_decimal(28, True, 42, 1), (28, True, 42, 1)),
+                (DynComVariant.from_error(-1), -1),
+                (DynComVariant.missing(), -2147352572),
+            ]:
+                with value:
+                    vt = value.vt
+                    context.set_value("sample", 0, value)
+                context.begin_enumeration(0)
+                try:
+                    name, output = context.next(0)
+                    with output:
+                        assert name == "sample"
+                        assert output.vt == vt
+                        assert output.to_py() == expected
+                finally:
+                    context.end_enumeration()
+
         # 1. DynComSafeArray + DynComVariant value round-trip.
         with DynComSafeArray.from_bstr(["alpha", "beta", "gamma"]) as sa_str:
             assert len(sa_str) == 3

@@ -10,10 +10,10 @@ include!(concat!(env!("OUT_DIR"), "\\native_class_tag.rs"));
 mod com;
 pub use com::{
   co_uninitialize, enter_com_apartment, get_error_info, initialize_com, DynCom, DynComApartment,
-  DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo, DynComInterface,
-  DynComMethodHandle, DynComMethodSig, DynComNativeStruct, DynComNativeStructArray,
-  DynComNativeUnion, DynComPropVariant, DynComSafeArray, DynComSafeArrayBound, DynComSink,
-  DynComType, DynComUnsafe, DynComUnsafeInterface, DynComVariant,
+  DynComDecimal, DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo,
+  DynComInterface, DynComMethodHandle, DynComMethodSig, DynComNativeStruct,
+  DynComNativeStructArray, DynComNativeUnion, DynComPropVariant, DynComSafeArray,
+  DynComSafeArrayBound, DynComSink, DynComType, DynComUnsafe, DynComUnsafeInterface, DynComVariant,
 };
 mod com_raw;
 pub use com_raw::{

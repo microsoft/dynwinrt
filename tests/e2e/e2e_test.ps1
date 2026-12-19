@@ -388,7 +388,7 @@ if ("com" -in $Lang) {
 
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name "Windows.Win32.System.Com.IDispatch,Windows.Win32.System.Ole.IEnumVARIANT" `
+        --class-name "Windows.Win32.System.Com.IDispatch,Windows.Win32.System.Ole.IEnumVARIANT,Windows.Win32.System.Wmi.IWbemContext" `
         --output $comAutomationDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Automation generation failed"; exit 1 }
@@ -440,6 +440,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Wmi.IWbemContext",
         "Windows.Win32.System.Com.IDataObject",
         "Windows.Win32.System.Com.IMalloc",
         "Windows.Win32.System.Com.IRunningObjectTable",

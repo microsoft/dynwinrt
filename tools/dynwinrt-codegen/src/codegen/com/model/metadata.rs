@@ -1985,6 +1985,37 @@ fn map_ownership(
         }
         return Ok((ComOwnership::Borrowed, Cleanup::None));
     }
+    if direction == Direction::Out
+        && let ComAbiType::Pointer {
+            pointee,
+            depth,
+            constness,
+        } = model.types().get(abi_type)?.abi()
+        && matches!(model.types().get(*pointee)?.abi(), ComAbiType::Variant)
+    {
+        if depth.get() != 1 || *constness != Constness::Mutable || raw.free_with.is_some() {
+            return Err(ModelError::InvalidOwnership(
+                "VARIANT output requires a mutable VARIANT* with caller-owned VariantClear storage"
+                    .into(),
+            ));
+        }
+        // Check the declaring interface, not the derived interface inheriting Invoke.
+        if raw.optional
+            && !(raw_method.declaring_namespace == "Windows.Win32.System.Com"
+                && raw_method.declaring_interface == "IDispatch"
+                && raw_method
+                    .declaring_iid
+                    .eq_ignore_ascii_case("00020400-0000-0000-c000-000000000046")
+                && raw_method.metadata_name == "Invoke"
+                && raw_method.vtable_index == 6
+                && param_index == 5)
+        {
+            return Err(ModelError::InvalidOwnership(
+                "optional VARIANT output requires the IDispatch::Invoke result contract".into(),
+            ));
+        }
+        return Ok((ComOwnership::VariantOwned, Cleanup::VariantClear));
+    }
     let bstr_in_out = direction == Direction::InOut
         && raw
             .free_with
@@ -2057,9 +2088,9 @@ fn map_ownership(
             )),
         ),
         ComAbiType::NativeUnion(_) => Ok((ComOwnership::Borrowed, Cleanup::None)),
-        ComAbiType::Variant if direction == Direction::Out => {
-            Ok((ComOwnership::VariantOwned, Cleanup::VariantClear))
-        }
+        ComAbiType::Variant if direction == Direction::Out => Err(ModelError::Unsupported(
+            UnsupportedReason::Other("Automation outputs require VARIANT*, PROPVARIANT*, or SAFEARRAY** pointer metadata".into())
+        )),
         ComAbiType::PropVariant if direction == Direction::Out => Ok((
             ComOwnership::PropVariantOwned,
             Cleanup::PropVariantClear,
@@ -3387,6 +3418,41 @@ mod tests {
             underlying: None,
             pointer_depth,
             constness: RawConstness::Unspecified,
+        }
+    }
+
+    #[test]
+    fn variant_output_requires_one_mutable_pointer() {
+        let mut param = raw_void_output("value", 1);
+        param.typ = raw_named_type("Windows.Win32.System.Variant", "VARIANT", 1);
+        param.typ.constness = RawConstness::Mutable;
+        let map = |param: &RawComParam| {
+            let method = raw_dynamic_method(vec![param.clone()]);
+            map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                param,
+                &method,
+                false,
+            )
+        };
+        let output = map(&param).unwrap();
+        assert_eq!(output.ownership(), &ComOwnership::VariantOwned);
+        assert_eq!(output.cleanup(), &Cleanup::VariantClear);
+        for depth in [0, 2] {
+            param.typ.pointer_depth = depth;
+            assert!(map(&param).is_err());
+        }
+        param.typ.pointer_depth = 1;
+        for qualifier in [
+            RawConstness::Const,
+            RawConstness::Mixed,
+            RawConstness::Unspecified,
+        ] {
+            param.typ.constness = qualifier;
+            assert!(map(&param).is_err());
         }
     }
 

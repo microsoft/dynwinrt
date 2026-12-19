@@ -6,6 +6,7 @@ import {
   DynComApartment,
   DynComAudioFormat,
   DynComClsCtx,
+  type DynComDecimal,
   DynComDispatchInvokeResult,
   DynComDispatchParams,
   DynComError,
@@ -118,6 +119,14 @@ function positiveUsage(
     void [disposableInvoke, disposableRawMem, disposableOwned]
   }
   const v = DynComVariant.i32(1)
+  const vt: number = v.vt
+  const date: number = DynComVariant.date(-1.25).toDate()
+  const currency: bigint = DynComVariant.currency(-10000n).toCurrency()
+  const decimal: DynComDecimal = DynComVariant.decimal(28, true, 1, 2n).toDecimal()
+  const parts: { scale: number; sign: boolean; hi32: number; lo64: bigint } = decimal
+  const scode: number = DynComVariant.error(-1).toError()
+  const missing: DynComVariant = DynComVariant.missing()
+  void [vt, date, currency, parts, scode, missing]
   const sa = DynComSafeArray.i32([1])
   const dp = new DynComDispatchParams([v])
   using owned = DynComRawOwnedComPointer.addRef(obj)
@@ -179,6 +188,23 @@ function negativeUsage(
   initializeCom('MTA')
   // @ts-expect-error enterComApartment rejects string apartment mode.
   enterComApartment('STA')
+  // @ts-expect-error DATE is a raw Automation number, not a JS Date.
+  DynComVariant.date(new Date())
+  // @ts-expect-error CY requires an exact bigint.
+  DynComVariant.currency(10000)
+  // @ts-expect-error DECIMAL sign is boolean, not a native flag.
+  DynComVariant.decimal(2, 128, 0, 1n)
+  // @ts-expect-error DECIMAL lo64 requires an exact bigint.
+  DynComVariant.decimal(2, false, 0, 1)
+  // @ts-expect-error DECIMAL lo64 is not a lossy JS number.
+  const low: number = DynComVariant.empty().toDecimal().lo64
+  void low
+  // @ts-expect-error SCODE is a signed 32-bit number.
+  DynComVariant.error(1n)
+  // @ts-expect-error missing has a fixed error code.
+  DynComVariant.missing(1)
+  // @ts-expect-error The native VARTYPE cannot be reassigned.
+  DynComVariant.empty().vt = 10
 
   // @ts-expect-error WinRT root must not expose Classic COM symbols.
   void winrtRoot.DynCom

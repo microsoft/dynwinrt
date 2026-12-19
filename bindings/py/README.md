@@ -1398,6 +1398,24 @@ remains WinRT-only) and split across three layers:
 | `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, activation/allocator/error/sink helpers (`co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_*`, `create_sink_handle`, `create_object_handle`, `copy_callback_*`), and projection registration (`register_projection`, `projection_iid`). Safe generated Python COM bindings import only `dynwinrt.com` and `dynwinrt.com.abi`. |
 | `dynwinrt.com.unsafe` | Strictly unsafe Phase 4 raw runtime & manual ownership adoption: transactional `adopt_owned_handle`, `adopt_owned_com_pointer`, `borrow_com_pointer`, and `DynComRaw`, `DynComRawCleanup` (14 standard cleanups across all 6 `OwnedHandleCleanup` kinds), `DynComRawMemory` (`allocate`, `allocate_array`, `slice`, `from_unsafe_address`, `from_unsafe_pointer`), `DynComRawPointer`, `DynComRawOwnedComPointer` (integrated with `ForeignComDropQueue` and `ComApartment` drain), `DynComRawStructLayout`, and `DynComRawUnionLayout`. Never imported by `dynwinrt.com` or safe generated COM bindings. |
 
+### Automation scalar values
+
+`dynwinrt.com.DynComVariant` preserves the native Automation tag (`vt`, also
+`vartype`). Use the matching accessor, or `to_py()` / `to_python()` to get
+the same Python representation without checking the tag:
+
+| Constructor / accessor | Python representation |
+| --- | --- |
+| `from_date` / `to_date` | `VT_DATE`: finite OLE Automation day number (`float`, years 100–9999), without timezone conversion. |
+| `from_currency` / `to_currency` | `VT_CY`: signed 64-bit `int` in ten-thousandths; `12345` represents 1.2345. |
+| `from_decimal(scale, sign, hi32, lo64)` / `to_decimal` | `VT_DECIMAL`: `(scale, sign, hi32, lo64)`, with scale 0–28, `True` for negative, and two unsigned parts of the 96-bit magnitude. |
+| `from_error` / `to_error` | `VT_ERROR`: signed 32-bit status code, not a raised exception. `missing()` constructs `DISP_E_PARAMNOTFOUND` for an omitted positional argument. |
+
+`DynComDispatchInvokeResult.take_result()` transfers a result once. If the
+receiver retains Media Foundation, interface results (including those inside
+variant arrays) keep that subsystem alive through their final release without
+acquiring direct factory privileges.
+
 ### Generating and packaging Python Classic COM bindings
 
 Generate typed `.py` + `.pyi` bindings from `Windows.Win32.winmd` with

@@ -2980,8 +2980,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5721);
-    assert_eq!(py_json["incomplete_interfaces"], 2208);
+    assert_eq!(py_json["complete_interfaces"], 5718);
+    assert_eq!(py_json["incomplete_interfaces"], 2211);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3001,7 +3001,7 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5721);
+    assert_eq!(js_json["complete_interfaces"], 5718);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
@@ -3027,8 +3027,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5721);
-    assert_eq!(summary["safe_incomplete"], 2208);
+    assert_eq!(summary["safe_complete"], 5718);
+    assert_eq!(summary["safe_incomplete"], 2211);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3039,8 +3039,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     );
     // Python now consumes Phase 3 borrowed-copy and audio-context exact entries,
     // reaching full 431 / 431 parity with JS safeConsumedExactEntries.
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5721);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5355);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5718);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5352);
     assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 366);
     assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 431);
 

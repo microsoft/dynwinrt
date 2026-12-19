@@ -373,6 +373,39 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
     )
     .unwrap()
     .expect("IWbemContext must exist");
+    let output = com::generate_com_interface_files(&context, &win32_winmd()).unwrap();
+    assert!(output.js.contains(".addOut(DynCom.variantType())"));
+    assert!(
+        output
+            .dts
+            .contains("getValue(name: PWSTR, lFlags: number): DynComVariant;")
+    );
+    assert!(
+        output
+            .dts
+            .contains("next(lFlags: number): [string, DynComVariant];")
+    );
+    for change in 0..3 {
+        let mut invalid = isolate_com_method(&context, "GetValue");
+        let value = &mut invalid.raw_methods.as_mut().unwrap()[0].params[2];
+        match change {
+            0 => value.optional = true,
+            1 => value.const_attribute = true,
+            _ => value.direction = RawParamDirection::InOut,
+        }
+        assert!(com::generate_com_interface_files(&invalid, &win32_winmd()).is_err());
+    }
+    let dispatch_ex = com_metadata::parse_com_interface(
+        &win32_winmd(),
+        "Windows.Win32.System.Ole",
+        "IDispatchEx",
+    )
+    .unwrap()
+    .unwrap();
+    let error = com::generate_com_interface_files(&dispatch_ex, &win32_winmd())
+        .expect_err("InvokeEx must not inherit the optional result contract of Invoke");
+    assert!(error.contains("InvokeEx.pvarRes"), "{error}");
+    assert!(error.contains("optional VARIANT output"), "{error}");
     let get_names = context
         .raw_methods
         .as_ref()
@@ -623,9 +656,8 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         .direction = RawParamDirection::Out;
     let error = com::generate_com_interface_files(&wrong_direction, &win32_winmd())
         .expect_err("bare VARIANT output must require pointer metadata");
-    assert!(error.contains("VARIANT"), "{error}");
     assert!(
-        error.contains("requires native layout projection"),
+        error.contains("Automation outputs require VARIANT*"),
         "{error}"
     );
 
@@ -7889,12 +7921,12 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
     }
 
     assert_eq!(
-        safe_complete, 5_721,
+        safe_complete, 5_718,
         "safe-complete baseline must not regress"
     );
-    assert_eq!(incomplete_total, 2_208);
-    assert_eq!(non_blocked_incomplete, 1_819);
-    assert_eq!(raw_metadata_complete_x64, 393);
+    assert_eq!(incomplete_total, 2_211);
+    assert_eq!(non_blocked_incomplete, 1_822);
+    assert_eq!(raw_metadata_complete_x64, 396);
     assert_eq!(raw_manual_contract_x64, 1_426);
     assert_eq!(raw_runtime_blocked_x64, 389);
     assert_eq!(

@@ -4871,10 +4871,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.summary.eligible_interfaces, 7_929);
-        assert_eq!(report.summary.safe_complete, 5_721);
-        assert_eq!(report.summary.safe_incomplete, 2_208);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_721);
-        assert_eq!(report.summary.safe_evidence.standard_derived, 5_355);
+        assert_eq!(report.summary.safe_complete, 5_718);
+        assert_eq!(report.summary.safe_incomplete, 2_211);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_718);
+        assert_eq!(report.summary.safe_evidence.standard_derived, 5_352);
         assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 366);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
@@ -4883,11 +4883,11 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            6_012
+            6_006
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_247
+            26_226
         );
         assert_eq!(report.summary.safe_evidence.registered_exact_entries, 532);
         assert_eq!(
@@ -4966,7 +4966,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-output-owned-sysfreestring.v1"],
-            1_231
+            1_228
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
@@ -5202,7 +5202,7 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    393 - usize::from(target == CensusTarget::I686),
+                    396 - usize::from(target == CensusTarget::I686),
                     1_426 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )

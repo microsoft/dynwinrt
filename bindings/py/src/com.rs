@@ -30,9 +30,9 @@ use windows::core::{IUnknown, Interface as _};
 use crate::com_automation::{
     DynComAudioFormat, DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo,
     DynComFormatEtc, DynComPropVariant, DynComSafeArray, DynComSafeArrayBound, DynComStatStg,
-    DynComStgMedium, DynComVariant, NativeSend, drain_com_apartment_automation,
-    has_pending_apartment_automation, safe_array_element_type_from_name,
-    value_has_com_interfaces_off_gil, variant_has_com_interfaces_off_gil,
+    DynComStgMedium, DynComVariant, NativeSend, capture_variant_context_slots_off_gil,
+    drain_com_apartment_automation, has_pending_apartment_automation,
+    safe_array_element_type_from_name, value_has_com_interfaces_off_gil,
 };
 use crate::com_borrowed::{
     DynComBitmapCopy, DynComBorrowedCopyPlan, DynComCapturePacketCopy, OwnedContextSlot,
@@ -2915,16 +2915,6 @@ impl DynComMethodHandle {
             args,
             "DynComMethodHandle.invoke_dispatch()",
         )?;
-        if cleanup
-            .receiver_slot
-            .as_ref()
-            .is_some_and(|slot| slot.subsystem.is_some())
-        {
-            detach_native(py, cleanup, DetachedInvokeCleanup::release);
-            return Err(PyValueError::new_err(
-                "invoke_dispatch() cannot transfer subsystem retention to a dispatch result",
-            ));
-        }
         let method = &self.inner;
         let (captured, cleanup) = detach_native(
             py,
@@ -2968,25 +2958,39 @@ impl DynComMethodHandle {
                     Ok(invoke_result) => {
                         let (hresult, result, excep_info, arg_err, finalization_error) =
                             invoke_result.into_parts();
-                        let result_has_com = result
-                            .as_ref()
-                            .is_some_and(variant_has_com_interfaces_off_gil);
-                        Ok(NativeSend((
-                            hresult,
-                            result,
-                            result_has_com,
-                            excep_info,
-                            arg_err,
-                            finalization_error.map(|e| e.message()),
-                        )))
+                        // Capture nested identities before releasing the invocation pins.
+                        let captured = match &result {
+                            Some(var) => {
+                                capture_variant_context_slots_off_gil(var, ComOwner::current())
+                            }
+                            None => Some(Vec::new()),
+                        };
+                        match captured {
+                            Some(mut slots) => {
+                                if let Some(receiver) = &cleanup.receiver_slot {
+                                    for slot in &mut slots {
+                                        slot.subsystem = receiver.subsystem.clone();
+                                    }
+                                }
+                                Ok(NativeSend((
+                                    hresult,
+                                    result,
+                                    slots,
+                                    excep_info,
+                                    arg_err,
+                                    finalization_error.map(|e| e.message()),
+                                )))
+                            }
+                            None => Err(DetachedComError::Runtime(
+                                "Cannot verify COM dispatch result provenance".into(),
+                            )),
+                        }
                     }
                     Err(err) => Err(DetachedComError::capture_off_gil(err)),
                 };
                 drop(native_args);
                 let keep_cleanup = match &classified {
-                    Ok(NativeSend((_, result, result_has_com, _, _, _))) => {
-                        result.is_some() && *result_has_com
-                    }
+                    Ok(NativeSend((_, _, slots, _, _, _))) => !slots.is_empty(),
                     Err(_) => false,
                 };
                 let remaining_cleanup = if keep_cleanup {
@@ -2999,21 +3003,16 @@ impl DynComMethodHandle {
             },
         );
         let published = match captured {
-            Ok(NativeSend((
-                hresult,
-                result,
-                result_has_com,
-                excep_info,
-                arg_err,
-                finalization_error,
-            ))) => DynComDispatchInvokeResult::from_core(
-                hresult,
-                result,
-                result_has_com,
-                excep_info,
-                arg_err,
-                finalization_error,
-            ),
+            Ok(NativeSend((hresult, result, slots, excep_info, arg_err, finalization_error))) => {
+                DynComDispatchInvokeResult::from_core(
+                    hresult,
+                    result,
+                    slots,
+                    excep_info,
+                    arg_err,
+                    finalization_error,
+                )
+            }
             Err(err) => Err(err.into_py_err()),
         };
         if let Some(cleanup) = cleanup {

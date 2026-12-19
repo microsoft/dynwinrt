@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,721 complete safe
-> interface projections out of 7,929 eligible interfaces (72.15%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,718 complete safe
+> interface projections out of 7,929 eligible interfaces (72.12%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,721 / 7,929** complete safe census.
+**5,718 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -702,7 +702,7 @@ safe projection.
 
 The implemented Automation subset now provides:
 
-- VARIANT empty/null, signed/unsigned integers, float/double, exact
+- VARIANT empty/null, signed/unsigned integers, float/double, DATE, CY, DECIMAL, ERROR, exact
   `VARIANT_BOOL`, BSTR, IUnknown, IDispatch, and supported SAFEARRAY values;
 - PROPVARIANT scalar numeric/bool values, LPWSTR, CLSID, FILETIME, blob, and
   supported vectors;
@@ -721,9 +721,32 @@ The implemented Automation subset now provides:
 Complete inherited `IDispatch` now projects from real metadata.
 `GetIDsOfNames` retains its natural shared-count array surface, and `Invoke`
 takes `DynComDispatchParams` plus explicit LCID, flags, IID, and optional-output
-request options. XML Automation and Task Scheduler still stop at their own
-unsupported BYREF/InOut or nested-ownership contracts; support for `IDispatch`
-inheritance does not imply those derived interfaces are complete.
+request options. This exception does not make arbitrary optional outputs safe.
+
+Required mutable `[out] VARIANT*` uses a caller-owned `VariantInit` slot.
+On failure the slot drops without decoding the payload. On success the runtime
+validates it before transferring ownership to a `DynComVariant` (in declaration
+order for multiple outputs). `VariantClear` runs at final release, including
+on rejected output. Nested COM identities retain apartment and receiver
+subsystem context. See [IWbemContext::Next](https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemcontext-next)
+for the live BSTR plus VARIANT example.
+
+`DATE` preserves the original [Automation double](https://learn.microsoft.com/windows/win32/api/oleauto/nf-oleauto-varianttimetosystemtime)
+in years 100 through 9999, without time-zone conversion. `CY` is a signed
+64-bit count of ten-thousandths. `DECIMAL` overlays the header: `wReserved`
+holds `VT_DECIMAL`, followed by scale (0–28), sign (0 or 0x80), Hi32 and
+Lo64 at offsets 2, 3, 4 and 8. The 16-byte layout is identical on x86, x64
+and ARM64. `ERROR` holds a signed SCODE; `missing()` explicitly supplies
+`DISP_E_PARAMNOTFOUND` (0x80020004), not a default for optional aggregates.
+
+The pinned 71.0.14-preview census already included required VARIANT pointer
+outputs. Expanding payload tags adds no interfaces. Rejecting the optional
+`InvokeEx.pvarRes` output removes `IDispatchEx`, `IIE70DispatchEx` and
+`IIE80DispatchEx` from complete safe generation, leaving **5,718 / 7,929**
+(delta **-3**). `IWbemContext`, `IXMLDOMDocument`, `ITaskService`
+and `ITaskFolder` are complete. `IWbemClassObject.Get` still has InOut
+metadata and `IRegisteredTask` still fails complete projection; neither is
+promoted by scalar support.
 
 ### 6. SAFEARRAY
 
@@ -829,7 +852,7 @@ unsupported contracts. It does not solve every problem in the map above.
 | Pointer-sized values | `ISize`/`USize` select the correct x86/x64 ABI width and JavaScript uses `bigint`. |
 | Validated native POD layout | Architecture-specific sequential layouts and authoritative non-overlapping explicit layouts support primitive, enum, GUID, pointer-sized, nested POD, and fixed primitive-array fields. Layout computation checks packing, alignment, bounds, overflow, overlap, and recursive cycles for x86, x64, and ARM64. Both JavaScript and Python emit typed POD wrapper classes (`RECT`, `BIND_OPTS`, `WIN32_FIND_DATAW`, `RECTArray`, etc.) with named field accessors, live nested-struct and array sub-views, read-only `cbStruct` / `cb_struct` size-header enforcement, `.nativeStruct`/`.nativeArray` (Python `.native_struct`/`.native_array`) escape hatches, Python 3.12+ PEP 688 `memoryview` support on arrays, and deterministic `Symbol.dispose`/`using` & `with` release; qualified identity and exact size are checked before calls. |
 | Native unions | Architecture-specific overlapping fields are validated at offset zero. Only scalar/GUID/pointer/nested POD struct fields are accepted. JavaScript uses branded `DynComNativeUnion` values whose constructor requires an explicit active field. Union pointer inputs are supported; by-value unions, outputs without a discriminant contract, nested unions, bitfields, flexible arrays, and nested owned fields fail closed. |
-| VARIANT | Dedicated `DynComVariant` values support VT_EMPTY, VT_NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, exact VARIANT_BOOL, BSTR, UNKNOWN, DISPATCH, and supported `VT_ARRAY` values. Pointer-shaped input/output contracts retain their existing path. Required input-only `VARIANT`/`VARIANTARG` values may also lower by value: windows-rs establishes size/alignment 24/8 on x64 and 16/8 on i686, libffi receives an aggregate rather than a pointer, and a call-local `VariantCopy` protects shared storage and balances nested BSTR/interface ownership. Optional by-value metadata, output/InOut, BYREF, and unknown flags/tags fail before dispatch. |
+| VARIANT | Dedicated `DynComVariant` values support VT_EMPTY, VT_NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, DATE, CY, DECIMAL, ERROR, exact VARIANT_BOOL, BSTR, UNKNOWN, DISPATCH, and supported `VT_ARRAY` values. Pointer-shaped input/output contracts retain their existing path. Required input-only `VARIANT`/`VARIANTARG` values may also lower by value: windows-rs establishes size/alignment 24/8 on x64 and 16/8 on i686, libffi receives an aggregate rather than a pointer, and a call-local `VariantCopy` protects shared storage and balances nested BSTR/interface ownership. Optional by-value metadata, output/InOut, BYREF, and unknown flags/tags fail before dispatch. |
 | SAFEARRAY | Dedicated `DynComSafeArray` values support ranks 1–8, explicit signed lower bounds, typed scalar/bool/BSTR/interface/VARIANT elements, exact length/overflow/VARTYPE/element-width validation, lock/unlock, copy, and destruction. JavaScript preserves bounds rather than silently forcing zero-based arrays. |
 | PROPVARIANT | Dedicated `DynComPropVariant` values support empty/null, scalar integer/float/bool, LPWSTR, CLSID, FILETIME, BLOB, and vectors of numeric/bool/string/GUID/FILETIME values. Storage is zero-initialized and cleared exactly once with `PropVariantClear`; nested VT_VECTOR\|VT_VARIANT and unknown combinations fail closed. |
 | DISPPARAMS | Dedicated `DynComDispatchParams` owns deep-copied VARIANTARG values, reverses natural argument order for `IDispatch`, preserves named DISPIDs, and keeps descriptor/array pointers stable through the call. |
@@ -1014,7 +1037,7 @@ and `@microsoft/dynwinrt/com`.
 | Native pointers | Pointer width, depth preservation, borrowed pointers, handles, REFIID, known interface outputs, and 22 exact documented borrowed `HWND*` outputs | General nullable/required semantics, arbitrary pointee storage, unregistered HWND outputs, and all allocator contracts |
 | Counted buffers | Plain primitive/GUID/enum/POD elements plus exact owning COM-interface, BSTR, VARIANT, and `IEnumString` PWSTR elements with authoritative relations; input, caller output, actual/fetched length, generated fixed-capacity bytes, exact bounded two-call sizing, and exact CoTaskMem callee output | PROPVARIANT/SAFEARRAY/unknown pointer/resource elements, nested-owning POD, owning callee-allocated outer arrays without exact allocators, undocumented sizing loops, and ANSI output decoding |
 | Native layout | Metadata-driven POD structs plus tagged pointer-input unions with exact x86/x64/ARM64 layout; union fields overlap at offset zero and may contain only safe POD fields | By-value/output/nested unions without discriminant contracts, non-default or unknown packing, bitfields, flexible arrays, non-authoritative explicit offsets, and nested BSTR/interface/resource ownership |
-| VARIANT | Empty/null, scalar integer/float/bool, BSTR, UNKNOWN, DISPATCH, supported SAFEARRAY values, and authoritative counted input/output arrays with exact `VariantCopy`/`VariantClear` ownership | Optional aggregate defaults, bare aggregate output/InOut, BYREF, DECIMAL/DATE/CY/ERROR/RECORD and other VARTYPEs, Automation replacement, and arrays without exact count/ownership contracts |
+| VARIANT | Empty/null, scalar integer/float/bool, DATE, CY, DECIMAL, ERROR, BSTR, UNKNOWN, DISPATCH, supported SAFEARRAY values, and authoritative counted input/output arrays with exact `VariantCopy`/`VariantClear` ownership | Optional aggregate defaults, bare aggregate output/InOut, BYREF, RECORD and other VARTYPEs, Automation replacement, and arrays without exact count/ownership contracts |
 | DISPPARAMS / EXCEPINFO | Exact `IDispatch::Invoke` input/output contracts, dedicated JS wrappers, optional null outputs, deferred fill, and failure cleanup | Output/InOut DISPPARAMS, input/InOut EXCEPINFO, nested occurrences, and arbitrary deferred/function-pointer contracts |
 | SAFEARRAY | Rank 1–8, signed bounds, typed scalar/bool/BSTR/interface/VARIANT elements, SafeArray API validation and cleanup | Unsupported element VARTYPEs, rank > 8, untyped arrays whose VARTYPE cannot be proven, and Automation InOut replacement |
 | PROPVARIANT | Scalar numeric/bool, LPWSTR, CLSID, FILETIME, blob, and supported vectors with PropVariantClear | Nested VARIANT vectors, streams/interfaces, arrays, clipboard/storage types, BYREF, and unknown VARTYPEs |
@@ -1063,7 +1086,7 @@ the separate [Win32 contract layer](flat-win32-contracts.md).
 | Signed and unsigned enums/flags | Supported | Values up to unsigned 64-bit are preserved; 64-bit JavaScript values use `bigint`. |
 | Validated native POD structs | Supported subset | Exact x86/x64/ARM64 layouts; primitive, enum, GUID, pointer-sized, nested POD, and fixed primitive-array fields; by-value, pointer input, output, and in/out calls. Generated values are branded `DynComNativeStruct` objects, and output storage is zero-initialized. |
 | Validated native unions | Supported subset | Pointer inputs only, with exact architecture layout and an explicit active-field-branded `DynComNativeUnion`. Output/by-value/nested ownership shapes fail closed. |
-| VARIANT | Supported subset | Dedicated `DynComVariant`; supported tags are VT_EMPTY, VT_NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, BOOL, BSTR, UNKNOWN, DISPATCH, and arrays of supported SAFEARRAY elements. Pointer contracts remain distinct from required input-only by-value aggregates. |
+| VARIANT | Supported subset | Dedicated `DynComVariant`; supported tags are VT_EMPTY, VT_NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, DATE, CY, DECIMAL, ERROR, BOOL, BSTR, UNKNOWN, DISPATCH, and arrays of supported SAFEARRAY elements. Pointer contracts remain distinct from required input-only by-value aggregates. |
 | SAFEARRAY | Supported subset | `DynComSafeArray` preserves rank/bounds and validates VARTYPE and element width through SafeArray APIs. Supported elements are the scalar integer/float family, VARIANT_BOOL, BSTR, IUnknown, IDispatch, and VARIANT. |
 | PROPVARIANT | Supported subset | `DynComPropVariant` supports the scalar family, LPWSTR, CLSID, FILETIME, BLOB, and vectors of numeric/bool/string/GUID/FILETIME elements. |
 | FORMATETC / STGMEDIUM | Supported HGLOBAL subset | `DynComFormatEtc.hglobal()` represents one exact DVASPECT with `ptd == NULL`; `DynComStgMedium.hglobal()` copies bytes into call-local movable HGLOBAL storage. Outputs are copied before `ReleaseStgMedium`, `GetDataHere` rejects replacement of caller-owned storage, and generated `IDataObject::SetData` and `IOleCache::SetData` (including `IOleCache2`) fix `fRelease` to `FALSE`. |
@@ -1149,7 +1172,7 @@ of every type in the 24 MB metadata file.
 
 | Type or shape | Affected common APIs | Why it is unsupported | Basis |
 |---|---|---|---|
-| Unsupported `VARIANT` alternatives, aggregate directions, and BYREF/InOut | Automation APIs | Required input-only by-value VARIANT is supported. Optional aggregate defaults, bare aggregate output/InOut, DATE, DECIMAL, CY, ERROR, RECORD, unsupported flags, and every BYREF/InOut combination fail closed until their lifetime/replacement contracts are proven. | Runtime validation + Win32 winmd signatures |
+| Unsupported `VARIANT` alternatives, aggregate directions, and BYREF/InOut | Automation APIs | Required input-only by-value VARIANT is supported. Optional aggregate defaults, bare aggregate output/InOut, RECORD, unsupported flags, and every BYREF/InOut combination fail closed until their lifetime/replacement contracts are proven. | Runtime validation + Win32 winmd signatures |
 | Unsupported `DISPPARAMS` / `EXCEPINFO` shapes | Automation APIs outside exact `IDispatch::Invoke` | Output/InOut DISPPARAMS, input/InOut EXCEPINFO, nested compounds, reinstalled deferred callbacks, and unrelated function-pointer contracts fail closed. | Runtime validation + Win32 winmd signature |
 | Unsupported `PROPVARIANT` alternatives | Property System | Streams/interfaces, arrays, clipboard/storage alternatives, nested VT_VECTOR\|VT_VARIANT, BYREF, and unknown combinations are rejected. | Runtime validation + Win32 winmd signature |
 | Native structs with nested owned pointers outside dedicated contracts | Storage and Shell APIs | `STATSTG` has a dedicated output-only model that adopts and frees its CoTaskMem name on every success and failure path. Arbitrary nested pointer structs still fail closed. | Runtime ownership tests + Win32 winmd signature |
@@ -1686,13 +1709,14 @@ audio method contracts promote five more interfaces, bringing that census to
 5,696. The exact `IMMDevice::Activate` and `GetId` contracts promote one more
 complete interface, bringing that census to 5,697, unchanged by PR2 completion
 and PR3 copy-only facades. PR4's explicit overload names move 24 previously
-raw-metadata-complete interfaces into the safe set, bringing the current
-literal census to **5,721 / 7,929 = 72.152857%**. The result remains above the
+raw-metadata-complete interfaces into the safe set, bringing that census to
+5,721. Rejecting unmodeled optional VARIANT outputs brings the current
+literal census to **5,718 / 7,929 = 72.115021%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,721, or coverage
+if the denominator changes, complete generation drops below 5,718, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot
@@ -1751,7 +1775,7 @@ against the resolved namespace.
 | 11 | `IDropTarget` | 4,368 | 57 | Yes | Generates for client calls and dynamic JavaScript implementation; live E2E covers by-value `POINTL`, scalar/InOut callback ABI, libffi dispatch, and multi-interface QueryInterface |
 | 12 | `IShellFolder` | 4,056 | 33 | Yes | Fail closed: untyped PIDL output ownership (and later `STRRET` union ABI) |
 | 13 | `IFileDialog` | 4,048 | 98 | Yes | Generates; inherited methods tested through `IFileOpenDialog` |
-| 14 | `IXMLDOMDocument` | 3,784 | 46 | Yes | Fail closed: inherited unsupported Automation shapes beyond scalar VARIANT |
+| 14 | `IXMLDOMDocument` | 3,784 | 46 | Yes | Complete generation; runtime VARIANT tags are validated |
 | 15 | `ID2D1Factory` | 3,752 | 92 | Yes | Generates; requires flat factory acquisition and native input structs |
 | 16 | `IDWriteFactory` | 3,712 | 76 | Yes | Generates; requires flat factory acquisition |
 | 17 | `IStream` via `IID_IStream` | 3,560 | 41 | Yes | Generates completely; WIC live coverage exercises inherited buffers, seek, `STATSTG`, and Clone HRESULT propagation |
@@ -1767,7 +1791,7 @@ against the resolved namespace.
 | 27 | `ICoreWebView2` | 1,608 | 35 | **No** | Defined in WebView2 metadata, not Windows.Win32.winmd |
 | 28 | `IFileSaveDialog` | 1,188 | 96 | Yes | Generates; live test still needed |
 | 29 | `IFileOperation` | 768 | 79 | Yes | Generates and live-tested |
-| 30 | `ITaskService` | 461 | 72 | Yes | Fail closed: inherited unsupported Automation shapes |
+| 30 | `ITaskService` | 461 | 72 | Yes | Complete generation; runtime VARIANT tags are validated |
 
 ### What the snapshot shows
 
