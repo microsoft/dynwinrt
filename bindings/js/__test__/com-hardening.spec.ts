@@ -182,6 +182,60 @@ test('enterComApartment and coUninitialize balance apartments and switch STA/MTA
   t.regex(child.stdout, /com-apartment-ok/)
 })
 
+test('Automation scalar tags and exact payloads survive nested VARIANT copies', (t) => {
+  const originals = [
+    DynComVariant.date(-1.25),
+    DynComVariant.currency(-(1n << 63n)),
+    DynComVariant.decimal(28, true, 0xffffffff, (1n << 64n) - 1n),
+    DynComVariant.error(-2147483648),
+    DynComVariant.missing(),
+  ]
+  const array = DynComSafeArray.variant(originals)
+  for (const value of originals) value.release()
+  const outer = DynComVariant.safeArray(array)
+  array.release()
+  const carrier = DynCom.variant(outer)
+  outer.release()
+  const copy = DynCom.takeVariant(carrier)
+  t.throws(() => DynCom.takeVariant(carrier))
+  carrier.release()
+  const nested = copy.toSafeArray()
+  copy.release()
+  const values = nested.toVariants()
+  nested.release()
+  try {
+    t.deepEqual(values.map((value) => value.vt), [7, 6, 14, 10, 10])
+    t.deepEqual(values.map((value) => value.kind), ['date', 'currency', 'decimal', 'error', 'error'])
+    for (const value of values) t.is(value.vt, value.vartype)
+    t.is(values[0].toDate(), -1.25)
+    t.is(values[1].toCurrency(), -(1n << 63n))
+    t.deepEqual(values[2].toDecimal(), { scale: 28, sign: true, hi32: 0xffffffff, lo64: (1n << 64n) - 1n })
+    t.is(values[3].toError(), -2147483648)
+    t.is(values[4].toError(), 0x80020004 | 0)
+    t.throws(() => values[0].toNumber())
+    t.throws(() => values[1].toBigint())
+    t.throws(() => values[2].toCurrency())
+    t.throws(() => values[3].toDecimal())
+    t.throws(() => values[4].toDate())
+    t.throws(() => values[0].toError())
+  } finally {
+    for (const value of values) value.release()
+  }
+  t.throws(() => values[0].vt, { message: /released/ })
+  t.throws(() => values[2].toDecimal(), { message: /released/ })
+})
+
+test('Automation scalar constructors reject invalid ranges without narrowing', (t) => {
+  for (const value of [NaN, Infinity, -Infinity, -657435, 2958466]) t.throws(() => DynComVariant.date(value))
+  for (const value of [-(1n << 63n) - 1n, 1n << 63n]) t.throws(() => DynComVariant.currency(value))
+  for (const value of [-1, 29, 256, 0.5, NaN]) t.throws(() => DynComVariant.decimal(value, false, 0, 0n))
+  for (const value of [-1, 0x100000000, 0.5, Infinity]) t.throws(() => DynComVariant.decimal(0, false, value, 0n))
+  for (const value of [-1n, 1n << 64n]) t.throws(() => DynComVariant.decimal(0, false, 0, value))
+  for (const value of [-2147483649, 2147483648, 0.5, NaN]) t.throws(() => DynComVariant.error(value))
+  t.throws(() => DynComVariant.decimal(0, 1 as unknown as boolean, 0, 0n))
+  t.throws(() => DynComVariant.currency(1 as unknown as bigint))
+})
+
 test('strict numeric validation closes Classic COM coercion holes', (t) => {
   // char16 rejects out-of-range, negative, fractional, and non-finite inputs.
   t.is(DynCom.toNumber(DynCom.char16(0)), 0)

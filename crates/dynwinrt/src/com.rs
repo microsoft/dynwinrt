@@ -6913,7 +6913,7 @@ fn validate_automation_contracts(
             && parameter.direction != ComParameterDirection::In
         {
             return Err(invalid_argument(
-                "by-value VARIANT is input-only; pointer output and InOut contracts remain unsupported",
+                "by-value VARIANT is input-only; outputs require VARIANT* and InOut is unsupported",
             ));
         }
     }
@@ -11040,9 +11040,25 @@ mod tests {
         input: *const windows::Win32::System::Variant::VARIANT,
         output: *mut windows::Win32::System::Variant::VARIANT,
     ) -> windows_core::HRESULT {
+        if unsafe { automation::variant_vartype_for_test(output) } != 0 {
+            return windows_core::HRESULT(0x8000ffffu32 as i32);
+        }
         match unsafe { windows::Win32::System::Variant::VariantCopy(output, input) } {
             Ok(()) => windows_core::HRESULT(0),
             Err(error) => error.code(),
+        }
+    }
+
+    unsafe extern "system" fn copy_variant_then_fail(
+        this: *mut c_void,
+        input: *const windows::Win32::System::Variant::VARIANT,
+        output: *mut windows::Win32::System::Variant::VARIANT,
+    ) -> windows_core::HRESULT {
+        let status = unsafe { copy_variant_value(this, input, output) };
+        if status.is_err() {
+            status
+        } else {
+            windows_core::HRESULT(0x80004005u32 as i32)
         }
     }
 
@@ -11449,7 +11465,7 @@ mod tests {
         unsafe {
             automation::set_variant_vartype_for_test(
                 variant,
-                windows::Win32::System::Variant::VT_DATE.0,
+                windows::Win32::System::Variant::VT_HRESULT.0,
             );
             (*info).pfnDeferredFillIn = Some(deferred_fill_success);
         }
@@ -11474,7 +11490,7 @@ mod tests {
         unsafe {
             automation::set_variant_vartype_for_test(
                 variant,
-                windows::Win32::System::Variant::VT_DATE.0,
+                windows::Win32::System::Variant::VT_HRESULT.0,
             );
             *output = call.output;
         }
@@ -11491,7 +11507,7 @@ mod tests {
             *output = call.output;
             automation::set_variant_vartype_for_test(
                 variant,
-                windows::Win32::System::Variant::VT_DATE.0,
+                windows::Win32::System::Variant::VT_HRESULT.0,
             );
         }
         windows_core::HRESULT(0)
@@ -11515,7 +11531,7 @@ mod tests {
         unsafe {
             automation::set_variant_vartype_for_test(
                 variant,
-                windows::Win32::System::Variant::VT_DATE.0,
+                windows::Win32::System::Variant::VT_HRESULT.0,
             );
         }
         call.output
@@ -14756,6 +14772,41 @@ mod tests {
     }
 
     #[test]
+    fn variant_output_releases_owned_interface_on_failure_or_last_drop() {
+        let table = MetadataTable::new();
+        let tracked = TrackedComObject {
+            vtable: &TRACKED_VTABLE,
+            addrefs: AtomicU32::new(0),
+            releases: AtomicU32::new(0),
+        };
+        let raw = (&tracked as *const TrackedComObject).cast_mut().cast();
+        let input = Value::Variant(VariantValue::from_unknown(unsafe {
+            IUnknown::from_raw_borrowed(&raw)
+        }));
+        let invoke = |method| {
+            invoke_test_pod(
+                method,
+                MethodSignature::new(&table)
+                    .add_in(Type::variant())
+                    .add_out(Type::variant()),
+                std::slice::from_ref(&input),
+            )
+        };
+        assert!(invoke(copy_variant_then_fail as *mut c_void).is_err());
+        assert_eq!(tracked.addrefs.load(Ordering::Relaxed), 2);
+        assert_eq!(tracked.releases.load(Ordering::Relaxed), 1);
+        let outputs = invoke(copy_variant_value as *mut c_void).unwrap();
+        assert!(
+            matches!(outputs.as_slice(), [Value::Variant(value)] if value.may_hold_com_interfaces())
+        );
+        drop(input);
+        assert_eq!(tracked.addrefs.load(Ordering::Relaxed), 3);
+        assert_eq!(tracked.releases.load(Ordering::Relaxed), 2);
+        drop(outputs);
+        assert_eq!(tracked.releases.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn automation_values_roundtrip_through_fake_com_vtables() {
         let table = MetadataTable::new();
 
@@ -14979,7 +15030,7 @@ mod tests {
         unsafe {
             automation::set_variant_vartype_for_test(
                 unsupported.raw_mut(),
-                windows::Win32::System::Variant::VT_DATE.0,
+                windows::Win32::System::Variant::VT_HRESULT.0,
             )
         };
         let error = invoke_test_pod(
@@ -18054,19 +18105,23 @@ mod tests {
             })
         })?;
 
-        // Pass an unmodeled VARTYPE (VT_DATE = 7) directly through the native vtable
+        // Pass an unmodeled VARTYPE (VT_HRESULT = 25) directly through the native vtable
         // to prove default sinks preserve raw pointer passthrough without rejecting it.
-        let mut raw_date = unsafe { windows::Win32::System::Variant::VariantInit() };
-        unsafe { automation::set_variant_vartype_for_test(&mut raw_date, 7) };
-        let expected_addr = (&raw_date as *const windows::Win32::System::Variant::VARIANT) as usize;
+        let mut raw_unsupported = unsafe { windows::Win32::System::Variant::VariantInit() };
+        unsafe { automation::set_variant_vartype_for_test(&mut raw_unsupported, 25) };
+        let expected_addr =
+            (&raw_unsupported as *const windows::Win32::System::Variant::VARIANT) as usize;
         let vtable = unsafe { *(sink.as_raw() as *const *const *const c_void) };
         let invoke: unsafe extern "system" fn(
             *mut c_void,
             *const windows::Win32::System::Variant::VARIANT,
         ) -> HRESULT = unsafe { std::mem::transmute(*vtable.add(3)) };
-        assert_eq!(unsafe { invoke(sink.as_raw(), &raw_date) }, HRESULT(0));
+        assert_eq!(
+            unsafe { invoke(sink.as_raw(), &raw_unsupported) },
+            HRESULT(0)
+        );
         assert_eq!(observed_ptr.load(Ordering::SeqCst), expected_addr);
-        let _ = unsafe { windows::Win32::System::Variant::VariantClear(&mut raw_date) };
+        let _ = unsafe { windows::Win32::System::Variant::VariantClear(&mut raw_unsupported) };
         Ok(())
     }
 
