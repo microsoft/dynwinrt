@@ -73,7 +73,7 @@ const comExports = new Set([
   'getErrorInfo',
   'initializeCom',
 ])
-const comTypeAliases = ['DynWinRTValue', 'WinGUID']
+const comTypeAliases = ['DynWinRTValue', 'WinGUID', 'DynComDecimal']
 const opaqueComTypes = new Set(['DynComAllocation'])
 const comTypeExports = [
   ...[...comExports].filter((name) => !opaqueComTypes.has(name)),

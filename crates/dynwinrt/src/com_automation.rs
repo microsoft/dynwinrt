@@ -10,10 +10,14 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{FILETIME, SysAllocStringLen, VARIANT_BOOL},
+        Foundation::{
+            DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, DISP_E_PARAMNOTFOUND, FILETIME,
+            SysAllocStringLen, VARIANT_BOOL,
+        },
         System::{
             Com::{
-                BLOB, CoTaskMemAlloc, DISPPARAMS, EXCEPINFO, IDispatch, SAFEARRAY, SAFEARRAYBOUND,
+                BLOB, CY, CoTaskMemAlloc, DISPPARAMS, EXCEPINFO, IDispatch, SAFEARRAY,
+                SAFEARRAYBOUND,
                 StructuredStorage::{
                     CABOOL, CAC, CACLSID, CADBL, CAFILETIME, CAFLT, CAH, CAI, CAL, CALPWSTR, CAUB,
                     CAUH, CAUI, CAUL, PROPVARIANT, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -27,10 +31,10 @@ use windows::{
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BLOB, VT_BOOL, VT_BSTR,
-                VT_BYREF, VT_CLSID, VT_DISPATCH, VT_EMPTY, VT_FILETIME, VT_I1, VT_I2, VT_I4, VT_I8,
-                VT_INT, VT_LPWSTR, VT_NULL, VT_R4, VT_R8, VT_TYPEMASK, VT_UI1, VT_UI2, VT_UI4,
-                VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT, VT_VECTOR, VariantClear, VariantCopy,
-                VariantInit,
+                VT_BYREF, VT_CLSID, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
+                VT_FILETIME, VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_LPWSTR, VT_NULL, VT_R4, VT_R8,
+                VT_TYPEMASK, VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT,
+                VT_VECTOR, VariantClear, VariantCopy, VariantInit,
             },
         },
     },
@@ -44,6 +48,16 @@ const E_OUTOFMEMORY: windows_core::HRESULT = windows_core::HRESULT(0x8007000Eu32
 const MAX_SAFEARRAY_RANK: usize = 8;
 const MAX_VARIANT_INSPECT_DEPTH: usize = 16;
 const MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS: usize = 4096;
+
+const _: () = {
+    assert!(size_of::<DECIMAL>() == 16);
+    assert!(align_of::<DECIMAL>() == 8);
+    assert!(std::mem::offset_of!(DECIMAL, wReserved) == 0);
+    assert!(std::mem::offset_of!(DECIMAL, Anonymous1) == 2);
+    assert!(std::mem::offset_of!(DECIMAL_0_0, sign) == 1);
+    assert!(std::mem::offset_of!(DECIMAL, Hi32) == 4);
+    assert!(std::mem::offset_of!(DECIMAL, Anonymous2) == 8);
+};
 
 fn invalid_argument(message: impl AsRef<str>) -> result::Error {
     result::Error::WindowsError(windows_core::Error::new(E_INVALIDARG, message.as_ref()))
@@ -73,6 +87,10 @@ pub enum VariantType {
     UInt,
     F32,
     F64,
+    Date,
+    Currency,
+    Decimal,
+    Error,
     Bool,
     Bstr,
     Unknown,
@@ -97,6 +115,10 @@ impl VariantType {
             Self::UInt => VT_UINT.0,
             Self::F32 => VT_R4.0,
             Self::F64 => VT_R8.0,
+            Self::Date => VT_DATE.0,
+            Self::Currency => VT_CY.0,
+            Self::Decimal => VT_DECIMAL.0,
+            Self::Error => VT_ERROR.0,
             Self::Bool => VT_BOOL.0,
             Self::Bstr => VT_BSTR.0,
             Self::Unknown => VT_UNKNOWN.0,
@@ -121,6 +143,15 @@ pub enum VariantData {
     UInt(u32),
     F32(f32),
     F64(f64),
+    Date(f64),
+    Currency(i64),
+    Decimal {
+        scale: u8,
+        sign: bool,
+        hi32: u32,
+        lo64: u64,
+    },
+    Error(i32),
     Bool(bool),
     Bstr(String),
     Unknown(Option<IUnknown>),
@@ -145,6 +176,21 @@ impl std::fmt::Debug for VariantData {
             Self::UInt(value) => formatter.debug_tuple("UInt").field(value).finish(),
             Self::F32(value) => formatter.debug_tuple("F32").field(value).finish(),
             Self::F64(value) => formatter.debug_tuple("F64").field(value).finish(),
+            Self::Date(value) => formatter.debug_tuple("Date").field(value).finish(),
+            Self::Currency(value) => formatter.debug_tuple("Currency").field(value).finish(),
+            Self::Decimal {
+                scale,
+                sign,
+                hi32,
+                lo64,
+            } => formatter
+                .debug_struct("Decimal")
+                .field("scale", scale)
+                .field("sign", sign)
+                .field("hi32", hi32)
+                .field("lo64", lo64)
+                .finish(),
+            Self::Error(value) => formatter.debug_tuple("Error").field(value).finish(),
             Self::Bool(value) => formatter.debug_tuple("Bool").field(value).finish(),
             Self::Bstr(value) => formatter.debug_tuple("Bstr").field(value).finish(),
             Self::Unknown(value) => formatter
@@ -338,6 +384,7 @@ impl Drop for ReentrantThreadGuard<'_> {
 }
 
 struct VariantInner {
+    // windows-rs VARIANT::drop calls VariantClear, including on failed out calls.
     raw: UnsafeCell<VARIANT>,
     access_lock: ReentrantThreadLock,
 }
@@ -350,12 +397,6 @@ pub(crate) struct VariantNativeGuard<'a> {
 impl VariantNativeGuard<'_> {
     pub(crate) fn as_raw(&self) -> *const VARIANT {
         self.raw
-    }
-}
-
-impl Drop for VariantInner {
-    fn drop(&mut self) {
-        let _ = unsafe { VariantClear(self.raw.get()) };
     }
 }
 
@@ -534,6 +575,59 @@ impl VariantValue {
         result
     }
 
+    /// OLE Automation days relative to 1899-12-30, with no time-zone conversion.
+    pub fn date(value: f64) -> result::Result<Self> {
+        validate_date(value)?;
+        let result = Self::empty();
+        unsafe {
+            result.set_vartype(VT_DATE);
+            result.payload_mut().date = value;
+        }
+        Ok(result)
+    }
+
+    /// Signed count of ten-thousandths, not whole currency units.
+    pub fn currency(value: i64) -> Self {
+        let result = Self::empty();
+        unsafe {
+            result.set_vartype(VT_CY);
+            result.payload_mut().cyVal = CY { int64: value };
+        }
+        result
+    }
+
+    pub fn decimal(scale: u8, sign: bool, hi32: u32, lo64: u64) -> result::Result<Self> {
+        let fields = DECIMAL_0_0 {
+            scale,
+            sign: if sign { 0x80 } else { 0 },
+        };
+        validate_decimal(fields)?;
+        let result = Self::empty();
+        // Unlike normal payloads, DECIMAL overlays the entire VARIANT header.
+        unsafe {
+            (*result.raw_mut()).Anonymous.decVal = DECIMAL {
+                wReserved: VT_DECIMAL.0,
+                Anonymous1: DECIMAL_0 { Anonymous: fields },
+                Hi32: hi32,
+                Anonymous2: DECIMAL_1 { Lo64: lo64 },
+            };
+        }
+        Ok(result)
+    }
+
+    pub fn error(scode: i32) -> Self {
+        let result = Self::empty();
+        unsafe {
+            result.set_vartype(VT_ERROR);
+            result.payload_mut().scode = scode;
+        }
+        result
+    }
+
+    pub fn missing() -> Self {
+        Self::error(DISP_E_PARAMNOTFOUND.0)
+    }
+
     pub fn from_bool(value: bool) -> Self {
         let result = Self::empty();
         unsafe {
@@ -590,7 +684,7 @@ impl VariantValue {
     }
 
     pub fn variant_type(&self) -> result::Result<VariantType> {
-        variant_type(self.vartype())
+        validated_variant_type(unsafe { &*self.raw() })
     }
 
     pub fn vartype(&self) -> u16 {
@@ -631,6 +725,19 @@ impl VariantValue {
             VariantType::UInt => VariantData::UInt(unsafe { payload.uintVal }),
             VariantType::F32 => VariantData::F32(unsafe { payload.fltVal }),
             VariantType::F64 => VariantData::F64(unsafe { payload.dblVal }),
+            VariantType::Date => VariantData::Date(unsafe { payload.date }),
+            VariantType::Currency => VariantData::Currency(unsafe { payload.cyVal.int64 }),
+            VariantType::Error => VariantData::Error(unsafe { payload.scode }),
+            VariantType::Decimal => {
+                let decimal = unsafe { (*self.raw()).Anonymous.decVal };
+                let fields = unsafe { decimal.Anonymous1.Anonymous };
+                VariantData::Decimal {
+                    scale: fields.scale,
+                    sign: fields.sign == 0x80,
+                    hi32: decimal.Hi32,
+                    lo64: unsafe { decimal.Anonymous2.Lo64 },
+                }
+            }
             VariantType::Bool => {
                 let value = unsafe { payload.boolVal.0 };
                 if !matches!(value, 0 | -1) {
@@ -818,10 +925,41 @@ pub(crate) unsafe fn copy_variant_slot(
 }
 
 fn validate_raw_variant(raw: &VARIANT) -> result::Result<()> {
+    validated_variant_type(raw).map(|_| ())
+}
+
+fn validate_date(value: f64) -> result::Result<()> {
+    // Years 100..=9999. The fractional part of a negative DATE is time of day.
+    if !(value > -657435.0 && value < 2958466.0) {
+        return Err(invalid_argument(
+            "DATE must be finite and in years 100 through 9999",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_decimal(fields: DECIMAL_0_0) -> result::Result<()> {
+    if fields.scale > 28 || !matches!(fields.sign, 0 | 0x80) {
+        return Err(invalid_argument(
+            "DECIMAL requires scale 0..=28 and sign 0 or 0x80",
+        ));
+    }
+    Ok(())
+}
+
+fn validated_variant_type(raw: &VARIANT) -> result::Result<VariantType> {
     let record = unsafe {
         &*((&raw.Anonymous.Anonymous as *const ManuallyDrop<VARIANT_0_0>).cast::<VARIANT_0_0>())
     };
-    variant_type(record.vt.0).map(|_| ())
+    let typ = variant_type(record.vt.0)?;
+    match typ {
+        VariantType::Date => validate_date(unsafe { record.Anonymous.date })?,
+        VariantType::Decimal => {
+            validate_decimal(unsafe { raw.Anonymous.decVal.Anonymous1.Anonymous })?
+        }
+        _ => {}
+    }
+    Ok(typ)
 }
 
 struct DispatchParamsInner {
@@ -1158,6 +1296,10 @@ fn decode_variant_type(vartype: u16) -> Option<VariantType> {
         value if value == VT_UINT.0 => VariantType::UInt,
         value if value == VT_R4.0 => VariantType::F32,
         value if value == VT_R8.0 => VariantType::F64,
+        value if value == VT_DATE.0 => VariantType::Date,
+        value if value == VT_CY.0 => VariantType::Currency,
+        value if value == VT_DECIMAL.0 => VariantType::Decimal,
+        value if value == VT_ERROR.0 => VariantType::Error,
         value if value == VT_BOOL.0 => VariantType::Bool,
         value if value == VT_BSTR.0 => VariantType::Bstr,
         value if value == VT_UNKNOWN.0 => VariantType::Unknown,
@@ -1295,6 +1437,10 @@ fn raw_variant_may_hold_com_interfaces_bounded(raw: &VARIANT, depth: usize) -> b
             | VariantType::U64
             | VariantType::F32
             | VariantType::F64
+            | VariantType::Date
+            | VariantType::Currency
+            | VariantType::Decimal
+            | VariantType::Error
             | VariantType::Bool
             | VariantType::Bstr,
         ) => false,
@@ -3249,9 +3395,56 @@ mod tests {
     }
 
     #[test]
+    fn automation_scalars_preserve_exact_native_values() {
+        for value in [
+            VariantValue::date(-657434.75).unwrap(),
+            VariantValue::currency(i64::MIN),
+            VariantValue::decimal(28, true, u32::MAX, u64::MAX).unwrap(),
+            VariantValue::error(i32::MAX),
+            VariantValue::missing(),
+        ] {
+            assert!(!value.may_hold_com_interfaces());
+            let copy = unsafe { VariantValue::from_owned_raw(value.copy_raw().unwrap()) }.unwrap();
+            assert_eq!(copy.vartype(), value.vartype());
+            match copy.data().unwrap() {
+                VariantData::Date(date) => assert_eq!(date, -657434.75),
+                VariantData::Currency(cy) => assert_eq!(cy, i64::MIN),
+                VariantData::Decimal {
+                    scale,
+                    sign,
+                    hi32,
+                    lo64,
+                } => {
+                    assert_eq!((scale, sign, hi32, lo64), (28, true, u32::MAX, u64::MAX));
+                    let bytes = unsafe { std::slice::from_raw_parts(copy.raw().cast::<u8>(), 16) };
+                    assert_eq!(&bytes[..4], &[14, 0, 28, 0x80]);
+                }
+                VariantData::Error(code) => assert!(matches!(code, i32::MAX | -2147352572)),
+                other => panic!("unexpected {other:?}"),
+            }
+            let mut raw = copy.copy_raw().unwrap();
+            unsafe { VariantClear(&mut raw) }.unwrap();
+        }
+        for date in [f64::NAN, f64::INFINITY, -657435.0, 2958466.0] {
+            assert!(VariantValue::date(date).is_err());
+        }
+        assert!(VariantValue::decimal(29, false, 0, 0).is_err());
+        let invalid = VariantValue::decimal(0, false, 0, 0).unwrap();
+        unsafe {
+            (*invalid.raw_mut())
+                .Anonymous
+                .decVal
+                .Anonymous1
+                .Anonymous
+                .sign = 1
+        };
+        assert!(invalid.validate_supported().is_err());
+    }
+
+    #[test]
     fn byref_and_next_unsupported_variant_fail_closed() {
         assert!(variant_type(VT_BYREF.0 | VT_I4.0).is_err());
-        assert!(variant_type(windows::Win32::System::Variant::VT_DATE.0).is_err());
+        assert!(variant_type(windows::Win32::System::Variant::VT_RECORD.0).is_err());
     }
 
     #[test]
@@ -3753,7 +3946,7 @@ mod tests {
         assert_eq!(addref_calls.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(release_calls.load(AtomicOrdering::SeqCst), 0);
 
-        // SAFEARRAY(VARIANT) containing unsupported [VT_DATE, scalar] fails closed -> true
+        // A DATE inside SAFEARRAY(VARIANT) has no interface ownership.
         let sa_with_date = SafeArrayValue::new(
             SafeArrayElementType::Variant,
             vec![SafeArrayBound::new(0, 2).unwrap()],
@@ -3769,7 +3962,7 @@ mod tests {
             set_variant_vartype_for_test(first, VT_DATE.0);
             guard.finish().unwrap();
         }
-        assert!(sa_with_date.may_hold_com_interfaces());
+        assert!(!sa_with_date.may_hold_com_interfaces());
 
         // Oversized SAFEARRAY(VARIANT) (> MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS) fails closed -> true
         let oversized_count = MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS + 1;
@@ -3849,7 +4042,7 @@ mod tests {
                     .into_explicit();
 
             let check_all = || {
-                assert!(raw_variant_may_hold_com_interfaces_bounded(
+                assert!(!raw_variant_may_hold_com_interfaces_bounded(
                     unsafe { &*(raw_date_ptr as *const VARIANT) },
                     0
                 ));

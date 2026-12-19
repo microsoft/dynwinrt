@@ -76,6 +76,7 @@ from com import (
     IWICBitmap,
     IWICImagingFactory,
     IWICStream,
+    IWbemContext,
     POINTL,
     PROPERTYKEY,
     RECT,
@@ -192,6 +193,16 @@ def check_shell_store_stream_data(
         hr_c, canon_fmt = data_obj.get_canonical_format_etc(fmt)
         assert_type(hr_c, int)
         assert_type(canon_fmt, DynComFormatEtc)
+
+
+def check_variant_outputs(context: IWbemContext) -> None:
+    context.set_value("sample", 0, DynComVariant.from_decimal(28, True, 42, 1))
+    assert_type(context.get_value("sample", 0), DynComVariant)
+    assert_type(context.next(0), tuple[str, DynComVariant])
+    assert_type(context.get_value("sample", 0).to_decimal(), tuple[int, bool, int, int])
+    assert_type(DynComVariant.from_currency(-10000).to_currency(), int)
+    assert_type(DynComVariant.from_date(-2.75).to_date(), float)
+    assert_type(DynComVariant.missing().to_error(), int)
 
 
 def check_dispatch_wic_infra_interop(

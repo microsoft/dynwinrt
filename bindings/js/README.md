@@ -689,6 +689,16 @@ const { initializeCom, projectAs } = require('@microsoft/dynwinrt/com');
 initializeCom(1); // MTA
 ```
 
+`DynComVariant.vt` (alias of `vartype`) exposes the numeric Automation tag.
+Use the matching accessor; these values do not coerce to ordinary numeric tags:
+
+| Constructor | Accessor | Representation |
+| --- | --- | --- |
+| `date(-1.25)` | `toDate()` | Raw OLE DATE number, strictly between -657435 and 2958466, not a JavaScript `Date`. |
+| `currency(-12345n)` | `toCurrency()` | Signed 64-bit `bigint` in ten-thousandths of a currency unit. |
+| `decimal(2, true, 0, 123n)` | `toDecimal()` | `DynComDecimal`: scale 0–28, boolean sign (`true` is negative), unsigned 32-bit `hi32` number and unsigned 64-bit `lo64` bigint forming the 96-bit magnitude. |
+| `error(-1)` or `missing()` | `toError()` | Signed 32-bit SCODE. `missing()` is `VT_ERROR` with `DISP_E_PARAMNOTFOUND` for an omitted Automation argument. |
+
 Generated safe COM bindings emit typed POD wrapper classes with named field
 accessors, live nested/array sub-views, and read-only `cbStruct` enforcement,
 and implement `release()`, `dispose()`, and `[Symbol.dispose]()` (`using`).

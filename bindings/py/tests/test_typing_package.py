@@ -38,6 +38,37 @@ def test_installed_public_stubs_include_auto_init():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_installed_com_variant_scalar_types(tmp_path):
+    consumer = tmp_path / "variant_consumer.py"
+    consumer.write_text(
+        """
+from typing import assert_type
+from dynwinrt.com import DynComVariant
+
+assert_type(DynComVariant.from_date(-1.25).to_date(), float)
+assert_type(DynComVariant.from_currency(12345).to_currency(), int)
+decimal = DynComVariant.from_decimal(scale=2, sign=True, hi32=0, lo64=123)
+assert_type(decimal.to_decimal(), tuple[int, bool, int, int])
+assert_type(decimal.vt, int)
+assert_type(DynComVariant.from_error(-1).to_error(), int)
+assert_type(DynComVariant.missing(), DynComVariant)
+
+DynComVariant.from_date("today")  # type: ignore[arg-type]
+DynComVariant.from_currency(1.25)  # type: ignore[arg-type]
+DynComVariant.from_decimal(1, 0, 0, 0)  # type: ignore[arg-type]
+DynComVariant.from_error("missing")  # type: ignore[arg-type]
+wrong: tuple[int, int, bool, int] = decimal.to_decimal()  # type: ignore[assignment]
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "mypy", "--strict", "--no-incremental",
+         "--cache-dir", str(tmp_path / "cache"), str(consumer)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_wheel_exports_async_event_scope_without_changing_native_exports():
     stub = (Path(dynwinrt.__file__).parent / "__init__.pyi").read_text(encoding="utf-8")
     assert "class AsyncEventScope:" in stub

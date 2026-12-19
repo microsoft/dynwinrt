@@ -5086,7 +5086,7 @@ Windows.Win32.System.Ole,ICreateTypeInfo2,0002040e-0000-0000-c000-000000000046,f
 Windows.Win32.System.Ole,ICreateTypeLib,00020406-0000-0000-c000-000000000046,true,standard_derived,
 Windows.Win32.System.Ole,ICreateTypeLib2,0002040f-0000-0000-c000-000000000046,true,standard_derived,
 Windows.Win32.System.Ole,IDispError,a6ef9861-c720-11d0-9337-00a0c90dcaa9,true,standard_derived,
-Windows.Win32.System.Ole,IDispatchEx,a6ef9860-c720-11d0-9337-00a0c90dcaa9,true,standard_derived,
+Windows.Win32.System.Ole,IDispatchEx,a6ef9860-c720-11d0-9337-00a0c90dcaa9,false,,safe_projection_incomplete
 Windows.Win32.System.Ole,IDropSource,00000121-0000-0000-c000-000000000046,true,standard_derived,
 Windows.Win32.System.Ole,IDropSourceNotify,0000012b-0000-0000-c000-000000000046,true,standard_derived,
 Windows.Win32.System.Ole,IDropTarget,00000122-0000-0000-c000-000000000046,true,standard_derived,
@@ -7782,8 +7782,8 @@ Windows.Win32.Web.MsHtml,IHostBehaviorInit,3050f842-98b5-11cf-bb82-00aa00bdce0b,
 Windows.Win32.Web.MsHtml,IHostDialogHelper,53dec138-a51e-11d2-861e-00c04fa35c89,false,,safe_projection_incomplete
 Windows.Win32.Web.MsHtml,IHtmlDlgSafeHelper,3050f81a-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
 Windows.Win32.Web.MsHtml,IICCSVGColor,305104d6-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
-Windows.Win32.Web.MsHtml,IIE70DispatchEx,3051046b-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
-Windows.Win32.Web.MsHtml,IIE80DispatchEx,3051046c-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
+Windows.Win32.Web.MsHtml,IIE70DispatchEx,3051046b-98b5-11cf-bb82-00aa00bdce0b,false,,safe_projection_incomplete
+Windows.Win32.Web.MsHtml,IIE80DispatchEx,3051046c-98b5-11cf-bb82-00aa00bdce0b,false,,safe_projection_incomplete
 Windows.Win32.Web.MsHtml,IIMEServices,3050f6ca-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
 Windows.Win32.Web.MsHtml,ILineInfo,3050f7e2-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,
 Windows.Win32.Web.MsHtml,IMarkupContainer,3050f5f9-98b5-11cf-bb82-00aa00bdce0b,true,standard_derived,

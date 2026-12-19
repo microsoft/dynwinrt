@@ -1799,6 +1799,10 @@ fn variant_kind(typ: dynwinrt::com::VariantType) -> &'static str {
     dynwinrt::com::VariantType::UInt => "uint",
     dynwinrt::com::VariantType::F32 => "f32",
     dynwinrt::com::VariantType::F64 => "f64",
+    dynwinrt::com::VariantType::Date => "date",
+    dynwinrt::com::VariantType::Currency => "currency",
+    dynwinrt::com::VariantType::Decimal => "decimal",
+    dynwinrt::com::VariantType::Error => "error",
     dynwinrt::com::VariantType::Bool => "bool",
     dynwinrt::com::VariantType::Bstr => "bstr",
     dynwinrt::com::VariantType::Unknown => "unknown",
@@ -2342,18 +2346,18 @@ fn method_output(
     ),
     other => other,
   };
-  let carries_interfaces = matches!(
+  let needs_output_pin = matches!(
     value,
     Value::WinRt(dynwinrt::WinRTValue::Object(_))
       | Value::Buffer(_)
-      | Value::Variant(_)
-      | Value::SafeArray(_)
       | Value::PropVariant(_)
       | Value::StgMedium(_)
       | Value::DispatchParams(_)
   ) || matches!(kind, dynwinrt::com::PointerOutputKind::Com);
   let output = DynWinRTValue::from_com_value(value, kind);
-  if carries_interfaces {
+  // Capture walks nested VARIANT/SAFEARRAY interfaces, including failed
+  // captures. Scalar Automation outputs must not inherit a receiver lease.
+  if needs_output_pin || output.has_input_bindings() {
     output.retain_subsystem(retention.clone().into());
   }
   output
@@ -4112,6 +4116,14 @@ fn take_retained_buffer(
   Ok((buffer, value.take_output_subsystem()))
 }
 
+#[napi(object, object_from_js = false)]
+pub struct DynComDecimal {
+  pub scale: u8,
+  pub sign: bool,
+  pub hi32: u32,
+  pub lo64: BigInt,
+}
+
 native_class! {
   pub struct DynComVariant {
     value: Option<dynwinrt::com::VariantValue>,
@@ -4245,6 +4257,41 @@ impl DynComVariant {
   }
 
   #[napi]
+  pub fn date(env: Env, value: f64) -> napi::Result<Self> {
+    dynwinrt::com::VariantValue::date(value)
+      .map(Self::new)
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi]
+  pub fn currency(value: BigInt) -> napi::Result<Self> {
+    bigint_i64(value, "VARIANT VT_CY")
+      .map(dynwinrt::com::VariantValue::currency)
+      .map(Self::new)
+  }
+
+  #[napi]
+  pub fn decimal(env: Env, scale: f64, sign: bool, hi32: f64, lo64: BigInt) -> napi::Result<Self> {
+    let scale = checked_unsigned_number(scale, 28, "VARIANT VT_DECIMAL scale")?;
+    let hi32 = checked_unsigned_number(hi32, u32::MAX as u64, "VARIANT VT_DECIMAL hi32")?;
+    let lo64 = bigint_u64(lo64, "VARIANT VT_DECIMAL lo64")?;
+    dynwinrt::com::VariantValue::decimal(scale as u8, sign, hi32 as u32, lo64)
+      .map(Self::new)
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi]
+  pub fn error(value: f64) -> napi::Result<Self> {
+    checked_signed_number(value, i32::MIN as i64, i32::MAX as i64, "VARIANT VT_ERROR")
+      .map(|value| Self::new(dynwinrt::com::VariantValue::error(value as i32)))
+  }
+
+  #[napi]
+  pub fn missing() -> Self {
+    Self::new(dynwinrt::com::VariantValue::missing())
+  }
+
+  #[napi]
   pub fn bool(value: bool) -> Self {
     Self::new(dynwinrt::com::VariantValue::from_bool(value))
   }
@@ -4285,6 +4332,11 @@ impl DynComVariant {
     Ok(u32::from(self.value()?.vartype()))
   }
 
+  #[napi(getter)]
+  pub fn vt(&self) -> napi::Result<u32> {
+    self.vartype()
+  }
+
   #[napi(getter, js_name = "kind")]
   pub fn kind_js(&self, env: Env) -> napi::Result<String> {
     Ok(
@@ -4299,12 +4351,61 @@ impl DynComVariant {
   }
 
   #[napi]
-  pub fn to_number(&self, env: Env) -> napi::Result<f64> {
-    match self
+  pub fn to_date(&self, env: Env) -> napi::Result<f64> {
+    match self.variant_data(env)? {
+      dynwinrt::com::VariantData::Date(value) => Ok(value),
+      _ => Err(napi::Error::from_reason("VARIANT does not contain VT_DATE")),
+    }
+  }
+
+  #[napi]
+  pub fn to_currency(&self, env: Env) -> napi::Result<BigInt> {
+    match self.variant_data(env)? {
+      dynwinrt::com::VariantData::Currency(value) => Ok(BigInt::from(value)),
+      _ => Err(napi::Error::from_reason("VARIANT does not contain VT_CY")),
+    }
+  }
+
+  #[napi]
+  pub fn to_decimal(&self, env: Env) -> napi::Result<DynComDecimal> {
+    match self.variant_data(env)? {
+      dynwinrt::com::VariantData::Decimal {
+        scale,
+        sign,
+        hi32,
+        lo64,
+      } => Ok(DynComDecimal {
+        scale,
+        sign,
+        hi32,
+        lo64: BigInt::from(lo64),
+      }),
+      _ => Err(napi::Error::from_reason(
+        "VARIANT does not contain VT_DECIMAL",
+      )),
+    }
+  }
+
+  #[napi]
+  pub fn to_error(&self, env: Env) -> napi::Result<i32> {
+    match self.variant_data(env)? {
+      dynwinrt::com::VariantData::Error(value) => Ok(value),
+      _ => Err(napi::Error::from_reason(
+        "VARIANT does not contain VT_ERROR",
+      )),
+    }
+  }
+
+  fn variant_data(&self, env: Env) -> napi::Result<dynwinrt::com::VariantData> {
+    self
       .value()?
       .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi]
+  pub fn to_number(&self, env: Env) -> napi::Result<f64> {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::I8(value) => Ok(f64::from(value)),
       dynwinrt::com::VariantData::U8(value) => Ok(f64::from(value)),
       dynwinrt::com::VariantData::I16(value) => Ok(f64::from(value)),
@@ -4325,11 +4426,7 @@ impl DynComVariant {
 
   #[napi]
   pub fn to_bigint(&self, env: Env) -> napi::Result<BigInt> {
-    match self
-      .value()?
-      .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::I64(value) => Ok(BigInt::from(value)),
       dynwinrt::com::VariantData::U64(value) => Ok(BigInt::from(value)),
       _ => Err(napi::Error::from_reason(
@@ -4340,11 +4437,7 @@ impl DynComVariant {
 
   #[napi(js_name = "toBool")]
   pub fn to_bool_js(&self, env: Env) -> napi::Result<bool> {
-    match self
-      .value()?
-      .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::Bool(value) => Ok(value),
       _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BOOL")),
     }
@@ -4352,11 +4445,7 @@ impl DynComVariant {
 
   #[napi(js_name = "toStringValue")]
   pub fn to_string_value_js(&self, env: Env) -> napi::Result<String> {
-    match self
-      .value()?
-      .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::Bstr(value) => Ok(value),
       _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BSTR")),
     }
@@ -4364,11 +4453,7 @@ impl DynComVariant {
 
   #[napi]
   pub fn to_interface(&self, env: Env) -> napi::Result<Option<DynWinRTValue>> {
-    match self
-      .value()?
-      .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::Unknown(value) | dynwinrt::com::VariantData::Dispatch(value) => {
         value
           .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.pin.clone()))
@@ -4382,11 +4467,7 @@ impl DynComVariant {
 
   #[napi(js_name = "toSafeArray")]
   pub fn to_safe_array_js(&self, env: Env) -> napi::Result<DynComSafeArray> {
-    match self
-      .value()?
-      .data()
-      .map_err(|error| com_error_in(env, error))?
-    {
+    match self.variant_data(env)? {
       dynwinrt::com::VariantData::SafeArray(value) => {
         Ok(DynComSafeArray::new(value).with_retention(self.retention.clone()))
       }
@@ -8179,7 +8260,7 @@ impl DynCom {
       "Value is not a managed COM array result",
       dynwinrt::com::ComBufferValue::has_com_values,
     )?;
-    buffer
+    let result = buffer
       .into_com_values()
       .map(|values| {
         values
@@ -8194,7 +8275,9 @@ impl DynCom {
           })
           .collect()
       })
-      .map_err(|error| com_error_in(env, error))
+      .map_err(|error| com_error_in(env, error));
+    value.set_input_bindings(None);
+    result
   }
 
   #[napi]
@@ -8224,7 +8307,7 @@ impl DynCom {
       "Value is not an owned VARIANT array result",
       dynwinrt::com::ComBufferValue::has_variants,
     )?;
-    buffer
+    let result = buffer
       .into_variants()
       .map(|values| {
         values
@@ -8235,7 +8318,9 @@ impl DynCom {
           })
           .collect()
       })
-      .map_err(|error| com_error_in(env, error))
+      .map_err(|error| com_error_in(env, error));
+    value.set_input_bindings(None);
+    result
   }
 
   #[napi]

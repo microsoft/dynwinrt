@@ -1964,14 +1964,14 @@ impl AdoptedInvokeOutput {
         }
     }
 
-    fn into_retained_value(
+    fn into_output_value(
         self,
-        subsystem: &Arc<dynwinrt::win32::subsystem::SubsystemRetention>,
+        subsystem: Option<&Arc<dynwinrt::win32::subsystem::SubsystemRetention>>,
     ) -> PyResult<DynComValue> {
         match self {
-            Self::Com(Some(object), slot) => {
-                let object = dynwinrt::ComObject::new(object)
-                    .with_subsystem_retention(Some(subsystem.clone()));
+            Self::Com(Some(object), slot) if subsystem.is_some() => {
+                let object =
+                    dynwinrt::ComObject::new(object).with_subsystem_retention(subsystem.cloned());
                 match slot {
                     Some(slot) => DynComValue::from_com_object_with_slot(object, slot),
                     None => DynComValue::from_com_object(object),
@@ -1981,14 +1981,22 @@ impl AdoptedInvokeOutput {
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)),
                 _,
                 slot,
-            ) => {
-                let object = object.with_subsystem_retention(Some(subsystem.clone()));
+            ) if subsystem.is_some() => {
+                let object = object.with_subsystem_retention(subsystem.cloned());
                 match slot {
                     Some(slot) => DynComValue::from_com_object_with_slot(object, slot),
                     None => DynComValue::from_com_object(object),
                 }
             }
-            Self::Plain(value, true, None) => {
+            Self::Plain(value, true, None)
+                if subsystem.is_some()
+                    || matches!(
+                        &value,
+                        dynwinrt::com::Value::Variant(_)
+                            | dynwinrt::com::Value::SafeArray(_)
+                            | dynwinrt::com::Value::Buffer(_)
+                    ) =>
+            {
                 // Native containers hold bare interface pointers. Capture their identities
                 // while the call is still pinned, before publishing any alias to Python.
                 let (value, captured) =
@@ -2033,15 +2041,14 @@ impl AdoptedInvokeOutput {
                         NativeSend((value, captured))
                     })
                     .0;
-                let Some((kind, mut slots)) = captured.filter(|(_, slots)| !slots.is_empty())
-                else {
+                let Some((kind, mut slots)) = captured else {
                     drop_detached_if_attached(NativeSend(value));
                     return Err(PyValueError::new_err(
-                        "Cannot verify subsystem-dependent COM output container",
+                        "Cannot verify COM output container provenance",
                     ));
                 };
                 for slot in &mut slots {
-                    slot.subsystem = Some(subsystem.clone());
+                    slot.subsystem = subsystem.cloned();
                 }
                 DynComValue::new_apartment_bound_with_slots(value, kind, slots)
             }
@@ -2304,10 +2311,7 @@ impl DynComValue {
         let mut out = Vec::with_capacity(adopted.len());
         let mut iter = adopted.into_iter();
         while let Some(item) = iter.next() {
-            let result = match subsystem {
-                Some(subsystem) => item.into_retained_value(subsystem),
-                None => item.into_dyn_com_value(),
-            };
+            let result = item.into_output_value(subsystem);
             match result {
                 Ok(val) => out.push(val),
                 Err(err) => {

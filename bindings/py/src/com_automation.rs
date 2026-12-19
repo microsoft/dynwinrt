@@ -131,7 +131,7 @@ impl<S> Drop for ReleasingReset<'_, S> {
 ///
 /// `VT_UNKNOWN(NULL)`, `VT_DISPATCH(NULL)`, scalar `VARIANT`s, scalar/empty
 /// `SAFEARRAY`s, and bounded pure-scalar/null `SAFEARRAY`s return `false`;
-/// non-null interfaces, unknown/error `VARTYPE`s, invalid headers, and
+/// non-null interfaces, unsupported `VARTYPE`s, invalid headers, and
 /// oversized/deeply-nested `SAFEARRAY`s fail closed (`true`).
 pub(crate) fn variant_has_com_interfaces_off_gil(value: &dynwinrt::com::VariantValue) -> bool {
     value.may_hold_com_interfaces()
@@ -598,6 +598,10 @@ fn variant_kind_name(typ: dynwinrt::com::VariantType) -> &'static str {
         VariantType::UInt => "uint",
         VariantType::F32 => "f32",
         VariantType::F64 => "f64",
+        VariantType::Date => "date",
+        VariantType::Currency => "currency",
+        VariantType::Decimal => "decimal",
+        VariantType::Error => "error",
         VariantType::Bool => "bool",
         VariantType::Bstr => "bstr",
         VariantType::Unknown => "unknown",
@@ -1210,6 +1214,51 @@ impl DynComVariant {
     }
 
     #[staticmethod]
+    fn from_date(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let date = dynwinrt::com::VariantValue::date(parse_f64_strict(value, "value")?)
+            .map_err(map_com_error)?;
+        Self::from_core(date, false)
+    }
+
+    #[staticmethod]
+    fn from_currency(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::from_core(
+            dynwinrt::com::VariantValue::currency(parse_i64(value, "value")?),
+            false,
+        )
+    }
+
+    #[staticmethod]
+    fn from_decimal(
+        scale: &Bound<'_, PyAny>,
+        sign: &Bound<'_, PyAny>,
+        hi32: &Bound<'_, PyAny>,
+        lo64: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let decimal = dynwinrt::com::VariantValue::decimal(
+            parse_u8(scale, "scale")?,
+            parse_bool_strict(sign, "sign")?,
+            parse_u32(hi32, "hi32")?,
+            parse_u64(lo64, "lo64")?,
+        )
+        .map_err(map_com_error)?;
+        Self::from_core(decimal, false)
+    }
+
+    #[staticmethod]
+    fn from_error(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::from_core(
+            dynwinrt::com::VariantValue::error(parse_i32(value, "value")?),
+            false,
+        )
+    }
+
+    #[staticmethod]
+    fn missing() -> PyResult<Self> {
+        Self::from_core(dynwinrt::com::VariantValue::missing(), false)
+    }
+
+    #[staticmethod]
     fn from_bool(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Self::from_core(
             dynwinrt::com::VariantValue::from_bool(parse_bool_strict(value, "value")?),
@@ -1336,6 +1385,11 @@ impl DynComVariant {
     }
 
     #[getter]
+    fn vt(&self) -> PyResult<u16> {
+        self.vartype()
+    }
+
+    #[getter]
     fn vartype(&self) -> PyResult<u16> {
         let state = self.inner.lock_state()?;
         if state.releasing {
@@ -1410,6 +1464,61 @@ impl DynComVariant {
         }
     }
 
+    fn to_date(&self, py: Python<'_>) -> PyResult<f64> {
+        let (data, _) = self.read_data_detached(py, "DynComVariant.to_date()")?;
+        match data {
+            dynwinrt::com::VariantData::Date(v) => Ok(v),
+            other => {
+                detach_native(py, NativeSend(other), drop);
+                Err(PyTypeError::new_err(
+                    "DynComVariant does not contain VT_DATE",
+                ))
+            }
+        }
+    }
+
+    fn to_currency(&self, py: Python<'_>) -> PyResult<i64> {
+        let (data, _) = self.read_data_detached(py, "DynComVariant.to_currency()")?;
+        match data {
+            dynwinrt::com::VariantData::Currency(v) => Ok(v),
+            other => {
+                detach_native(py, NativeSend(other), drop);
+                Err(PyTypeError::new_err("DynComVariant does not contain VT_CY"))
+            }
+        }
+    }
+
+    fn to_decimal(&self, py: Python<'_>) -> PyResult<(u8, bool, u32, u64)> {
+        let (data, _) = self.read_data_detached(py, "DynComVariant.to_decimal()")?;
+        match data {
+            dynwinrt::com::VariantData::Decimal {
+                scale,
+                sign,
+                hi32,
+                lo64,
+            } => Ok((scale, sign, hi32, lo64)),
+            other => {
+                detach_native(py, NativeSend(other), drop);
+                Err(PyTypeError::new_err(
+                    "DynComVariant does not contain VT_DECIMAL",
+                ))
+            }
+        }
+    }
+
+    fn to_error(&self, py: Python<'_>) -> PyResult<i32> {
+        let (data, _) = self.read_data_detached(py, "DynComVariant.to_error()")?;
+        match data {
+            dynwinrt::com::VariantData::Error(v) => Ok(v),
+            other => {
+                detach_native(py, NativeSend(other), drop);
+                Err(PyTypeError::new_err(
+                    "DynComVariant does not contain VT_ERROR",
+                ))
+            }
+        }
+    }
+
     fn to_bool(&self, py: Python<'_>) -> PyResult<bool> {
         let (data, _) = self.read_data_detached(py, "DynComVariant.to_bool()")?;
         match data {
@@ -1468,6 +1577,10 @@ impl DynComVariant {
         }
     }
 
+    fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.to_python(py)
+    }
+
     fn to_python(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (data, has_com, slots) =
             self.read_data_with_slots_detached(py, "DynComVariant.to_python()", true)?;
@@ -1477,18 +1590,31 @@ impl DynComVariant {
             dynwinrt::com::VariantData::U8(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
             dynwinrt::com::VariantData::I16(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
             dynwinrt::com::VariantData::U16(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
-            dynwinrt::com::VariantData::I32(v) | dynwinrt::com::VariantData::Int(v) => {
-                Ok(v.into_pyobject(py)?.into_any().unbind())
-            }
+            dynwinrt::com::VariantData::I32(v)
+            | dynwinrt::com::VariantData::Int(v)
+            | dynwinrt::com::VariantData::Error(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
             dynwinrt::com::VariantData::U32(v) | dynwinrt::com::VariantData::UInt(v) => {
                 Ok(v.into_pyobject(py)?.into_any().unbind())
             }
-            dynwinrt::com::VariantData::I64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+            dynwinrt::com::VariantData::I64(v) | dynwinrt::com::VariantData::Currency(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
             dynwinrt::com::VariantData::U64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
             dynwinrt::com::VariantData::F32(v) => {
                 Ok(f64::from(v).into_pyobject(py)?.into_any().unbind())
             }
-            dynwinrt::com::VariantData::F64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+            dynwinrt::com::VariantData::F64(v) | dynwinrt::com::VariantData::Date(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::VariantData::Decimal {
+                scale,
+                sign,
+                hi32,
+                lo64,
+            } => Ok((scale, sign, hi32, lo64)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind()),
             dynwinrt::com::VariantData::Bool(v) => {
                 Ok(v.into_pyobject(py)?.to_owned().into_any().unbind())
             }
@@ -3909,7 +4035,7 @@ struct DispatchInvokeResultState {
     releasing: bool,
     tracked: bool,
     result: Option<dynwinrt::com::VariantValue>,
-    result_has_com: bool,
+    context_slots: Vec<OwnedContextSlot>,
     excep_info: Option<dynwinrt::com::ExcepInfoValue>,
 }
 
@@ -3938,9 +4064,10 @@ impl Drop for DispatchInvokeResultInner {
             }
             return;
         };
+        let context_slots = std::mem::take(&mut state.context_slots);
         if let Some(owner) = self.owner {
             if owner == ComOwner::current() {
-                drop_detached_if_attached(NativeSend(result));
+                drop_detached_if_attached(NativeSend((result, context_slots)));
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -3952,20 +4079,20 @@ impl Drop for DispatchInvokeResultInner {
                     owner,
                     ForeignDropPayload::Variant {
                         value: NativeSend(result),
-                        context_slots: Vec::new(),
+                        context_slots,
                     },
                     was_tracked,
                 );
                 return;
             }
-            std::mem::forget(result);
+            std::mem::forget((result, context_slots));
             log_unsafe_native_owner_drop();
             if was_tracked {
                 decrement_tracked_handle(&self.foreign_drops);
             }
             return;
         }
-        drop_detached_if_attached(NativeSend(result));
+        drop_detached_if_attached(NativeSend((result, context_slots)));
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -4006,7 +4133,10 @@ impl DispatchInvokeResultInner {
             self.verify_owner("DynComDispatchInvokeResult.release()")?;
             state.releasing = true;
             state.released = true;
-            let result = state.result.take();
+            let result = state
+                .result
+                .take()
+                .map(|var| (var, std::mem::take(&mut state.context_slots)));
             let _ = state.excep_info.take();
             let was_tracked = std::mem::replace(&mut state.tracked, false);
             (result, was_tracked)
@@ -4035,19 +4165,17 @@ impl DynComDispatchInvokeResult {
     pub(crate) fn from_core(
         hresult: HRESULT,
         result: Option<dynwinrt::com::VariantValue>,
-        result_has_com: bool,
+        context_slots: Vec<OwnedContextSlot>,
         excep_info: Option<dynwinrt::com::ExcepInfoValue>,
         arg_err: Option<u32>,
         finalization_error: Option<String>,
     ) -> PyResult<Self> {
-        let needs_owner = result.is_some() && result_has_com;
+        let needs_owner = !context_slots.is_empty();
         let (owner, foreign_drops) = if needs_owner {
             match ComOwner::require_initialized() {
                 Ok(owner) => (Some(owner), current_thread_foreign_drops()),
                 Err(err) => {
-                    if let Some(var) = result {
-                        drop_detached_if_attached(NativeSend(var));
-                    }
+                    drop_detached_if_attached(NativeSend((result, context_slots)));
                     return Err(err);
                 }
             }
@@ -4065,7 +4193,7 @@ impl DynComDispatchInvokeResult {
                 releasing: false,
                 tracked: false,
                 result,
-                result_has_com,
+                context_slots,
                 excep_info,
             }),
         });
@@ -4112,8 +4240,8 @@ impl DynComDispatchInvokeResult {
         state.released && !state.releasing
     }
 
-    fn take_result(&self, py: Python<'_>) -> PyResult<Option<DynComVariant>> {
-        let (taken, has_com, was_tracked) = {
+    fn take_result(&self, _py: Python<'_>) -> PyResult<Option<DynComVariant>> {
+        let (taken, context_slots, was_tracked) = {
             let mut state = self.inner.lock_state()?;
             if state.releasing {
                 return Err(PyRuntimeError::new_err(
@@ -4126,42 +4254,18 @@ impl DynComDispatchInvokeResult {
             self.inner
                 .verify_owner("DynComDispatchInvokeResult.take_result()")?;
             let taken = state.result.take();
-            let has_com = state.result_has_com;
+            let context_slots = std::mem::take(&mut state.context_slots);
             let was_tracked = if taken.is_some() {
                 std::mem::replace(&mut state.tracked, false)
             } else {
                 false
             };
-            (taken, has_com, was_tracked)
+            (taken, context_slots, was_tracked)
         };
         let Some(var) = taken else {
             return Ok(None);
         };
-        let (var, captured) = if has_com && let Some(owner) = self.inner.owner {
-            detach_native(py, NativeSend(var), move |NativeSend(var)| {
-                let slots = capture_variant_context_slots_off_gil(&var, owner);
-                NativeSend((var, slots))
-            })
-            .0
-        } else {
-            (var, Some(Vec::new()))
-        };
-        let context_slots = match resolve_extracted_context_slots(
-            py,
-            has_com,
-            captured,
-            &ExtractionContext::new(&[]),
-            "DynComDispatchInvokeResult.take_result()",
-        ) {
-            Ok(slots) => slots,
-            Err(err) => {
-                detach_native(py, NativeSend(var), drop);
-                if was_tracked {
-                    decrement_tracked_handle(&self.inner.foreign_drops);
-                }
-                return Err(err);
-            }
-        };
+        let has_com = self.inner.owner.is_some();
         // Register the promoted DynComVariant BEFORE decrementing the old
         // tracking count so tracked_live_handles never transiently dips to 0.
         let promoted = match DynComVariant::from_core_with_slots(var, has_com, context_slots) {
@@ -5990,6 +6094,42 @@ mod tests {
                 assert!(drain_foreign_com_drops(Some(py)) >= 1);
                 assert_eq!(destroyed2.load(AtomicOrdering::SeqCst), 1);
 
+                // Forwarding a native output without take_variant() must still
+                // pin every nested interface's borrowed-copy context.
+                use dynwinrt::com::{
+                    PointerOutputKind, SafeArrayBound, SafeArrayElementType, SafeArrayElementValue,
+                    SafeArrayValue, Value, VariantValue,
+                };
+                let destroyed3 = Arc::new(AtomicU32::new(0));
+                let output = detach_native(py, NativeSend(make_counting_com(&destroyed3)), |unk| {
+                    let array = SafeArrayValue::new(
+                        SafeArrayElementType::Variant,
+                        vec![SafeArrayBound::new(0, 2).unwrap()],
+                        vec![
+                            SafeArrayElementValue::Variant(VariantValue::missing()),
+                            SafeArrayElementValue::Variant(VariantValue::from_unknown(Some(
+                                &unk.0,
+                            ))),
+                        ],
+                    )
+                    .unwrap();
+                    NativeSend(Value::Variant(
+                        VariantValue::from_safe_array(&array).unwrap(),
+                    ))
+                });
+                let outputs = DynComValue::from_invoke_outputs_detached(
+                    py,
+                    vec![(output.0, PointerOutputKind::None, true, None)],
+                    &[],
+                    None,
+                )
+                .unwrap();
+                let forwarded = outputs[0].pin_argument_with_mode("test", false).unwrap();
+                assert_eq!(forwarded.2.len(), 1);
+                detach_native(py, NativeSend(forwarded), drop);
+                outputs[0].release_for_test(py).unwrap();
+                assert_eq!(destroyed3.load(AtomicOrdering::SeqCst), 1);
+
                 crate::runtime::record_shared_apartment_leave();
                 apt.dispose().expect("dispose STA");
             });
@@ -6566,7 +6706,7 @@ mod tests {
                 let wrapped = DynComDispatchInvokeResult::from_core(
                     hr,
                     var_res,
-                    false,
+                    Vec::new(),
                     ex_res,
                     arg_err,
                     fin_err.map(|e| e.message()),
@@ -6600,7 +6740,7 @@ mod tests {
                 let wrapped_err = DynComDispatchInvokeResult::from_core(
                     hr,
                     var_res,
-                    false,
+                    Vec::new(),
                     ex_res,
                     arg_err,
                     fin_err.map(|e| e.message()),
@@ -6649,7 +6789,7 @@ mod tests {
                 let wrapped_tm = DynComDispatchInvokeResult::from_core(
                     hr,
                     var_res,
-                    false,
+                    Vec::new(),
                     ex_res,
                     arg_err,
                     fin_err.map(|e| e.message()),
@@ -7229,12 +7369,18 @@ mod tests {
                 let (unk, gil, destroyed) = make_obj();
                 let raw_var = dynwinrt::com::VariantValue::from_unknown(Some(&unk));
                 drop(unk);
+                let slots = detach_native(py, NativeSend(&raw_var), |NativeSend(var)| {
+                    NativeSend(
+                        capture_variant_context_slots_off_gil(var, ComOwner::current()).unwrap(),
+                    )
+                })
+                .0;
                 let py_res = Py::new(
                     py,
                     DynComDispatchInvokeResult::from_core(
                         HRESULT(0),
                         Some(raw_var),
-                        true,
+                        slots,
                         None,
                         None,
                         None,
@@ -7265,7 +7411,7 @@ mod tests {
             SafeArrayAccessData, SafeArrayCreate, SafeArrayUnaccessData,
         };
         use windows::Win32::System::Variant::{
-            VARIANT, VARIANT_0_0, VT_DATE, VT_UNKNOWN, VT_VARIANT, VariantInit,
+            VARIANT, VARIANT_0_0, VT_HRESULT, VT_UNKNOWN, VT_VARIANT, VariantInit,
         };
 
         const IID_MIXED_SA_FIXTURE: GUID = GUID::from_u128(0x778899aa_bbcc_ddee_ff00_112233445566);
@@ -7337,12 +7483,11 @@ mod tests {
             unsafe { SafeArrayAccessData(sa, &mut data) }.unwrap();
             let slots = data.cast::<VARIANT>();
             unsafe {
-                // Element 0: unsupported VT_DATE (causes visit_interfaces to return Err)
+                // Element 0: unsupported VT_HRESULT (causes visit_interfaces to return Err)
                 let v0 = VariantInit();
                 slots.write(v0);
                 let rec0 = &mut *(&mut (*slots).Anonymous.Anonymous as *mut _ as *mut VARIANT_0_0);
-                rec0.vt = VT_DATE;
-                rec0.Anonymous.date = 45000.0;
+                rec0.vt = VT_HRESULT;
 
                 // Element 1: real COM object (VT_UNKNOWN) whose Release MUST stay on owner apartment
                 let unk = make_counting_com(&obj.destroyed);
@@ -7410,7 +7555,7 @@ mod tests {
                 let dynwinrt::com::Value::SafeArray(sa) = &res[0].0 else {
                     panic!("expected SafeArray");
                 };
-                // Discovery encounters VT_DATE error -> MUST fail closed as COM-bearing!
+                // Discovery encounters VT_HRESULT error -> MUST fail closed as COM-bearing!
                 assert!(
                     safe_array_has_com_interfaces_off_gil(sa),
                     "safe_array_has_com_interfaces_off_gil must fail closed on visit error"

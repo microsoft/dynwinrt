@@ -77,6 +77,34 @@ fn containers(value: &DynWinRTValue) -> Vec<DynWinRTValue> {
 }
 
 #[test]
+fn owned_variant_output_preserves_nested_media_identity_after_transfer() {
+  let fixture = CopyFixture::default();
+  let source = media(&fixture);
+  let array = DynComSafeArray::unknown(vec![&source], None).unwrap();
+  let output = method_output(
+    dynwinrt::com::Value::Variant(
+      dynwinrt::com::VariantValue::from_safe_array(array.value().unwrap()).unwrap(),
+    ),
+    dynwinrt::com::PointerOutputKind::None,
+    &None,
+  );
+  drop(array);
+  assert!(output.has_input_bindings());
+  let nested = DynCom::take_variant(&output).unwrap();
+  assert!(!output.has_input_bindings());
+  let extracted = nested.to_safe_array().unwrap();
+  drop(nested);
+  poison(&fixture, &source);
+  drop(source);
+  assert!(extracted
+    .to_interfaces()
+    .err()
+    .unwrap()
+    .reason
+    .contains("poisoned"));
+}
+
+#[test]
 fn com_arguments_reject_poisoned_objects_and_preexisting_aliases() {
   let fixture = CopyFixture::default();
   let value = media(&fixture);
