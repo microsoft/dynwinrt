@@ -27,10 +27,10 @@ use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PySequence, PyString, PyTuple};
 use windows::Win32::Foundation::E_POINTER;
-use windows::Win32::System::Com::{IDispatch, TYMED_HGLOBAL};
+use windows::Win32::System::Com::IDispatch;
 use windows::core::{HRESULT, IUnknown, Interface as _};
 
-use crate::com::map_com_error;
+use crate::com::{DetachedComError, map_com_error};
 use crate::com_borrowed::{
     ExtractionContext, OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
     ensure_slots_idle_py,
@@ -40,8 +40,8 @@ use crate::com_input::{
     parse_i32, parse_i64, parse_u8, parse_u16, parse_u32, parse_u64, snapshot_bytes_like,
 };
 use crate::com_value::{
-    ComInvocationPin, ComOwner, DetachedPinList, DynComValue, ForeignComDropQueue,
-    ForeignDropPayload, current_thread_foreign_drops, decrement_tracked_handle,
+    ComInvocationPin, ComOwner, ComValueKind, DetachedPinList, DynComValue, ForeignComDropQueue,
+    ForeignDropPayload, PinnedComArg, current_thread_foreign_drops, decrement_tracked_handle,
     drain_foreign_com_drops, enqueue_foreign_payload, increment_tracked_handle,
 };
 use crate::runtime::{
@@ -303,13 +303,13 @@ pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> 
         dynwinrt::com::Value::PropVariant(pv) => propvariant_has_com_interfaces_off_gil(pv),
         dynwinrt::com::Value::DispatchParams(dp) => dp.may_hold_com_interfaces(),
         dynwinrt::com::Value::Buffer(buf) => buf.may_hold_com_interfaces(),
+        dynwinrt::com::Value::StgMedium(sm) => !sm.is_agile(),
         dynwinrt::com::Value::Bstr(_)
         | dynwinrt::com::Value::NativeStruct(_)
         | dynwinrt::com::Value::NativeUnion(_)
         | dynwinrt::com::Value::ExcepInfo(_)
         | dynwinrt::com::Value::StatStg(_)
         | dynwinrt::com::Value::FormatEtc(_)
-        | dynwinrt::com::Value::StgMedium(_)
         | dynwinrt::com::Value::AudioFormat(_) => false,
     }
 }
@@ -529,15 +529,6 @@ fn acquire_shared_atomic_lease(lease: &AtomicIsize, type_name: &str) -> PyResult
             Ok(_) => return Ok(()),
             Err(observed) => current = observed,
         }
-    }
-}
-
-fn acquire_exclusive_atomic_lease(lease: &AtomicIsize, type_name: &str) -> PyResult<()> {
-    match lease.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(PyRuntimeError::new_err(format!(
-            "Cannot exclusively borrow {type_name} concurrently or alias it twice in the same COM invocation"
-        ))),
     }
 }
 
@@ -4526,6 +4517,32 @@ impl DynComPropVariant {
     }
 }
 
+fn prop_vector_storage<T>(seq: &Bound<'_, PySequence>) -> PyResult<(usize, Vec<T>)> {
+    let len = seq.len()?;
+    u32::try_from(len)
+        .map_err(|_| PyOverflowError::new_err("PROPVARIANT vector length exceeds u32"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        pyo3::exceptions::PyMemoryError::new_err("Cannot allocate PROPVARIANT vector")
+    })?;
+    Ok((len, out))
+}
+
+macro_rules! prop_vector {
+    ($value:expr, $kind:ident) => {
+        match $value.read_data()? {
+            dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::$kind(v)) => {
+                Ok(v)
+            }
+            _ => Err(PyTypeError::new_err(concat!(
+                "DynComPropVariant does not contain a ",
+                stringify!($kind),
+                " vector"
+            ))),
+        }
+    };
+}
+
 #[pymethods]
 impl DynComPropVariant {
     #[staticmethod]
@@ -4663,8 +4680,7 @@ impl DynComPropVariant {
     #[staticmethod]
     fn from_i8_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq = require_non_string_sequence(values, "DynComPropVariant.from_i8_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_i8(&seq.get_item(index)?, "element")?);
         }
@@ -4676,8 +4692,7 @@ impl DynComPropVariant {
     #[staticmethod]
     fn from_u8_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq = require_non_string_sequence(values, "DynComPropVariant.from_u8_vector()", true)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_u8(&seq.get_item(index)?, "element")?);
         }
@@ -4690,8 +4705,7 @@ impl DynComPropVariant {
     fn from_i16_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_i16_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_i16(&seq.get_item(index)?, "element")?);
         }
@@ -4704,8 +4718,7 @@ impl DynComPropVariant {
     fn from_u16_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_u16_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_u16(&seq.get_item(index)?, "element")?);
         }
@@ -4718,8 +4731,7 @@ impl DynComPropVariant {
     fn from_i32_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_i32_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_i32(&seq.get_item(index)?, "element")?);
         }
@@ -4732,8 +4744,7 @@ impl DynComPropVariant {
     fn from_u32_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_u32_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_u32(&seq.get_item(index)?, "element")?);
         }
@@ -4746,8 +4757,7 @@ impl DynComPropVariant {
     fn from_i64_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_i64_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_i64(&seq.get_item(index)?, "element")?);
         }
@@ -4760,8 +4770,7 @@ impl DynComPropVariant {
     fn from_u64_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_u64_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_u64(&seq.get_item(index)?, "element")?);
         }
@@ -4774,8 +4783,7 @@ impl DynComPropVariant {
     fn from_f32_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_f32_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_f32_strict(&seq.get_item(index)?, "element")?);
         }
@@ -4788,8 +4796,7 @@ impl DynComPropVariant {
     fn from_f64_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_f64_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_f64_strict(&seq.get_item(index)?, "element")?);
         }
@@ -4802,8 +4809,7 @@ impl DynComPropVariant {
     fn from_bool_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_bool_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_bool_strict(&seq.get_item(index)?, "element")?);
         }
@@ -4816,8 +4822,7 @@ impl DynComPropVariant {
     fn from_str_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_str_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(require_str(
                 &seq.get_item(index)?,
@@ -4833,8 +4838,7 @@ impl DynComPropVariant {
     fn from_guid_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_guid_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_guid(&seq.get_item(index)?, "guid")?);
         }
@@ -4847,8 +4851,7 @@ impl DynComPropVariant {
     fn from_filetime_vector(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let seq =
             require_non_string_sequence(values, "DynComPropVariant.from_filetime_vector()", false)?;
-        let len = seq.len()?;
-        let mut out = Vec::with_capacity(len);
+        let (len, mut out) = prop_vector_storage(&seq)?;
         for index in 0..len {
             out.push(parse_u64(&seq.get_item(index)?, "filetime")?);
         }
@@ -4968,6 +4971,62 @@ impl DynComPropVariant {
                 "DynComPropVariant does not contain VT_BLOB",
             )),
         }
+    }
+
+    fn to_i8_vector(&self) -> PyResult<Vec<i8>> {
+        prop_vector!(self, I8)
+    }
+
+    fn to_u8_vector<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, prop_vector!(self, U8)?)
+    }
+
+    fn to_i16_vector(&self) -> PyResult<Vec<i16>> {
+        prop_vector!(self, I16)
+    }
+
+    fn to_u16_vector(&self) -> PyResult<Vec<u16>> {
+        prop_vector!(self, U16)
+    }
+
+    fn to_i32_vector(&self) -> PyResult<Vec<i32>> {
+        prop_vector!(self, I32)
+    }
+
+    fn to_u32_vector(&self) -> PyResult<Vec<u32>> {
+        prop_vector!(self, U32)
+    }
+
+    fn to_i64_vector(&self) -> PyResult<Vec<i64>> {
+        prop_vector!(self, I64)
+    }
+
+    fn to_u64_vector(&self) -> PyResult<Vec<u64>> {
+        prop_vector!(self, U64)
+    }
+
+    fn to_f32_vector(&self) -> PyResult<Vec<f32>> {
+        prop_vector!(self, F32)
+    }
+
+    fn to_f64_vector(&self) -> PyResult<Vec<f64>> {
+        prop_vector!(self, F64)
+    }
+
+    fn to_bool_vector(&self) -> PyResult<Vec<bool>> {
+        self.to_bools()
+    }
+
+    fn to_str_vector(&self) -> PyResult<Vec<String>> {
+        self.to_strings()
+    }
+
+    fn to_guid_vector(&self) -> PyResult<Vec<WinGUID>> {
+        self.to_guids()
+    }
+
+    fn to_filetime_vector(&self) -> PyResult<Vec<u64>> {
+        self.to_filetimes()
     }
 
     fn to_ints(&self) -> PyResult<Vec<i128>> {
@@ -5399,11 +5458,9 @@ impl DynComFormatEtc {
     }
 }
 
-#[pymethods]
 impl DynComFormatEtc {
-    #[staticmethod]
-    #[pyo3(signature = (clipboard_format, aspect=None, index=None))]
-    fn hglobal(
+    fn create(
+        factory: fn(u16, u32, i32) -> dynwinrt::Result<dynwinrt::com::FormatEtcValue>,
         clipboard_format: &Bound<'_, PyAny>,
         aspect: Option<&Bound<'_, PyAny>>,
         index: Option<&Bound<'_, PyAny>>,
@@ -5417,9 +5474,57 @@ impl DynComFormatEtc {
             .map(|v| parse_i32(v, "index"))
             .transpose()?
             .unwrap_or(-1);
-        dynwinrt::com::FormatEtcValue::hglobal(clipboard_format, aspect, index)
+        factory(clipboard_format, aspect, index)
             .map(Self::from_core)
             .map_err(map_com_error)
+    }
+}
+
+#[pymethods]
+impl DynComFormatEtc {
+    #[staticmethod]
+    #[pyo3(signature = (clipboard_format, aspect=None, index=None))]
+    fn hglobal(
+        clipboard_format: &Bound<'_, PyAny>,
+        aspect: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        Self::create(
+            dynwinrt::com::FormatEtcValue::hglobal,
+            clipboard_format,
+            aspect,
+            index,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (clipboard_format, aspect=None, index=None))]
+    fn file(
+        clipboard_format: &Bound<'_, PyAny>,
+        aspect: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        Self::create(
+            dynwinrt::com::FormatEtcValue::file,
+            clipboard_format,
+            aspect,
+            index,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (clipboard_format, aspect=None, index=None))]
+    fn stream(
+        clipboard_format: &Bound<'_, PyAny>,
+        aspect: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        Self::create(
+            dynwinrt::com::FormatEtcValue::stream,
+            clipboard_format,
+            aspect,
+            index,
+        )
     }
 
     #[getter]
@@ -5511,118 +5616,37 @@ impl DynComFormatEtc {
 // 9. DynComStgMedium
 // ======================================================================
 
-struct StgMediumState {
-    value: Option<dynwinrt::com::StgMediumValue>,
-    releasing: bool,
-}
-
-pub(crate) struct StgMediumHolderInner {
-    state: Mutex<StgMediumState>,
-    lease: AtomicIsize,
-}
-
-pub(crate) struct StgMediumLease {
-    inner: Arc<StgMediumHolderInner>,
-    exclusive: bool,
-}
-
-impl Drop for StgMediumLease {
-    fn drop(&mut self) {
-        if self.exclusive {
-            self.inner.lease.store(0, Ordering::Release);
-        } else {
-            self.inner.lease.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-fn released_stg_medium_err() -> PyErr {
-    PyRuntimeError::new_err("This DynComStgMedium has been released and can no longer be used.")
-}
-
-impl StgMediumHolderInner {
-    fn lock_state(&self) -> PyResult<MutexGuard<'_, StgMediumState>> {
-        self.state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("DynComStgMedium state is poisoned"))
-    }
-
-    pub(crate) fn acquire_lease(
-        self: &Arc<Self>,
-        exclusive: bool,
-    ) -> PyResult<(dynwinrt::com::StgMediumValue, StgMediumLease)> {
-        let state = self.lock_state()?;
-        if state.releasing {
-            return Err(PyRuntimeError::new_err(
-                "DynComStgMedium is currently being released",
-            ));
-        }
-        let value = state.value.as_ref().ok_or_else(released_stg_medium_err)?;
-        if exclusive {
-            acquire_exclusive_atomic_lease(&self.lease, "DynComStgMedium")?;
-        } else {
-            acquire_shared_atomic_lease(&self.lease, "DynComStgMedium")?;
-        }
-        Ok((
-            value.clone(),
-            StgMediumLease {
-                inner: Arc::clone(self),
-                exclusive,
-            },
-        ))
-    }
-
-    fn release_inner(&self) -> PyResult<()> {
-        let mut state = self.lock_state()?;
-        if state.releasing {
-            return Err(PyRuntimeError::new_err(
-                "DynComStgMedium.release() is already in progress on another thread",
-            ));
-        }
-        if state.value.is_none() {
-            return Ok(());
-        }
-        if self.lease.load(Ordering::Acquire) != 0 {
-            return Err(PyRuntimeError::new_err(
-                "Cannot release DynComStgMedium while a native COM invocation is in flight",
-            ));
-        }
-        drop(state.value.take());
-        Ok(())
-    }
-}
-
 #[pyclass(frozen, module = "dynwinrt.com")]
 pub struct DynComStgMedium {
-    pub(crate) inner: Arc<StgMediumHolderInner>,
+    // Reuse the ABI holder's apartment registry, invocation leases and foreign-drop queue.
+    pub(crate) value: DynComValue,
 }
 
 impl DynComStgMedium {
-    pub(crate) fn from_core(value: dynwinrt::com::StgMediumValue) -> Self {
-        Self {
-            inner: Arc::new(StgMediumHolderInner {
-                state: Mutex::new(StgMediumState {
-                    value: Some(value),
-                    releasing: false,
-                }),
-                lease: AtomicIsize::new(0),
-            }),
-        }
+    pub(crate) fn from_core(value: dynwinrt::com::StgMediumValue) -> PyResult<Self> {
+        let has_com = !value.is_agile();
+        Ok(Self {
+            value: DynComValue::from_plain_value(dynwinrt::com::Value::StgMedium(value), has_com)?,
+        })
     }
 
-    fn read_value(&self) -> PyResult<dynwinrt::com::StgMediumValue> {
-        let state = self.inner.lock_state()?;
-        if state.releasing {
-            return Err(PyRuntimeError::new_err(
-                "DynComStgMedium is currently being released",
-            ));
-        }
-        if self.inner.lease.load(Ordering::Acquire) < 0 {
-            return Err(PyRuntimeError::new_err(
-                "Cannot read DynComStgMedium while an exclusive native COM invocation is in flight",
-            ));
-        }
-        state.value.clone().ok_or_else(released_stg_medium_err)
+    fn read_value(
+        &self,
+    ) -> PyResult<(
+        dynwinrt::com::StgMediumValue,
+        ComInvocationPin,
+        Vec<OwnedContextSlot>,
+    )> {
+        let (arg, pin, slots) = self
+            .value
+            .pin_argument_with_mode("DynComStgMedium", false)?;
+        let PinnedComArg::Shared(holder) = arg else {
+            unreachable!()
+        };
+        let dynwinrt::com::Value::StgMedium(sm) = &holder.0 else {
+            unreachable!()
+        };
+        Ok((sm.clone(), pin, slots))
     }
 }
 
@@ -5632,33 +5656,94 @@ impl DynComStgMedium {
     fn hglobal(data: &Bound<'_, PyAny>) -> PyResult<Self> {
         let bytes = snapshot_bytes_like(data, "DynComStgMedium.hglobal()")?;
         dynwinrt::com::StgMediumValue::hglobal(bytes)
-            .map(Self::from_core)
             .map_err(map_com_error)
+            .and_then(Self::from_core)
+    }
+
+    /// Transfer ownership of a disposable absolute path. ReleaseStgMedium deletes the file.
+    #[staticmethod]
+    fn from_owned_file(path: &str) -> PyResult<Self> {
+        Self::from_core(
+            dynwinrt::com::StgMediumValue::from_owned_file(path).map_err(map_com_error)?,
+        )
+    }
+
+    #[staticmethod]
+    fn from_stream(py: Python<'_>, value: &DynComValue) -> PyResult<Self> {
+        drain_foreign_com_drops(Some(py));
+        let (raw, pin, slot) = value.pin_receiver_with_context("DynComStgMedium.from_stream()")?;
+        if slot.subsystem.is_some() {
+            detach_native(py, NativeSend((pin, slot)), drop);
+            return Err(PyValueError::new_err(
+                "Cannot store a subsystem-dependent COM reference in STGMEDIUM",
+            ));
+        }
+        let (sm, slot) = detach_native(py, (NativeSend(raw), pin, slot), |(raw, _pin, slot)| {
+            // The receiver pin keeps this borrowed pointer alive through QueryInterface.
+            let source = unsafe { IUnknown::from_raw_borrowed(&raw.0) }.ok_or_else(|| {
+                DetachedComError::capture_windows_off_gil(windows::core::Error::from_hresult(
+                    E_POINTER,
+                ))
+            })?;
+            let sm = slot
+                .ensure_tracked_idle_off_gil(source)
+                .and_then(|_| dynwinrt::com::StgMediumValue::from_stream(source))
+                .map_err(DetachedComError::capture_off_gil)?;
+            Ok::<_, DetachedComError>(NativeSend((sm, slot)))
+        })
+        .map_err(DetachedComError::into_py_err)?
+        .0;
+        Ok(Self {
+            value: DynComValue::new_apartment_bound_with_slots(
+                dynwinrt::com::Value::StgMedium(sm),
+                ComValueKind::StgMedium,
+                vec![slot],
+            )?,
+        })
+    }
+
+    fn to_stream(&self, py: Python<'_>) -> PyResult<DynComValue> {
+        let read = self.read_value()?;
+        let (stream, slot) =
+            detach_native(py, NativeSend(read), |NativeSend((sm, _pin, mut slots))| {
+                ensure_slots_idle_off_gil(&slots)
+                    .and_then(|_| sm.to_stream())
+                    .map(|stream| NativeSend((stream, slots.pop())))
+                    .map_err(DetachedComError::capture_off_gil)
+            })
+            .map_err(DetachedComError::into_py_err)?
+            .0;
+        match slot {
+            Some(slot) => DynComValue::from_com_object_with_slot(stream, slot),
+            None => DynComValue::from_com_object(stream),
+        }
+    }
+
+    #[getter]
+    fn file_path(&self) -> PyResult<String> {
+        self.read_value()?.0.file_path().map_err(map_com_error)
     }
 
     #[getter]
     fn tymed(&self) -> PyResult<u32> {
-        let _ = self.read_value()?;
-        Ok(TYMED_HGLOBAL.0 as u32)
+        Ok(self.read_value()?.0.tymed())
     }
 
     #[getter]
     fn is_released(&self) -> bool {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.value.is_none() && !state.releasing
+        self.value.is_released()
     }
 
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let value = self.read_value()?;
-        Ok(PyBytes::new(py, value.bytes()))
+        Ok(PyBytes::new(
+            py,
+            value.0.hglobal_bytes().map_err(map_com_error)?,
+        ))
     }
 
-    fn release(&self) -> PyResult<()> {
-        self.inner.release_inner()
+    fn release(&self, py: Python<'_>) -> PyResult<()> {
+        self.value.inner.release_detached(py)
     }
 
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
@@ -5676,22 +5761,14 @@ impl DynComStgMedium {
         exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        exit_with_release(py, exc_value, self.inner.release_inner())
+        exit_with_release(py, exc_value, self.release(py))
     }
 
     fn __repr__(&self) -> String {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match state.value.as_ref() {
-            Some(v) => format!(
-                "DynComStgMedium(tymed={}, byte_len={})",
-                TYMED_HGLOBAL.0 as u32,
-                v.bytes().len()
-            ),
-            None => "DynComStgMedium(<released>)".to_string(),
+        match self.read_value() {
+            Ok((v, ..)) => format!("DynComStgMedium(tymed={})", v.tymed()),
+            Err(_) if self.is_released() => "DynComStgMedium(<released>)".to_string(),
+            Err(_) => "DynComStgMedium(<unavailable>)".to_string(),
         }
     }
 }

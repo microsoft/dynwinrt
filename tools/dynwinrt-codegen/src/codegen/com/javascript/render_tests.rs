@@ -388,7 +388,8 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
     };
     emit_method_js(&mut js, &js_method, "_iface", ("Tests", "ITest"));
     assert!(js.contains("store(input, medium)"));
-    assert!(js.contains("DynCom.stgMedium(medium), DynCom.i32(0)"));
+    assert!(js.contains("(_medium1 = DynCom.stgMedium(medium)), DynCom.i32(0)"));
+    assert!(js.contains("} finally {\n            _medium1?.release();"));
     assert!(!dts_params(&method).join(", ").contains("transfer"));
 }
 

@@ -16,18 +16,20 @@ use windows::{
         },
         System::{
             Com::{
-                BLOB, CY, CoTaskMemAlloc, DISPPARAMS, EXCEPINFO, IDispatch, SAFEARRAY,
-                SAFEARRAYBOUND,
+                BLOB, CY, CoGetContextToken, CoTaskMemAlloc, DISPPARAMS, EXCEPINFO, IDispatch,
+                IStream, SAFEARRAY, SAFEARRAYBOUND, STGMEDIUM, STGMEDIUM_0,
                 StructuredStorage::{
                     CABOOL, CAC, CACLSID, CADBL, CAFILETIME, CAFLT, CAH, CAI, CAL, CALPWSTR, CAUB,
                     CAUH, CAUI, CAUL, PROPVARIANT, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
                     PropVariantClear,
                 },
+                TYMED_FILE, TYMED_ISTREAM,
             },
             Ole::{
-                SafeArrayAccessData, SafeArrayCopy, SafeArrayCreate, SafeArrayCreateEx,
-                SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetIID,
-                SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData,
+                ReleaseStgMedium, SafeArrayAccessData, SafeArrayCopy, SafeArrayCreate,
+                SafeArrayCreateEx, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+                SafeArrayGetIID, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
+                SafeArrayUnaccessData,
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BLOB, VT_BOOL, VT_BSTR,
@@ -3205,24 +3207,132 @@ fn validate_data_pointer(
     Ok(())
 }
 
+/// The sole release obligation for a file or stream. Copies passed to SetData
+/// are borrowed descriptors, never additional owners of the same file.
+pub(super) struct OwnedMedium {
+    raw: STGMEDIUM,
+    owner: Option<(ThreadId, usize)>,
+}
+
+impl OwnedMedium {
+    fn apartment() -> result::Result<(ThreadId, usize)> {
+        Ok((
+            thread::current().id(),
+            unsafe { CoGetContextToken() }.map_err(result::Error::WindowsError)?,
+        ))
+    }
+
+    pub(super) fn file(path: &str) -> result::Result<Self> {
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(invalid_argument("TYMED_FILE requires an absolute path"));
+        }
+        Ok(Self {
+            raw: STGMEDIUM {
+                tymed: TYMED_FILE.0 as u32,
+                u: STGMEDIUM_0 {
+                    lpszFileName: allocate_cotaskmem_wide(path)?,
+                },
+                ..Default::default()
+            },
+            owner: None,
+        })
+    }
+
+    pub(super) fn stream(source: &IUnknown) -> result::Result<Self> {
+        let owner = Self::apartment()?;
+        let stream = source
+            .cast::<IStream>()
+            .map_err(result::Error::WindowsError)?;
+        Ok(Self {
+            raw: STGMEDIUM {
+                tymed: TYMED_ISTREAM.0 as u32,
+                u: STGMEDIUM_0 {
+                    pstm: ManuallyDrop::new(Some(stream)),
+                },
+                ..Default::default()
+            },
+            owner: Some(owner),
+        })
+    }
+
+    pub(super) fn adopt(raw: &mut STGMEDIUM) -> result::Result<Self> {
+        let owner = if raw.tymed == TYMED_ISTREAM.0 as u32 {
+            if unsafe { raw.u.pstm.is_none() } {
+                return Err(invalid_argument("TYMED_ISTREAM returned a null stream"));
+            }
+            Some(Self::apartment()?)
+        } else if raw.tymed == TYMED_FILE.0 as u32 {
+            let path = read_wide_string(unsafe { raw.u.lpszFileName })?;
+            if !std::path::Path::new(&path).is_absolute() {
+                return Err(invalid_argument("TYMED_FILE returned an invalid path"));
+            }
+            None
+        } else {
+            return Err(invalid_argument("Unsupported STGMEDIUM tymed"));
+        };
+        Ok(Self {
+            raw: std::mem::take(raw),
+            owner,
+        })
+    }
+
+    pub(super) fn tymed(&self) -> u32 {
+        self.raw.tymed
+    }
+
+    pub(super) fn borrow(&self) -> result::Result<STGMEDIUM> {
+        if let Some(owner) = self.owner
+            && Self::apartment()? != owner
+        {
+            return Err(invalid_argument(
+                "IStream requires its owning COM apartment",
+            ));
+        }
+        Ok(self.raw.clone())
+    }
+
+    pub(super) fn to_stream(&self) -> result::Result<IUnknown> {
+        if self.owner.is_none() {
+            return Err(invalid_argument("Expected TYMED_ISTREAM"));
+        }
+        let raw = self.borrow()?;
+        let stream = unsafe { raw.u.pstm.as_ref() }.expect("validated stream");
+        // Keep the IStream vtable, not the canonical IUnknown pointer.
+        Ok(stream.clone().into())
+    }
+
+    pub(super) fn file_path(&self) -> result::Result<String> {
+        if self.raw.tymed != TYMED_FILE.0 as u32 {
+            return Err(invalid_argument("Expected TYMED_FILE"));
+        }
+        read_wide_string(unsafe { self.raw.u.lpszFileName })
+    }
+}
+
+impl Drop for OwnedMedium {
+    fn drop(&mut self) {
+        // Host finalizers must route streams back to their owner. Never call
+        // through an apartment pointer after its context has been torn down.
+        if self.owner.is_none() || Self::apartment().ok() == self.owner {
+            unsafe { ReleaseStgMedium(&mut self.raw) };
+        }
+    }
+}
+
 fn allocate_cotaskmem_wide(value: &str) -> result::Result<PWSTR> {
     if value.encode_utf16().any(|unit| unit == 0) {
         return Err(invalid_argument(
-            "PROPVARIANT LPWSTR values cannot contain embedded NUL characters",
+            "LPWSTR values cannot contain embedded NUL characters",
         ));
     }
-    let utf16 = value.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let bytes = utf16
-        .len()
-        .checked_mul(std::mem::size_of::<u16>())
-        .ok_or_else(|| invalid_argument("UTF-16 allocation size overflows"))?;
+    let bytes = validate_contiguous_size(value.encode_utf16().count() + 1, 2, "LPWSTR")?;
     let ptr = unsafe { CoTaskMemAlloc(bytes) }.cast::<u16>();
     if ptr.is_null() {
-        return Err(out_of_memory(
-            "CoTaskMemAlloc failed for PROPVARIANT string",
-        ));
+        return Err(out_of_memory("CoTaskMemAlloc failed for LPWSTR"));
     }
-    unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len()) };
+    for (index, unit) in value.encode_utf16().chain(Some(0)).enumerate() {
+        unsafe { ptr.add(index).write(unit) };
+    }
     Ok(PWSTR(ptr))
 }
 
@@ -3538,6 +3648,41 @@ mod tests {
             filetimes.data().unwrap(),
             PropVariantData::Vector(PropVariantVector::FileTime(values)) if values.is_empty()
         ));
+    }
+
+    #[test]
+    fn propvariant_vectors_copy_native_elements_and_use_null_empty_storage() {
+        macro_rules! check {
+            ($kind:ident, $field:ident, $values:expr) => {{
+                let expected = $values;
+                let value = PropVariantValue::from_vector(PropVariantVector::$kind(expected.clone())).unwrap();
+                let copied = value.data().unwrap();
+                drop(value);
+                assert!(matches!(copied, PropVariantData::Vector(PropVariantVector::$kind(v)) if v == expected));
+                let empty = PropVariantValue::from_vector(PropVariantVector::$kind(vec![])).unwrap();
+                let ca = unsafe { empty.payload().$field };
+                assert_eq!(ca.cElems, 0);
+                assert!(ca.pElems.is_null());
+                assert!(matches!(empty.data().unwrap(), PropVariantData::Vector(PropVariantVector::$kind(v)) if v.is_empty()));
+            }};
+        }
+        check!(String, calpwstr, vec![String::new(), "a\u{1f600}".into()]);
+        check!(U8, caub, vec![0, u8::MAX]);
+        check!(I32, cal, vec![i32::MIN, i32::MAX]);
+        check!(U32, caul, vec![0, u32::MAX]);
+        check!(I64, cah, vec![i64::MIN, i64::MAX]);
+        check!(U64, cauh, vec![0, u64::MAX]);
+        check!(F64, cadbl, vec![-1.5, f64::MAX]);
+        check!(Bool, cabool, vec![true, false]);
+        check!(FileTime, cafiletime, vec![0, u64::MAX]);
+        check!(
+            Guid,
+            cauuid,
+            vec![GUID::from_u128(1), GUID::from_u128(u128::MAX)]
+        );
+        assert!(validate_vector_pointer::<u64>(1, std::ptr::null()).is_err());
+        assert!(validate_vector_pointer::<u64>(1, std::ptr::dangling::<u8>().cast()).is_err());
+        assert!(unsafe { allocate_cotaskmem_slice::<GUID>(usize::MAX) }.is_err());
     }
 
     #[test]
