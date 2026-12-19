@@ -85,6 +85,8 @@ from_capsule = _native_com.from_capsule
 from_winrt = _native_com.from_winrt
 to_winrt = _native_com.to_winrt
 get_error_info = _native_com.get_error_info
+get_running_object_table = _native_com.get_running_object_table
+co_get_object = _native_com.co_get_object
 
 __all__ = [
     "HANDLE",
@@ -158,4 +160,6 @@ __all__ = [
     "from_winrt",
     "to_winrt",
     "get_error_info",
+    "get_running_object_table",
+    "co_get_object",
 ]

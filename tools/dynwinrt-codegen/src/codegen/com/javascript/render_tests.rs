@@ -1440,8 +1440,12 @@ fn coclass_renderer_uses_new_and_runtime_query_interface_views() {
             .contains("const { ITest4, IID_ITest4 } = require('./ITest4.js');")
     );
     assert!(output.js.contains("exports.Test = Test;"));
-    assert!(output.js.contains("constructor()"));
-    assert!(output.js.contains("_coCreateOwned(CLSID_Test, IID_ITest4)"));
+    assert!(output.js.contains("constructor(clsctx)"));
+    assert!(
+        output
+            .js
+            .contains("_coCreateOwned(CLSID_Test, IID_ITest4, clsctx)")
+    );
     assert!(output.js.contains("_abortPendingOwned(obj)"));
     assert!(output.js.contains("as(InterfaceClass)"));
     assert!(output.js.contains("DynCom.tryCast"));

@@ -1382,6 +1382,13 @@ load or retain WinUI or CoreMessaging.
 
 ## Classic COM support
 
+Within `ComApartment`, use `dynwinrt.com.get_running_object_table()` or
+`dynwinrt.com.co_get_object(display_name, iid)` as context managers for owned
+COM values. Both are also available in `dynwinrt.com.abi`. Bind only trusted
+display names: COM can start a server. Generated coclasses accept an optional
+`clsctx` (default `CLSCTX_INPROC_SERVER`; use `CLSCTX_LOCAL_SERVER` for a
+registered out-of-process server).
+
 Classic COM bindings are isolated from the WinRT package root (`dynwinrt`
 remains WinRT-only) and split across three layers:
 

@@ -68,9 +68,11 @@ const comExports = new Set([
   'DynComVariant',
   'DynWinRtValue',
   'WinGuid',
+  'coGetObject',
   'coUninitialize',
   'enterComApartment',
   'getErrorInfo',
+  'getRunningObjectTable',
   'initializeCom',
 ])
 const comTypeAliases = ['DynWinRTValue', 'WinGUID']
@@ -330,6 +332,8 @@ const rawComDeclarations = [
 ]
 
 const comTopLevelFunctions = new Set([
+  'coGetObject',
+  'getRunningObjectTable',
   'initializeCom',
   'coUninitialize',
   'enterComApartment',

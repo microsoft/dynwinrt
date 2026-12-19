@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { DynCom } from '../../../../bindings/js/dist/com-unsafe.js';
+import { randomUUID } from 'node:crypto';
+import { coGetObject, DynComClsCtx, getRunningObjectTable, projectAs } from '../../../../bindings/js/dist/com.js';
+import { DynCom } from '../../../../bindings/js/dist/com-abi.js';
+import { createItemMoniker } from '../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js';
 import {
   IClassFactory,
   ICreateErrorInfo,
@@ -10,16 +13,66 @@ import {
   IID_IClassFactory,
   IID_IErrorInfo,
   IMalloc,
+  IRunningObjectTable,
+  ROT_FLAGS,
 } from '../../e2e_generated/com/infrastructure/com/index.mjs';
 import {
   IID_ITaskbarList3,
   ITaskbarList3,
+  IShellLinkW,
+  TaskbarList,
 } from '../../e2e_generated/com/shell/com/index.mjs';
 
 const CLSID_TASKBAR_LIST = '56fdf344-fd6d-11d0-958a-006097c9a090';
 const ERROR_GUID = '12345678-1234-5678-90ab-1234567890ab';
 
 DynCom.initialize(1);
+
+function projectOwned(value, type) {
+  try {
+    return projectAs(value, type);
+  } finally {
+    value.release();
+  }
+}
+
+{
+  using taskbar = new TaskbarList(DynComClsCtx.InprocServer);
+  taskbar.hrInit();
+  using all = new TaskbarList(DynComClsCtx.All);
+  assert.ok(all.supports(ITaskbarList3));
+  for (const invalid of [0, -1, 1.5, NaN, 0x100000000]) {
+    assert.throws(() => new TaskbarList(invalid), /clsctx/i);
+  }
+
+  const name = 'clsid:00021401-0000-0000-C000-000000000046';
+  assert.throws(() => coGetObject(`${name}\0suffix`, IID_IClassFactory), /NUL/);
+  assert.throws(() => coGetObject('clsid:not-a-guid', IID_IClassFactory), e => e.hresult < 0);
+  DynCom.coGetObject(name, IID_IClassFactory.toString()).release();
+  DynCom.getRunningObjectTable().release();
+  using rot = projectOwned(getRunningObjectTable(), IRunningObjectTable);
+  const { moniker } = createItemMoniker('!', randomUUID());
+  assert.ok(moniker);
+  try {
+    // ShellLink instances reject ROT marshaling; register the class factory instead.
+    const factory = coGetObject(name, IID_IClassFactory);
+    try {
+      const cookie = rot.register(ROT_FLAGS.ROTFLAGS_REGISTRATIONKEEPSALIVE, factory, moniker);
+      try {
+        using found = projectOwned(rot.getObject(moniker), IClassFactory);
+        using link = projectOwned(found.createInstance(null, IShellLinkW.IID.toString()), IShellLinkW);
+        link.setDescription('ROT lookup');
+        assert.equal(link.getDescription(), 'ROT lookup');
+      } finally {
+        rot.revoke(cookie);
+      }
+    } finally {
+      factory.release();
+    }
+  } finally {
+    moniker.release();
+  }
+}
 
 const allocatorValue = DynCom.coGetMalloc();
 const allocator = IMalloc._fromNative(allocatorValue);

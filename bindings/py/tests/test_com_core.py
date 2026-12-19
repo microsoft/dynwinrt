@@ -146,6 +146,8 @@ def test_winrt_root_has_zero_com_leakage():
         "co_get_malloc",
         "create_error_info",
         "get_error_info",
+        "get_running_object_table",
+        "co_get_object",
         "set_error_info",
         "DynComType",
         "DynComMethodSig",
@@ -176,6 +178,9 @@ def test_winrt_root_has_zero_com_leakage():
     assert "get_error_info" in com_all
     assert "get_error_info" in abi_all
     assert com.get_error_info is com_abi.get_error_info
+    for name in ("get_running_object_table", "co_get_object"):
+        assert name in com_all and name in abi_all
+        assert getattr(com, name) is getattr(com_abi, name)
 
     for abi_name in (
         "DynComType",
@@ -530,6 +535,16 @@ def test_error_info_roundtrip_and_rich_oserror_propagation():
 # ======================================================================
 # 5. IShellLinkW, IClassFactory, ITaskbarList3, project_as & WinRT bridge
 # ======================================================================
+
+
+def test_moniker_binding_rejects_truncation_and_reports_native_failure():
+    with ComApartment(COINIT_MULTITHREADED):
+        with pytest.raises(OSError) as err:
+            com.co_get_object(f"clsid:{CLSID_SHELL_LINK}\0suffix", IID_IUNKNOWN)
+        assert err.value.winerror == -2147024809  # E_INVALIDARG
+        with pytest.raises(OSError) as err:
+            com_abi.co_get_object("clsid:not-a-guid", IID_IUNKNOWN)
+        assert err.value.winerror < 0
 
 
 def test_shell_link_class_factory_and_semantic_hresult():
@@ -1070,6 +1085,8 @@ with com.ComApartment(com.COINIT_MULTITHREADED) as apt:
     _active: bool = apt.is_active
     _kind: int = apt.apartment_type
     _err: com_abi.DynComValue | None = com.get_error_info()
+    _rot: com_abi.DynComValue = com.get_running_object_table()
+    _factory: com_abi.DynComValue = com_abi.co_get_object("clsid:00021401-0000-0000-c000-000000000046", uuid.UUID("00000001-0000-0000-c000-000000000046"))
     val: com_abi.DynComValue = com_abi.co_get_malloc()
     with val as owned:
         cap = com.to_capsule(owned)
@@ -1091,6 +1108,8 @@ import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 
 com.ComApartment("bad")  # type: ignore[arg-type]
+com.co_get_object("name", 42)  # type: ignore[arg-type]
+com_abi.get_running_object_table(1)  # type: ignore[call-arg]
 com_abi.DynComValue.from_bool(1)  # type: ignore[arg-type]
 com_abi.DynComValue.from_i32("nope")  # type: ignore[arg-type]
 com.from_capsule(123)  # type: ignore[arg-type]
@@ -1140,6 +1159,8 @@ import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 
 com.ComApartment("bad")  # pyright: ignore[reportArgumentType]
+com.co_get_object("name", 42)  # pyright: ignore[reportArgumentType]
+com_abi.get_running_object_table(1)  # pyright: ignore[reportCallIssue]
 com_abi.DynComValue.from_bool(1)  # pyright: ignore[reportArgumentType]
 com_abi.DynComValue.from_i32("nope")  # pyright: ignore[reportArgumentType]
 com.from_capsule(123)  # pyright: ignore[reportArgumentType]
@@ -1940,6 +1961,8 @@ try:
             com.get_error_info,
             com_abi.get_error_info,
             com_abi.co_get_malloc,
+            com.get_running_object_table,
+            lambda: com.co_get_object("clsid:not-a-guid", "00000000-0000-0000-c000-000000000046"),
             com_abi.create_error_info,
         ):
             try:

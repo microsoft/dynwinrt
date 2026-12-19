@@ -18,6 +18,8 @@ import {
   DynComStgMedium,
   DynComVariant,
   WinGuid,
+  coGetObject,
+  getRunningObjectTable,
   coUninitialize,
   enterComApartment,
   getErrorInfo,
@@ -63,6 +65,13 @@ function positiveUsage(
   initializeCom(0)
   coUninitialize()
   const errInfo = getErrorInfo()
+  const iid = '00000001-0000-0000-c000-000000000046'
+  const name = 'clsid:00021401-0000-0000-c000-000000000046'
+  const rot: ComTier1.DynWinRtValue = getRunningObjectTable()
+  rot.release()
+  coGetObject(name, iid).release()
+  DynCom.coGetObject(name, WinGuid.parse(iid)).release()
+  DynCom.getRunningObjectTable().release()
 
   const apt: DynComApartment = enterComApartment(1)
   const aptType: number = apt.apartmentType
@@ -162,6 +171,10 @@ function negativeUsage(
   new DynComDispatchInvokeResult()
   // @ts-expect-error clsctx must be a number, not a string.
   DynCom.coCreateInstance('00021401-0000-0000-c000-000000000046', WinGuid.parse('00000000-0000-0000-c000-000000000046'), 'CLSCTX_ALL')
+  // @ts-expect-error A numeric IID is not a GUID.
+  coGetObject('name', 1)
+  // @ts-expect-error ROT reserved argument is not exposed.
+  getRunningObjectTable(0)
   // @ts-expect-error initializeCom rejects string apartment mode.
   initializeCom('MTA')
   // @ts-expect-error enterComApartment rejects string apartment mode.

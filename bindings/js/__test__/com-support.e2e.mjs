@@ -9,8 +9,22 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createComSupport } from '../dist/com-support-v1.mjs'
+import { DynComClsCtx } from '../dist/com.js'
 
 const require = createRequire(import.meta.url)
+
+test('COM support preserves two-argument activation and forwards explicit CLSCTX masks', () => {
+  const calls = []
+  const support = createComSupport({
+    DynCom: { coCreateInstance(...args) { calls.push(args); return {} } },
+  })
+  support._coCreateOwned('clsid', 'iid')
+  support._coCreateOwned('clsid', 'iid', undefined)
+  for (const flags of [DynComClsCtx.InprocServer, DynComClsCtx.LocalServer, DynComClsCtx.All, 0]) {
+    support._coCreateOwned('clsid', 'iid', flags)
+  }
+  assert.deepEqual(calls.map(args => args.slice(2)), [[], [], [1], [4], [23], [0]])
+})
 
 test('pending owned references cannot be claimed by another generated package', () => {
   const cast = {}

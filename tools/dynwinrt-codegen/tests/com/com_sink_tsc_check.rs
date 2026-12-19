@@ -52,6 +52,7 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         com_dir.join("sink-usage.ts"),
         r#"import { FileOpenDialog } from "./windows/win32/ui/shell/FileOpenDialog.js";
 import { ShellLink } from "./windows/win32/ui/shell/ShellLink.js";
+import { TaskbarList } from "./windows/win32/ui/shell/TaskbarList.js";
 import {
           DROPEFFECT,
           FDE_OVERWRITE_RESPONSE,
@@ -67,6 +68,10 @@ import {
   type POINTL,
 } from "./windows/win32/system/ole/IDropTarget.js";
 
+new TaskbarList().release();
+new TaskbarList(4).release();
+// @ts-expect-error CLSCTX must be numeric
+new TaskbarList("LocalServer");
 const shellLink = new ShellLink();
 shellLink.setPath("C:\\Windows\\notepad.exe");
 shellLink.release();

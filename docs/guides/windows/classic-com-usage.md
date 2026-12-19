@@ -1244,6 +1244,19 @@ const value = new TaskbarList(); // The safe wrapper calls CoCreateInstance inte
 value.release();
 ```
 
+Generated JavaScript and Python coclasses accept an optional nonzero `clsctx`.
+Omitting it selects in-process activation. For a registered local server pass
+`DynComClsCtx.LocalServer` (JavaScript) or `CLSCTX_LOCAL_SERVER` (Python).
+
+In an initialized COM apartment, `getRunningObjectTable()` returns a managed
+value for projection as `IRunningObjectTable`. Revoke each registration by
+cookie in `finally`. `coGetObject(displayName, iid)` binds a trusted moniker
+with default options, for example `coGetObject("clsid:00021401-0000-0000-C000-000000000046", IClassFactory.IID)`.
+This class moniker returns the ShellLink factory, not a ShellLink instance.
+Binding can launch a server, not just look one up. Release both results when
+done. The Python equivalents `get_running_object_table()` and
+`co_get_object(display_name, iid)` support `with`.
+
 For a handwritten unsafe call, `coCreateInstance()` accepts a CLSID string and an IID:
 
 ```js
