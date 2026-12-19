@@ -205,86 +205,39 @@ def check_negative() -> None:
 
     if let Some(python) = mypy_python {
         let mypy_path = common::python_fixture_mypy_path(&root, true);
-        let out = std::process::Command::new(&python)
-            .args([
-                "-m",
-                "mypy",
-                "--strict",
-                "--follow-imports",
-                "silent",
-                "--no-incremental",
-                "--show-error-codes",
-                "--cache-dir",
-            ])
-            .arg(root.join(".mypy_cache"))
-            .arg(common::python_fixture_package(&pkg))
-            .arg(&consumer)
-            .env("MYPYPATH", &mypy_path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "mypy --strict failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-
-        let neg = std::process::Command::new(&python)
-            .args([
-                "-m",
-                "mypy",
-                "--strict",
-                "--follow-imports",
-                "silent",
-                "--no-incremental",
-                "--show-error-codes",
-                "--cache-dir",
-            ])
-            .arg(root.join(".mypy_cache"))
-            .arg(&consumer_neg)
-            .env("MYPYPATH", &mypy_path)
-            .output()
-            .unwrap();
-        let neg_out = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&neg.stdout),
-            String::from_utf8_lossy(&neg.stderr)
+        let errors = crate::support::mypy_negative_errors(
+            std::process::Command::new(&python)
+                .args([
+                    "-m",
+                    "mypy",
+                    "--strict",
+                    "--follow-imports",
+                    "silent",
+                    "--no-incremental",
+                    "--show-error-codes",
+                    "--cache-dir",
+                ])
+                .arg(root.join(".mypy_cache"))
+                .arg(common::python_fixture_package(&pkg))
+                .arg(&consumer)
+                .env("MYPYPATH", &mypy_path),
+            &consumer_neg,
         );
         assert!(
-            !neg.status.success() && neg_out.contains("[arg-type]"),
-            "mypy --strict must reject non-buffer argument to from_buffer:\n{neg_out}"
+            errors.iter().any(|line| line.contains("[arg-type]")),
+            "{errors:?}"
         );
     }
 
     if let Some(pyright_bin) = pyright {
         common::python_fixture_pyright_config_with_runtime(&root, true);
-        let out = std::process::Command::new(&pyright_bin)
-            .arg("--project")
-            .arg(root.join("pyrightconfig.json"))
-            .arg(&consumer)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "pyright failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-
-        let neg = std::process::Command::new(&pyright_bin)
-            .arg("--project")
-            .arg(root.join("pyrightconfig.json"))
-            .arg(&consumer_neg)
-            .output()
-            .unwrap();
-        let neg_out = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&neg.stdout),
-            String::from_utf8_lossy(&neg.stderr)
-        );
-        assert!(
-            !neg.status.success(),
-            "pyright must reject non-buffer argument to from_buffer:\n{neg_out}"
+        crate::support::pyright_negative_errors(
+            std::process::Command::new(&pyright_bin)
+                .arg("--project")
+                .arg(root.join("pyrightconfig.json"))
+                .arg(&consumer)
+                .arg(&consumer_neg),
+            &consumer_neg,
         );
     }
 
