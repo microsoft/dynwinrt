@@ -26,8 +26,12 @@ pub fn mypy_negative_errors(command: &mut Command, negative: &Path) -> Vec<Strin
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        stderr.trim().is_empty(),
+        "unexpected mypy stderr: {stderr}\n{stdout}"
+    );
     let mut errors = Vec::new();
-    for line in stdout.lines().chain(stderr.lines()) {
+    for line in stdout.lines() {
         if let Some((location, _)) = line.split_once(": error:") {
             let (file, _) = location.rsplit_once(':').expect("mypy file:line");
             assert!(
@@ -46,6 +50,10 @@ pub fn pyright_negative_errors(command: &mut Command, negative: &Path) -> Vec<St
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        stderr.trim().is_empty(),
+        "unexpected pyright stderr: {stderr}\n{stdout}"
+    );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("invalid pyright report: {e}\n{stdout}\n{stderr}"));
     let mut errors = Vec::new();
