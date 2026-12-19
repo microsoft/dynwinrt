@@ -388,7 +388,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.System.Com `
-        --class-name "IMalloc,IClassFactory,IErrorInfo,IBindCtx" `
+        --class-name "IMalloc,IClassFactory,IErrorInfo,IBindCtx,IRunningObjectTable" `
         --output $comInfrastructureDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM infrastructure generation failed"; exit 1 }
@@ -435,6 +435,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.Com.IDispatch",
         "Windows.Win32.System.Com.IDataObject",
         "Windows.Win32.System.Com.IMalloc",
+        "Windows.Win32.System.Com.IRunningObjectTable",
         "Windows.Win32.System.Com.IClassFactory",
         "Windows.Win32.System.Com.IErrorInfo",
         "Windows.Win32.System.Com.IBindCtx",
@@ -501,21 +502,24 @@ $win32Namespaces = @(
 )
 $win32Classes = $win32Namespaces | ForEach-Object { "$_.Apis" }
 
-if ("win32" -in $Lang) {
+# The ROT runners need only CreateItemMoniker from the flat COM exports.
+if ("win32" -in $Lang -or "com" -in $Lang) {
+    $jsClasses = if ("win32" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
     Write-Host "`n--- Generate contract-driven flat Win32 (JS) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name ($win32Classes -join ",") `
+        --class-name ($jsClasses -join ",") `
         --output $win32BindingsDir `
         --import-name "../../../../bindings/js/dist/win32.js"
     if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 contract generation failed"; exit 1 }
 }
 
-if ("win32-py" -in $Lang) {
+if ("win32-py" -in $Lang -or "com-py" -in $Lang) {
+    $pyClasses = if ("win32-py" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
     Write-Host "`n--- Generate contract-driven flat Win32 (Python) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
-        --class-name ($win32Classes -join ",") `
+        --class-name ($pyClasses -join ",") `
         --lang py `
         --emit-wheel `
         --output $win32PyBindingsDir

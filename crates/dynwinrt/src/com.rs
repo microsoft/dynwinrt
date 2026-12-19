@@ -8885,6 +8885,46 @@ pub fn co_get_malloc() -> result::Result<WinRTValue> {
     })
 }
 
+pub fn get_running_object_table() -> result::Result<WinRTValue> {
+    use windows::Win32::System::Com::{GetRunningObjectTable, IRunningObjectTable};
+    let rot = unsafe { GetRunningObjectTable(0) }.map_err(result::Error::WindowsError)?;
+    Ok(
+        unsafe {
+            WinRTValue::object_from_verified_abi(rot.into(), IRunningObjectTable::IID, false)
+        },
+    )
+}
+
+/// Bind a trusted moniker display name with COM's default bind options.
+/// Binding can activate a server; do not pass untrusted input.
+pub fn co_get_object(display_name: &str, iid: GUID) -> result::Result<WinRTValue> {
+    if display_name.contains('\0') {
+        return Err(invalid_argument(
+            "COM display name contains an embedded NUL",
+        ));
+    }
+    windows_link::link!("ole32.dll" "system" fn CoGetObject(
+        name: *const u16,
+        options: *const windows::Win32::System::Com::BIND_OPTS,
+        iid: *const GUID,
+        object: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+    let name: Vec<_> = display_name.encode_utf16().chain([0]).collect();
+    let mut raw = std::ptr::null_mut();
+    let hr = unsafe { CoGetObject(name.as_ptr(), std::ptr::null(), &iid, &mut raw) };
+    if hr.is_err() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(hr)));
+    }
+    if raw.is_null() {
+        return Err(invalid_argument(
+            "CoGetObject succeeded without returning an interface",
+        ));
+    }
+    // CoGetObject returns an owned reference for the requested IID.
+    let obj = unsafe { IUnknown::from_raw(raw) };
+    Ok(unsafe { WinRTValue::object_from_verified_abi(obj, iid, iid == IInspectable::IID) })
+}
+
 pub fn create_error_info() -> result::Result<WinRTValue> {
     windows_link::link!("oleaut32.dll" "system" fn CreateErrorInfo(
         error_info: *mut *mut c_void
@@ -17503,6 +17543,32 @@ mod tests {
         .unwrap();
 
         assert!(remains_uninitialized);
+    }
+
+    #[test]
+    fn running_object_table_and_display_name_binding() -> result::Result<()> {
+        use windows::Win32::System::Com::{IClassFactory, IRunningObjectTable};
+        initialize_apartment(ApartmentType::MultiThreaded)?;
+        let rot = get_running_object_table()?;
+        super::query_interface(&rot.as_object().unwrap(), &IRunningObjectTable::IID)?;
+        let name = "clsid:00021401-0000-0000-C000-000000000046";
+        let factory = co_get_object(name, IClassFactory::IID)?;
+        let factory = factory
+            .as_object()
+            .unwrap()
+            .cast::<IClassFactory>()
+            .map_err(result::Error::WindowsError)?;
+        let _link: IPersistFile =
+            unsafe { factory.CreateInstance(None) }.map_err(result::Error::WindowsError)?;
+        assert!(matches!(
+            co_get_object(&format!("{name}\0suffix"), IClassFactory::IID),
+            Err(result::Error::WindowsError(e)) if e.code() == windows::Win32::Foundation::E_INVALIDARG
+        ));
+        assert!(matches!(
+            co_get_object("clsid:not-a-guid", IID_ISHELL_LINK_W),
+            Err(result::Error::WindowsError(_))
+        ));
+        Ok(())
     }
 
     #[test]

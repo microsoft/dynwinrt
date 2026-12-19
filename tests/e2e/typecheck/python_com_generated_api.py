@@ -25,8 +25,10 @@ from dynwinrt.com import (
     HBITMAP,
     HICON,
     HWND,
+    co_get_object,
     from_capsule,
     get_error_info,
+    get_running_object_table,
     project_as,
     to_capsule,
 )
@@ -257,6 +259,8 @@ def check_dispatch_wic_infra_interop(
     with ISystemMediaTransportControlsInterop.create() as smtc:
         assert_type(smtc.get_for_window(hwnd), DynWinRTValue)
     assert_type(get_error_info(), DynComValue | None)
+    assert_type(get_running_object_table(), DynComValue)
+    assert_type(co_get_object("clsid:00021401-0000-0000-c000-000000000046", IClassFactory.IID), DynComValue)
 
 
 class _SampleDialogEvents:

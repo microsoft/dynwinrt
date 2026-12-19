@@ -670,7 +670,8 @@ Classic COM is a preview under active development. It keeps the WinRT root API
 unchanged and uses three isolated subpaths:
 
 - **`@microsoft/dynwinrt/com`** (Tier 1 safe): `initializeCom` /
-  `enterComApartment` / `coUninitialize`, `projectAs`, `getErrorInfo`, branded
+  `enterComApartment` / `coUninitialize`, `projectAs`, `getErrorInfo`,
+  `getRunningObjectTable`, `coGetObject`, branded
   Win32 handle types (`DynComHandle<Tag>`, `HWND`/`HICON`/`HBITMAP`/...,
   `asHwnd`/`asHandle`, `HwndInput` accepting Electron `Buffer` on `HWND` only),
   and managed POD/Automation/OLE/handle/sink/dispatch-result types.
@@ -683,6 +684,12 @@ unchanged and uses three isolated subpaths:
   and aligned raw primitives (`DynComRaw`, `DynComRawCleanup`,
   `DynComRawMemory`, `DynComRawPointer`, `DynComRawOwnedComPointer`,
   `DynComRawStructLayout`, `DynComRawUnionLayout`).
+
+Generated coclasses default to in-process activation. Pass `DynComClsCtx.LocalServer`
+to a constructor for a registered out-of-process server. In a COM apartment,
+`getRunningObjectTable()` and `coGetObject(displayName, iid)` return managed
+values; call `release()` when finished. Use only trusted display names because
+binding can launch a server.
 
 ```js
 const { initializeCom, projectAs } = require('@microsoft/dynwinrt/com');

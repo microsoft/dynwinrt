@@ -1023,7 +1023,7 @@ and `@microsoft/dynwinrt/com`.
 | Allocator ownership | COM Release, BSTR output/replacement and array elements, VARIANT clear, CoTaskMem buffers/PWSTR elements, boxed GUID, retained JS buffers | LocalFree, custom allocators, allocator interfaces, unknown ownership |
 | Interface pointers | Typed input/output interfaces, QueryInterface, dynamic IID output, and generated multi-interface callback objects with inherited IID aliases | Interface in/out replacement, aggregation, and `IInspectable` implementation |
 | Apartments | Explicit initialization, non-agile owner-thread implementations, synchronous same-thread callbacks, and rejection before entering JS on a foreign thread | Cross-apartment marshaling, GIT/agility handling, and callback dispatch |
-| Activation | In-process `CoCreateInstance` and `CoGetClassObject` | Aggregation, arbitrary CLSCTX, and other non-CoCreate factory functions |
+| Activation | `CoCreateInstance` and `CoGetClassObject` with explicit CLSCTX; `GetRunningObjectTable(0)` and `CoGetObject` with default bind options return owned, apartment-bound values in JS and Python | Aggregation and custom bind options |
 | Direct pointer returns | Runtime signature plus exact `IMalloc` codegen | Other direct pointer returns remain fail-closed without exact ownership and cleanup evidence |
 
 ### Not implemented
@@ -1165,7 +1165,7 @@ of every type in the 24 MB metadata file.
 | Interface `[in, out]` ownership | Generic typed `IFoo**` InOut parameters | Replacing an existing interface pointer requires explicit release/AddRef transfer semantics. `IWbemServices::OpenNamespace` is not in this category: exact SDK evidence corrects its two flags to Out. | Win32 winmd + codegen diagnostic |
 | Callback methods outside the validated implementation subset | Automation providers, custom marshaling, and resource-owning callbacks | The dynamic backend supports broad scalar/string/POD/buffer ABI shapes and multi-interface inheritance, but VARIANT/SAFEARRAY/PROPVARIANT callbacks, untagged unions, unknown pointers/allocators, interface replacement, and custom marshal contracts still fail the whole interface closed. | Runtime/codegen validation boundary |
 | COM aggregation | `IClassFactory::CreateInstance` with `pUnkOuter` | The public activation helper always passes `pUnkOuter = NULL` (non-aggregated activation). | Runtime/public-API boundary |
-| General out-of-process activation controls | Custom `CLSCTX` scenarios | `DynCom.coCreateInstance()` and `DynCom.coGetClassObject()` default to `CLSCTX_INPROC_SERVER` and accept an explicit `clsctx` mask (such as `DynComClsCtx.LocalServer` or `DynComClsCtx.All`); generated safe coclass constructors still default to in-process activation. | Runtime/public-API boundary |
+| General out-of-process activation controls | Custom server configuration | Generated JS and Python coclasses and ABI activation helpers accept an explicit nonzero `clsctx` mask and default to `CLSCTX_INPROC_SERVER`. A mask does not configure a remote host. | Runtime/public-API boundary |
 | Flat Win32 DLL exports | `CreateFile`, registry functions, GDI, etc. | These are not COM interfaces; supported exports use the separate [Win32 DLL-export/handle model](flat-win32-contracts.md). | Architecture boundary |
 
 Consequently, `IDataObject` now generates completely for the closed HGLOBAL
@@ -1760,7 +1760,7 @@ against the resolved namespace.
 | 20 | `IMMDeviceEnumerator` | 2,932 | 83 | Yes | Generates; live result depends on audio services/devices |
 | 21 | `IBindCtx` | 2,660 | 42 | Yes | Generates with exact `BIND_OPTS.cbStruct = sizeof(BIND_OPTS)` initialization and live `CreateBindCtx` coverage |
 | 22 | `IFileOpenDialog` | 2,536 | 92 | Yes | Generates and live-tested without showing UI |
-| 23 | `IRunningObjectTable` | 2,532 | 50 | Yes | Generates with POD `FILETIME`; acquisition/live test still needed |
+| 23 | `IRunningObjectTable` | 2,532 | 50 | Yes | Generates with POD `FILETIME`; JS and Python exercise acquisition, registration, lookup, and revocation |
 | 24 | `IAudioClient` | 2,500 | 82 | Yes | Generates completely with typed variable-length audio formats and exact IsFormatSupported/GetMixFormat ownership |
 | 25 | `IShellLinkW` | 2,128 | 67 | Yes | Generates and is live-tested with nested/fixed-array POD `WIN32_FIND_DATAW` |
 | 26 | `ITaskbarList3` / `TaskbarList` | 1,672 | 87 | Yes | Interface and newable coclass generate and are live-tested |

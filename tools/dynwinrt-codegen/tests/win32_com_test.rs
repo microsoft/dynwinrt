@@ -1365,12 +1365,12 @@ fn taskbarlist_coclass_generates_newable_class_and_interface_views() {
     assert!(out.js.contains("exports.TaskbarList = TaskbarList;"));
     assert!(
         out.js
-            .contains("const obj = _coCreateOwned(CLSID_TaskbarList, IID_ITaskbarList4);")
+            .contains("const obj = _coCreateOwned(CLSID_TaskbarList, IID_ITaskbarList4, clsctx);")
     );
     assert!(out.js.contains("_abortPendingOwned(obj);"));
     assert!(out.js.contains("as(InterfaceClass)"));
     assert!(out.js.contains("DynCom.tryCast"));
-    assert!(out.dts.contains("constructor();"));
+    assert!(out.dts.contains("constructor(clsctx?: number);"));
     for interface in [
         "ITaskbarList.js",
         "ITaskbarList2.js",
@@ -7139,7 +7139,7 @@ fn shell_link_coclass_resolves_unicode_interface_and_generates_wrapper() {
     assert!(out.js.contains("class ShellLink extends IShellLinkW"));
     assert!(
         out.js
-            .contains("const obj = _coCreateOwned(CLSID_ShellLink, IID_IShellLinkW);")
+            .contains("const obj = _coCreateOwned(CLSID_ShellLink, IID_IShellLinkW, clsctx);")
     );
     assert!(out.js.contains("_abortPendingOwned(obj);"));
     assert!(
@@ -7198,6 +7198,7 @@ process.on('unhandledRejection', () => {{ unhandled++; }});
 
 let failBind = false;
 let coCreateCount = 0;
+let contexts;
 let castCount = 0;
 let releaseCount = 0;
 let sinkDispatch = null;
@@ -7227,7 +7228,7 @@ const nativeRuntime = {{
   DynComMethodSig: function() {{ return signature; }},
   DynCom: new Proxy({{
     bindComObject() {{ if (failBind) throw new Error('bind-boom'); }},
-    coCreateInstance(_clsid, iid) {{ coCreateCount++; return makeHandle(iid); }},
+    coCreateInstance(_clsid, iid, ...args) {{ contexts = args; coCreateCount++; return makeHandle(iid); }},
     registerIUnknownInterface: () => fakeIface,
     createIUnknownSink(_iface, dispatch) {{ sinkDispatch = dispatch; return makeHandle(); }},
   }}, {{ get(target, name) {{ return target[name] ?? (() => ({{}})); }} }}),
@@ -7265,11 +7266,16 @@ vm.runInNewContext({events_js}, {{
 // 1. Coclass constructor performs single CoCreateInstance with ZERO redundant cast().
 coCreateCount = 0; castCount = 0; releaseCount = 0;
 const taskbar = new tb.TaskbarList();
+assert.deepEqual(contexts, []);
 assert.equal(coCreateCount, 1);
 assert.equal(castCount, 0, 'coclass constructor must not double-QI');
 assert.equal(typeof taskbar[Symbol.dispose], 'function');
 taskbar[Symbol.dispose]();
 assert.equal(releaseCount, 1, 'Symbol.dispose must release underlying COM handle');
+for (const flags of [1, 4, 23, 0]) {{
+  new tb.TaskbarList(flags).release();
+  assert.deepEqual(contexts, [flags]);
+}}
 
 // 1b. If bindComObject throws inside coclass constructor, owned handle is released exactly once.
 coCreateCount = 0; castCount = 0; releaseCount = 0; failBind = true;
