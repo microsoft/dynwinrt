@@ -61,8 +61,8 @@ inspectDesktop();
 try {
   queryOperatingSystem();
 } catch (error) {
-  // WBEM_E_LOCAL_CREDENTIALS, RPC_S_SERVER_UNAVAILABLE, ERROR_SERVICE_DISABLED.
+  // Only RPC_S_SERVER_UNAVAILABLE and ERROR_SERVICE_DISABLED allow a skip.
   const hr = error.hresult >>> 0;
-  if (![0x80041064, 0x800706ba, 0x80070422].includes(hr)) throw error;
+  if (![0x800706ba, 0x80070422].includes(hr)) throw error;
   console.log(`SKIP local WMI: HRESULT 0x${hr.toString(16)}`);
 }

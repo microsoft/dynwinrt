@@ -71,8 +71,8 @@ with ComApartment(COINIT_MULTITHREADED):
     try:
         query_operating_system()
     except OSError as error:
-        # WBEM_E_LOCAL_CREDENTIALS, RPC_S_SERVER_UNAVAILABLE, ERROR_SERVICE_DISABLED.
+        # Only RPC_S_SERVER_UNAVAILABLE and ERROR_SERVICE_DISABLED allow a skip.
         hr = (getattr(error, "winerror", None) or 0) & 0xFFFFFFFF
-        if hr not in (0x80041064, 0x800706BA, 0x80070422):
+        if hr not in (0x800706BA, 0x80070422):
             raise
         print(f"SKIP local WMI: HRESULT 0x{hr:08X}")
