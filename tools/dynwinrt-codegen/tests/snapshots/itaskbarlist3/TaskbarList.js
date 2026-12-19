@@ -6,8 +6,8 @@ const { ITaskbarList4, IID_ITaskbarList4 } = require('./ITaskbarList4.js');
 const CLSID_TaskbarList = '56fdf344-fd6d-11d0-958a-006097c9a090';
 
 class TaskbarList extends ITaskbarList4 {
-    constructor() {
-        const obj = _coCreateOwned(CLSID_TaskbarList, IID_ITaskbarList4);
+    constructor(clsctx) {
+        const obj = _coCreateOwned(CLSID_TaskbarList, IID_ITaskbarList4, clsctx);
         try {
             super(obj);
         } catch (error) {

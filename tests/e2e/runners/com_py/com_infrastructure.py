@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+from uuid import uuid4
+
 from _helpers import setup_generated_imports
 
 CLSID_TASKBAR_LIST = "56fdf344-fd6d-11d0-958a-006097c9a090"
@@ -13,9 +17,14 @@ ERROR_GUID = "12345678-1234-5678-90ab-1234567890ab"
 
 
 def main() -> None:
-    setup_generated_imports()
+    args = setup_generated_imports()
+    sys.path.insert(0, str(Path(args.generated).resolve().parent / "win32_py"))
 
-    from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, get_error_info
+    from win32.windows.win32.system.com import create_item_moniker
+    from dynwinrt.com import (
+        COINIT_APARTMENTTHREADED, ComApartment, co_get_object, get_error_info,
+        get_running_object_table,
+    )
     from dynwinrt.com.abi import (
         co_create_instance,
         co_get_class_object,
@@ -29,10 +38,36 @@ def main() -> None:
         IEnumString,
         IErrorInfo,
         IMalloc,
+        IRunningObjectTable,
+        IShellLinkW,
+        ROT_FLAGS,
         ITaskbarList3,
     )
 
     with ComApartment(COINIT_APARTMENTTHREADED):
+        name = "clsid:00021401-0000-0000-C000-000000000046"
+        with (
+            co_get_object(name, IClassFactory.IID) as raw_class,
+            get_running_object_table() as raw_rot,
+            IRunningObjectTable.from_value(raw_rot) as rot,
+        ):
+            key = str(uuid4())
+            moniker = create_item_moniker("!", key).moniker
+            assert moniker is not None
+            with moniker:
+                cookie = rot.register(ROT_FLAGS.ROTFLAGS_REGISTRATIONKEEPSALIVE, raw_class, moniker)
+                try:
+                    with (
+                        rot.get_object(moniker) as raw,
+                        IClassFactory.from_value(raw) as found,
+                        found.create_instance(None, IShellLinkW.IID) as raw_link,
+                        IShellLinkW.from_value(raw_link) as link,
+                    ):
+                        link.set_description(key)
+                        assert link.get_description() == key
+                finally:
+                    rot.revoke(cookie)
+
         # 1. IMalloc
         raw_malloc = co_get_malloc()
         with IMalloc.from_value(raw_malloc) as malloc:

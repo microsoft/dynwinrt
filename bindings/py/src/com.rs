@@ -624,6 +624,32 @@ fn co_get_class_object(
 }
 
 #[pyfunction]
+fn get_running_object_table(py: Python<'_>) -> PyResult<DynComValue> {
+    drain_foreign_com_drops(Some(py));
+    ComOwner::require_initialized()?;
+    let result = detach_native(py, (), |_| dynwinrt::com::get_running_object_table())
+        .map_err(map_com_error)?;
+    DynComValue::from_com_winrt_value(result)
+}
+
+/// Bind a trusted display name. Binding can activate a COM server.
+#[pyfunction]
+fn co_get_object(
+    py: Python<'_>,
+    display_name: String,
+    iid: &Bound<'_, PyAny>,
+) -> PyResult<DynComValue> {
+    drain_foreign_com_drops(Some(py));
+    ComOwner::require_initialized()?;
+    let iid = parse_guid(iid, "iid")?;
+    let result = detach_native(py, (), move |_| {
+        dynwinrt::com::co_get_object(&display_name, iid)
+    })
+    .map_err(map_com_error)?;
+    DynComValue::from_com_winrt_value(result)
+}
+
+#[pyfunction]
 fn co_get_malloc(py: Python<'_>) -> PyResult<DynComValue> {
     drain_foreign_com_drops(Some(py));
     ComOwner::require_initialized()?;
@@ -4624,6 +4650,8 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(co_create_instance, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_class_object, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_malloc, &m)?)?;
+    m.add_function(wrap_pyfunction!(get_running_object_table, &m)?)?;
+    m.add_function(wrap_pyfunction!(co_get_object, &m)?)?;
     m.add_function(wrap_pyfunction!(create_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(get_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(set_error_info, &m)?)?;

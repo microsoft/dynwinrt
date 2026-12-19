@@ -56,8 +56,10 @@ function createComSupport({ DynCom, __registerComProjection }) {
   function _wrapOwned(proto, obj) {
     return Object.assign(Object.create(proto), { _obj: _bindComObjectOrRelease(obj) })
   }
-  function _coCreateOwned(clsid, iid) {
-    const obj = DynCom.coCreateInstance(clsid, iid)
+  function _coCreateOwned(clsid, iid, clsctx) {
+    const obj = clsctx === undefined
+      ? DynCom.coCreateInstance(clsid, iid)
+      : DynCom.coCreateInstance(clsid, iid, clsctx)
     _pendingOwnedIid.set(obj, iid)
     return obj
   }

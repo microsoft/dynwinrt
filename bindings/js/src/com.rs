@@ -6714,6 +6714,26 @@ pub fn co_uninitialize(env: Env) -> napi::Result<()> {
 }
 
 #[napi]
+pub fn get_running_object_table(env: Env) -> napi::Result<DynWinRTValue> {
+  bind_com_result(Some(env), dynwinrt::com::get_running_object_table())
+}
+
+/// Bind a trusted display name. Binding can activate a COM server.
+#[napi]
+pub fn co_get_object(
+  env: Env,
+  display_name: String,
+  #[napi(ts_arg_type = "WinGuid | string")] iid: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let iid = if iid.get_type()? == napi::ValueType::String {
+    WinGUID::parse(unsafe { String::from_napi_value(env.raw(), iid.raw()) }?)?.0
+  } else {
+    unsafe { crate::native_class_ref::with_ref::<WinGUID, _>(env.raw(), iid.raw(), |g| Ok(g.0)) }?
+  };
+  bind_com_result(Some(env), dynwinrt::com::co_get_object(&display_name, iid))
+}
+
+#[napi]
 pub fn get_error_info(env: Env) -> napi::Result<Option<DynWinRTValue>> {
   get_error_info_impl(Some(env))
 }
@@ -7159,6 +7179,20 @@ impl DynComNativeStruct {
 
 #[napi]
 impl DynCom {
+  #[napi]
+  pub fn get_running_object_table(env: Env) -> napi::Result<DynWinRTValue> {
+    get_running_object_table(env)
+  }
+
+  #[napi]
+  pub fn co_get_object(
+    env: Env,
+    display_name: String,
+    #[napi(ts_arg_type = "WinGuid | string")] iid: Unknown,
+  ) -> napi::Result<DynWinRTValue> {
+    co_get_object(env, display_name, iid)
+  }
+
   #[napi]
   pub fn initialize(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
     initialize_com(env, apartment_type)

@@ -4,7 +4,7 @@ import { ITaskbarList4 } from './ITaskbarList4.js';
 export declare const CLSID_TaskbarList: string;
 
 export declare class TaskbarList extends ITaskbarList4 {
-    constructor();
+    constructor(clsctx?: number);
     static _fromNative(obj: unknown): TaskbarList;
     as<T>(InterfaceClass: { readonly IID: unknown; _fromNative(obj: unknown): T }): T;
     tryAs<T>(InterfaceClass: { readonly IID: unknown; _fromNative(obj: unknown): T }): T | null;

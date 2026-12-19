@@ -267,6 +267,8 @@ test('package facades exactly partition native exports', (t) => {
     [...win32NativeNames].sort(),
   )
   const comTopLevelFunctions = new Set([
+    'coGetObject',
+    'getRunningObjectTable',
     'initializeCom',
     'coUninitialize',
     'enterComApartment',
@@ -318,9 +320,11 @@ test('package facades exactly partition native exports', (t) => {
     'DynComVariant',
     'DynWinRtValue',
     'WinGuid',
+    'coGetObject',
     'coUninitialize',
     'enterComApartment',
     'getErrorInfo',
+    'getRunningObjectTable',
     'initializeCom',
   ])
   const abiComNames = new Set([
@@ -473,6 +477,10 @@ test('package facades exactly partition native exports', (t) => {
   t.is(comCjsRuntime.initializeCom, comAbiCjsRuntime.initializeCom)
   t.is(comCjsRuntime.projectAs, comAbiCjsRuntime.projectAs)
   t.is(comCjsRuntime.getErrorInfo, comAbiCjsRuntime.getErrorInfo)
+  t.is(comCjsRuntime.coGetObject, comAbiCjsRuntime.coGetObject)
+  t.is(comCjsRuntime.getRunningObjectTable, comAbiCjsRuntime.getRunningObjectTable)
+  t.is(typeof DynCom.coGetObject, 'function')
+  t.is(typeof DynCom.getRunningObjectTable, 'function')
   t.is(comCjsRuntime.DynComSink, comAbiCjsRuntime.DynComSink)
   t.is(comCjsRuntime.DynComDispatchInvokeResult, comAbiCjsRuntime.DynComDispatchInvokeResult)
   t.false(Object.prototype.hasOwnProperty.call(winrtCjsRuntime, 'projectAs'))

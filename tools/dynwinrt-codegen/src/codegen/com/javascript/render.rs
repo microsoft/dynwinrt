@@ -290,7 +290,7 @@ fn render_coclass_files(
         primary_interface.name
     ));
     js.push_str(&format!(
-        "    constructor() {{\n        const obj = _coCreateOwned(CLSID_{name}, IID_{});\n        try {{\n            super(obj);\n        }} catch (error) {{\n            _abortPendingOwned(obj);\n            throw error;\n        }}\n    }}\n",
+        "    constructor(clsctx) {{\n        const obj = _coCreateOwned(CLSID_{name}, IID_{}, clsctx);\n        try {{\n            super(obj);\n        }} catch (error) {{\n            _abortPendingOwned(obj);\n            throw error;\n        }}\n    }}\n",
         primary_interface.name
     ));
     js.push_str(&format!(
@@ -320,7 +320,7 @@ fn render_coclass_files(
         "export declare class {name} extends {} {{\n",
         primary_interface.name
     ));
-    dts.push_str("    constructor();\n");
+    dts.push_str("    constructor(clsctx?: number);\n");
     dts.push_str(&format!("    static _fromNative(obj: unknown): {name};\n"));
     dts.push_str(&format!("    as<T>(InterfaceClass: {descriptor}): T;\n"));
     dts.push_str(&format!(

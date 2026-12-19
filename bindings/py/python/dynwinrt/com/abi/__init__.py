@@ -28,6 +28,8 @@ co_get_class_object = _native_com.co_get_class_object
 co_get_malloc = _native_com.co_get_malloc
 create_error_info = _native_com.create_error_info
 get_error_info = _native_com.get_error_info
+get_running_object_table = _native_com.get_running_object_table
+co_get_object = _native_com.co_get_object
 set_error_info = _native_com.set_error_info
 malloc_alloc = _native_com.malloc_alloc
 malloc_get_size = _native_com.malloc_get_size
@@ -52,6 +54,8 @@ __all__ = [
     "co_get_malloc",
     "create_error_info",
     "get_error_info",
+    "get_running_object_table",
+    "co_get_object",
     "set_error_info",
     "malloc_alloc",
     "malloc_get_size",
