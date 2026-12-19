@@ -1398,6 +1398,14 @@ remains WinRT-only) and split across three layers:
 | `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, activation/allocator/error/sink helpers (`co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_*`, `create_sink_handle`, `create_object_handle`, `copy_callback_*`), and projection registration (`register_projection`, `projection_iid`). Safe generated Python COM bindings import only `dynwinrt.com` and `dynwinrt.com.abi`. |
 | `dynwinrt.com.unsafe` | Strictly unsafe Phase 4 raw runtime & manual ownership adoption: transactional `adopt_owned_handle`, `adopt_owned_com_pointer`, `borrow_com_pointer`, and `DynComRaw`, `DynComRawCleanup` (14 standard cleanups across all 6 `OwnedHandleCleanup` kinds), `DynComRawMemory` (`allocate`, `allocate_array`, `slice`, `from_unsafe_address`, `from_unsafe_pointer`), `DynComRawPointer`, `DynComRawOwnedComPointer` (integrated with `ForeignComDropQueue` and `ComApartment` drain), `DynComRawStructLayout`, and `DynComRawUnionLayout`. Never imported by `dynwinrt.com` or safe generated COM bindings. |
 
+### Late-bound Automation
+
+`with dynwinrt.com.DynComDispatch(value) as doc:` owns a separate `IDispatch`
+view. Use `doc.put("async", False)`, `doc.call("loadXML", "<root/>")`,
+`doc.get("xml")` or `put_ref` for object assignment. Close each non-`None`
+`call`/`get` result with `with` or `release()`. Explicit variants and SAFEARRAY
+inputs remain yours. See [Automation examples](../../docs/guides/windows/classic-com-usage.md#9-automation-values).
+
 ### Automation scalar values
 
 `dynwinrt.com.DynComVariant` preserves the native Automation tag (`vt`, also
