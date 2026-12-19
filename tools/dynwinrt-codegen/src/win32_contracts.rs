@@ -267,6 +267,9 @@ pub(crate) enum FunctionEffect {
     CallScopedComInput {
         parameter: usize,
     },
+    FixedComIid {
+        parameter: usize,
+    },
     ReturnStatus {
         #[serde(deserialize_with = "string_enum")]
         status: StatusMeaning,
@@ -322,6 +325,7 @@ impl FunctionEffect {
             Self::OwnedOutput { parameter, .. }
             | Self::RawHandleInput { parameter }
             | Self::CallScopedComInput { parameter }
+            | Self::FixedComIid { parameter }
             | Self::ConsumedInput { parameter, .. }
             | Self::BorrowedResourceInput { parameter, .. } => {
                 format!("ownership:{parameter}")
@@ -729,6 +733,70 @@ impl FunctionPolicy<'_> {
             .or_else(|| self.result_cleanup(ResultTarget::Parameter { index }))
     }
 
+    pub fn com_factory(
+        &self,
+        raw: &RawFunction,
+    ) -> Result<Option<dynwinrt_win32_contracts::ComFactory>, String> {
+        use crate::win32_metadata::{
+            RawBaseType, RawConstness, RawDirection, RawNamedKind, RawStatusSemantics,
+        };
+        let Some(parameter) = self.effects().find_map(|effect| match effect {
+            FunctionEffect::FixedComIid { parameter } => Some(*parameter),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let factory = dynwinrt_win32_contracts::ComFactory::lookup(&raw.dll, &raw.entry_point)
+            .ok_or("win32.contract-conflict: unaudited REFIID factory")?;
+        let valid = parameter == factory.input
+            && self.subsystem.is_none()
+            && raw.return_status == RawStatusSemantics::SignedNonNegativeIsSuccess
+            && raw.parameters.len() == factory.output + 1
+            && raw.parameters.get(parameter).is_some_and(|p| {
+                matches!(p.name.as_str(), "iid" | "riid")
+                    && p.direction == RawDirection::In
+                    && p.typ.pointer_depth == 1
+                    && p.typ.constness == RawConstness::Const
+                    && matches!(
+                        p.typ.base,
+                        RawBaseType::Named {
+                            kind: RawNamedKind::Guid,
+                            ..
+                        }
+                    )
+                    && !p.nullable
+                    && !p.reserved
+                    && p.buffer.is_none()
+                    && p.free_with.is_none()
+            })
+            && raw.parameters.get(factory.output).is_some_and(|p| {
+                p.direction == RawDirection::Out
+                    && p.typ.pointer_depth == 2
+                    && p.typ.constness == RawConstness::Mutable
+                    && p.typ.base == RawBaseType::Void
+                    && !p.nullable
+                    && !p.reserved
+                    && p.buffer.is_none()
+                    && p.free_with.is_none()
+            })
+            && self
+                .result_contract(ResultTarget::Parameter {
+                    index: factory.output,
+                })
+                .is_some_and(|r| {
+                    r.on_success
+                        == ResultPolicy::delivered(ResultOwnership::OwnedCom { iid: factory.iid })
+                        && r.on_failure == (ResultPolicy::Undefined {})
+                        && r.overrides.is_empty()
+                });
+        if !valid {
+            return Err(
+                "win32.contract-shape-conflict: fixed REFIID must match owned COM output".into(),
+            );
+        }
+        Ok(Some(factory))
+    }
+
     pub fn call_scoped_com_input(&self, index: usize) -> bool {
         self.effects().any(|effect| {
             matches!(effect, FunctionEffect::CallScopedComInput { parameter } if *parameter == index)
@@ -872,6 +940,7 @@ impl FunctionPolicy<'_> {
                 | FunctionEffect::OwnedOutput { .. }
                 | FunctionEffect::RawHandleInput { .. }
                 | FunctionEffect::CallScopedComInput { .. }
+                | FunctionEffect::FixedComIid { .. }
                 | FunctionEffect::ConsumedInput { .. }
                 | FunctionEffect::BorrowedResourceInput { .. }
                 | FunctionEffect::ReturnStatus { .. }
@@ -1124,6 +1193,20 @@ impl Registry {
                     }
                 }
                 let positions: Vec<usize> = match effect {
+                    FunctionEffect::FixedComIid { parameter } => {
+                        let factory = dynwinrt_win32_contracts::ComFactory::lookup(
+                            &selector.dll,
+                            &selector.entry_point,
+                        )
+                        .filter(|f| f.input == *parameter && selector.name == selector.entry_point)
+                        .ok_or_else(|| {
+                            format!(
+                                "win32.contract-conflict: unaudited REFIID factory {}",
+                                entry.id
+                            )
+                        })?;
+                        vec![*parameter, factory.output]
+                    }
                     FunctionEffect::CallScopedComInput { parameter } => {
                         if *parameter != 0
                             || selector.namespace != "Windows.Win32.System.Com"
@@ -1493,6 +1576,7 @@ impl Registry {
             use crate::win32_metadata::{RawBaseType, RawDirection, RawNamedKind};
             for effect in &entry.contracts {
                 let valid = match effect {
+                    FunctionEffect::FixedComIid { parameter } => *parameter < raw.parameters.len(),
                     FunctionEffect::OwnedReturn { .. } | FunctionEffect::BorrowedReturn {} => {
                         raw.return_type.pointer_depth == 0
                             && matches!(

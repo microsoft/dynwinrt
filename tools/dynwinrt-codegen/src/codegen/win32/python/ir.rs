@@ -88,6 +88,7 @@ pub enum PyInputExpression {
         abi: AbiType,
     },
     NullPointer,
+    FixedIid([u8; 16]),
     Zero(AbiType),
     NativeAggregate {
         parameter_index: usize,

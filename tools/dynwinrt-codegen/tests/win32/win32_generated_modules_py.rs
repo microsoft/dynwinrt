@@ -152,7 +152,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
             .split('.')
             .map(win32::python::py_module_segment)
             .collect();
-        let target_dir = scratch.0.join("all_182").join(&rel_dir);
+        let target_dir = scratch.0.join("all_namespaces").join(&rel_dir);
         fs::create_dir_all(&target_dir).unwrap();
         let py_path = target_dir.join("apis.py");
         let pyi_path = target_dir.join("apis.pyi");
@@ -162,7 +162,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         generated_files.push(pyi_path);
     }
 
-    assert_eq!((py_namespaces, py_complete), (182, 9_518));
+    assert_eq!((py_namespaces, py_complete), (183, 9_521));
     assert_eq!(
         (py_namespaces, py_complete, py_pods, py_constants),
         (js_namespaces, js_complete, js_pods, js_constants),
@@ -172,7 +172,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         "Validated Python Win32 parity across {py_namespaces} namespaces: {py_complete} complete functions, {py_pods} POD structs, {py_constants} constants"
     );
 
-    // Verify every generated .py and .pyi across all 182 namespaces parses with Python ast.parse.
+    // Verify every generated .py and .pyi across all namespaces parses with Python ast.parse.
     let python = common::resolve_python();
     let ast_check = Command::new(&python)
         .args([
@@ -191,7 +191,7 @@ assert count > 0
 print(f"ast.parse OK across {count} generated Python/stub files")
 "#,
         ])
-        .arg(scratch.0.join("all_182"))
+        .arg(scratch.0.join("all_namespaces"))
         .output()
         .expect("run python ast.parse check");
     assert!(

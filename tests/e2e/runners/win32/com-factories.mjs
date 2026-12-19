@@ -8,12 +8,18 @@ import { fileURLToPath } from "node:url";
 import { isMissingMediaFoundation } from "../../../../bindings/js/__test__/helpers/optional-media-foundation.mjs";
 import { DynComSafeArray, DynComVariant, enterComApartment, WinGuid } from "../../../../bindings/js/dist/com.js";
 import { DynCom } from "../../../../bindings/js/dist/com-abi.js";
-import { DynComRawOwnedComPointer, DynComRawPointer } from "../../../../bindings/js/dist/com-unsafe.js";
+import { DynComRaw, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer } from "../../../../bindings/js/dist/com-unsafe.js";
 import { DynWin32, DynWin32Function } from "../../../../bindings/js/dist/win32-abi.js";
 import { DynWinRtValue } from "../../../../bindings/js/dist/winrt.js";
+import { ID2D1FactoryUnsafe, IDWriteFactoryUnsafe } from "../../e2e_generated/com/stream/com/unsafe/index.mjs";
+import { IDWriteFontCollection } from "../../e2e_generated/com/stream/com/windows/win32/graphics/direct-write/IDWriteFontCollection.js";
+import { IShellItem } from "../../e2e_generated/com/stream/com/windows/win32/ui/shell/IShellItem.js";
+import { SIGDN } from "../../e2e_generated/com/stream/com/windows/win32/ui/shell/SIGDN.js";
 import { IMFSample } from "../../e2e_generated/com/stream/com/windows/win32/media/media-foundation/IMFSample.js";
 import { IBindCtx } from "../../e2e_generated/com/stream/com/windows/win32/system/com/IBindCtx.js";
 import { IStream } from "../../e2e_generated/com/stream/com/windows/win32/system/com/IStream.js";
+import { D2D1_FACTORY_OPTIONS, d2D1CreateFactory } from "../../e2e_generated/win32/win32/windows/win32/graphics/direct2-d/Apis.js";
+import { dWriteCreateFactory } from "../../e2e_generated/win32/win32/windows/win32/graphics/direct-write/Apis.js";
 import {
   initializeMediaFoundation, mfCreateMediaType, mfCreateSample,
 } from "../../e2e_generated/win32/win32/windows/win32/media/media-foundation/Apis.js";
@@ -21,7 +27,7 @@ import {
   coIsHandlerConnected, createAntiMoniker, createBindCtx, createFileMoniker, createItemMoniker,
 } from "../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js";
 import {
-  iUnknown_SetSite, shCreateStreamOnFileEx, shCreateStreamOnFileW,
+  iUnknown_SetSite, shCreateItemFromParsingName, shCreateStreamOnFileEx, shCreateStreamOnFileW,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
 
 const CLSID_ShellLink = "00021401-0000-0000-c000-000000000046";
@@ -30,6 +36,73 @@ const IID_IBindCtx = "0000000e-0000-0000-c000-000000000046";
 const IID_IMoniker = "0000000f-0000-0000-c000-000000000046";
 const IID_IMFSample = "c40a00f2-b93a-4d80-ae8c-5a1c634f58e4";
 const IID_IMFMediaType = "44ae0fa8-ea31-4109-8d2e-4cae4997c555";
+const D2D1_FACTORY_TYPE_SINGLE_THREADED = 0;
+const DWRITE_FACTORY_TYPE_SHARED = 0;
+
+function checkShellItems(path) {
+  const missing = shCreateItemFromParsingName(`${path}.missing`, null);
+  try {
+    assert(missing.status < 0);
+    assert.equal(missing.shellItem, null);
+  } finally {
+    missing.shellItem?.release();
+  }
+  const ctx = createBindCtx();
+  try {
+    assert.equal(ctx.status, 0);
+    assert(ctx.bindCtx instanceof DynWinRtValue);
+    for (const bindCtx of [null, ctx.bindCtx]) {
+      const call = shCreateItemFromParsingName(path, bindCtx);
+      try {
+        assert.equal(call.status, 0);
+        using item = IShellItem._fromNative(call.shellItem);
+        assert.equal(item.getDisplayName(SIGDN.SIGDN_FILESYSPATH), path);
+      } finally {
+        call.shellItem?.release();
+      }
+    }
+    checkInterface(ctx.bindCtx, IID_IBindCtx); // The input was borrowed.
+  } finally {
+    ctx.bindCtx?.release();
+  }
+}
+
+function checkGraphicsFactories() {
+  // Only the generated raw companions expose these two factory methods.
+  for (const options of [null, new D2D1_FACTORY_OPTIONS({ debugLevel: 0 })]) {
+    const call = d2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, options);
+    try {
+      assert.equal(call.status, 0);
+      using factory = ID2D1FactoryUnsafe.from(call.factory);
+      using x = DynComRawMemory.allocate(4, 4);
+      using y = DynComRawMemory.allocate(4, 4);
+      factory.getDesktopDpi(x, y);
+      assert(x.readF32(0) > 0 && y.readF32(0) > 0);
+    } finally {
+      call.factory?.release();
+    }
+  }
+
+  const call = dWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED);
+  try {
+    assert.equal(call.status, 0);
+    using factory = IDWriteFactoryUnsafe.from(call.factory);
+    const size = DynComRaw.pointerSize();
+    using slot = DynComRawMemory.allocate(size, size);
+    factory.getSystemFontCollection(slot, 0);
+    // A successful GetSystemFontCollection transfers one IDWriteFontCollection reference.
+    using owner = DynComRawOwnedComPointer.assumeTransferred(slot.readPointer(0), IDWriteFontCollection.IID);
+    const raw = owner.intoManaged();
+    try {
+      using fonts = IDWriteFontCollection._fromNative(raw);
+      assert(fonts.getFontFamilyCount() > 0);
+    } finally {
+      raw.release();
+    }
+  } finally {
+    call.factory?.release();
+  }
+}
 
 function checkInterface(value, iid) {
   assert(value instanceof DynWinRtValue);
@@ -357,10 +430,18 @@ function checkMediaFoundation() {
 }
 
 const path = fileURLToPath(new URL(`../../e2e_generated/stream-流-${randomUUID()}.bin`, import.meta.url));
+for (const create of [
+  () => shCreateItemFromParsingName(path, null),
+  () => d2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, null),
+  () => dWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED),
+]) {
+  assert.throws(create, { hresult: 0x800401f0 | 0 }); // CO_E_NOTINITIALIZED
+}
 const apartment = enterComApartment(0); // STA for ShellLink
 try {
   try {
     checkStreams(path);
+    checkShellItems(path);
     const ctx = createBindCtx();
     checkFactory(ctx, ctx.bindCtx, IID_IBindCtx);
     const file = createFileMoniker(path);
@@ -372,6 +453,7 @@ try {
   } finally {
     rmSync(path, { force: true });
   }
+  checkGraphicsFactories();
   checkMediaFoundation();
 } finally {
   apartment.dispose();

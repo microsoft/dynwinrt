@@ -306,6 +306,19 @@
           ],
           "properties": {
             "kind": {
+              "const": "fixed-com-iid"
+            },
+            "parameter": {
+              "enum": [1, 2]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "parameter"],
+          "properties": {
+            "kind": {
               "const": "call-scoped-com-input"
             },
             "parameter": {

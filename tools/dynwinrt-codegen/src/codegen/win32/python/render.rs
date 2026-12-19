@@ -1835,6 +1835,9 @@ fn render_input_py(
             format!("_DynWin32.{}({count})", py_abi_constructor(*abi))
         }
         PyInputExpression::NullPointer => "_DynWin32.null_pointer()".into(),
+        PyInputExpression::FixedIid(bytes) => {
+            format!("_DynWin32.aligned_data_pointer(bytes({bytes:?}), 4, False)")
+        }
         PyInputExpression::Zero(abi) => render_zero_py(*abi),
         PyInputExpression::NativeAggregate {
             parameter_index,

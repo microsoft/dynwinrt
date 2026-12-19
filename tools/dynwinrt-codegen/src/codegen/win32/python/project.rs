@@ -246,6 +246,7 @@ fn project_lowered_function(lowered: &LoweredFunction) -> PyFunction {
                 abi: *abi,
             },
             LoweredInput::NullPointer => PyInputExpression::NullPointer,
+            LoweredInput::FixedIid(bytes) => PyInputExpression::FixedIid(*bytes),
             LoweredInput::Zero(abi) => PyInputExpression::Zero(*abi),
             LoweredInput::NativeAggregate {
                 surface_index,

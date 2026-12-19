@@ -16,20 +16,25 @@ IID_IBINDCTX = "0000000e-0000-0000-c000-000000000046"
 IID_IMONIKER = "0000000f-0000-0000-c000-000000000046"
 IID_IMFSAMPLE = "c40a00f2-b93a-4d80-ae8c-5a1c634f58e4"
 IID_IMFMEDIATYPE = "44ae0fa8-ea31-4109-8d2e-4cae4997c555"
+D2D1_FACTORY_TYPE_SINGLE_THREADED = 0
+DWRITE_FACTORY_TYPE_SHARED = 0
 
 
 def main() -> None:
     root = setup_generated_imports()
     sys.path.insert(0, str(root.parent / "com_py"))
 
-    from com import IBindCtx, IMFSample, IStream, STREAM_SEEK
+    from com import IBindCtx, IDWriteFontCollection, IMFSample, IShellItem, IStream, SIGDN, STREAM_SEEK
+    from com.unsafe import ID2D1FactoryUnsafe, IDWriteFactoryUnsafe
     from dynwinrt.com import (
         COINIT_APARTMENTTHREADED, ComApartment, DynComSafeArray, DynComVariant, from_winrt, project_as, to_winrt,
     )
     from dynwinrt.com.abi import DynComValue, co_create_instance
-    from dynwinrt.com.unsafe import DynComRawOwnedComPointer, DynComRawPointer
+    from dynwinrt.com.unsafe import DynComRaw, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer
     from dynwinrt.win32 import DynWin32CallError
     from dynwinrt.win32.abi import DynWin32
+    from win32.windows.win32.graphics.direct2_d import D2D1_FACTORY_OPTIONS, d2_d1_create_factory
+    from win32.windows.win32.graphics.direct_write import d_write_create_factory
     from win32.windows.win32.media.media_foundation import (
         init_media_foundation,
         mf_create_media_type,
@@ -45,12 +50,64 @@ def main() -> None:
     )
     from win32.windows.win32.ui.shell import (
         i_unknown_set_site,
+        sh_create_item_from_parsing_name,
         sh_create_stream_on_file_ex,
         sh_create_stream_on_file_w,
     )
     from win32.windows.win32.ui.shell.apis import _bind_IUnknown_SetSite_plan
 
-    raises = TestCase().assertRaisesRegex
+    case = TestCase()
+    raises = case.assertRaisesRegex
+
+    def check_shell_items(path: str) -> None:
+        missing = sh_create_item_from_parsing_name(path + ".missing", None)
+        try:
+            assert missing.status < 0 and missing.shell_item is None
+        finally:
+            if missing.shell_item is not None:
+                missing.shell_item.release()
+        ctx = create_bind_ctx()
+        assert ctx.bind_ctx is not None, ctx.status
+        with ctx.bind_ctx as value:
+            assert ctx.status == 0 and isinstance(value, DynComValue)
+            for bind_ctx in (None, value):
+                call = sh_create_item_from_parsing_name(path, bind_ctx)
+                assert call.shell_item is not None, call.status
+                with call.shell_item as raw:
+                    assert call.status == 0
+                    with project_as(raw, IShellItem) as item:
+                        assert item.get_display_name(SIGDN.SIGDN_FILESYSPATH) == path
+            check_interface(value, IID_IBINDCTX)  # The input was borrowed.
+
+    def check_graphics_factories() -> None:
+        # Only the generated raw companions expose these two factory methods.
+        for options in (None, D2D1_FACTORY_OPTIONS(debug_level=0)):
+            call = d2_d1_create_factory(D2D1_FACTORY_TYPE_SINGLE_THREADED, options)
+            assert call.factory is not None, call.status
+            with call.factory as raw:
+                assert call.status == 0
+                with (
+                    ID2D1FactoryUnsafe.from_value(raw) as factory,
+                    DynComRawMemory.allocate(4, 4) as x,
+                    DynComRawMemory.allocate(4, 4) as y,
+                ):
+                    factory.get_desktop_dpi(x, y)
+                    assert x.read_f32(0) > 0 and y.read_f32(0) > 0
+
+        created = d_write_create_factory(DWRITE_FACTORY_TYPE_SHARED)
+        assert created.factory is not None, created.status
+        with created.factory as raw:
+            assert created.status == 0
+            size = DynComRaw.pointer_size()
+            with IDWriteFactoryUnsafe.from_value(raw) as write, DynComRawMemory.allocate(size, size) as slot:
+                write.get_system_font_collection(slot, 0)
+                # A successful GetSystemFontCollection transfers one IDWriteFontCollection reference.
+                with (
+                    DynComRawOwnedComPointer.assume_transferred(slot.read_pointer(0), IDWriteFontCollection.IID) as owner,
+                    owner.into_managed() as collection,
+                    project_as(collection, IDWriteFontCollection) as fonts,
+                ):
+                    assert fonts.get_font_family_count() > 0
 
     def check_interface(value: DynComValue, iid: str) -> None:
         assert isinstance(value, DynComValue)
@@ -202,6 +259,14 @@ def main() -> None:
     stgm_share_exclusive = 0x10
     stgm_create_readwrite = 0x1002
     file_attribute_normal = 0x80
+    for create in (
+        lambda: sh_create_item_from_parsing_name(str(path), None),
+        lambda: d2_d1_create_factory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None),
+        lambda: d_write_create_factory(DWRITE_FACTORY_TYPE_SHARED),
+    ):
+        with case.assertRaises(OSError) as error:
+            create()
+        assert error.exception.winerror == -2147221008  # CO_E_NOTINITIALIZED
     with ComApartment(COINIT_APARTMENTTHREADED):
         try:
             missing = sh_create_stream_on_file_w(str(path), stgm_share_exclusive)
@@ -224,6 +289,7 @@ def main() -> None:
             with opened.stream as raw, project_as(raw, IStream) as reader:
                 assert reader.read(len(payload)) == (0, payload)
             assert opened.stream.is_released()
+            check_shell_items(str(path))
 
             ctx = create_bind_ctx()
             assert ctx.status == 0 and ctx.bind_ctx is not None
@@ -240,6 +306,7 @@ def main() -> None:
                     check_interface(value, IID_IMONIKER)
         finally:
             path.unlink(missing_ok=True)
+        check_graphics_factories()
         check_media_foundation()
     print("PASS flat Win32 -> Classic COM factories")
 
