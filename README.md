@@ -82,14 +82,9 @@ Save this as `example.cjs`:
 
 ```js
 const { Uri } = require('./generated');
-const { releaseProjected } = require('./generated/lifetime');
 
 const uri = new Uri('https://example.com/path?q=1');
-try {
-  console.log(uri.host); // "example.com"
-} finally {
-  releaseProjected(uri);
-}
+console.log(uri.host); // "example.com"
 ```
 
 ```powershell
@@ -97,8 +92,13 @@ node .\example.cjs
 ```
 
 Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
-(MTA); call `roInitialize(0)` before WinUI 3 or other STA-only APIs. The
-generated `.js` files run directly; accompanying `.d.ts` files provide
+(MTA), and ordinary wrappers are released automatically when garbage-collected.
+Call `.close()` or use `using` for `IClosable` resources such as streams and
+files. For deterministic teardown, use `withProjectedLifetimeScope()` or
+`releaseProjected()` from `./generated`. For WinUI 3 or other STA threads,
+call `roInitialize(0)` or `enterRoApartment(0)` before making WinRT calls.
+
+The generated `.js` files run directly; accompanying `.d.ts` files provide
 IntelliSense and TypeScript type checking.
 
 ### Python
