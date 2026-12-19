@@ -34,10 +34,9 @@ use crate::com_automation::{
     DynComAudioFormat, DynComDispatchParams, DynComExcepInfo, DynComFormatEtc, DynComPropVariant,
     DynComSafeArray, DynComStatStg, DynComStgMedium, DynComVariant, FormatEtcHolderInner,
     FormatEtcLease, NativeSend, PropVariantHolderInner, PropVariantLease, SafeArrayHolderInner,
-    SafeArrayLease, StgMediumHolderInner, StgMediumLease, VariantHolderInner, VariantLease,
-    capture_safearray_context_slots_off_gil, capture_variant_context_slots_off_gil,
-    drop_detached_if_attached, resolve_extracted_context_slots, run_detached_if_attached,
-    variant_has_com_interfaces_off_gil,
+    SafeArrayLease, VariantHolderInner, VariantLease, capture_safearray_context_slots_off_gil,
+    capture_variant_context_slots_off_gil, drop_detached_if_attached,
+    resolve_extracted_context_slots, run_detached_if_attached, variant_has_com_interfaces_off_gil,
 };
 use crate::com_borrowed::{
     ExtractionContext, OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
@@ -76,6 +75,10 @@ pub(crate) enum ForeignDropPayload {
         context_slots: Vec<OwnedContextSlot>,
     },
     ContextSlot(OwnedContextSlot),
+    StgMedium {
+        value: NativeSend<dynwinrt::com::StgMediumValue>,
+        context_slots: Vec<OwnedContextSlot>,
+    },
     Variant {
         value: NativeSend<dynwinrt::com::VariantValue>,
         context_slots: Vec<OwnedContextSlot>,
@@ -339,6 +342,13 @@ pub(crate) fn drain_foreign_com_drops(py: Option<Python<'_>>) -> usize {
                 ForeignDropPayload::ContextSlot(slot) => match py {
                     Some(py) => detach_native(py, slot, drop),
                     None => drop(slot),
+                },
+                ForeignDropPayload::StgMedium {
+                    value,
+                    context_slots,
+                } => match py {
+                    Some(py) => detach_native(py, NativeSend((value, context_slots)), drop),
+                    None => drop((value, context_slots)),
                 },
                 ForeignDropPayload::Variant {
                     value,
@@ -684,7 +694,7 @@ pub(crate) enum OwnedComStorage {
     PropVariantRef(Arc<PropVariantHolderInner>),
     DispatchParamsRef(Arc<DispatchParamsHolderInner>),
     FormatEtcRef(Arc<FormatEtcHolderInner>),
-    StgMediumRef(Arc<StgMediumHolderInner>),
+    StgMediumRef(Arc<ComValueInner>),
     AudioFormatRef(Arc<AudioFormatHolderInner>),
     CallbackBorrowedPointer(Arc<CallbackPointerScope>),
     RawMemory(Arc<dynwinrt::com::raw::RawAllocation>),
@@ -938,6 +948,14 @@ impl Drop for ComValueInner {
         if matches!(state.lifecycle, Lifecycle::Live)
             && let Some(owner) = self.owner
         {
+            // A medium input only holds an Arc. Its backing owner handles foreign drops.
+            if matches!(state.storage, Some(OwnedComStorage::StgMediumRef(_))) {
+                drop(state.storage.take());
+                if was_tracked {
+                    decrement_tracked_handle(&self.foreign_drops);
+                }
+                return;
+            }
             if owner == ComOwner::current() {
                 let value = state.value.take();
                 let (native_storage, attached_storage) = match state.storage.take() {
@@ -1018,6 +1036,18 @@ impl Drop for ComValueInner {
                         if was_tracked {
                             decrement_tracked_handle(&self.foreign_drops);
                         }
+                        return;
+                    }
+                    Ok(ComValueHolder(dynwinrt::com::Value::StgMedium(sm))) => {
+                        enqueue_foreign_payload(
+                            &self.foreign_drops,
+                            owner,
+                            ForeignDropPayload::StgMedium {
+                                value: NativeSend(sm),
+                                context_slots,
+                            },
+                            was_tracked,
+                        );
                         return;
                     }
                     Ok(ComValueHolder(dynwinrt::com::Value::Variant(v))) => {
@@ -1127,7 +1157,7 @@ pub(crate) enum ExternalLease {
     PropVariant(PropVariantLease),
     DispatchParams(DispatchParamsLease),
     FormatEtc(FormatEtcLease),
-    StgMedium(StgMediumLease),
+    StgMedium(Box<ComInvocationPin>),
     AudioFormat(AudioFormatLease),
     RawMemory(dynwinrt::com::raw::RawInvocationLease),
     RawCom(RawComInvocationLease),
@@ -1437,17 +1467,15 @@ impl ComValueInner {
                 ));
             }
             Some(OwnedComStorage::StgMediumRef(inner)) => {
-                let (val, lease) = inner.acquire_lease(exclusive_hint)?;
+                let (arg, lease, slots) =
+                    inner.pin_argument_with_mode(operation, exclusive_hint)?;
+                let external = ExternalLease::StgMedium(Box::new(lease));
                 let pin = if exclusive_hint {
-                    self.acquire_exclusive_lease(ExternalLease::StgMedium(lease))?
+                    self.acquire_exclusive_lease(external)?
                 } else {
-                    self.acquire_shared_lease(ExternalLease::StgMedium(lease))?
+                    self.acquire_shared_lease(external)?
                 };
-                return Ok((
-                    PinnedComArg::Owned(dynwinrt::com::Value::StgMedium(val)),
-                    pin,
-                    Vec::new(),
-                ));
+                return Ok((arg, pin, slots));
             }
             Some(OwnedComStorage::AudioFormatRef(inner)) => {
                 let (val, lease) = inner.acquire_shared()?;
@@ -1507,7 +1535,11 @@ impl ComValueInner {
         }
         let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
         let slots = clone_slots_on_owner_thread(&state.context_slots, operation)?;
-        let pin = if exclusive_hint && matches!(value.0, dynwinrt::com::Value::Buffer(_)) {
+        let pin = if exclusive_hint
+            && matches!(
+                value.0,
+                dynwinrt::com::Value::Buffer(_) | dynwinrt::com::Value::StgMedium(_)
+            ) {
             self.acquire_exclusive_lease(ExternalLease::None)?
         } else {
             self.acquire_shared_lease(ExternalLease::None)?
@@ -2198,10 +2230,19 @@ impl DynComValue {
         }
     }
 
-    fn new_apartment_bound_with_slots(
+    pub(crate) fn new_apartment_bound_with_slots(
         value: dynwinrt::com::Value,
         kind: ComValueKind,
         context_slots: Vec<OwnedContextSlot>,
+    ) -> PyResult<Self> {
+        Self::new_apartment_bound_with_storage(value, kind, context_slots, None)
+    }
+
+    fn new_apartment_bound_with_storage(
+        value: dynwinrt::com::Value,
+        kind: ComValueKind,
+        context_slots: Vec<OwnedContextSlot>,
+        storage: Option<OwnedComStorage>,
     ) -> PyResult<Self> {
         let owner = match ComOwner::require_initialized() {
             Ok(owner) => owner,
@@ -2214,7 +2255,7 @@ impl DynComValue {
             state: Mutex::new(ComValueState {
                 lifecycle: Lifecycle::Live,
                 value: Some(Arc::new(ComValueHolder(value))),
-                storage: None,
+                storage,
                 context_slots,
                 kind,
                 tracked: false,
@@ -2476,10 +2517,15 @@ impl DynComValue {
                 dynwinrt::com::Value::FormatEtc(fe),
                 ComValueKind::FormatEtc,
             )),
-            dynwinrt::com::Value::StgMedium(sm) => Ok(Self::new_scalar(
-                dynwinrt::com::Value::StgMedium(sm),
-                ComValueKind::StgMedium,
-            )),
+            dynwinrt::com::Value::StgMedium(sm) => {
+                let agile = sm.is_agile();
+                let value = dynwinrt::com::Value::StgMedium(sm);
+                if agile {
+                    Ok(Self::new_scalar(value, ComValueKind::StgMedium))
+                } else {
+                    Self::new_apartment_bound(value, ComValueKind::StgMedium)
+                }
+            }
             dynwinrt::com::Value::AudioFormat(af) => Ok(Self::new_scalar(
                 dynwinrt::com::Value::AudioFormat(af),
                 ComValueKind::AudioFormat,
@@ -3497,12 +3543,27 @@ impl DynComValue {
     }
 
     #[staticmethod]
-    fn from_stg_medium(value: &DynComStgMedium) -> Self {
-        Self::new_with_storage(
-            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
-            OwnedComStorage::StgMediumRef(Arc::clone(&value.inner)),
-            ComValueKind::StgMedium,
-        )
+    fn from_stg_medium(value: &DynComStgMedium) -> PyResult<Self> {
+        let inner = &value.value.inner;
+        let (_, _pin, slots) =
+            inner.pin_argument_with_mode("DynComValue.from_stg_medium()", false)?;
+        crate::com_borrowed::ensure_slots_idle_py(&slots)?;
+        let placeholder = dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null);
+        let storage = OwnedComStorage::StgMediumRef(Arc::clone(inner));
+        if inner.owner.is_some() {
+            Self::new_apartment_bound_with_storage(
+                placeholder,
+                ComValueKind::StgMedium,
+                Vec::new(),
+                Some(storage),
+            )
+        } else {
+            Ok(Self::new_with_storage(
+                placeholder,
+                storage,
+                ComValueKind::StgMedium,
+            ))
+        }
     }
 
     #[staticmethod]
@@ -3660,7 +3721,7 @@ impl DynComValue {
         self.inner.release_detached(py)
     }
 
-    fn is_released(&self) -> bool {
+    pub(crate) fn is_released(&self) -> bool {
         let state = self
             .inner
             .state
@@ -4685,7 +4746,7 @@ impl DynComValue {
     }
 
     fn take_stg_medium(&self) -> PyResult<DynComStgMedium> {
-        let taken_value = {
+        let (taken_value, was_tracked) = {
             let mut state = self
                 .inner
                 .lock_live_state("DynComValue.take_stg_medium()")?;
@@ -4708,8 +4769,11 @@ impl DynComValue {
             let taken = state.value.take().expect("checked above");
             state.lifecycle = Lifecycle::Released;
             state.kind = ComValueKind::Null;
-            taken
+            (taken, std::mem::take(&mut state.tracked))
         };
+        if was_tracked {
+            decrement_tracked_handle(&self.inner.foreign_drops);
+        }
         let sm = match Arc::try_unwrap(taken_value) {
             Ok(ComValueHolder(dynwinrt::com::Value::StgMedium(sm))) => sm,
             Err(shared) => match &shared.0 {
@@ -4718,7 +4782,7 @@ impl DynComValue {
             },
             _ => unreachable!("checked above"),
         };
-        Ok(DynComStgMedium::from_core(sm))
+        DynComStgMedium::from_core(sm)
     }
 
     fn take_audio_format(&self) -> PyResult<DynComAudioFormat> {

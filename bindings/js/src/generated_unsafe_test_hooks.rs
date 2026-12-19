@@ -8,6 +8,7 @@ use std::{
 
 use napi::bindgen_prelude::BigInt;
 use napi_derive::napi;
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::{
   Audio::{IMMDevice, IMMDevice_Vtbl, DEVICE_STATE, WAVEFORMATEX},
   DeviceManager::{
@@ -1103,13 +1104,20 @@ unsafe extern "system" fn data_object_release(this: *mut c_void) -> u32 {
 }
 
 fn valid_hglobal_format(format: *const windows::Win32::System::Com::FORMATETC) -> bool {
+  valid_data_format(format, windows::Win32::System::Com::TYMED_HGLOBAL)
+}
+
+fn valid_data_format(
+  format: *const windows::Win32::System::Com::FORMATETC,
+  tymed: windows::Win32::System::Com::TYMED,
+) -> bool {
   !format.is_null()
     && unsafe {
       (*format).cfFormat == 13
         && (*format).ptd.is_null()
         && (*format).dwAspect == 1
         && (*format).lindex == -1
-        && (*format).tymed == windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32
+        && (*format).tymed == tymed.0 as u32
     }
 }
 
@@ -1191,6 +1199,47 @@ unsafe extern "system" fn data_object_get_data(
   medium: *mut windows::Win32::System::Com::STGMEDIUM,
 ) -> HRESULT {
   DATA_OBJECT_GET_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+  use windows::Win32::System::Com::{
+    CoTaskMemAlloc, StructuredStorage::CreateStreamOnHGlobal, TYMED_FILE, TYMED_ISTREAM,
+  };
+  if medium.is_null() || unsafe { (*medium).tymed != 0 } {
+    return E_POINTER;
+  }
+  if valid_data_format(format, TYMED_ISTREAM) {
+    let stream = match unsafe { CreateStreamOnHGlobal(Default::default(), true) } {
+      Ok(stream) => stream,
+      Err(error) => return error.code(),
+    };
+    unsafe {
+      (*medium).u.pstm = std::mem::ManuallyDrop::new(Some(stream));
+      (*medium).tymed = TYMED_ISTREAM.0 as u32;
+    }
+    return HRESULT(0);
+  }
+  if valid_data_format(format, TYMED_FILE) {
+    let Ok(directory) = std::env::current_dir() else {
+      return E_FAIL;
+    };
+    let path = directory.join(format!("data-object-{}.bin", std::process::id()));
+    let Some(name) = path.to_str() else {
+      return E_FAIL;
+    };
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    if std::fs::File::create_new(&path).is_err() {
+      return E_FAIL;
+    }
+    let output = unsafe { CoTaskMemAlloc(std::mem::size_of_val(wide.as_slice())) }.cast::<u16>();
+    if output.is_null() {
+      let _ = std::fs::remove_file(path);
+      return HRESULT(0x8007000eu32 as i32);
+    }
+    unsafe {
+      std::ptr::copy_nonoverlapping(wide.as_ptr(), output, wide.len());
+      (*medium).u.lpszFileName = PWSTR(output);
+      (*medium).tymed = TYMED_FILE.0 as u32;
+    }
+    return HRESULT(0);
+  }
   if !valid_hglobal_format(format) {
     return HRESULT(0x80040064u32 as i32);
   }
@@ -1287,6 +1336,25 @@ unsafe extern "system" fn data_object_set_data(
 ) -> HRESULT {
   DATA_OBJECT_SET_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
   DATA_OBJECT_LAST_SET_RELEASE.store(release_medium, Ordering::SeqCst);
+  use windows::Win32::System::Com::{TYMED_FILE, TYMED_ISTREAM};
+  if release_medium == 0 && !medium.is_null() {
+    let medium = unsafe { &*medium };
+    if valid_data_format(format, TYMED_FILE)
+      && medium.tymed == TYMED_FILE.0 as u32
+      && unsafe { medium.u.lpszFileName.to_string() }
+        .is_ok_and(|path| std::path::Path::new(&path).is_file())
+    {
+      return HRESULT(0);
+    }
+    if valid_data_format(format, TYMED_ISTREAM)
+      && medium.tymed == TYMED_ISTREAM.0 as u32
+      && unsafe { &medium.u.pstm }
+        .as_ref()
+        .is_some_and(|stream| unsafe { stream.SetSize(12) }.is_ok())
+    {
+      return HRESULT(0);
+    }
+  }
   if !medium.is_null()
     && unsafe { (*medium).tymed } == windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32
   {

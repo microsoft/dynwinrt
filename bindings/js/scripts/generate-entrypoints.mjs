@@ -98,6 +98,7 @@ const disposableComClasses = [
   'DynComSafeArray',
   'DynComSink',
   'DynComStatStg',
+  'DynComStgMedium',
   'DynComVariant',
 ]
 const win32BrandedHandleNames = [
@@ -1135,7 +1136,9 @@ const nonConstructibleComClasses = new Set([
   'DynComNativeStructArray',
   'DynComNativeUnion',
   'DynComOwnedHandle',
+  'DynComPropVariant',
   'DynComSink',
+  'DynComStgMedium',
 ])
 for (const className of disposableComDeclarationClasses) {
   const genericSuffix = className === 'DynComOwnedHandle' ? '(?:<Tag extends string = string>)?' : ''

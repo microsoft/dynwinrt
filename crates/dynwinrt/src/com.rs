@@ -18,7 +18,8 @@ use std::{
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER as WIN_CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED, CoGetMalloc, CoInitializeEx, CoUninitialize, IErrorInfo,
+    COINIT_MULTITHREADED, CoGetMalloc, CoInitializeEx, CoUninitialize, IErrorInfo, TYMED_FILE,
+    TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface as WindowsInterface, PCWSTR};
 
@@ -847,6 +848,26 @@ pub struct FormatEtcValue {
 
 impl FormatEtcValue {
     pub fn hglobal(clipboard_format: u16, aspect: u32, index: i32) -> result::Result<Self> {
+        Self::new(clipboard_format, aspect, index, TYMED_HGLOBAL.0 as u32)
+    }
+
+    pub fn file(clipboard_format: u16, aspect: u32, index: i32) -> result::Result<Self> {
+        Self::new(clipboard_format, aspect, index, TYMED_FILE.0 as u32)
+    }
+
+    pub fn stream(clipboard_format: u16, aspect: u32, index: i32) -> result::Result<Self> {
+        Self::new(clipboard_format, aspect, index, TYMED_ISTREAM.0 as u32)
+    }
+
+    fn new(clipboard_format: u16, aspect: u32, index: i32, tymed: u32) -> result::Result<Self> {
+        if !matches!(
+            windows::Win32::System::Com::TYMED(tymed as i32),
+            TYMED_HGLOBAL | TYMED_FILE | TYMED_ISTREAM
+        ) {
+            return Err(invalid_argument(
+                "FORMATETC supports only TYMED_HGLOBAL, TYMED_FILE or TYMED_ISTREAM",
+            ));
+        }
         if clipboard_format == 0 {
             return Err(invalid_argument(
                 "FORMATETC clipboard format must be non-zero",
@@ -861,7 +882,7 @@ impl FormatEtcValue {
             clipboard_format,
             aspect,
             index,
-            tymed: windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32,
+            tymed,
         })
     }
 
@@ -897,12 +918,7 @@ impl FormatEtcValue {
                 "FORMATETC target-device output is not supported",
             ));
         }
-        if raw.tymed != windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32 {
-            return Err(invalid_argument(
-                "FORMATETC currently supports only TYMED_HGLOBAL",
-            ));
-        }
-        Self::hglobal(raw.cfFormat, raw.dwAspect, raw.lindex)
+        Self::new(raw.cfFormat, raw.dwAspect, raw.lindex, raw.tymed)
     }
 }
 
@@ -970,10 +986,34 @@ impl Drop for FormatEtcOutput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StgMediumValue {
-    hglobal_bytes: Arc<[u8]>,
+#[derive(Clone)]
+pub struct StgMediumValue(StgMediumData);
+
+#[derive(Clone)]
+enum StgMediumData {
+    HGlobal(Arc<[u8]>),
+    Owned(Arc<automation::OwnedMedium>),
 }
+
+impl std::fmt::Debug for StgMediumValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StgMediumValue")
+            .field("tymed", &self.tymed())
+            .finish()
+    }
+}
+
+impl PartialEq for StgMediumValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (StgMediumData::HGlobal(a), StgMediumData::HGlobal(b)) => a == b,
+            (StgMediumData::Owned(a), StgMediumData::Owned(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StgMediumValue {}
 
 impl StgMediumValue {
     pub fn hglobal(bytes: Vec<u8>) -> result::Result<Self> {
@@ -982,19 +1022,64 @@ impl StgMediumValue {
                 "TYMED_HGLOBAL storage must contain at least one byte",
             ));
         }
-        Ok(Self {
-            hglobal_bytes: bytes.into(),
-        })
+        Ok(Self(StgMediumData::HGlobal(bytes.into())))
     }
 
+    /// Transfers ownership of a disposable file. ReleaseStgMedium deletes it.
+    pub fn from_owned_file(path: &str) -> result::Result<Self> {
+        Ok(Self(StgMediumData::Owned(Arc::new(
+            automation::OwnedMedium::file(path)?,
+        ))))
+    }
+
+    pub fn from_stream(source: &IUnknown) -> result::Result<Self> {
+        Ok(Self(StgMediumData::Owned(Arc::new(
+            automation::OwnedMedium::stream(source)?,
+        ))))
+    }
+
+    pub fn tymed(&self) -> u32 {
+        match &self.0 {
+            StgMediumData::HGlobal(_) => TYMED_HGLOBAL.0 as u32,
+            StgMediumData::Owned(value) => value.tymed(),
+        }
+    }
+
+    pub fn is_agile(&self) -> bool {
+        self.tymed() != TYMED_ISTREAM.0 as u32
+    }
+
+    pub fn to_stream(&self) -> result::Result<IUnknown> {
+        match &self.0 {
+            StgMediumData::Owned(value) => value.to_stream(),
+            _ => Err(invalid_argument("Expected TYMED_ISTREAM")),
+        }
+    }
+
+    pub fn file_path(&self) -> result::Result<String> {
+        match &self.0 {
+            StgMediumData::Owned(value) => value.file_path(),
+            _ => Err(invalid_argument("Expected TYMED_FILE")),
+        }
+    }
+
+    pub fn hglobal_bytes(&self) -> result::Result<&[u8]> {
+        match &self.0 {
+            StgMediumData::HGlobal(bytes) => Ok(bytes),
+            _ => Err(invalid_argument("Expected TYMED_HGLOBAL")),
+        }
+    }
+
+    /// For known HGLOBAL media only. Use `hglobal_bytes` for dynamic outputs.
     pub fn bytes(&self) -> &[u8] {
-        &self.hglobal_bytes
+        self.hglobal_bytes().expect("bytes requires TYMED_HGLOBAL")
     }
 }
 
 pub(crate) struct StgMediumStorage {
     raw: Box<windows::Win32::System::Com::STGMEDIUM>,
     owned_input_hglobal: Option<windows::Win32::Foundation::HGLOBAL>,
+    borrowed: Option<Arc<automation::OwnedMedium>>,
 }
 
 impl StgMediumStorage {
@@ -1002,15 +1087,23 @@ impl StgMediumStorage {
         Self {
             raw: Box::new(unsafe { std::mem::zeroed() }),
             owned_input_hglobal: None,
+            borrowed: None,
         }
     }
 
     pub(crate) fn from_value(value: &StgMediumValue) -> result::Result<Self> {
         use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc};
 
-        let handle =
-            unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, value.hglobal_bytes.len()) }
-                .map_err(result::Error::WindowsError)?;
+        if let StgMediumData::Owned(owner) = &value.0 {
+            return Ok(Self {
+                raw: Box::new(owner.borrow()?),
+                borrowed: Some(owner.clone()),
+                owned_input_hglobal: None,
+            });
+        }
+        let bytes = value.hglobal_bytes()?;
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) }
+            .map_err(result::Error::WindowsError)?;
         let data = unsafe { windows::Win32::System::Memory::GlobalLock(handle) };
         if data.is_null() {
             unsafe {
@@ -1019,11 +1112,7 @@ impl StgMediumStorage {
             return Err(invalid_argument("GlobalLock failed for TYMED_HGLOBAL"));
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                value.hglobal_bytes.as_ptr(),
-                data.cast::<u8>(),
-                value.hglobal_bytes.len(),
-            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
             let _ = windows::Win32::System::Memory::GlobalUnlock(handle);
         }
         Ok(Self {
@@ -1033,6 +1122,7 @@ impl StgMediumStorage {
                 pUnkForRelease: std::mem::ManuallyDrop::new(None),
             }),
             owned_input_hglobal: Some(handle),
+            borrowed: None,
         })
     }
 
@@ -1041,10 +1131,19 @@ impl StgMediumStorage {
     }
 
     pub(crate) fn into_value(mut self) -> result::Result<StgMediumValue> {
-        if self.raw.tymed != windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32 {
+        if self.borrowed.is_some() || self.raw.pUnkForRelease.is_some() {
             return Err(invalid_argument(
-                "STGMEDIUM currently supports only TYMED_HGLOBAL",
+                "Cannot adopt borrowed or custom-release STGMEDIUM",
             ));
+        }
+        if self.raw.tymed != TYMED_HGLOBAL.0 as u32 {
+            if self.owned_input_hglobal.is_some() {
+                return Err(invalid_argument(
+                    "caller-owned TYMED_HGLOBAL storage was replaced by the callee",
+                ));
+            }
+            let owner = automation::OwnedMedium::adopt(&mut self.raw)?;
+            return Ok(StgMediumValue(StgMediumData::Owned(Arc::new(owner))));
         }
         let handle = unsafe { self.raw.u.hGlobal };
         if let Some(owned_input_hglobal) = self.owned_input_hglobal
@@ -1076,12 +1175,13 @@ impl StgMediumStorage {
             let _ = windows::Win32::System::Memory::GlobalUnlock(handle);
         }
         self.release();
-        Ok(StgMediumValue {
-            hglobal_bytes: bytes.into(),
-        })
+        StgMediumValue::hglobal(bytes)
     }
 
     fn release(&mut self) {
+        if self.borrowed.is_some() {
+            return;
+        }
         if let Some(handle) = self.owned_input_hglobal.take() {
             let mut owned = windows::Win32::System::Com::STGMEDIUM {
                 tymed: windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32,
@@ -1750,8 +1850,7 @@ impl Value {
                 }
                 _ => {}
             },
-            // The supported PROPVARIANT set is scalar/vector POD and owned
-            // strings; STGMEDIUM is copied HGLOBAL bytes, not stream/storage.
+            Self::StgMedium(value) if !value.is_agile() => visitor(&value.to_stream()?)?,
             Self::Bstr(_)
             | Self::NativeStruct(_)
             | Self::NativeUnion(_)
@@ -15381,6 +15480,91 @@ mod tests {
                 .message()
                 .contains("STATSTG outputs require an HRESULT")
         );
+    }
+
+    #[test]
+    fn stream_medium_owns_one_reference_and_borrows_for_input() -> result::Result<()> {
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        let _apt = enter_com_apartment(ApartmentType::MultiThreaded)?;
+        let stream: IUnknown = unsafe { CreateStreamOnHGlobal(Default::default(), true) }?.into();
+        let count = || unsafe {
+            let vtable = stream.vtable();
+            (vtable.AddRef)(stream.as_raw());
+            (vtable.Release)(stream.as_raw())
+        };
+        let initial = count();
+        let value = StgMediumValue::from_stream(&stream)?;
+        assert_eq!(count(), initial + 1);
+        assert!(value.file_path().is_err());
+        assert!(value.hglobal_bytes().is_err());
+        let input = StgMediumStorage::from_value(&value)?;
+        assert!(input.raw.pUnkForRelease.is_none());
+        assert_eq!(input.raw.tymed, TYMED_ISTREAM.0 as u32);
+        drop(input);
+        let extracted = value.to_stream()?;
+        assert_eq!(count(), initial + 2);
+        drop(value);
+        assert_eq!(count(), initial + 1);
+        drop(extracted);
+        assert_eq!(count(), initial);
+
+        let output = || {
+            let mut slot = StgMediumStorage::output();
+            slot.raw.tymed = TYMED_ISTREAM.0 as u32;
+            slot.raw.u.pstm = std::mem::ManuallyDrop::new(Some(stream.cast::<IStream>().unwrap()));
+            slot
+        };
+        let adopted = output().into_value()?;
+        assert_eq!(count(), initial + 1);
+        drop(adopted);
+        assert_eq!(count(), initial);
+        for success in [true, false] {
+            let mut slot = output();
+            slot.raw.pUnkForRelease = std::mem::ManuallyDrop::new(Some(stream.clone()));
+            assert_eq!(count(), initial + 2);
+            if success {
+                assert!(slot.into_value().is_err());
+            } else {
+                drop(slot);
+            }
+            assert_eq!(count(), initial);
+        }
+        let other: IUnknown = unsafe { CreateBindCtx(0) }?.into();
+        assert!(StgMediumValue::from_stream(&other).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn file_medium_deletes_only_on_last_release_and_rejects_inout() -> result::Result<()> {
+        use windows::Win32::System::Com::CoCreateGuid;
+        let path =
+            std::env::temp_dir().join(format!("dynwinrt-{:?}.tmp", unsafe { CoCreateGuid() }?));
+        let name = path.to_str().unwrap();
+        assert!(StgMediumValue::from_owned_file("relative.tmp").is_err());
+        assert!(StgMediumValue::from_owned_file(&format!("{name}\0suffix")).is_err());
+        std::fs::File::create_new(&path).unwrap();
+        let file = StgMediumValue::from_owned_file(name)?;
+        assert_eq!(file.file_path()?, name);
+        assert!(file.to_stream().is_err());
+        let input = StgMediumStorage::from_value(&file)?;
+        assert!(input.raw.pUnkForRelease.is_none());
+        assert_eq!(input.raw.tymed, TYMED_FILE.0 as u32);
+        drop(input);
+        let format = FormatEtcValue::file(13, 1, -1)?;
+        let table = MetadataTable::new();
+        let error = invoke_test_pod(
+            fill_hglobal_medium as *mut c_void,
+            MethodSignature::new(&table)
+                .add_in(Type::format_etc())
+                .add_in_out(Type::stg_medium()),
+            &[Value::FormatEtc(format), Value::StgMedium(file.clone())],
+        )
+        .unwrap_err();
+        assert!(error.message().contains("InOut requires TYMED_HGLOBAL"));
+        assert!(path.exists());
+        drop(file);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

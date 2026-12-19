@@ -700,7 +700,7 @@ test('flat Win32 pointer-bearing aggregates retain safe field owners', (t) => {
   }
 })
 
-test('FORMATETC and STGMEDIUM expose a closed HGLOBAL semantic subset', (t) => {
+test('FORMATETC and STGMEDIUM validate formats and medium-specific access', (t) => {
   const format = DynComFormatEtc.hglobal(13)
   t.is(format.clipboardFormat, 13)
   t.is(format.aspect, 1)
@@ -710,11 +710,42 @@ test('FORMATETC and STGMEDIUM expose a closed HGLOBAL semantic subset', (t) => {
   const medium = DynComStgMedium.hglobal(Buffer.from([1, 2, 3, 4]))
   t.is(medium.tymed, 1)
   t.deepEqual(medium.toBuffer(), Buffer.from([1, 2, 3, 4]))
+  t.throws(() => medium.filePath(), { message: /TYMED_FILE/ })
+  t.throws(() => medium.toStream(), { message: /TYMED_ISTREAM/ })
+  t.is(DynComFormatEtc.file(13).tymed, 2)
+  t.is(DynComFormatEtc.stream(13, 4, 7).tymed, 4)
+  t.throws(() => DynComFormatEtc.file(13, 3), { message: /DVASPECT/ })
+  t.throws(() => DynComFormatEtc.stream(13, 1, 1.5), { message: /i32/ })
+  t.throws(() => DynComStgMedium.fromOwnedFile('relative.bin'), { message: /absolute/ })
+  t.throws(() => DynComStgMedium.fromOwnedFile(resolve('invalid\ud800.bin')), { message: /UTF-16/ })
+  t.throws(() => DynComStgMedium.fromStream(DynCom.i32(4)), { message: /apartment-bound/ })
   t.throws(() => DynComFormatEtc.hglobal(0), { message: /non-zero/ })
   t.throws(() => DynComFormatEtc.hglobal(0x1_0000), { message: /u16/ })
   t.throws(() => DynComFormatEtc.hglobal(13, 3), { message: /DVASPECT/ })
   t.throws(() => DynComFormatEtc.hglobal(13, 16), { message: /DVASPECT/ })
   t.throws(() => DynComStgMedium.hglobal(Buffer.alloc(0)), { message: /at least one byte/ })
+})
+
+test('a TYMED_FILE carrier shares ownership until the last medium is disposed', (t) => {
+  const directory = mkdtempSync(resolve('target-medium-'))
+  const path = join(directory, '転送.bin')
+  try {
+    writeFileSync(path, 'file payload')
+    const file = DynComStgMedium.fromOwnedFile(path)
+    const carrier = DynCom.stgMedium(file)
+    file.release()
+    t.throws(() => DynCom.stgMedium(file), { message: /released/ })
+    const copy = DynCom.takeStgMedium(carrier)
+    carrier.release()
+    t.is(copy.filePath(), path)
+    t.throws(() => copy.toBuffer(), { message: /TYMED_HGLOBAL/ })
+    t.is(readFileSync(path, 'utf8'), 'file payload')
+    copy.dispose()
+    copy.release()
+    t.false(existsSync(path))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 test('WAVEFORMATEX values preserve validated variable-length audio formats', (t) => {
@@ -1549,7 +1580,17 @@ test('DynCom Automation wrappers preserve tags, values, bounds, and transfer', (
   t.deepEqual(DynComPropVariant.u64Vector([4n]).toBigints(), [4n])
   t.deepEqual(DynComPropVariant.boolVector([true, false]).toBools(), [true, false])
   t.deepEqual(DynComPropVariant.stringVector(['a', 'b']).toStrings(), ['a', 'b'])
-  t.is(DynComPropVariant.guidVector([WinGuid.parse('00112233-4455-6677-8899-aabbccddeeff')]).toGuidStrings().length, 1)
+  const guid = WinGuid.parse('00112233-4455-6677-8899-aabbccddeeff')
+  const guids = DynComPropVariant.guidVector([guid])
+  const copied = guids.toGuids()
+  t.is(guids.toGuidStrings()[0].toLowerCase(), guid.toString())
+  guids.release()
+  t.is(copied[0].toString(), guid.toString())
+  t.throws(() => DynComPropVariant.guidVector([]).toNumbers())
+  t.throws(() => DynComPropVariant.i64Vector([]).toGuids())
+  t.throws(() => DynComPropVariant.filetimeVector([-1n]))
+  t.throws(() => DynComPropVariant.u64Vector([1n << 64n]))
+  t.throws(() => DynComPropVariant.stringVector(['ok', 'bad\0value']))
   t.deepEqual(DynComPropVariant.filetimeVector([1n, 2n]).toBigints(), [1n, 2n])
   t.deepEqual(DynComPropVariant.boolVector([]).toBools(), [])
   t.deepEqual(DynComPropVariant.stringVector([]).toStrings(), [])

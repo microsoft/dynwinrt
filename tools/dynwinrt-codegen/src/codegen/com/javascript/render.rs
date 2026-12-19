@@ -2369,6 +2369,7 @@ fn emit_method_js_named(
             "        const _mallocSize = BigInt({size_name});\n"
         ));
     }
+    let mut medium_args = Vec::new();
     let args = method
         .params
         .iter()
@@ -2426,13 +2427,35 @@ fn emit_method_js_named(
                 .iter()
                 .position(|(input_index, _)| *input_index == index)
                 .expect("projected visible input");
-            Some(wrap_param_arg_js(
-                param,
-                &js_param_name(&param.name, surface),
-            ))
+            let arg = wrap_param_arg_js(param, &js_param_name(&param.name, surface));
+            if matches!(param.typ, ComType::StgMedium) {
+                let temp = format!("_medium{index}");
+                medium_args.push(temp.clone());
+                return Some(format!("({temp} = {arg})"));
+            }
+            Some(arg)
         })
         .collect::<Vec<_>>();
-    emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    if medium_args.is_empty() {
+        emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    } else {
+        // The ABI wrapper retains the medium. End that borrow even when later
+        // argument conversion or invocation throws, rather than waiting for GC.
+        out.push_str(&format!(
+            "        let {};\n        try {{\n",
+            medium_args.join(", ")
+        ));
+        let mut body = String::new();
+        emit_invocation_and_results(&mut body, method, iface_var, &args, self_identity);
+        for line in body.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+        out.push_str("        } finally {\n");
+        for temp in medium_args.iter().rev() {
+            out.push_str(&format!("            {temp}?.release();\n"));
+        }
+        out.push_str("        }\n");
+    }
     out.push_str("    }\n");
 }
 

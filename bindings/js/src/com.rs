@@ -45,6 +45,8 @@ impl<T> TestTransfer<T> {
 
 #[cfg(test)]
 unsafe impl Send for TestTransfer<DynWinRTValue> {}
+#[cfg(test)]
+unsafe impl Send for TestTransfer<DynComStgMedium> {}
 #[cfg(all(test, feature = "test-hooks"))]
 unsafe impl Send for TestTransfer<crate::DynWinRTArray> {}
 #[cfg(all(test, feature = "test-hooks"))]
@@ -4781,14 +4783,13 @@ native_class! {
   }
 }
 
-#[napi]
 impl DynComFormatEtc {
-  #[napi(factory)]
-  pub fn hglobal(
+  fn create(
     env: Env,
     clipboard_format: f64,
     aspect: Option<f64>,
     index: Option<f64>,
+    constructor: fn(u16, u32, i32) -> dynwinrt::Result<dynwinrt::com::FormatEtcValue>,
   ) -> napi::Result<Self> {
     let clipboard_format = crate::js_numbers::js_u16(clipboard_format, "clipboardFormat")?;
     let aspect = aspect
@@ -4799,9 +4800,60 @@ impl DynComFormatEtc {
       .map(|value| crate::js_numbers::js_i32(value, "index"))
       .transpose()?
       .unwrap_or(-1);
-    dynwinrt::com::FormatEtcValue::hglobal(clipboard_format, aspect, index)
+    constructor(clipboard_format, aspect, index)
       .map(|value| Self { value })
       .map_err(|error| com_error_in(env, error))
+  }
+}
+
+#[napi]
+impl DynComFormatEtc {
+  #[napi(factory)]
+  pub fn hglobal(
+    env: Env,
+    clipboard_format: f64,
+    aspect: Option<f64>,
+    index: Option<f64>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      env,
+      clipboard_format,
+      aspect,
+      index,
+      dynwinrt::com::FormatEtcValue::hglobal,
+    )
+  }
+
+  #[napi(factory)]
+  pub fn file(
+    env: Env,
+    clipboard_format: f64,
+    aspect: Option<f64>,
+    index: Option<f64>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      env,
+      clipboard_format,
+      aspect,
+      index,
+      dynwinrt::com::FormatEtcValue::file,
+    )
+  }
+
+  #[napi(factory)]
+  pub fn stream(
+    env: Env,
+    clipboard_format: f64,
+    aspect: Option<f64>,
+    index: Option<f64>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      env,
+      clipboard_format,
+      aspect,
+      index,
+      dynwinrt::com::FormatEtcValue::stream,
+    )
   }
 
   #[napi(getter)]
@@ -4827,7 +4879,49 @@ impl DynComFormatEtc {
 
 native_class! {
   pub struct DynComStgMedium {
-    value: dynwinrt::com::StgMediumValue,
+    value: Option<dynwinrt::com::StgMediumValue>,
+    inputs: super::com_input::InputBindings,
+    retention: AutomationRetention,
+  }
+}
+
+impl DynComStgMedium {
+  fn new(value: dynwinrt::com::StgMediumValue, retention: AutomationRetention) -> Self {
+    let (inputs, retention) = if value.is_agile() {
+      (
+        super::com_input::InputBindings::deferred(),
+        AutomationRetention::default(),
+      )
+    } else {
+      (
+        super::com_input::InputBindings::capture(&dynwinrt::com::Value::StgMedium(value.clone())),
+        retention,
+      )
+    };
+    Self {
+      value: Some(value),
+      inputs,
+      retention,
+    }
+  }
+
+  fn value(&self) -> napi::Result<&dynwinrt::com::StgMediumValue> {
+    self.inputs.ensure_idle()?;
+    self
+      .value
+      .as_ref()
+      .ok_or_else(|| napi::Error::from_reason("STGMEDIUM has been released"))
+  }
+}
+
+impl Drop for DynComStgMedium {
+  fn drop(&mut self) {
+    if self.inputs.is_apartment_bound()
+      && (!self.inputs.is_owner() || super::winui_dispatcher_loop_exited())
+    {
+      std::mem::forget(self.value.take());
+      std::mem::forget(std::mem::take(&mut self.retention));
+    }
   }
 }
 
@@ -4840,18 +4934,84 @@ impl DynComStgMedium {
   ) -> napi::Result<Self> {
     let bytes = copy_unshared_uint8_bytes(bytes, "DynComStgMedium.hglobal()")?;
     dynwinrt::com::StgMediumValue::hglobal(bytes)
-      .map(|value| Self { value })
+      .map(|value| Self::new(value, AutomationRetention::default()))
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  /// Takes ownership of a disposable file at an absolute path. Final release deletes the file.
+  #[napi(factory)]
+  pub fn from_owned_file(
+    env: Env,
+    #[napi(ts_arg_type = "string")] path: crate::utf16::JsHString,
+  ) -> napi::Result<Self> {
+    // Lossy UTF-8 conversion could transfer ownership of a different file.
+    let path = String::from_utf16(&path.0)
+      .map_err(|_| napi::Error::from_reason("Invalid UTF-16 file path"))?;
+    dynwinrt::com::StgMediumValue::from_owned_file(&path)
+      .map(|value| Self::new(value, AutomationRetention::default()))
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi(factory)]
+  pub fn from_stream(env: Env, source: &DynWinRTValue) -> napi::Result<Self> {
+    source.ensure_com_apartment()?;
+    if source.subsystem_retention().is_some() {
+      return Err(napi::Error::from_reason(
+        "Cannot transfer a subsystem-dependent COM reference to STGMEDIUM",
+      ));
+    }
+    source.check_com_input_state_opt(Some(env))?;
+    let stream = source
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("Expected an IStream object"))?;
+    dynwinrt::com::StgMediumValue::from_stream(&stream)
+      .map(|value| Self::new(value, AutomationRetention::default()))
       .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(getter)]
-  pub fn tymed(&self) -> u32 {
-    windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32
+  pub fn tymed(&self) -> napi::Result<u32> {
+    Ok(self.value()?.tymed())
   }
 
   #[napi]
-  pub fn to_buffer(&self) -> Buffer {
-    Buffer::from(self.value.bytes().to_vec())
+  pub fn to_buffer(&self, env: Env) -> napi::Result<Buffer> {
+    self
+      .value()?
+      .hglobal_bytes()
+      .map(|bytes| Buffer::from(bytes.to_vec()))
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi]
+  pub fn file_path(&self, env: Env) -> napi::Result<String> {
+    self
+      .value()?
+      .file_path()
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi]
+  pub fn to_stream(&self, env: Env) -> napi::Result<DynWinRTValue> {
+    let stream = self
+      .value()?
+      .to_stream()
+      .map_err(|error| com_error_in(env, error))?;
+    apartment_bound_com_object_opt(Some(env), stream, self.retention.pin.clone())
+  }
+
+  #[napi]
+  pub fn release(&mut self) -> napi::Result<()> {
+    self.inputs.ensure_idle()?;
+    self.value = None;
+    self.inputs = super::com_input::InputBindings::deferred();
+    self.retention = AutomationRetention::default();
+    Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -6635,17 +6795,24 @@ impl DynComPropVariant {
 
   #[napi]
   pub fn to_guid_strings(&self, env: Env) -> napi::Result<Vec<String>> {
+    self.to_guids(env).map(|values| {
+      values
+        .into_iter()
+        .map(|value| format!("{:?}", value.0))
+        .collect()
+    })
+  }
+
+  #[napi]
+  pub fn to_guids(&self, env: Env) -> napi::Result<Vec<WinGUID>> {
     match self
       .value()?
       .data()
       .map_err(|error| com_error_in(env, error))?
     {
-      dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::Guid(values)) => Ok(
-        values
-          .into_iter()
-          .map(|value| format!("{value:?}"))
-          .collect(),
-      ),
+      dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::Guid(values)) => {
+        Ok(values.into_iter().map(WinGUID).collect())
+      }
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain a VT_CLSID vector",
       )),
@@ -8680,11 +8847,11 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn stg_medium(value: &DynComStgMedium) -> DynWinRTValue {
-    DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::StgMedium(value.value.clone()),
-      dynwinrt::com::PointerOutputKind::None,
-    )
+  pub fn stg_medium(value: &DynComStgMedium) -> napi::Result<DynWinRTValue> {
+    Ok(retained_com_value(
+      dynwinrt::com::Value::StgMedium(value.value()?.clone()),
+      value.retention.clone(),
+    ))
   }
 
   #[napi]
@@ -8764,13 +8931,14 @@ impl DynCom {
 
   #[napi]
   pub fn take_stg_medium(value: &DynWinRTValue) -> napi::Result<DynComStgMedium> {
+    value.admit_com_input()?;
     let result = value.take_automation_with(
       "Value is not COM STGMEDIUM",
       crate::com_value::AutomationValue::take_stg_medium,
     )?;
-    // Only copied TYMED_HGLOBAL bytes reach this projection.
-    drop(value.take_output_subsystem());
-    Ok(DynComStgMedium { value: result })
+    let result = DynComStgMedium::new(result, value.take_output_subsystem());
+    value.set_input_bindings(None);
+    Ok(result)
   }
 
   #[napi]
@@ -9463,6 +9631,39 @@ mod tests {
       pointer as usize as u64
     );
     assert!(!allocation.released());
+  }
+
+  #[test]
+  fn stream_medium_and_carrier_reject_foreign_access_without_consuming_the_owner() {
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+
+    let _apartment =
+      dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded).unwrap();
+    let stream: IUnknown = unsafe { CreateStreamOnHGlobal(Default::default(), true) }
+      .unwrap()
+      .into();
+    let medium = DynComStgMedium::new(
+      dynwinrt::com::StgMediumValue::from_stream(&stream).unwrap(),
+      AutomationRetention::default(),
+    );
+    let carrier = TestTransfer(DynCom::stg_medium(&medium).unwrap());
+    let medium = TestTransfer(medium);
+    let (medium, carrier) = std::thread::spawn(move || {
+      let mut medium = medium.take();
+      let value = carrier.take();
+      assert!(medium.release().is_err());
+      assert!(DynCom::stg_medium(&medium).is_err());
+      assert!(DynCom::take_stg_medium(&value).is_err());
+      assert!(value.release().is_err());
+      (TestTransfer(medium), TestTransfer(value))
+    })
+    .join()
+    .unwrap();
+    medium.take().release().unwrap();
+    let value = carrier.take();
+    let copy = DynCom::take_stg_medium(&value).unwrap();
+    assert!(!value.has_input_bindings());
+    assert!(copy.value().unwrap().to_stream().is_ok());
   }
 
   #[test]

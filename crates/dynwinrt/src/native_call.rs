@@ -3622,10 +3622,13 @@ impl Method {
             }
 
             if parameter.typ.is_stg_medium() {
-                if !matches!(&args[input_index], crate::com::Value::StgMedium(_)) {
+                let crate::com::Value::StgMedium(medium) = &args[input_index] else {
                     return Err(invalid_argument(
                         "Argument type mismatch: expected STGMEDIUM",
                     ));
+                };
+                if parameter.is_in_out() && medium.hglobal_bytes().is_err() {
+                    return Err(invalid_argument("STGMEDIUM InOut requires TYMED_HGLOBAL"));
                 }
                 continue;
             }

@@ -21,6 +21,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -95,6 +96,8 @@ STGM_READWRITE = 0x00000002
 STGM_SHARE_EXCLUSIVE = 0x00000010
 STGM_CREATE = 0x00001000
 TYMED_HGLOBAL = 1
+TYMED_FILE = 2
+TYMED_ISTREAM = 4
 GMEM_MOVEABLE = 0x0002
 
 # Architecture-explicit PROPERTYKEY layout (20 bytes, align 4 on x86/x64/arm64)
@@ -613,6 +616,9 @@ def test_propvariant_all_vectors_and_validation():
         assert pv.to_ints() == [-5, 127]
     with DynComPropVariant.from_u8_vector(b"\x01\xff") as pv:
         assert pv.to_ints() == [1, 255]
+        assert pv.to_u8_vector() == [1, 255]
+        with pytest.raises(TypeError):
+            pv.to_i8_vector()
     with DynComPropVariant.from_i16_vector([-1000, 1000]) as pv:
         assert pv.to_ints() == [-1000, 1000]
     with DynComPropVariant.from_u16_vector([0, 65535]) as pv:
@@ -625,20 +631,31 @@ def test_propvariant_all_vectors_and_validation():
         assert pv.to_ints() == [-(1 << 60), 1 << 60]
     with DynComPropVariant.from_u64_vector([0, (1 << 64) - 1]) as pv:
         assert pv.to_ints() == [0, (1 << 64) - 1]
+        assert pv.to_u64_vector() == pv.to_ints()
+        with pytest.raises(TypeError):
+            pv.to_filetime_vector()
     with DynComPropVariant.from_f32_vector([0.5, -1.5]) as pv:
         assert pv.to_floats() == [0.5, -1.5]
+        assert pv.to_f32_vector() == pv.to_floats()
+        with pytest.raises(TypeError):
+            pv.to_f64_vector()
     with DynComPropVariant.from_f64_vector([1.25, 2.5]) as pv:
         assert pv.to_floats() == [1.25, 2.5]
     with DynComPropVariant.from_bool_vector([True, False]) as pv:
         assert pv.to_bools() == [True, False]
     with DynComPropVariant.from_str_vector([]) as pv:
         assert pv.to_strings() == []
+        assert pv.to_str_vector() == []
+        with pytest.raises(TypeError):
+            pv.to_guid_vector()
     g = uuid.UUID("11223344-5566-7788-99AA-BBCCDDEEFF00")
     with DynComPropVariant.from_guid_vector([g]) as pv:
         guids = pv.to_guids()
         assert len(guids) == 1 and guids[0].to_string().lower() == str(g)
     with DynComPropVariant.from_filetime_vector([100, 200]) as pv:
         assert pv.to_filetimes() == [100, 200]
+    with pytest.raises(OverflowError):
+        DynComPropVariant.from_i32_vector(range(1 << 32))
 
     # Embedded NUL in LPWSTR rejected
     with pytest.raises(OSError):
@@ -1016,6 +1033,13 @@ def test_live_windows_msxml_idispatch_and_ienumvariant():
 
 
 def test_idataobject_getdata_getdatahere_canonical_and_setdata():
+    ole32 = ctypes.WinDLL("ole32.dll")
+    ole32.CreateStreamOnHGlobal.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CreateStreamOnHGlobal.restype = ctypes.c_long
+    ole32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
+    ole32.CoTaskMemAlloc.restype = ctypes.c_void_p
     oleaut32 = ctypes.WinDLL("oleaut32.dll")
     kernel32 = ctypes.WinDLL("kernel32.dll")
     kernel32.GlobalAlloc.argtypes = [ctypes.c_uint32, ctypes.c_size_t]
@@ -1101,6 +1125,25 @@ def test_idataobject_getdata_getdatahere_canonical_and_setdata():
                 return state["refcount"]
 
             def get_data(this: Any, fmt_p: Any, med_p: Any) -> int:
+                # The hGlobal field occupies the same union slot as pstm/lpszFileName.
+                tymed = fmt_p.contents.tymed
+                if tymed == TYMED_ISTREAM:
+                    stream = ctypes.c_void_p()
+                    hr = ole32.CreateStreamOnHGlobal(None, 1, ctypes.byref(stream))
+                    if hr:
+                        return hr
+                    med_p.contents.tymed = tymed
+                    med_p.contents.hGlobal = stream.value
+                    return S_OK
+                if tymed == TYMED_FILE:
+                    path = ctypes.create_unicode_buffer(state["file_path"])
+                    ptr = ole32.CoTaskMemAlloc(ctypes.sizeof(path))
+                    if not ptr:
+                        return E_POINTER
+                    ctypes.memmove(ptr, path, ctypes.sizeof(path))
+                    med_p.contents.tymed = tymed
+                    med_p.contents.hGlobal = ptr
+                    return S_OK
                 payload = b"OLE-HGLOBAL!"
                 h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(payload))
                 ptr = kernel32.GlobalLock(h)
@@ -1137,11 +1180,17 @@ def test_idataobject_getdata_getdatahere_canonical_and_setdata():
 
             def set_data(this: Any, fmt_p: Any, med_p: Any, f_release: int) -> int:
                 h = med_p.contents.hGlobal
+                state["set_data_frelease"] = f_release
+                if med_p.contents.tymed == TYMED_FILE:
+                    state["set_path"] = ctypes.wstring_at(h)
+                    return S_OK
+                if med_p.contents.tymed == TYMED_ISTREAM:
+                    state["stream_refs"] = _iunknown_refcount(h)
+                    return S_OK
                 sz = kernel32.GlobalSize(h)
                 ptr = kernel32.GlobalLock(h)
                 state["set_data_bytes"] = ctypes.string_at(ptr, sz)
                 kernel32.GlobalUnlock(h)
-                state["set_data_frelease"] = f_release
                 return S_OK
 
             vtbl = DataObjVtbl(
@@ -1203,6 +1252,76 @@ def test_idataobject_getdata_getdatahere_canonical_and_setdata():
             m_get_data_here = idata_iface.method(4)
             m_canonical = idata_iface.method(6)
             m_set_data = idata_iface.method(7)
+
+            def send(fmt: DynComFormatEtc, medium: DynComStgMedium) -> None:
+                state["set_data_frelease"] = None
+                m_set_data.invoke(com_obj, [
+                    DynComValue.from_format_etc(fmt),
+                    DynComValue.from_stg_medium(medium),
+                    DynComValue.from_win32_bool(False),
+                ])
+                assert state["set_data_frelease"] == 0
+
+            path = Path.cwd() / f"dynwinrt-{uuid.uuid4()}-文件.txt"
+            state["file_path"] = str(path)
+            try:
+                path.touch(exist_ok=False)
+                with DynComFormatEtc.file(13) as fmt:
+                    assert fmt.tymed == TYMED_FILE
+                    out = m_get_data.invoke(com_obj, [DynComValue.from_format_etc(fmt)])
+                    with out.take_stg_medium() as medium:
+                        assert medium.tymed == TYMED_FILE and medium.file_path == str(path)
+                        with pytest.raises(OSError):
+                            medium.to_bytes()
+                        send(fmt, medium)
+                        assert state["set_path"] == str(path) and path.exists()
+                    assert not path.exists()
+                    path.touch(exist_ok=False)
+                    with DynComStgMedium.from_owned_file(str(path)) as medium:
+                        assert medium.file_path == str(path)
+                    assert not path.exists()
+            finally:
+                path.unlink(missing_ok=True)
+
+            with DynComFormatEtc.stream(13) as fmt:
+                assert fmt.tymed == TYMED_ISTREAM
+                out = m_get_data.invoke(com_obj, [DynComValue.from_format_etc(fmt)])
+
+                def foreign_take() -> None:
+                    with pytest.raises(RuntimeError, match="owning COM apartment thread"):
+                        out.take_stg_medium()
+
+                _run_in_thread(foreign_take)
+                with out.take_stg_medium() as medium:
+                    assert medium.tymed == TYMED_ISTREAM
+                    with pytest.raises(OSError):
+                        _ = medium.file_path
+                    stream = medium.to_stream()
+                held = DynComStgMedium.from_stream(stream)
+                alias = DynComValue.from_stg_medium(held)
+                stream.release()
+                send(fmt, held)
+                assert state["stream_refs"] >= 1
+
+                def foreign_access() -> None:
+                    for op in (held.to_stream, held.release, alias.release,
+                               lambda: DynComValue.from_stg_medium(held)):
+                        with pytest.raises(RuntimeError, match="owning COM apartment thread"):
+                            op()
+
+                _run_in_thread(foreign_access)
+                with held.to_stream() as extracted:
+                    cap = to_capsule(extracted)
+                    ptr = _capsule_raw_ptr(cap)
+                    baseline = _iunknown_refcount(ptr)
+                    pending = [DynComStgMedium.from_stream(extracted)]
+                    _run_in_thread(pending.clear)
+                    assert _iunknown_refcount(ptr) > baseline
+                    send(fmt, held)
+                    assert _iunknown_refcount(ptr) == baseline
+                    del cap
+                with pytest.raises(OSError):
+                    DynComStgMedium.from_stream(com_obj)
 
             with DynComFormatEtc.hglobal(13) as fmt13:
                 assert fmt13.clipboard_format == 13
@@ -1281,6 +1400,7 @@ def test_idataobject_getdata_getdatahere_canonical_and_setdata():
 
             com_obj.release()
             assert state["refcount"] == 0
+        assert held.is_released and alias.is_released()
 
     _run_in_thread(worker)
 
@@ -1295,6 +1415,8 @@ def test_format_etc_stg_medium_and_audio_format_validation_and_roundtrip():
         DynComFormatEtc.hglobal(True)
 
     # StgMedium validation
+    with pytest.raises(OSError):
+        DynComStgMedium.from_owned_file("relative.txt")
     with pytest.raises(OSError):
         DynComStgMedium.hglobal(b"")
 
