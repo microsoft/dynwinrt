@@ -841,6 +841,35 @@ def test_dynamic_dispatch_owns_only_temporaries(monkeypatch):
     _run_in_thread(worker)
 
 
+def test_dispatch_releases_unpublished_result_on_cleanup_failure(monkeypatch):
+    pending = []
+    take = DynComDispatchInvokeResult.take_result
+    close = DynComDispatchInvokeResult.__exit__
+
+    def capture(result):
+        pending.append(take(result))
+        return pending[-1]
+
+    def fail_cleanup(result, *args):
+        close(result, *args)
+        raise RuntimeError("injected cleanup failure")
+
+    monkeypatch.setattr(DynComDispatchInvokeResult, "take_result", capture)
+    monkeypatch.setattr(DynComDispatchInvokeResult, "__exit__", fail_cleanup)
+
+    def worker():
+        with (
+            ComApartment(COINIT_APARTMENTTHREADED),
+            co_create_instance(CLSID_DOM_DOCUMENT_60, IID_IDISPATCH) as raw,
+            com.DynComDispatch(raw) as doc,
+        ):
+            with pytest.raises(RuntimeError, match="injected cleanup failure"):
+                doc.call("createElement", "root")
+            assert len(pending) == 1 and pending[0].is_released
+
+    _run_in_thread(worker)
+
+
 def test_live_windows_msxml_idispatch_and_ienumvariant():
     def worker() -> None:
         with ComApartment(COINIT_APARTMENTTHREADED):

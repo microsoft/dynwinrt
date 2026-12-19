@@ -50,21 +50,35 @@ function box(value) {
 
 function withTemporaries(run) {
   const owned = []
+  const errors = []
+  function release(value) {
+    try {
+      value.release()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  let result
+  let succeeded = false
+  let primary
   try {
-    return run(value => {
+    result = run(value => {
       if (value != null) owned.push(value)
       return value
     })
+    succeeded = true
+    return result
+  } catch (error) {
+    primary = error
+    throw error
   } finally {
-    const errors = []
-    for (let i = owned.length - 1; i >= 0; i--) {
-      try {
-        owned[i].release()
-      } catch (error) {
-        errors.push(error)
-      }
+    for (let i = owned.length - 1; i >= 0; i--) release(owned[i])
+    if (errors.length && succeeded) {
+      // Ownership transfers only when the caller actually receives the result.
+      if (result instanceof DynComVariant) release(result)
+      throw new AggregateError(errors, 'IDispatch cleanup failed')
     }
-    if (errors.length) throw new AggregateError(errors, 'IDispatch cleanup failed')
+    if (errors.length && primary instanceof Error && Object.isExtensible(primary)) primary.cleanupErrors = errors
   }
 }
 

@@ -131,6 +131,14 @@ class DynComDispatch:
             return int(unpack("<i", own(result).to_bytes())[0])
 
     def _invoke(self, name: str, flags: int, args: tuple[_Argument, ...]) -> DynComVariant | None:
+        with ExitStack() as rollback:
+            pending = self._invoke_scoped(rollback, name, flags, args)
+            rollback.pop_all()
+            return pending
+
+    def _invoke_scoped(
+        self, rollback: ExitStack, name: str, flags: int, args: tuple[_Argument, ...]
+    ) -> DynComVariant | None:
         dispid = self.get_disp_id(name)
         writing = flags in (_PUT, _PUT_REF)
         with ExitStack() as stack:
@@ -162,7 +170,10 @@ class DynComDispatch:
                     ),
                 )
                 raise
-            return None if writing else result.take_result()
+            pending = None if writing else result.take_result()
+            if pending is not None:
+                rollback.callback(pending.release)
+            return pending
 
     def call(self, name: str, *args: _Argument) -> DynComVariant | None:
         return self._invoke(name, _METHOD, args)

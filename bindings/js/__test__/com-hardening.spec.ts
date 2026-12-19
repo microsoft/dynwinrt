@@ -83,6 +83,45 @@ test.serial('dynamic dispatch borrows inputs and releases temporary variants eve
   }
 })
 
+test.serial('dispatch cleanup preserves Invoke errors and releases unpublished results', t => {
+  const iid = WinGuid.parse('00020400-0000-0000-c000-000000000046')
+  const activate = (clsid: string) => {
+    const raw = DynCom.coCreateInstance(clsid, iid)
+    try {
+      return new DynComDispatch(raw)
+    } finally {
+      raw.release()
+    }
+  }
+  using doc = activate('88d96a05-f192-11d4-a65f-0040963251e5')
+  using dict = activate('ee09b103-97e0-11cf-978f-00a02463e06f')
+  dict.putRef('Item', doc, 'key')
+
+  const failure = new Error('injected release failure')
+  const released: DynComVariant[] = []
+  const release = DynComVariant.prototype.release
+  try {
+    DynComVariant.prototype.release = function () {
+      released.push(this)
+      release.call(this)
+      throw failure
+    }
+    const primary = t.throws<Error & { hresult: number; excepInfo: { description: string }; cleanupErrors: Error[] }>(
+      () => doc.call('createElement', '123 invalid xml tag'),
+    )
+    t.is(primary.hresult, 0x80020009 | 0)
+    t.truthy(primary.excepInfo.description)
+    t.deepEqual(primary.cleanupErrors, [failure])
+    released.length = 0
+    const cleanup = t.throws<AggregateError>(() => dict.get('Item', 'key'), { instanceOf: AggregateError })
+    t.deepEqual(cleanup.errors, [failure, failure])
+    t.is(released.length, 2)
+    t.throws(() => released[1].toInterface(), { message: /released/i })
+  } finally {
+    DynComVariant.prototype.release = release
+  }
+})
+
 const POD_DESCRIPTOR = JSON.stringify({
   name: 'Test.HardeningPod',
   x86: {
