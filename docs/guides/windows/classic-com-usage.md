@@ -1370,6 +1370,25 @@ try {
 }
 ```
 
+For multi-value properties such as `System.Keywords`, use
+`DynComPropVariant.stringVector(["one", "two"])` and `toStrings()` in JS,
+or `DynComPropVariant.from_str_vector(["one", "two"])` and `to_str_vector()`
+in Python. Empty vectors retain their element type. LPWSTR elements cannot
+contain NUL. Use the matching numeric, boolean, GUID or FILETIME vector
+constructor rather than a SAFEARRAY.
+
+For `IDataObject`, match `DynComFormatEtc.stream()` or `.file()` to the medium.
+`DynComStgMedium.fromStream(value)` (`from_stream` in Python) queries a managed
+COM object for `IStream`. `toStream()` / `to_stream()` returns a separate owned
+reference. Release both on the owning thread before leaving the apartment.
+`SetData` borrows the medium; `GetDataHere` still requires HGLOBAL.
+
+**Only transfer disposable files.** `DynComStgMedium.fromOwnedFile(path)` /
+`from_owned_file(path)` takes an absolute path, not a copy of its contents.
+Final release (including garbage collection) asks Windows to **delete the file
+at that path**. Do not reuse or replace it while the medium is live. Reading
+`filePath()` / `file_path` does not transfer ownership.
+
 A SAFEARRAY can preserve nonzero and negative lower bounds:
 
 ```js

@@ -12,6 +12,7 @@ import {
   DynComDispatchParams,
   DynComError,
   DynComExcepInfo,
+  DynComFormatEtc,
   DynComOwnedHandle,
   DynComPropVariant,
   DynComSafeArray,
@@ -108,6 +109,38 @@ function positiveUsage(
   // Uint8Array inputs accepted alongside Buffer.
   const u8 = new Uint8Array([1, 2, 3, 4])
   const medium = DynComStgMedium.hglobal(u8)
+  const fileFormat: DynComFormatEtc = DynComFormatEtc.file(13)
+  const streamFormat: DynComFormatEtc = DynComFormatEtc.stream(13, 1, -1)
+  using file = DynComStgMedium.fromOwnedFile('C:\\scratch\\disposable.bin')
+  const path: string = file.filePath()
+  using stream = DynComStgMedium.fromStream(obj)
+  const tag: number = stream.tymed
+  const raw: ComTier1.DynWinRtValue = stream.toStream()
+  const carrier = DynCom.stgMedium(stream)
+  DynCom.takeStgMedium(carrier).release()
+  void [fileFormat, streamFormat, path, tag, raw]
+  // @ts-expect-error Only managed interface values can supply an IStream.
+  DynComStgMedium.fromStream(u8)
+  // @ts-expect-error STGMEDIUM has no uninitialized constructor.
+  new DynComStgMedium()
+  // @ts-expect-error PROPVARIANT requires an explicit factory.
+  new DynComPropVariant()
+  // @ts-expect-error An owned file must have a string path.
+  DynComStgMedium.fromOwnedFile(1n)
+  // @ts-expect-error FORMATETC does not accept a caller-supplied TYMED mask.
+  DynComFormatEtc.stream(13, 1, -1, 3)
+  const numbers: number[] = DynComPropVariant.u32Vector([1]).toNumbers()
+  const times: bigint[] = DynComPropVariant.filetimeVector([1n]).toBigints()
+  const flags: boolean[] = DynComPropVariant.boolVector([true]).toBools()
+  const strings: string[] = DynComPropVariant.stringVector(['x']).toStrings()
+  const guids: WinGuid[] = DynComPropVariant.guidVector([WinGuid.parse(iid)]).toGuids()
+  void [numbers, times, flags, strings, guids]
+  // @ts-expect-error 64-bit vector elements must not lose precision.
+  DynComPropVariant.u64Vector([1])
+  // @ts-expect-error GUID vectors take typed WinGuid objects.
+  DynComPropVariant.guidVector([iid])
+  // @ts-expect-error Each vector element must match its tag.
+  DynComPropVariant.boolVector([1])
   const audio = DynComAudioFormat.fromBuffer(u8)
   const audioEx = DynComAudioFormat.waveFormatEx(1, 2, 48000, 192000, 4, 16, u8)
   const prop = DynComPropVariant.blob(u8)

@@ -2372,7 +2372,7 @@ fn data_object_projects_hglobal_format_and_medium_values() {
     assert!(
         output
             .js
-            .contains("DynCom.stgMedium(pmedium), DynCom.i32(0)")
+            .contains("(_medium1 = DynCom.stgMedium(pmedium)), DynCom.i32(0)")
     );
     assert!(output.js.contains(".canonicalFormatEtcResult(0, 1)"));
     let mut missing_canonical = interface.clone();
@@ -2639,7 +2639,7 @@ fn ole_cache_inherited_set_data_is_borrowed_and_fails_closed_on_drift() {
         assert!(
             output
                 .js
-                .contains("DynCom.stgMedium(pmedium), DynCom.i32(0)")
+                .contains("(_medium1 = DynCom.stgMedium(pmedium)), DynCom.i32(0)")
         );
         let index = interface
             .raw_methods

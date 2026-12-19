@@ -1424,6 +1424,36 @@ receiver retains Media Foundation, interface results (including those inside
 variant arrays) keep that subsystem alive through their final release without
 acquiring direct factory privileges.
 
+### OLE storage media and property vectors
+
+Choose the `DynComFormatEtc` factory that matches the medium: `hglobal`,
+`file`, or `stream`. Each takes a clipboard format, an optional aspect
+(default `1`), and an optional index (default `-1`). Check the returned
+`DynComStgMedium.tymed` before reading `to_bytes()` (`1`), `file_path`
+(`2`), or `to_stream()` (`4`). The accessors reject other media.
+
+**`DynComStgMedium.from_owned_file(path)` transfers ownership of a disposable
+file.** Pass an absolute `str` path. `ReleaseStgMedium` deletes the file on
+final release, including context-manager exit. Do not pass a file you need
+to keep. Reading `file_path` does not transfer ownership.
+
+`DynComStgMedium.from_stream(value)` queries a live `DynComValue` for
+`IStream`. It rejects subsystem-dependent references. `to_stream()` returns
+an independently owned `DynComValue`; use it and the stream medium on their
+owning `ComApartment` thread. Neither method consumes the source:
+
+```python
+with DynComStgMedium.from_stream(stream_value) as medium:
+    with medium.to_stream() as stream:
+        use_stream(stream)
+```
+
+`DynComPropVariant.from_u32_vector([1, 2]).to_u32_vector()` returns a list
+and checks the exact vector element type. Matching `from_*_vector` and
+`to_*_vector` pairs cover `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
+`u64`, `f32`, `f64`, `bool`, `str`, `guid`, and `filetime`. Use `to_ints()`
+or `to_floats()` when multiple numeric widths are acceptable.
+
 ### Generating and packaging Python Classic COM bindings
 
 Generate typed `.py` + `.pyi` bindings from `Windows.Win32.winmd` with
