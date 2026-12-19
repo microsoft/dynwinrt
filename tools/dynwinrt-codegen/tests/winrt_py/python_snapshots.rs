@@ -596,59 +596,26 @@ def bad(watcher: DeviceWatcher, brush: CompositionColorBrush) -> None:
 
     if let Some(python_exe) = mypy {
         let cache_dir = temp.0.join(".mypy_cache");
-        let output = Command::new(&python_exe)
-            .args([
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-site-packages",
-                "--no-incremental",
-                "--no-pretty",
-                "--show-error-codes",
-                "--cache-dir",
-            ])
-            .arg(&cache_dir)
-            .args(&packages)
-            .arg(&consumer_path)
-            .current_dir(&temp.0)
-            .env_remove("PYTHONPATH")
-            .env("MYPYPATH", &mypy_path)
-            .output()
-            .expect("run mypy --strict on Python snapshot targets");
-        assert!(
-            output.status.success(),
-            "mypy --strict failed on snapshot targets:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let neg_output = Command::new(&python_exe)
-            .args([
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-site-packages",
-                "--no-incremental",
-                "--no-pretty",
-                "--show-error-codes",
-                "--cache-dir",
-            ])
-            .arg(temp.0.join(".mypy_cache_neg"))
-            .arg(&invalid_path)
-            .current_dir(&temp.0)
-            .env_remove("PYTHONPATH")
-            .env("MYPYPATH", &mypy_path)
-            .output()
-            .expect("run mypy --strict negative check");
-        let neg_diag = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&neg_output.stdout),
-            String::from_utf8_lossy(&neg_output.stderr)
-        );
-        assert!(
-            !neg_output.status.success(),
-            "mypy --strict unexpectedly accepted invalid consumer:\n{neg_diag}"
-        );
+        let neg_diag = crate::support::mypy_negative_errors(
+            Command::new(&python_exe)
+                .args([
+                    "-m",
+                    "mypy",
+                    "--strict",
+                    "--no-site-packages",
+                    "--no-incremental",
+                    "--show-error-codes",
+                    "--cache-dir",
+                ])
+                .arg(&cache_dir)
+                .args(&packages)
+                .arg(&consumer_path)
+                .current_dir(&temp.0)
+                .env_remove("PYTHONPATH")
+                .env("MYPYPATH", &mypy_path),
+            &invalid_path,
+        )
+        .join("\n");
         for expected in [
             "invalid.py:8:",
             "invalid.py:9:",
@@ -665,7 +632,7 @@ def bad(watcher: DeviceWatcher, brush: CompositionColorBrush) -> None:
     }
 
     if let Some(pyright_exe) = pyright {
-        let mut include = vec!["consumer.py".to_string()];
+        let mut include = vec!["consumer.py".to_string(), "invalid.py".to_string()];
         for pkg_dir in &packages {
             let rel = pkg_dir
                 .strip_prefix(&temp.0)
@@ -687,34 +654,15 @@ def bad(watcher: DeviceWatcher, brush: CompositionColorBrush) -> None:
             .to_string(),
         )
         .unwrap();
-        let output = Command::new(&pyright_exe)
-            .args(["--project", stubs_config.to_str().unwrap()])
-            .current_dir(&temp.0)
-            .env_remove("PYTHONPATH")
-            .output()
-            .expect("run pyright strict on Python snapshot stubs");
-        assert!(
-            output.status.success(),
-            "pyright strict failed on snapshot stubs:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let neg_output = Command::new(&pyright_exe)
-            .arg(&invalid_path)
-            .current_dir(&temp.0)
-            .env_remove("PYTHONPATH")
-            .output()
-            .expect("run pyright negative check");
-        let neg_diag = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&neg_output.stdout),
-            String::from_utf8_lossy(&neg_output.stderr)
-        );
-        assert!(
-            !neg_output.status.success(),
-            "pyright unexpectedly accepted invalid consumer:\n{neg_diag}"
-        );
+        let neg_diag = crate::support::pyright_negative_errors(
+            Command::new(&pyright_exe)
+                .arg("--project")
+                .arg(&stubs_config)
+                .current_dir(&temp.0)
+                .env_remove("PYTHONPATH"),
+            &invalid_path,
+        )
+        .join("\n");
         for expected in [
             "invalid.py:8:",
             "invalid.py:9:",

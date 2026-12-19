@@ -243,11 +243,14 @@ fn stock_delegate_roots_match_automatic_dependencies_in_both_languages() {
     let Some(winmd) = windows_winmd() else {
         return;
     };
-    for (class, delegate) in [
-        ("ThreadPool", "WorkItemHandler"),
-        ("ThreadPoolTimer", "TimerElapsedHandler"),
-    ] {
-        for (language, no_pyi) in [("js", false), ("py", false), ("py", true)] {
+    for (language, no_pyi) in [("js", false), ("py", false), ("py", true)] {
+        let namespace_fixture = Fixture::new();
+        let namespace = namespace_fixture.0.join("namespace");
+        generate_ok(&winmd, &namespace, None, language, no_pyi);
+        for (class, delegate) in [
+            ("ThreadPool", "WorkItemHandler"),
+            ("ThreadPoolTimer", "TimerElapsedHandler"),
+        ] {
             let fixture = Fixture::new();
             let automatic = fixture.0.join("automatic");
             generate_ok(&winmd, &automatic, Some(class), language, no_pyi);
@@ -299,8 +302,6 @@ fn stock_delegate_roots_match_automatic_dependencies_in_both_languages() {
                 no_pyi,
             );
 
-            let namespace = fixture.0.join("namespace");
-            generate_ok(&winmd, &namespace, None, language, no_pyi);
             assert_delegate(&namespace, delegate, language, no_pyi);
             assert_same_modules(&incremental, &namespace, &[delegate], language, no_pyi);
         }

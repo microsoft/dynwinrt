@@ -59,6 +59,58 @@ fn has_mypy() -> bool {
     common::resolve_mypy().is_some()
 }
 
+#[test]
+fn expected_negative_does_not_hide_checker_config_errors() {
+    let fixture = Fixture::new();
+    let negative = fixture.0.join("negative.py");
+    fs::write(&negative, "def f(x: int) -> None: ...\nf('bad')\n").unwrap();
+
+    fn rejects_stderr(
+        checker: &str,
+        rule: &str,
+        check: impl FnOnce() -> Vec<String> + std::panic::UnwindSafe,
+    ) {
+        let panic = std::panic::catch_unwind(check)
+            .expect_err("accepted negative diagnostics despite a malformed config");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains(&format!("unexpected {checker} stderr")),
+            "{message}"
+        );
+        assert!(
+            message.contains("negative.py") && message.contains(rule),
+            "{message}"
+        );
+    }
+    if let Some(python) = common::resolve_mypy() {
+        fs::write(fixture.0.join("mypy.ini"), "strict = true\n").unwrap();
+        rejects_stderr("mypy", "[arg-type]", || {
+            crate::support::mypy_negative_errors(
+                Command::new(&python)
+                    .args(["-m", "mypy", "--strict", "--config-file", "mypy.ini"])
+                    .current_dir(&fixture.0),
+                &negative,
+            )
+        });
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        fs::write(
+            fixture.0.join("pyrightconfig.json"),
+            r#"{"typeCheckingMode":"strictt"}"#,
+        )
+        .unwrap();
+        rejects_stderr("pyright", "reportArgumentType", || {
+            crate::support::pyright_negative_errors(
+                Command::new(&pyright)
+                    .args(["--project", "pyrightconfig.json"])
+                    .arg(&negative)
+                    .current_dir(&fixture.0),
+                &negative,
+            )
+        });
+    }
+}
+
 fn has_implementation_runtime() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     let available = *AVAILABLE.get_or_init(|| {

@@ -221,6 +221,10 @@ jobs:
     if: needs.changes.outputs.docs_only == 'false'
     needs: [changes]
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [winrt, other]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -318,7 +322,13 @@ jobs:
           "DYNWINRT_WIN32_WINMD=$($winmd.FullName)" >> $env:GITHUB_ENV
           "DYNWINRT_REQUIRE_WIN32_METADATA=1" >> $env:GITHUB_ENV
       - name: Test dynwinrt-codegen integration tests
-        run: cargo nextest run --no-fail-fast -p dynwinrt-codegen --tests -E "kind(test)"
+        shell: pwsh
+        run: |
+          # The two WinRT binaries account for about half the total test time.
+          # Use their complement so new integration binaries run automatically.
+          $filter = '(binary(=winrt_js) | binary(=winrt_py))'
+          if ('${{ matrix.suite }}' -eq 'other') { $filter = "!$filter" }
+          cargo nextest run --no-fail-fast -p dynwinrt-codegen --tests -E "kind(test) & $filter"
 
   test-census:
     if: needs.changes.outputs.docs_only == 'false'

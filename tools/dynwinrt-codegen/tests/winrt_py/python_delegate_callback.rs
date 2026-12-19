@@ -292,7 +292,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
     );
     let mypy_available = common::resolve_mypy().is_some();
     let pyright = common::resolve_pyright();
-    for (file, consumer, expected_errors) in [
+    for (file, consumer) in [
         (
             "valid.py",
             r#"from typing import assert_type
@@ -308,7 +308,6 @@ def use(emitter: IEmitter, raw: DynWinRTValue, native: DynWinRtDelegate) -> None
     emitter.set_handler(raw)
     emitter.set_handler(native)
 "#,
-            0,
         ),
         (
             "invalid.py",
@@ -319,7 +318,6 @@ def nonnullable(inner: DynWinRTValue) -> None: ...
 def invalid(emitter: IEmitter) -> None:
     emitter.set_handler(nonnullable)
 "#,
-            1,
         ),
     ] {
         fs::write(
@@ -327,8 +325,11 @@ def invalid(emitter: IEmitter) -> None:
             format!("# pyright: strict, reportPrivateUsage=false\n{consumer}"),
         )
         .unwrap();
-        if mypy_available {
-            let output = Command::new(&python)
+    }
+    let invalid = fixture.0.join("invalid.py");
+    if mypy_available {
+        let errors = crate::support::mypy_negative_errors(
+            Command::new(&python)
                 .args([
                     "-B",
                     "-m",
@@ -336,67 +337,34 @@ def invalid(emitter: IEmitter) -> None:
                     "--strict",
                     "--no-incremental",
                     "--follow-imports=silent",
-                    "--no-pretty",
                     "--show-error-codes",
                     "--cache-dir",
                     ".mypy_cache",
+                    "valid.py",
                 ])
-                .arg(file)
                 .current_dir(&fixture.0)
                 .env(
                     "MYPYPATH",
                     common::python_fixture_mypy_path(&fixture.0, true),
-                )
-                .output()
-                .unwrap();
-            let diagnostics = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let errors = diagnostics
-                .lines()
-                .filter(|line| line.contains(": error:"))
-                .count();
-            assert_eq!(errors, expected_errors, "{diagnostics}");
-            assert_eq!(
-                output.status.success(),
-                expected_errors == 0,
-                "{diagnostics}"
-            );
-            if expected_errors != 0 {
-                assert!(diagnostics.contains("[arg-type]"), "{diagnostics}");
-            }
-        }
-        if let Some(pyright) = &pyright {
-            common::python_fixture_pyright_config(&fixture.0);
-            let output = Command::new(pyright)
-                .args(["--pythonpath"])
+                ),
+            &invalid,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("[arg-type]"), "{errors:?}");
+    }
+    if let Some(pyright) = &pyright {
+        common::python_fixture_pyright_config(&fixture.0);
+        let errors = crate::support::pyright_negative_errors(
+            Command::new(pyright)
+                .arg("--pythonpath")
                 .arg(&python)
-                .arg(file)
+                .args(["valid.py", "invalid.py"])
                 .current_dir(&fixture.0)
-                .env_remove("PYTHONPATH")
-                .output()
-                .unwrap();
-            let diagnostics = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let errors = diagnostics
-                .lines()
-                .filter(|line| line.contains(" - error: "))
-                .count();
-            assert_eq!(errors, expected_errors, "{diagnostics}");
-            assert_eq!(
-                output.status.success(),
-                expected_errors == 0,
-                "{diagnostics}"
-            );
-            if expected_errors != 0 {
-                assert!(diagnostics.contains("reportArgumentType"), "{diagnostics}");
-            }
-        }
+                .env_remove("PYTHONPATH"),
+            &invalid,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("reportArgumentType"), "{errors:?}");
     }
 
     let runtime_available = Command::new(&python)
