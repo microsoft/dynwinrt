@@ -415,7 +415,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.System.Com `
-        --class-name "IMalloc,IClassFactory,IErrorInfo,IBindCtx,IRunningObjectTable" `
+        --class-name "IMalloc,IClassFactory,IErrorInfo,IBindCtx,IRunningObjectTable,IDataObject" `
         --output $comInfrastructureDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM infrastructure generation failed"; exit 1 }
@@ -649,6 +649,7 @@ if ("com" -in $Lang) {
         "drop-target.mjs",
         "wic-imaging-factory.mjs",
         "sequential-stream-buffer.mjs",
+        "data-object.mjs",
         "automation-values.mjs",
         "automation-dispatch.mjs",
         "uia-wmi.mjs",

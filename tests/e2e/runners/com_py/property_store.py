@@ -45,7 +45,7 @@ def main() -> None:
         project_as,
     )
     from dynwinrt.com.abi import co_create_instance
-    from com import IPropertyStore, create_propertykey
+    from com import IPropertyStore, PROPERTYKEY, create_propertykey
 
     with ComApartment(COINIT_APARTMENTTHREADED):
         # 1. InMemoryPropertyStore via stock propsys!PSCreateMemoryPropertyStore
@@ -91,7 +91,14 @@ def main() -> None:
                     assert pv_out.vartype == VT_LPWSTR
                     assert pv_out.kind == "string"
                     assert pv_out.to_str() == expected
+            keywords = ["dynwinrt", "東京"]
+            with PROPERTYKEY(fmtid="f29f85e0-4ff9-1068-ab91-08002b27b3d9", pid=5) as keywords_key:
+                with DynComPropVariant.from_str_vector(keywords) as values:
+                    shell_store.set_value(keywords_key, values)
                 shell_store.commit()
+                with shell_store.get_value(keywords_key) as saved:
+                    assert saved.vartype == 0x1000 | VT_LPWSTR
+                    assert saved.to_strings() == keywords
 
     print("property-store ok")
 
