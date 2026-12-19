@@ -1357,6 +1357,10 @@ writeFileSync(
   readFileSync(join(packageDir, 'runtime', 'com-projection.cjs'), 'utf8'),
 )
 writeFileSync(
+  join(distDir, 'com-dispatch.cjs'),
+  readFileSync(join(packageDir, 'runtime', 'com-dispatch.cjs'), 'utf8'),
+)
+writeFileSync(
   join(distDir, 'winappsdk-internal.cjs'),
   readFileSync(join(packageDir, 'runtime', 'winappsdk.cjs'), 'utf8'),
 )
@@ -1424,6 +1428,7 @@ function writeFacade(
       '  }',
       '  return native.DynCom.handleValue(value)',
       '}',
+      "module.exports.DynComDispatch = require('./com-dispatch.cjs').DynComDispatch",
       ...(name === 'com' ? [] : [
         'module.exports.__registerComProjection = projection.registerProjection',
         'module.exports.__comProjectionIid = projection.projectionIid',
@@ -1442,6 +1447,7 @@ function writeFacade(
       "export declare function asHandle<Tag extends string>(value: bigint | number): import('./com-handles.js').DynComHandle<Tag>",
       "export interface ComInterfaceType<T> { readonly IID: import('./index.js').WinGuid; _fromNative(value: unknown): T }",
       'export declare function projectAs<T>(value: unknown, type: ComInterfaceType<T>): T',
+      readFileSync(join(packageDir, 'runtime', 'com-dispatch.d.ts'), 'utf8'),
       ...(name === 'com' ? [] : [
         "export declare function __registerComProjection<T>(type: ComInterfaceType<T>, iid: import('./index.js').WinGuid): void",
         "export declare function __comProjectionIid<T>(type: ComInterfaceType<T>): import('./index.js').WinGuid",

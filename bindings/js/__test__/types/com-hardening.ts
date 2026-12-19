@@ -7,6 +7,7 @@ import {
   DynComAudioFormat,
   DynComClsCtx,
   type DynComDecimal,
+  DynComDispatch,
   DynComDispatchInvokeResult,
   DynComDispatchParams,
   DynComError,
@@ -26,6 +27,7 @@ import {
   getErrorInfo,
   initializeCom,
 } from '../../dist/com.js'
+
 import {
   DynCom,
   DynComBorrowedCopyPlan,
@@ -52,6 +54,17 @@ import {
 import type * as WinRtRoot from '../../dist/winrt.js'
 import type * as ComTier1 from '../../dist/com.js'
 import type * as ComAbiTier2 from '../../dist/com-abi.js'
+
+export function useDispatch(value: ComTier1.DynWinRtValue) {
+  using dispatch = new DynComDispatch(value)
+  using item: DynComVariant | null = dispatch.get('Item', 'key')
+  dispatch.put('Item', item, 'key')
+  dispatch.putRef('Item', dispatch, 'key')
+  // @ts-expect-error Raw pointer values are not COM objects
+  new DynComDispatch(1n)
+  // @ts-expect-error Use an explicit SAFEARRAY, not a host array
+  dispatch.call('Add', 'key', [])
+}
 
 function positiveUsage(
   iface: DynComInterface,
