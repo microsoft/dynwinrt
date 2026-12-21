@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sys
 import sysconfig
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Sequence
 
 if TYPE_CHECKING:
     from importlib.metadata import EntryPoints
@@ -118,7 +118,7 @@ def _explicit_path(value: str | os.PathLike[str]) -> str:
     return str(resolved)
 
 
-def _resource_path(config: _Configuration) -> str:
+def _host_architecture() -> str:
     platform = sysconfig.get_platform().lower().replace("_", "-")
     architecture = {"win-amd64": "x64", "win-arm64": "arm64"}.get(platform)
     if architecture is None:
@@ -126,6 +126,131 @@ def _resource_path(config: _Configuration) -> str:
             f"Unsupported Python platform {platform!r} for Windows App SDK; "
             "use Windows x64 or ARM64 Python."
         )
+    return architecture
+
+
+_SDK_VERSION = re.compile(
+    r"(?:microsoft\.windowsappsdk(?:\.[a-z][\w-]*)*\.)?"
+    r"(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?"
+    r"(?:-([a-z0-9-]+(?:\.[a-z0-9-]+)*))?(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _version_key(match: re.Match[str]) -> tuple[tuple[int, ...], bool, list[tuple[int, int | str]]]:
+    numbers = tuple(int(value or 0) for value in match.groups()[:4])
+    tag = match[5]
+    identifiers: list[tuple[int, int | str]] = [
+        (0, int(part)) if part.isdigit() else (1, part) for part in tag.split(".")
+    ] if tag else []
+    return numbers, not tag, identifiers
+
+
+def _directories(root: Path) -> list[Path]:
+    try:
+        return sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return []
+
+
+def find_winappsdk_bootstrap_dll(
+    *,
+    major: int | None = None,
+    minor: int | None = None,
+    arch: Literal["x64", "arm64"] | None = None,
+    search_roots: Sequence[str | os.PathLike[str]] = (),
+) -> str | None:
+    """Locate a candidate without loading it; filters require a versioned path."""
+    architecture = _host_architecture() if arch is None else arch
+    if architecture not in ("x64", "arm64"):
+        raise ValueError("arch must be x64 or arm64")
+    for number in (major, minor):
+        if number is not None and (type(number) is not int or not 0 <= number <= 65535):
+            raise ValueError("major and minor must be integers between 0 and 65535")
+    if isinstance(search_roots, (str, bytes)):
+        raise TypeError("search_roots must be a sequence of paths")
+    roots = [os.fspath(root) for root in search_roots]
+    if any(not root.strip() or "\0" in root for root in roots):
+        raise ValueError("search_roots must contain nonempty paths without NUL")
+
+    native = Path("runtimes", f"win-{architecture}", "native", _DLL)
+
+    def candidate(file: Path) -> str | None:
+        if not file.is_file():
+            return None
+        parent = file.absolute().parent
+        target = parent.parent.name if parent.name.lower() == "native" else parent.name
+        match = re.fullmatch(r"(?:win-)?(x64|arm64|x86|arm)", target, re.I)
+        if match and match[1].lower() != architecture:
+            return None
+        if major is not None or minor is not None:
+            if not file.absolute().match(str(native)):
+                return None
+            package = parent.parents[2]
+            if not any(
+                name.lower().startswith("microsoft.windowsappsdk")
+                for name in (package.name, package.parent.name)
+            ):
+                return None
+            version = _SDK_VERSION.fullmatch(package.name)
+            if not version or (major is not None and int(version[1]) != major) or (
+                minor is not None and int(version[2]) != minor
+            ):
+                return None
+        return str(file.resolve())
+
+    def packages(*caches: Path) -> str | None:
+        best = None
+        result = None
+        for cache in caches:
+            for package in _directories(cache):
+                if not package.name.lower().startswith("microsoft.windowsappsdk"):
+                    continue
+                # winapp can restore <id>.<version> rather than NuGet's <id>/<version>.
+                versions = [package] if _SDK_VERSION.fullmatch(package.name) else _directories(package)
+                for directory in versions:
+                    version = _SDK_VERSION.fullmatch(directory.name)
+                    if version is None:
+                        continue
+                    key = _version_key(version)
+                    if best is None or key > best:
+                        if path := candidate(directory / native):
+                            best, result = key, path
+        return result
+
+    override = os.environ.get(_ENVIRONMENT)
+    if override and (path := candidate(Path(override))):
+        return path
+    for value in roots:
+        root = Path(value)
+        path = (
+            (candidate(root) if root.name.lower() == _DLL.lower() else None)
+            or candidate(root / _DLL)
+            or candidate(root / ".winapp" / "bin" / architecture / _DLL)
+            or packages(root / ".winapp" / "packages")
+            or candidate(root / native)
+            or packages(root)
+        )
+        if path:
+            return path
+    executable = Path(sys.executable).parent
+    app = Path(sys.argv[0]).absolute().parent if sys.argv and sys.argv[0] else executable
+    for root in dict.fromkeys((Path.cwd(), app, executable)):
+        path = candidate(root / ".winapp" / "bin" / architecture / _DLL) or packages(root / ".winapp" / "packages")
+        if path:
+            return path
+    if path := candidate(executable / _DLL):
+        return path
+    nuget = os.environ.get("NUGET_PACKAGES")
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return packages(Path(nuget)) if nuget else None
+    return packages(home / ".winapp" / "packages", Path(nuget) if nuget else home / ".nuget" / "packages")
+
+
+def _resource_path(config: _Configuration) -> str:
+    architecture = _host_architecture()
     expected = dict(config.digests).get(architecture)
     if expected is None:
         raise RuntimeError(

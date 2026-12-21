@@ -5,7 +5,7 @@
 
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs')
+const { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
@@ -43,6 +43,80 @@ function runtime(t) {
   })
   return { ...helpers, init, calls }
 }
+
+test('discovery ranks matching packages without registering or loading a DLL', (t) => {
+  const { findWinappsdkBootstrapDll: find, init, calls } = runtime(t)
+  const { root } = fixture(t)
+  const cache = join(root, '.winapp', 'packages')
+  function install(id, arch = 'x64') {
+    const dir = join(cache, id, 'runtimes', `win-${arch}`, 'native')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, dllName)
+    writeFileSync(path, 'not a DLL')
+    return path
+  }
+  const opts = { searchRoots: [root], arch: 'x64' }
+  install(join('microsoft.windowsappsdk', '1.8.9'))
+  const preview = install(join('microsoft.windowsappsdk', '1.8.10-preview.10'))
+  install('Microsoft.WindowsAppSDK.Foundation.1.8.10-preview.2')
+  assert.equal(find(opts), preview)
+  const stable = install('Microsoft.WindowsAppSDK.Foundation.1.8.10')
+  const newer = install('Microsoft.WindowsAppSDK.2.2.1')
+  install('Microsoft.WindowsAppSDK.3.0.0', 'arm64')
+  assert.equal(find(opts), newer)
+  process.env[environment] = newer
+  assert.equal(find({ ...opts, major: 1, minor: 8 }), stable)
+  assert.equal(find({ ...opts, major: 65535 }), null)
+  assert.throws(() => find({ arch: 'x86' }), /arch/)
+  assert.throws(() => find({ minor: -1 }), /minor/)
+  assert.throws(() => init(), /No generated Windows App SDK configuration/)
+  assert.deepEqual(calls, [])
+})
+
+test('only SDK package versions match filters, including junctions without a user profile', (t) => {
+  const { findWinappsdkBootstrapDll: find } = runtime(t)
+  const { root } = fixture(t)
+  const app = join(root, '42.7.0', 'app')
+  const bin = join(app, '.winapp', 'bin', 'x64')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(bin, dllName), '')
+  process.env[environment] = join(bin, dllName)
+  const cache = join(root, 'nuget')
+  const id = join(cache, 'Microsoft.WindowsAppSDK')
+  const actual = join(root, 'store')
+  const native = join('runtimes', 'win-x64', 'native')
+  mkdirSync(join(actual, native), { recursive: true })
+  writeFileSync(join(actual, native, dllName), '')
+  mkdirSync(id, { recursive: true })
+  const version = join(id, '42.7.1')
+  symlinkSync(actual, version, 'junction')
+  const previous = process.env.NUGET_PACKAGES
+  t.after(() => {
+    if (previous === undefined) delete process.env.NUGET_PACKAGES
+    else process.env.NUGET_PACKAGES = previous
+  })
+  process.env.NUGET_PACKAGES = cache
+  t.mock.method(require('node:os'), 'homedir', () => { throw new Error('no profile') })
+  const opts = { searchRoots: [app], arch: 'x64' }
+  assert.equal(find(opts), join(bin, dllName))
+  assert.equal(find({ ...opts, major: 42, minor: 7 }), join(version, native, dllName))
+})
+
+test('discovery respects overrides and resolves physical Electron unpacked paths', (t) => {
+  const { findWinappsdkBootstrapDll: find } = runtime(t)
+  const { root } = fixture(t)
+  const archive = join(root, 'app.asar')
+  writeFileSync(archive, '')
+  const dir = join(`${archive}.unpacked`, '.winapp', 'bin', 'arm64')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, dllName), '')
+  const opts = { searchRoots: [archive], arch: 'arm64' }
+  process.env[environment] = join(root, 'missing.dll')
+  assert.equal(find(opts), join(dir, dllName))
+  process.env[environment] = join(root, dllName)
+  writeFileSync(process.env[environment], '')
+  assert.equal(find(opts), process.env[environment])
+})
 
 test('missing configuration and partial versions fail without initializing', (t) => {
   const { init, calls } = runtime(t)

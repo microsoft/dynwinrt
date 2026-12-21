@@ -27,7 +27,7 @@ test('support is not part of the runtime root', () => {
     MutableObjectValueView ObjectValueView PropertyType RO_INIT_MULTITHREADED RO_INIT_SINGLETHREADED RustStaticBench
     StaticObj StaticUri WINRT_EPOCH_OFFSET_TICKS WINRT_TICKS_PER_MILLISECOND WINRT_TICKS_PER_SECOND
     WinAppSdkInitializeOptions WinGUID WinGuid WinRtPropertyValue addComponentDllDirectory componentDllDirectories
-    dateToWinrtDateTime enterRoApartment enterWinappsdk getComputerName getDisplayIdFromMonitor getIconFromIconId
+    dateToWinrtDateTime enterRoApartment enterWinappsdk findWinappsdkBootstrapDll getComputerName getDisplayIdFromMonitor getIconFromIconId
     getIconIdFromIcon getMonitorFromDisplayId getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
     getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow isTypedPropertyValue msToWinrtTimeSpan
     objectValueView rawGetI32 rawGetString registerWinuiDispatcherQueue roInitialize roUninitialize sameWinrtObject

@@ -76,6 +76,7 @@ __all__ = [
     "to_winrt_object",
     "add_component_dll_directory",
     "init_winappsdk",
+    "find_winappsdk_bootstrap_dll",
     "shutdown_winappsdk",
     "initialize_with_window",
     "get_window_id_from_window",
@@ -943,6 +944,14 @@ class _HasIntValue(Protocol):
 
 
 def add_component_dll_directory(path: str | PathLike[str]) -> None: ...
+
+def find_winappsdk_bootstrap_dll(
+    *,
+    major: int | None = ...,
+    minor: int | None = ...,
+    arch: Literal["x64", "arm64"] | None = ...,
+    search_roots: Sequence[str | PathLike[str]] = ...,
+) -> str | None: ...
 
 @overload
 def init_winappsdk(

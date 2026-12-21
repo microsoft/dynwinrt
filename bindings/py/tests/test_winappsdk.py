@@ -18,6 +18,85 @@ ENVIRONMENT = "WINAPPSDK_BOOTSTRAP_DLL_PATH"
 DLL = "Microsoft.WindowsAppRuntime.Bootstrap.dll"
 
 
+def test_discovery_ranks_packages_without_initializing(tmp_path, monkeypatch, native_calls):
+    find = dynwinrt.find_winappsdk_bootstrap_dll
+    home = tmp_path / "home"
+    cache = tmp_path / "nuget"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("NUGET_PACKAGES", str(cache))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "app.py")])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    monkeypatch.setattr(_winappsdk.sysconfig, "get_platform", lambda: "win-amd64")
+
+    def install(package, arch="x64"):
+        file = package / "runtimes" / f"win-{arch}" / "native" / DLL
+        file.parent.mkdir(parents=True)
+        file.write_text("not a DLL")
+        return str(file)
+
+    assert find() is None
+    package = cache / "microsoft.windowsappsdk"
+    install(package / "1.8.9")
+    preview = install(package / "1.8.10-preview.10")
+    install(package / "1.8.10-preview.2")
+    assert find() == preview
+    stable = install(home / ".winapp" / "packages" / "Microsoft.WindowsAppSDK.Foundation.1.8.10")
+    assert find() == stable
+    newer = install(package / "2.2.1")
+    arm = install(package / "3.0.0", "arm64")
+    assert find() == newer
+    assert find(arch="arm64") == arm
+    monkeypatch.setenv(ENVIRONMENT, newer)
+    assert find(major=1, minor=8) == stable
+    assert find(major=65535) is None
+    with pytest.raises(ValueError, match="arch"):
+        find(arch="x86")
+    with pytest.raises(ValueError, match="minor"):
+        find(minor=True)
+    assert not native_calls[0]
+
+
+def test_discovery_ignores_app_version_and_works_without_profile(tmp_path, monkeypatch):
+    find = dynwinrt.find_winappsdk_bootstrap_dll
+    app = tmp_path / "42.7.0" / "app"
+    local = app / ".winapp" / "bin" / "x64" / DLL
+    cache = tmp_path / "nuget"
+    sdk = cache / "Microsoft.WindowsAppSDK" / "42.7.1" / "runtimes" / "win-x64" / "native" / DLL
+    for file in (local, sdk):
+        file.parent.mkdir(parents=True)
+        file.touch()
+    for key in ("USERPROFILE", "HOMEPATH", "HOMEDRIVE", "HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NUGET_PACKAGES", str(cache))
+    monkeypatch.setenv(ENVIRONMENT, str(local))
+    assert find(arch="x64", search_roots=[app]) == str(local)
+    assert find(arch="x64", major=42, minor=7, search_roots=[app]) == str(sdk)
+    monkeypatch.delenv(ENVIRONMENT)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    monkeypatch.setattr(sys, "argv", [])
+    monkeypatch.chdir(tmp_path)
+    adjacent = tmp_path / DLL
+    adjacent.touch()
+    assert find(arch="x64") == str(adjacent)
+
+
+def test_discovery_prefers_override_then_custom_roots_then_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    find = dynwinrt.find_winappsdk_bootstrap_dll
+    root = tmp_path / "custom"
+    local = tmp_path / ".winapp" / "bin" / "arm64" / DLL
+    custom = root / "runtimes" / "win-arm64" / "native" / DLL
+    for file in (local, custom):
+        file.parent.mkdir(parents=True)
+        file.touch()
+    monkeypatch.setenv(ENVIRONMENT, str(tmp_path / "missing.dll"))
+    assert find(arch="arm64") == str(local)
+    assert find(search_roots=["custom"], arch="arm64") == str(custom)
+    monkeypatch.setenv(ENVIRONMENT, str(local))
+    assert find(search_roots=[root], arch="arm64") == str(local)
+
+
 def bundle(root, major=2, minor=5, architectures=("x64", "arm64")):
     config = {"schema_version": 1, "major": major, "minor": minor, "dlls": {}}
     for architecture in architectures:

@@ -28,6 +28,8 @@ assert.throws(
     assert.equal(error.hresult, RPC_E_CHANGED_MODE)
     assert.equal(error.code, 'GenericFailure')
     assert.match(error.message, /0x80010106/i)
+    assert.match(error.message, /thread is already initialized with a different COM\/WinRT apartment model/)
+    assert.match(error.message, /dedicated worker thread/)
     return true
   },
 )
