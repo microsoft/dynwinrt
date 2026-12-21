@@ -458,7 +458,7 @@ impl TypeHandle {
                     let (generic_def, args) = self.table.get_parameterized(idx);
                     if is_async_piid(generic_def) {
                         let raw = IUnknown::from_raw(ptr);
-                        let iid = self.iid().unwrap();
+                        let iid = self.iid().ok_or_else(invalid_async_type)?;
                         make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                     } else {
                         Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
@@ -546,30 +546,14 @@ impl TypeHandle {
                 Ok(WinRTValue::HResult(windows_core::HRESULT(*hr)))
             }
 
-            (TypeKind::Parameterized(idx), AbiValue::Pointer(p)) => {
-                if p.is_null() {
-                    return Ok(WinRTValue::Null);
-                }
-                let (generic_def, args) = self.table.get_parameterized(idx);
-                if is_async_piid(generic_def) {
-                    let raw = unsafe { IUnknown::from_raw(*p) };
-                    let iid = self.iid().unwrap();
-                    make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
-                } else {
-                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
-                }
-            }
-
             (
-                TypeKind::IAsyncAction
+                TypeKind::Parameterized(_)
+                | TypeKind::IAsyncAction
                 | TypeKind::IAsyncActionWithProgress(_)
                 | TypeKind::IAsyncOperation(_)
                 | TypeKind::IAsyncOperationWithProgress(_),
-                AbiValue::Pointer(_),
-            ) => match out {
-                AbiValue::Pointer(p) => self.from_out(*p),
-                _ => unreachable!(),
-            },
+                AbiValue::Pointer(p),
+            ) => self.from_out(*p),
 
             (TypeKind::OutValue(_), _) => Err(Error::InvalidNestedOutType(self.kind)),
             _ => Err(Error::InvalidTypeAbiToWinRT(self.kind, out.abi_type())),

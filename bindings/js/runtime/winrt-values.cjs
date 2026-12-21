@@ -300,6 +300,9 @@ function supportsAnyIid(nativeValue, iids) {
       cast.release()
       return true
     } catch (error) {
+      if (error?.hresult === -2147467262) { // E_NOINTERFACE
+        continue
+      }
       const msg = error instanceof Error ? error.message : String(error)
       if (msg.includes('0x80004002')) {
         continue

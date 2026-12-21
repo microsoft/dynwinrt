@@ -215,7 +215,7 @@ impl MethodHandle {
         obj: *mut std::ffi::c_void,
     ) -> crate::result::Result<WinRTValue> {
         self.method
-            .call_getter_object(obj)
+            .call_getter_object(&self.table, obj)
             .map_err(crate::result::Error::WindowsError)
     }
 

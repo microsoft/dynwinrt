@@ -1443,11 +1443,11 @@ fn resolve_input_object_for_iid(
             ));
         }
     };
-    if hr.is_err() {
+    if let Err(error) = hr.ok() {
         if !queried.is_null() {
             unsafe { drop(windows_core::IUnknown::from_raw(queried)) };
         }
-        hr.ok()?;
+        return Err(error);
     }
     if queried.is_null() {
         return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
@@ -1784,6 +1784,22 @@ fn invalid_argument(message: &str) -> windows_core::Error {
     windows_core::Error::new(windows_core::HRESULT(0x80070057u32 as i32), message)
 }
 
+pub(crate) fn output_error(error: crate::Error) -> windows_core::Error {
+    match error {
+        crate::Error::WindowsError(error) => error,
+        other => invalid_argument(&other.message()),
+    }
+}
+
+fn validate_output_kind(kind: TypeKind) -> windows_core::Result<()> {
+    match kind {
+        TypeKind::OutValue(_) | TypeKind::ArrayOfIUnknown | TypeKind::Generic { .. } => Err(
+            invalid_argument(&format!("Unsupported WinRT output type: {kind:?}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn validate_array_element(
     expected: &TypeHandle,
     value: &WinRTValue,
@@ -2078,26 +2094,17 @@ fn call_raw_getter_object(
     index: usize,
     obj: *mut std::ffi::c_void,
     com_error_info: bool,
+    typ: &TypeHandle,
 ) -> windows_core::Result<WinRTValue> {
     let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
     let hr = call::call_winrt_method_1(index, obj, &mut out as *mut _ as *mut std::ffi::c_void);
-    if hr.is_err() {
-        let err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+    if let Err(error) = check_native_hresult(hr, com_error_info) {
         if !out.is_null() {
             drop(unsafe { windows_core::IUnknown::from_raw(out) });
         }
-        if let Some(err) = err {
-            return Err(err);
-        }
-        hr.ok()?;
+        return Err(error);
     }
-    if out.is_null() {
-        Ok(WinRTValue::Null)
-    } else {
-        Ok(WinRTValue::object(unsafe {
-            windows_core::IUnknown::from_raw(out)
-        }))
-    }
+    typ.from_out(out).map_err(output_error)
 }
 
 #[inline]
@@ -2147,17 +2154,13 @@ where
         ) -> windows_core::HRESULT = std::mem::transmute(fptr);
         method(obj, &mut length, &mut data_ptr)
     };
-    if hr.is_err() {
-        let com_err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+    if let Err(error) = check_native_hresult(hr, com_error_info) {
         if !data_ptr.is_null() {
             unsafe {
                 crate::array::free_cotaskmem_buffer(&elem_type, data_ptr, length as usize);
             }
         }
-        if let Some(err) = com_err {
-            return Err(err);
-        }
-        hr.ok()?;
+        return Err(error);
     }
     let array = if data_ptr.is_null() || length == 0 {
         if !data_ptr.is_null() {
@@ -2229,16 +2232,12 @@ where
         ) -> windows_core::HRESULT = std::mem::transmute(fptr);
         method(obj, length, buffer.as_ptr(), out.out_ptr())
     };
-    if hr.is_err() {
-        let err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+    if let Err(error) = check_native_hresult(hr, com_error_info) {
         if let WinRTValue::RawPtr(ptr) = &mut out {
             unsafe { cleanup.cleanup(*ptr) };
             *ptr = std::ptr::null_mut();
         }
-        if let Some(err) = err {
-            return Err(err);
-        }
-        hr.ok()?;
+        return Err(error);
     }
     if let WinRTValue::RawPtr(raw_ptr) = out {
         out = from_out(raw_ptr)?;
@@ -2493,13 +2492,7 @@ impl Method {
     }
 
     fn check_hresult(&self, hr: windows_core::HRESULT) -> windows_core::Result<()> {
-        if hr.is_ok() {
-            Ok(())
-        } else if self.com_error_info {
-            Err(crate::com::com_error_from_hresult(hr))
-        } else {
-            hr.ok()
-        }
+        check_native_hresult(hr, self.com_error_info)
     }
 
     pub(crate) fn parameter_type(&self, parameter_index: usize) -> &ParameterType {
@@ -2658,17 +2651,12 @@ impl Method {
         &self,
         obj: *mut std::ffi::c_void,
     ) -> windows_core::Result<WinRTValue> {
-        self.validate_fast_getter("get_object", |kind| {
-            matches!(
-                kind,
-                TypeKind::Object
-                    | TypeKind::Interface(_)
-                    | TypeKind::Delegate(_)
-                    | TypeKind::RuntimeClass(_)
-                    | TypeKind::Parameterized(_)
-            )
-        })?;
-        call_raw_getter_object(self.info.index, obj, self.com_error_info)
+        self.validate_fast_getter("get_object", |kind| kind.is_com_pointer())?;
+        let typ = self.info.parameters[0]
+            .typ
+            .as_winrt()
+            .expect("validated WinRT getter");
+        call_raw_getter_object(self.info.index, obj, self.com_error_info, typ)
     }
 
     // --- Fast setter paths: zero Vec/WinRTValue allocation ---
@@ -2821,6 +2809,11 @@ impl Method {
 
         let mut args = InvocationArgs::new(args);
         for parameter in &self.info.parameters {
+            if parameter.is_out()
+                && let Some(typ) = parameter.typ.as_winrt()
+            {
+                validate_output_kind(typ.kind())?;
+            }
             if parameter.is_fill_array() {
                 let input_index = parameter.input_index.ok_or_else(|| {
                     invalid_argument("FillArray parameter is missing an input index")
@@ -2885,25 +2878,15 @@ impl Method {
             self.info.return_kind,
             MethodReturn::HResult | MethodReturn::SemanticHResult
         );
-        if check_err && hr.is_err() {
-            // Capture TLS IErrorInfo BEFORE cleanup_failed_pointer can call Release
-            // and overwrite or clear the thread's IErrorInfo slot.
-            let err = self
-                .com_error_info
-                .then(|| crate::com::com_error_from_hresult(hr));
+        if check_err && let Err(error) = self.check_hresult(hr) {
             if let WinRTValue::RawPtr(ptr) = &mut out {
                 unsafe { out_param.cleanup_failed_pointer(*ptr) };
                 *ptr = std::ptr::null_mut();
             }
-            if let Some(err) = err {
-                return Err(err);
-            }
-            hr.ok()?;
+            return Err(error);
         }
         if let WinRTValue::RawPtr(raw_ptr) = out {
-            out = out_param.typ.from_out(raw_ptr).map_err(|e| {
-                windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
-            })?;
+            out = out_param.typ.from_out(raw_ptr).map_err(output_error)?;
         }
         out.sanitize_null_object();
         match &self.info.return_kind {
@@ -2920,9 +2903,7 @@ impl Method {
         mut out: WinRTValue,
     ) -> windows_core::Result<DirectResult> {
         if let WinRTValue::RawPtr(raw_ptr) = out {
-            out = out_param.typ.from_out(raw_ptr).map_err(|e| {
-                windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
-            })?;
+            out = out_param.typ.from_out(raw_ptr).map_err(output_error)?;
         }
         out.sanitize_null_object();
         Ok(DirectResult::One(out))
@@ -2933,9 +2914,7 @@ impl Method {
         typ: &ParameterType,
         raw_ret: AbiValue,
     ) -> windows_core::Result<DirectResult> {
-        let mut ret = typ
-            .from_out_value(&raw_ret)
-            .map_err(|error| invalid_argument(&error.message()))?;
+        let mut ret = typ.from_out_value(&raw_ret).map_err(output_error)?;
         ret.sanitize_null_object();
         Ok(DirectResult::One(ret))
     }
@@ -2951,11 +2930,12 @@ impl Method {
         let mut ret = match typ.from_out_value(&raw_ret) {
             Ok(value) => value,
             Err(error) => {
+                let error = output_error(error);
                 if let WinRTValue::RawPtr(ptr) = &mut out {
                     unsafe { out_param.cleanup_failed_pointer(*ptr) };
                     *ptr = std::ptr::null_mut();
                 }
-                return Err(invalid_argument(&error.message()));
+                return Err(error);
             }
         };
         ret.sanitize_null_object();
@@ -2963,15 +2943,13 @@ impl Method {
             out = match out_param.typ.from_out(raw_ptr) {
                 Ok(value) => value,
                 Err(error) => {
+                    let error = output_error(error);
                     if cleanup != OutputCleanup::None
                         && let WinRTValue::RawPtr(ptr) = ret
                     {
                         unsafe { cleanup.cleanup(ptr) };
                     }
-                    return Err(windows_core::Error::new(
-                        windows_core::HRESULT(-1),
-                        &format!("{:?}", error),
-                    ));
+                    return Err(error);
                 }
             };
         }
@@ -3273,11 +3251,7 @@ impl Method {
                     array_data,
                     out_param.typ.default_value(),
                     out_param.output_cleanup,
-                    |raw_ptr| {
-                        out_param.typ.from_out(raw_ptr).map_err(|e| {
-                            windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))
-                        })
-                    },
+                    |raw_ptr| out_param.typ.from_out(raw_ptr).map_err(output_error),
                     self.com_error_info,
                     mark_dispatched,
                 )
@@ -3807,10 +3781,7 @@ fn from_out_for_kind(
                 }))
             }
         }
-        _ => table
-            .make(kind)
-            .from_out(raw_ptr)
-            .map_err(|e| windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))),
+        _ => table.make(kind).from_out(raw_ptr).map_err(output_error),
     }
 }
 
@@ -3951,19 +3922,11 @@ impl PreparedMethod {
 
     pub(crate) fn call_getter_object(
         &self,
+        table: &Arc<MetadataTable>,
         obj: *mut std::ffi::c_void,
     ) -> windows_core::Result<WinRTValue> {
-        self.validate_fast_getter("get_object", |kind| {
-            matches!(
-                kind,
-                TypeKind::Object
-                    | TypeKind::Interface(_)
-                    | TypeKind::Delegate(_)
-                    | TypeKind::RuntimeClass(_)
-                    | TypeKind::Parameterized(_)
-            )
-        })?;
-        call_raw_getter_object(self.index, obj, false)
+        self.validate_fast_getter("get_object", TypeKind::is_com_pointer)?;
+        self.call_direct_0in_1out(table, obj)
     }
 
     pub(crate) fn call_setter_hstring(
@@ -4078,6 +4041,9 @@ impl PreparedMethod {
 
         let mut args = InvocationArgs::new(args);
         for parameter in self.parameters.iter() {
+            if parameter.is_out() {
+                validate_output_kind(parameter.typ)?;
+            }
             if parameter.is_fill_array() {
                 let input_index = parameter.input_index.ok_or_else(|| {
                     invalid_argument("FillArray parameter is missing an input index")
@@ -4167,9 +4133,9 @@ impl PreparedMethod {
                     obj,
                     &mut raw as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
                 );
-                if hr.is_err() {
+                if let Err(error) = hr.ok() {
                     unsafe { param.output_cleanup.cleanup(raw) };
-                    hr.ok()?;
+                    return Err(error);
                 }
                 let mut out = from_out_for_kind(table, param.typ, raw)?;
                 out.sanitize_null_object();
@@ -4178,12 +4144,12 @@ impl PreparedMethod {
             _ => {
                 let mut out = default_value_for_kind(table, param.typ);
                 let hr = call::call_winrt_method_1(self.index, obj, out.out_ptr());
-                if hr.is_err() {
+                if let Err(error) = hr.ok() {
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { param.output_cleanup.cleanup(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    hr.ok()?;
+                    return Err(error);
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = from_out_for_kind(table, param.typ, raw_ptr)?;
@@ -4225,9 +4191,9 @@ impl PreparedMethod {
             kind if kind.is_com_pointer() => {
                 let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
                 let hr = call_fn(&mut raw as *mut *mut std::ffi::c_void as *mut std::ffi::c_void);
-                if hr.is_err() {
+                if let Err(error) = hr.ok() {
                     unsafe { out_param.output_cleanup.cleanup(raw) };
-                    hr.ok()?;
+                    return Err(error);
                 }
                 let mut out = from_out_for_kind(table, out_param.typ, raw)?;
                 out.sanitize_null_object();
@@ -4236,12 +4202,12 @@ impl PreparedMethod {
             _ => {
                 let mut out = default_value_for_kind(table, out_param.typ);
                 let hr = call_fn(out.out_ptr());
-                if hr.is_err() {
+                if let Err(error) = hr.ok() {
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.output_cleanup.cleanup(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    hr.ok()?;
+                    return Err(error);
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = from_out_for_kind(table, out_param.typ, raw_ptr)?;
@@ -4261,6 +4227,7 @@ impl PreparedMethod {
     ) -> windows_core::Result<Option<WinRTValue>> {
         match &self.strategy.0 {
             CallStrategy::Direct0In1Out if args.is_empty() => {
+                validate_output_kind(self.parameters[0].typ)?;
                 self.call_direct_0in_1out(table, obj).map(Some)
             }
             CallStrategy::Direct0In0Out if args.is_empty() => {
@@ -4525,25 +4492,45 @@ mod tests {
     #[repr(C)]
     struct TrackedUnknown {
         vtable: *const *mut std::ffi::c_void,
+        refs: AtomicU32,
     }
 
-    static TRACKED_RELEASES: AtomicU32 = AtomicU32::new(0);
-
     unsafe extern "system" fn tracked_query_interface(
-        _this: *mut std::ffi::c_void,
-        _iid: *const windows_core::GUID,
-        _object: *mut *mut std::ffi::c_void,
+        this: *mut std::ffi::c_void,
+        iid: *const windows_core::GUID,
+        object: *mut *mut std::ffi::c_void,
     ) -> windows_core::HRESULT {
+        if unsafe { *iid } == windows_core::IUnknown::IID {
+            unsafe {
+                *object = this;
+                tracked_add_ref(this);
+            }
+            return windows_core::HRESULT(0);
+        }
+        unsafe { *object = std::ptr::null_mut() };
         windows_core::HRESULT(0x80004002u32 as i32)
     }
 
-    unsafe extern "system" fn tracked_add_ref(_this: *mut std::ffi::c_void) -> u32 {
-        2
+    unsafe extern "system" fn tracked_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        let object = unsafe { &*this.cast::<TrackedUnknown>() };
+        object.refs.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    unsafe extern "system" fn tracked_release(_this: *mut std::ffi::c_void) -> u32 {
-        TRACKED_RELEASES.fetch_add(1, Ordering::SeqCst);
-        0
+    unsafe extern "system" fn tracked_release(this: *mut std::ffi::c_void) -> u32 {
+        let object = unsafe { &*this.cast::<TrackedUnknown>() };
+        object.refs.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1)
+    }
+
+    unsafe extern "system" fn tracked_release_clearing_error(this: *mut std::ffi::c_void) -> u32 {
+        let _ = crate::com::set_error_info(None);
+        unsafe { tracked_release(this) }
+    }
+
+    fn expect_windows_error(error: crate::Error) -> windows_core::Error {
+        let crate::Error::WindowsError(error) = error else {
+            panic!("expected Windows error, got {error:?}");
+        };
+        error
     }
 
     unsafe extern "system" fn fail_after_writing_object(
@@ -4757,7 +4744,6 @@ mod tests {
 
     #[test]
     fn object_fast_getter_releases_failure_written_output() {
-        TRACKED_RELEASES.store(0, Ordering::SeqCst);
         let output_vtable = Box::new([
             tracked_query_interface as *mut std::ffi::c_void,
             tracked_add_ref as *mut std::ffi::c_void,
@@ -4765,6 +4751,7 @@ mod tests {
         ]);
         let mut output = TrackedUnknown {
             vtable: output_vtable.as_ptr(),
+            refs: AtomicU32::new(1),
         };
         let getter_vtable = Box::new([fail_after_writing_object as *mut std::ffi::c_void]);
         let mut getter = FailureGetterObject {
@@ -4781,7 +4768,212 @@ mod tests {
             .expect_err("failure HRESULT must not produce an object");
 
         assert_eq!(error.code().0, 0x80004005u32 as i32);
-        assert_eq!(TRACKED_RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(output.refs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn winrt_async_extraction_releases_adopted_and_pending_outputs_once() {
+        use std::ffi::c_void;
+        unsafe extern "system" fn write_outputs(
+            this: *mut c_void,
+            first: *mut *mut c_void,
+            second: *mut *mut c_void,
+        ) -> windows_core::HRESULT {
+            let host = unsafe { &*this.cast::<FailureGetterObject>() };
+            unsafe {
+                *first = host.output;
+                *second = host.output.cast::<TrackedUnknown>().add(1).cast();
+            }
+            windows_core::HRESULT(0)
+        }
+
+        let table = MetadataTable::new();
+        let generic = table.generic(crate::metadata_table::IASYNC_OPERATION, 1);
+        let invalid = table.parameterized(&generic, &[table.array(&table.i32_type())]);
+        assert!(invalid.iid().is_none());
+        let vtable = [
+            tracked_query_interface as *mut c_void,
+            tracked_add_ref as *mut c_void,
+            tracked_release as *mut c_void,
+        ];
+        let methods = [write_outputs as *mut c_void];
+        for (typ, expected) in [(table.async_action(), 0x80004002u32), (invalid, 0x80070057)] {
+            let mut outputs = [(); 2].map(|_| TrackedUnknown {
+                vtable: vtable.as_ptr(),
+                refs: AtomicU32::new(1),
+            });
+            let mut host = FailureGetterObject {
+                vtable: methods.as_ptr(),
+                output: outputs.as_mut_ptr().cast(),
+            };
+            let method = AbiMethodSignature::new(&table)
+                .add_out_type(ParameterType::winrt(typ))
+                .add_out_type(ParameterType::winrt(table.object()))
+                .build(0);
+            let error = method
+                .call_dynamic(std::ptr::from_mut(&mut host).cast(), &[])
+                .unwrap_err();
+            assert_eq!(error.code().0 as u32, expected);
+            assert_eq!(outputs.map(|output| output.refs.into_inner()), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn unsupported_winrt_outputs_never_reach_direct_or_libffi_dispatch() {
+        use std::ffi::c_void;
+        unsafe extern "system" fn one(
+            this: *mut c_void,
+            _: *mut *mut c_void,
+        ) -> windows_core::HRESULT {
+            unsafe { &*this.cast::<FakeComObject>() }
+                .calls
+                .fetch_add(1, Ordering::Relaxed);
+            windows_core::HRESULT(0)
+        }
+        unsafe extern "system" fn two(
+            this: *mut c_void,
+            out: *mut *mut c_void,
+            _: *mut u32,
+        ) -> windows_core::HRESULT {
+            unsafe { one(this, out) }
+        }
+        let table = MetadataTable::new();
+        let methods = [one as *mut c_void, two as *mut c_void];
+        let mut host = FakeComObject {
+            vtable: methods.as_ptr(),
+            calls: AtomicU32::new(0),
+        };
+        let raw = std::ptr::from_mut(&mut host).cast();
+        for typ in [
+            table.out_value(&table.object()),
+            table.array_of_iunknown(),
+            table.generic(crate::metadata_table::IVECTOR, 1),
+        ] {
+            let single = crate::MethodSignature::new(&table).add_out(typ);
+            let multi = single.clone().add_out(table.u32_type());
+            let handle = crate::MethodHandle::from_signature(table.clone(), 0, single.clone());
+            let pair = crate::MethodHandle::from_signature(table.clone(), 1, multi.clone());
+            let errors = [
+                single.build(0).call_dynamic_single(raw, &[]).unwrap_err(),
+                multi.build(1).call_dynamic(raw, &[]).unwrap_err(),
+                expect_windows_error(handle.invoke_single(raw, &[]).unwrap_err()),
+                expect_windows_error(pair.invoke(raw, &[]).unwrap_err()),
+            ];
+            assert_eq!(host.calls.load(Ordering::Relaxed), 0);
+            for error in errors {
+                assert_eq!(error.code().0 as u32, 0x80070057);
+            }
+        }
+    }
+
+    #[test]
+    fn winrt_failure_preserves_restricted_error_before_release() {
+        use std::ffi::c_void;
+        use windows_core::{Error, HRESULT};
+        unsafe extern "system" fn fail(
+            this: *mut c_void,
+            out: *mut *mut c_void,
+            count: *mut u32,
+        ) -> HRESULT {
+            unsafe {
+                *out = (*this.cast::<FailureGetterObject>()).output;
+                *count = 0;
+            }
+            Error::new(HRESULT(0x80004005u32 as i32), "original WinRT failure").into()
+        }
+        crate::test_apartment::initialize_mta();
+        let vtable = [
+            tracked_query_interface as *mut c_void,
+            tracked_add_ref as *mut c_void,
+            tracked_release_clearing_error as *mut c_void,
+        ];
+        let mut output = TrackedUnknown {
+            vtable: vtable.as_ptr(),
+            refs: AtomicU32::new(1),
+        };
+        let methods = [fail as *mut c_void];
+        let mut host = FailureGetterObject {
+            vtable: methods.as_ptr(),
+            output: std::ptr::from_mut(&mut output).cast(),
+        };
+        let table = MetadataTable::new();
+        let method = AbiMethodSignature::new(&table)
+            .add_out_type(ParameterType::winrt(table.object()))
+            .add_out_type(ParameterType::winrt(table.u32_type()))
+            .build(0);
+        let error = method
+            .call_dynamic(std::ptr::from_mut(&mut host).cast(), &[])
+            .unwrap_err();
+        assert_eq!(output.refs.into_inner(), 0);
+        assert!(
+            error.message().contains("original WinRT failure"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn winrt_single_and_object_getters_preserve_call_and_async_errors() {
+        use std::ffi::c_void;
+        use windows_core::{Error, HRESULT};
+        unsafe extern "system" fn write(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+            unsafe { *out = (*this.cast::<FailureGetterObject>()).output };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn fail(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+            let _ = unsafe { write(this, out) };
+            Error::new(HRESULT(0x80004005u32 as i32), "WinRT getter failure").into()
+        }
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let vtable = [
+            tracked_query_interface as *mut c_void,
+            tracked_add_ref as *mut c_void,
+            tracked_release_clearing_error as *mut c_void,
+        ];
+        let methods = [fail as *mut c_void, write as *mut c_void];
+        let generic = table.generic(crate::metadata_table::IASYNC_OPERATION, 1);
+        for (slot, typ, expected) in [
+            (0, table.object(), 0x80004005u32),
+            (1, table.async_action(), 0x80004002),
+            (
+                1,
+                table.parameterized(&generic, &[table.i32_type()]),
+                0x80004002,
+            ),
+            (
+                1,
+                table.parameterized(&generic, &[table.array(&table.i32_type())]),
+                0x80070057,
+            ),
+        ] {
+            let signature = crate::MethodSignature::new(&table).add_out(typ);
+            let handle =
+                crate::MethodHandle::from_signature(table.clone(), slot, signature.clone());
+            let method = signature.build(slot);
+            let check = |invoke: &dyn Fn(*mut c_void) -> Error| {
+                let mut output = TrackedUnknown {
+                    vtable: vtable.as_ptr(),
+                    refs: AtomicU32::new(1),
+                };
+                let mut host = FailureGetterObject {
+                    vtable: methods.as_ptr(),
+                    output: std::ptr::from_mut(&mut output).cast(),
+                };
+                let error = invoke(std::ptr::from_mut(&mut host).cast());
+                assert_eq!(output.refs.into_inner(), 0);
+                assert_eq!(error.code().0 as u32, expected);
+                if slot == 0 {
+                    assert!(
+                        error.message().contains("WinRT getter failure"),
+                        "{error:?}"
+                    );
+                }
+            };
+            check(&|raw| expect_windows_error(handle.invoke_single(raw, &[]).unwrap_err()));
+            check(&|raw| expect_windows_error(handle.call_getter_object(raw).unwrap_err()));
+            check(&|raw| method.call_dynamic_single(raw, &[]).unwrap_err());
+            check(&|raw| method.call_getter_object(raw).unwrap_err());
+        }
     }
 
     #[test]
@@ -5887,6 +6079,7 @@ mod tests {
         ]);
         let mut clearing_out = TrackedUnknown {
             vtable: clearing_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
         };
         let host_vtbl = Box::new([semantic_fail_with_error_info as *mut c_void]);
         let mut host = FailureGetterObject {

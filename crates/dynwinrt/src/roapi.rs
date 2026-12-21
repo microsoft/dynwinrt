@@ -192,28 +192,11 @@ pub(crate) fn activation_factory_with_modules(
             std::mem::forget(factory);
             Ok(unsafe { WinRTValue::object_from_verified_abi(ukn, IActivationFactory::IID, true) })
         }
-        Err(_) => {
+        Err(error) => {
             // Fallback: C++/WinRT-style DLL probing.
             // For class "A.B.C.ClassName", try loading "A.B.C.dll", "A.B.dll", "A.dll"
             // and call DllGetActivationFactory to obtain the factory.
-            if let Some(val) = dll_get_activation_factory_fallback(class_name, modules)? {
-                return Ok(val);
-            }
-            // If fallback also failed, return the original error
-            let r2 = unsafe { RoGetActivationFactory::<IActivationFactory>(class_name) };
-            match r2 {
-                Ok(factory) => {
-                    if let Some(modules) = modules {
-                        modules.retain_factory(class_name, &factory, &mut None)?;
-                    }
-                    let ukn = unsafe { IUnknown::from_raw(factory.as_raw()) };
-                    std::mem::forget(factory);
-                    Ok(unsafe {
-                        WinRTValue::object_from_verified_abi(ukn, IActivationFactory::IID, true)
-                    })
-                }
-                Err(e) => Err(crate::result::Error::WindowsError(e)),
-            }
+            dll_get_activation_factory_fallback(class_name, modules)?.ok_or(error.into())
         }
     }
 }

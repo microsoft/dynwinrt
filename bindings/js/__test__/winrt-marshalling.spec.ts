@@ -1031,6 +1031,13 @@ test('toWinrtObject preserves async single-shot state, memory_buffer_parent, and
   t.throws(() => view.insert('bad', scalar), { message: /non-object/ })
   t.is(setCalls, 0)
   t.is(insertCalls, 0)
+
+  Object.defineProperty(mapHandle, 'cast', {
+    value() {
+      throw Object.assign(new Error('Localized interface failure'), { hresult: -2147467262 })
+    },
+  })
+  t.throws(() => objectValueView(adapter), { message: /not a map with Object values/ })
 })
 
 test('direct UTF-16 HSTRING bridge preserves empty, surrogate pairs, embedded NUL, and >512 code-unit strings', (t) => {
