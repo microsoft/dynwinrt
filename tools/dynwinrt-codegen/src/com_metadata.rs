@@ -5327,7 +5327,7 @@ fn is_com_coclass_shape(def: &reader::TypeDef) -> bool {
             .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
 }
 
-fn is_com_coclass(def: &reader::TypeDef) -> Result<bool, String> {
+pub(crate) fn is_com_coclass(def: &reader::TypeDef) -> Result<bool, String> {
     if !is_com_coclass_shape(def) {
         return Ok(false);
     }

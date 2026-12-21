@@ -98,6 +98,246 @@ fn assert_ok(out: &Output) {
 }
 
 #[test]
+fn mixed_targets_generate_both_languages_and_fail_atomically() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let scratch = TempDir::new("targets");
+    for lang in ["js", "py"] {
+        let output = scratch.path().join(format!("out_{lang}"));
+        assert_ok(&run_codegen(
+            &[
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--lang",
+                lang,
+                "--target",
+                "Windows.Foundation:Uri,PropertyValue",
+                "--target",
+                "Windows.Storage.Streams:Buffer",
+                "--target",
+                "Windows.Data.Json",
+            ],
+            &output,
+        ));
+        let files = if lang == "py" {
+            [
+                "src/out_py/windows/foundation/uri.py",
+                "src/out_py/windows/foundation/property_value.py",
+                "src/out_py/windows/storage/streams/buffer.py",
+                "src/out_py/windows/data/json/json_object.py",
+            ]
+        } else {
+            [
+                "windows/foundation/Uri.js",
+                "windows/foundation/PropertyValue.js",
+                "windows/storage/streams/Buffer.js",
+                "windows/data/json/JsonObject.js",
+            ]
+        };
+        for file in files {
+            assert!(output.join(file).is_file(), "{file}");
+        }
+        let before = sha256_tree(&output);
+        let failed = run_codegen(
+            &[
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--lang",
+                lang,
+                "--target",
+                "Windows.Data.Json",
+                "--target",
+                "Windows.Foundation:MissingExample",
+            ],
+            &output,
+        );
+        assert!(!failed.status.success());
+        assert_eq!(sha256_tree(&output), before);
+    }
+    for args in [
+        vec!["--target", "Windows.Foundation:Uri,"],
+        vec!["--target", ":Uri"],
+        vec!["--target", "A", "--namespace", "B"],
+        vec!["--target", "A", "--class-name", "B.C"],
+        vec!["--target", "A", "--spec", "missing.json"],
+    ] {
+        let out = run_codegen(&args, &scratch.path().join("invalid"));
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--target"));
+    }
+}
+
+#[test]
+fn new_selectors_do_not_emit_reference_only_roots() {
+    let scratch = TempDir::new("reference-roots");
+    let path = scratch.path().join("probe.winmd");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nullable_collection_inputs.winmd"),
+        &path,
+    )
+    .unwrap();
+    let spec = scratch.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"version":1,"refs":["probe.winmd"],"classes":["Tests.IProbe"]}"#,
+    )
+    .unwrap();
+    let out = scratch.path().join("output");
+    for args in [
+        vec!["--spec", spec.to_str().unwrap()],
+        vec!["--target", "Tests:IProbe", "--ref", path.to_str().unwrap()],
+        vec!["--target", "Tests", "--ref", path.to_str().unwrap()],
+    ] {
+        let result = run_codegen(&args, &out);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && !out.exists(), "{args:?}");
+        assert!(
+            error.contains("Tests") && error.contains("resolution-only"),
+            "{error}"
+        );
+    }
+
+    // A same-namespace sibling is an emit input unless explicitly marked as a ref.
+    use windows_metadata::{TypeAttributes, writer};
+    let mut file = writer::File::new("Emit");
+    let base = file.TypeRef("System", "Object");
+    file.TypeDef(
+        "Tests",
+        "Widget",
+        writer::TypeDefOrRef::TypeRef(base),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let emit = scratch.path().join("emit.winmd");
+    fs::write(&emit, file.into_stream()).unwrap();
+    let emit = emit.to_str().unwrap();
+    assert_ok(&run_codegen(
+        &["--target", "Tests:IProbe", "--winmd", emit, "--dry-run"],
+        &out,
+    ));
+    assert_ok(&run_codegen(
+        &[
+            "--target",
+            "Tests",
+            "--winmd",
+            emit,
+            "--ref",
+            path.to_str().unwrap(),
+        ],
+        &out,
+    ));
+    assert!(out.join("tests/Widget.js").is_file());
+    assert!(!out.join("tests/IProbe.js").exists());
+}
+
+#[test]
+fn spec_resolves_relative_inputs_and_honors_explicit_cli_defaults() {
+    let Some(windows) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let scratch = TempDir::new("spec-paths");
+    let dir = scratch.path().join("spec");
+    fs::create_dir_all(dir.join("refs")).unwrap();
+    fs::copy(&windows, dir.join("refs/Windows.winmd")).unwrap();
+    fs::write(dir.join("refs/unrelated.winmd"), b"not a metadata input").unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nullable_collection_inputs.winmd"),
+        dir.join("probe.winmd"),
+    )
+    .unwrap();
+    let spec = dir.join("targets.json");
+    fs::write(
+        &spec,
+        serde_json::json!({
+            "version":1, "winmds":["probe.winmd"], "refs":["refs/Windows.winmd"],
+            "classes":["Tests.IProbe"], "lang":"py", "output":"default_pkg"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(codegen_bin())
+            .current_dir(scratch.path())
+            .arg("generate")
+            .arg("--spec")
+            .arg(&spec)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_ok(&invoke(&[]));
+    assert!(
+        scratch
+            .path()
+            .join("default_pkg/src/default_pkg/tests/i_probe.py")
+            .is_file()
+    );
+    assert_ok(&invoke(&[
+        "--lang",
+        "js",
+        "--output",
+        "explicit",
+        "--module-format",
+        "esm",
+    ]));
+    assert!(scratch.path().join("explicit/tests/IProbe.js").is_file());
+    fs::write(
+        &spec,
+        serde_json::json!({
+            "version": 1, "winmds": ["probe.winmd"], "refs": ["refs/Windows.winmd"],
+            "classes": ["Tests.IProbe"], "module_format": "esm",
+            "runtime_classes": "on-demand", "import_name": "@example/native"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_ok(&invoke(&["--output", "esm"]));
+    let esm = fs::read_to_string(scratch.path().join("esm/tests/IProbe.js")).unwrap();
+    assert!(esm.contains("from '@example/native'"));
+    assert_ok(&invoke(&[
+        "--output",
+        "cjs",
+        "--module-format",
+        "cjs",
+        "--runtime-classes",
+        "eager",
+        "--import-name",
+        "@microsoft/dynwinrt",
+    ]));
+    let cjs = fs::read_to_string(scratch.path().join("cjs/tests/IProbe.js")).unwrap();
+    assert!(cjs.contains("require('@microsoft/dynwinrt')"));
+    let refs = scratch.path().join("refs.txt");
+    let reference = dir.join("refs/Windows.winmd");
+    fs::write(&refs, reference.to_str().unwrap()).unwrap();
+    assert_ok(&invoke(&[
+        "--ref",
+        reference.to_str().unwrap(),
+        "--ref-list",
+        refs.to_str().unwrap(),
+        "--winmd",
+        dir.join("probe.winmd").to_str().unwrap(),
+        "--dry-run",
+    ]));
+    fs::remove_file(dir.join("refs/Windows.winmd")).unwrap();
+    let failed = invoke(&["--dry-run"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Windows.winmd"));
+
+    // A selector-only v1 manifest still sees siblings of an existing CLI reference.
+    fs::remove_file(dir.join("refs/unrelated.winmd")).unwrap();
+    fs::rename(dir.join("probe.winmd"), dir.join("refs/probe.winmd")).unwrap();
+    fs::copy(windows, &reference).unwrap();
+    fs::write(&spec, r#"{"version":1,"classes":["Tests.IProbe"]}"#).unwrap();
+    assert_ok(&invoke(&[
+        "--ref",
+        reference.to_str().unwrap(),
+        "--dry-run",
+    ]));
+}
+
+#[test]
 fn capabilities_advertises_batch_selectors() {
     let out = Command::new(codegen_bin())
         .arg("capabilities")
@@ -778,6 +1018,7 @@ fn spec_mixed_winrt_com_and_win32_in_single_transaction() {
         &spec_file,
         serde_json::json!({
             "version": 1,
+            "winmds": [windows_winmd],
             "namespaces": [
                 "Windows.Foundation.Numerics",
                 "Windows.Win32.System.Registry"
@@ -795,7 +1036,7 @@ fn spec_mixed_winrt_com_and_win32_in_single_transaction() {
     assert_ok(&run_codegen(
         &[
             "--winmd",
-            &metadata,
+            &win32_winmd,
             "--lang",
             "js",
             "--spec",

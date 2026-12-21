@@ -1302,7 +1302,7 @@ fn safe_identifier(value: String) -> String {
     }
 }
 
-fn camel_case(value: &str) -> String {
+pub(crate) fn camel_case(value: &str) -> String {
     let uppercase = value
         .chars()
         .take_while(|character| character.is_ascii_uppercase())

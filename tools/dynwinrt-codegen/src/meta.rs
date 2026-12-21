@@ -489,6 +489,7 @@ impl<'a> ParseContext<'a> {
 /// inheritance hierarchies and multi-namespace generation.
 pub struct MetadataSession {
     index: reader::Index,
+    emit_files: usize,
     by_namespace: OnceCell<HashMap<String, Vec<String>>>,
     ambiguous_named_types: OnceCell<HashSet<String>>,
     method_signature_types: OnceCell<Result<HashSet<(String, String)>, String>>,
@@ -507,6 +508,7 @@ impl MetadataSession {
     pub fn from_index(index: reader::Index) -> Self {
         Self {
             index,
+            emit_files: usize::MAX,
             by_namespace: OnceCell::new(),
             ambiguous_named_types: OnceCell::new(),
             method_signature_types: OnceCell::new(),
@@ -516,6 +518,23 @@ impl MetadataSession {
 
     pub(crate) fn index(&self) -> &reader::Index {
         &self.index
+    }
+
+    /// Restrict root enumeration, keeping the entire index available to resolve signatures.
+    pub fn try_open_for_generation(paths: &str, emit_files: usize) -> Result<Option<Self>, String> {
+        // File ordinals distinguish roots from references, so a missing file must
+        // not silently shift later definitions into the emit range.
+        Ok(load_index_from_paths(paths, false)?.map(|index| {
+            let mut session = Self::from_index(index);
+            session.emit_files = emit_files;
+            session
+        }))
+    }
+
+    pub fn has_emit_type(&self, namespace: &str, name: &str) -> bool {
+        self.index
+            .get(namespace, name)
+            .any(|def| def.to_row().file < self.emit_files)
     }
 
     fn ctx(&self) -> ParseContext<'_> {
@@ -529,6 +548,9 @@ impl MetadataSession {
         self.by_namespace.get_or_init(|| {
             let mut buckets: HashMap<&str, Vec<&str>> = HashMap::new();
             for def in self.index.all() {
+                if def.to_row().file >= self.emit_files {
+                    continue;
+                }
                 let ns = def.str(2);
                 if ns.is_empty() {
                     continue;
@@ -562,6 +584,7 @@ impl MetadataSession {
             .unwrap_or(&[]);
         keys.iter()
             .flat_map(move |key| self.index.get(namespace, key))
+            .filter(|def| def.to_row().file < self.emit_files)
     }
 
     pub fn list_namespaces(&self) -> Vec<String> {
@@ -2008,6 +2031,12 @@ fn collect_all_refs_from_interfaces(
 /// Expand winmd paths by discovering sibling .winmd files in the same directories.
 /// Returns a new `;`-separated path string with siblings appended.
 pub fn expand_winmd_paths(winmd_paths: &str) -> String {
+    expand_winmd_paths_with_refs(winmd_paths, &[]).0
+}
+
+/// Emit files precede resolution-only references in the index. Explicit references
+/// cannot become implicit emit siblings; an explicit emit wins over a duplicate ref.
+pub fn expand_winmd_paths_with_refs(winmd_paths: &str, refs: &[String]) -> (String, usize) {
     let explicit: Vec<&str> = winmd_paths.split(';').filter(|s| !s.is_empty()).collect();
 
     let mut all_paths: Vec<String> = Vec::new();
@@ -2021,6 +2050,17 @@ pub fn expand_winmd_paths(winmd_paths: &str) -> String {
             .unwrap_or_else(|_| p.to_string());
         if seen.insert(canonical.clone()) {
             all_paths.push(p.to_string());
+        }
+    }
+
+    let mut references = Vec::new();
+    for path in refs {
+        let canonical = Path::new(path)
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.clone());
+        if seen.insert(canonical) {
+            references.push(path.clone());
         }
     }
 
@@ -2065,7 +2105,9 @@ pub fn expand_winmd_paths(winmd_paths: &str) -> String {
         }
     }
 
-    all_paths.join(";")
+    let emit_files = all_paths.len();
+    all_paths.extend(references);
+    (all_paths.join(";"), emit_files)
 }
 
 pub(crate) fn load_index(winmd_paths: &str) -> Option<reader::Index> {
@@ -2073,6 +2115,13 @@ pub(crate) fn load_index(winmd_paths: &str) -> Option<reader::Index> {
 }
 
 pub(crate) fn try_load_index(winmd_paths: &str) -> Result<Option<reader::Index>, String> {
+    load_index_from_paths(winmd_paths, true)
+}
+
+fn load_index_from_paths(
+    winmd_paths: &str,
+    skip_missing: bool,
+) -> Result<Option<reader::Index>, String> {
     let paths: Vec<&str> = winmd_paths.split(';').filter(|s| !s.is_empty()).collect();
     if paths.is_empty() {
         eprintln!("warning: no winmd paths provided");
@@ -2082,7 +2131,7 @@ pub(crate) fn try_load_index(winmd_paths: &str) -> Result<Option<reader::Index>,
     for path in &paths {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if skip_missing && error.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("warning: failed to read winmd file: {path}");
                 continue;
             }
