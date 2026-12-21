@@ -21,6 +21,7 @@ if (args[0] === "runtime-dependency") {
 
 if (args[0] === "capabilities" && args.length === 2 && args[1] === "--json") {
   const receipt = JSON.parse(execFileSync(exe, args, { encoding: "utf8" }));
+  receipt.codegenVersion = pkg.version;
   if (!receipt.capabilities.includes("runtime-dependency")) {
     receipt.capabilities.push("runtime-dependency");
   }

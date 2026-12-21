@@ -11,8 +11,6 @@
 - [Errors](skills/dynwinrt/references/errors.md): stable codes and retry policy.
 - [Desktop agent](skills/dynwinrt/references/desktop-agent.md): bounded, read-first workflows.
 
-Paths above are package-relative. With `skill install --include-llms`, use the adjacent SKILL.md and references/*.md instead.
-
 ## Runtime entry points
 
 - WinRT: `@microsoft/dynwinrt` or `dynwinrt`. Generated WinAppSDK registration uses `/winappsdk` on npm; Python discovers the `dynwinrt.winappsdk` entry point group, not a module. Initialize via the runtime root.

@@ -211,13 +211,24 @@ fn all_preflights_before_writing_and_preserves_unrelated_files() {
     );
     assert_eq!(result["writtenFiles"], plan["writtenFiles"]);
     assert_eq!(fs::read(last.join("notes")).unwrap(), b"keep");
+    let rerun = receipt(install(&root, &args), "skill.install");
+    assert_eq!(rerun["unchangedFiles"], result["writtenFiles"]);
+    let links = Regex::new(r"\]\(([^)]+)\)").unwrap();
     for target in result["targets"].as_array().unwrap() {
         let dir = Path::new(target.as_str().unwrap());
-        assert_eq!(
-            fs::read(dir.join("llms.txt")).unwrap(),
-            include_bytes!("../../../docs/agent-context/llms.txt")
-        );
+        let index = fs::read_to_string(dir.join("llms.txt")).unwrap();
+        let mut local = BTreeSet::new();
+        for link in links.captures_iter(&index) {
+            let href = &link[1];
+            if !href.starts_with("https://") {
+                assert!(dir.join(href).is_file(), "broken installed link: {href}");
+                local.insert(href.to_owned());
+            }
+        }
+        assert_eq!(local.len(), 6);
+        assert!(local.contains("SKILL.md"));
         for file in entries(&dir.join("references")) {
+            assert!(local.contains(&format!("references/{file}")));
             assert_eq!(
                 fs::read(dir.join("references").join(&file)).unwrap(),
                 fs::read(

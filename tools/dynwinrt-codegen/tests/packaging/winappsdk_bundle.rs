@@ -1532,6 +1532,7 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         .unwrap();
     assert!(output.status.success());
     let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["codegenVersion"], version);
     let features = receipt["capabilities"].as_array().unwrap();
     for feature in ["skill", "runtime-dependency"] {
         assert_eq!(features.iter().filter(|value| *value == feature).count(), 1);

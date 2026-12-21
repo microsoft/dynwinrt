@@ -21,6 +21,7 @@ macro_rules! skill_file {
     };
 }
 
+const LLMS: &str = include_str!("../../../docs/agent-context/llms.txt");
 const FILES: &[(&str, &str)] = &[
     skill_file!("SKILL.md"),
     skill_file!("references/com.md"),
@@ -28,10 +29,7 @@ const FILES: &[(&str, &str)] = &[
     skill_file!("references/errors.md"),
     skill_file!("references/win32.md"),
     skill_file!("references/winrt.md"),
-    (
-        "llms.txt",
-        include_str!("../../../docs/agent-context/llms.txt"),
-    ),
+    ("llms.txt", LLMS),
 ];
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -128,11 +126,14 @@ impl Skill {
                     .collect::<Vec<_>>();
                 let mut writes = Vec::new();
                 let mut unchanged = Vec::new();
+                let index = include_llms.then(|| LLMS.replace("](skills/dynwinrt/", "]("));
                 for target in &targets {
                     for &(name, content) in FILES {
-                        if name == "llms.txt" && !include_llms {
-                            continue;
-                        }
+                        let content = match (name, index.as_deref()) {
+                            ("llms.txt", None) => continue,
+                            ("llms.txt", Some(text)) => text,
+                            _ => content,
+                        };
                         let path = name
                             .split('/')
                             .fold(target.clone(), |dir, part| dir.join(part));

@@ -66,7 +66,9 @@ and a manifest of byte lengths and SHA-256 digests for every file.
 (`agents`, the default, or `codex`), `.github/skills/dynwinrt/` (`copilot`)
 or `.claude/skills/dynwinrt/` (`claude`). `all` selects all three once.
 Paths are relative to `--target-dir` (current directory by default).
-`--include-llms` puts `llms.txt` beside each `SKILL.md`.
+`--include-llms` puts `llms.txt` beside each `SKILL.md` and adjusts its
+relative links for that directory. `skill print --file llms.txt` retains
+the package-relative links and matches the bundled file's digest.
 Identical files are skipped. The workspace may be reached through a junction,
 but links and reparse points beneath `--target-dir` on installation paths are
 rejected. Differing files block the whole plan unless `--force` is given. `--dry-run` validates
