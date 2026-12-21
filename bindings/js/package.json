@@ -79,7 +79,9 @@
       "require": "./dist/win32-unsafe.js",
       "default": "./dist/win32-unsafe.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./llms.txt": "./dist/llms.txt",
+    "./skill": "./dist/skills/dynwinrt/SKILL.md"
   },
   "typesVersions": {
     "*": {
@@ -165,7 +167,8 @@
     "format:toml": "taplo format",
     "format:rs": "cargo fmt",
     "lint": "oxlint",
-    "test": "npm run test:types && npm run test:winrt-support && npm run test:com-support && ava && npm run test:native-classes && npm run test:interface-inputs && npm run test:winappsdk",
+    "test": "npm run test:types && npm run test:agent-context && npm run test:winrt-support && npm run test:com-support && ava && npm run test:native-classes && npm run test:interface-inputs && npm run test:winappsdk",
+    "test:agent-context": "node --test __test__/agent-context.e2e.mjs",
     "test:com-support": "node --test __test__/com-support.e2e.mjs",
     "test:winrt-support": "node --test __test__/winrt-support.e2e.mjs",
     "test:winappsdk": "node --test __test__/winappsdk-config.e2e.cjs __test__/auto-init.e2e.cjs __test__/asar-bundler.e2e.cjs",

@@ -21,9 +21,21 @@
   "bin": {
     "dynwinrt-codegen": "./cli.js"
   },
+  "exports": {
+    "./llms.txt": "./llms.txt",
+    "./skill": "./skills/dynwinrt/SKILL.md",
+    "./cli.js": "./cli.js",
+    "./package.json": "./package.json",
+    "./bin/*": "./bin/*"
+  },
+  "scripts": {
+    "prepack": "node stage-agent-context.mjs"
+  },
   "files": [
     "bin/",
     "cli.js",
+    "llms.txt",
+    "skills/dynwinrt/",
     "LICENSE",
     "README.md"
   ],

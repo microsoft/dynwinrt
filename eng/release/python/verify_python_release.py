@@ -159,6 +159,26 @@ def verify_wheel(args: argparse.Namespace) -> None:
         )
         names = archive.namelist()
         if args.package == "dynwinrt":
+            context = ROOT / "docs" / "agent-context"
+            prefix = "dynwinrt/_agent_context/"
+            expected = {
+                path.relative_to(context).as_posix(): path
+                for path in context.rglob("*")
+                if path.is_file()
+            }
+            assert "llms.txt" in expected and "skills/dynwinrt/SKILL.md" in expected
+            bundled = {
+                name[len(prefix):]
+                for name in names
+                if name.startswith(prefix) and not name.endswith("/")
+            }
+            assert bundled == set(expected) | {"__init__.py"}, (
+                "Unexpected or missing agent context files in runtime wheel"
+            )
+            for relative, path in expected.items():
+                assert archive.read(prefix + relative) == path.read_bytes(), (
+                    f"Bundled agent context differs from {path}"
+                )
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
             assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
             assert "dynwinrt/_pyinstaller/__init__.py" in names, (

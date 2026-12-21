@@ -4,6 +4,21 @@
 
 `dynwinrt` is a runtime library that lets your Node.js or Electron code call modern Windows APIs (WinAppSDK, Windows AI, notifications, file pickers, sensors, storage, networking, …) **directly from JavaScript / TypeScript**, with full IntelliSense, no MSBuild step, no C++ or C# project, and no per-Windows-version recompile.
 
+## Coding agent context
+
+Both `@microsoft/dynwinrt` and `@microsoft/dynwinrt-codegen` bundle `llms.txt`,
+`SKILL.md` and the skill's `references/` directory. Resolve these text files
+without loading the native addon:
+
+```js
+const indexPath = require.resolve('@microsoft/dynwinrt/llms.txt')
+const skillPath = require.resolve('@microsoft/dynwinrt/skill')
+```
+
+With the CLI installed, run `dynwinrt-codegen skill print` to read the skill
+or `dynwinrt-codegen skill install --dry-run` to preview installation.
+Remove `--dry-run` to install it in `.agents/skills/dynwinrt/`.
+
 ## Why use this?
 
 If you've ever tried to call a Windows API from an Electron or Node app, you've probably run into one of these:

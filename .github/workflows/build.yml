@@ -1399,6 +1399,8 @@ jobs:
         run: |
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-x64 -Kind codegen -Architecture x64
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-arm64 -Kind codegen -Architecture arm64
+          node tools\dynwinrt-codegen\npm\stage-agent-context.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($arch in @('x64', 'arm64')) {
             New-Item -ItemType Directory "tools\dynwinrt-codegen\npm\bin\$arch" -Force | Out-Null
             Copy-Item "artifacts\codegen-$arch\payload\dynwinrt-codegen.exe" "tools\dynwinrt-codegen\npm\bin\$arch"

@@ -26,7 +26,12 @@ def documentation_diff(diff: bytes) -> bool:
             raise ValueError("Incomplete Git name-status record")
         if status not in {"A", "M", "D"} and not rename:
             return False
-        if any(not path.lower().endswith(".md") for path in paths):
+        # These guides are compiled into the CLI and shipped as package data.
+        if any(
+            not path.lower().endswith(".md")
+            or path.startswith(("docs/agent-context/", "bindings/py/python/dynwinrt/_agent_context/"))
+            for path in paths
+        ):
             return False
         index += 1 + count
     return True

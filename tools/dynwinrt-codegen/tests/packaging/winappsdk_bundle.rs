@@ -1525,6 +1525,17 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         format!(r#"{{"version":"{version}"}}"#),
     )
     .unwrap();
+    let output = Command::new(&node)
+        .arg(wrapper.join("cli.js"))
+        .args(["capabilities", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let features = receipt["capabilities"].as_array().unwrap();
+    for feature in ["skill", "runtime-dependency"] {
+        assert!(features.iter().any(|value| value == feature));
+    }
     for configured in [true, false] {
         let args = fixture.command("js", configured);
         succeeded(

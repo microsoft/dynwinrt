@@ -1,12 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const distDir = join(packageDir, 'dist')
+const context = join(packageDir, '..', '..', 'docs', 'agent-context')
+copyFileSync(join(context, 'llms.txt'), join(distDir, 'llms.txt'))
+rmSync(join(distDir, 'skills', 'dynwinrt'), { recursive: true, force: true })
+cpSync(join(context, 'skills', 'dynwinrt'), join(distDir, 'skills', 'dynwinrt'), { recursive: true })
+
 // Native import and require share function identity. Bundlers supporting the
 // module condition get static Node imports and can drop the unused factory.
 const support = readFileSync(join(packageDir, 'runtime', 'winrt-support-v1.js'), 'utf8')

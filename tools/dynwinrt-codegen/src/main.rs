@@ -18,6 +18,7 @@ mod output_tx;
 mod python_output_paths;
 mod python_wheel;
 mod receipt;
+mod skill;
 mod win32_census;
 mod win32_output;
 mod win32_output_py;
@@ -156,6 +157,10 @@ impl CliRuntimeClassesMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Read or install the bundled dynwinrt agent skill.
+    #[command(subcommand)]
+    Skill(skill::Skill),
+
     /// Print supported machine-readable capabilities, one per line.
     Capabilities {
         /// Emit one JSON object including runtime ABI requirements.
@@ -724,6 +729,7 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Skill(command) => command.run()?,
         Commands::Capabilities { json } => {
             print_capabilities(json);
         }
@@ -9627,6 +9633,7 @@ fn print_capabilities(json: bool) {
         "inspect",
         "capabilities.json",
         "generate.json",
+        "skill",
     ];
     if json {
         println!(

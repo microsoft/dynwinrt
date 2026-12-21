@@ -1,0 +1,35 @@
+# dynwinrt
+
+> Call Windows APIs from Node.js, Electron or Python using built-in runtime helpers or typed bindings generated from Windows metadata.
+
+## Start here
+
+- [SKILL.md](skills/dynwinrt/SKILL.md): select a surface, generate bindings and manage lifetimes.
+- [WinRT](skills/dynwinrt/references/winrt.md): activation, async, desktop interop and WinAppSDK.
+- [Classic COM](skills/dynwinrt/references/com.md): apartments, Automation, UIA and WMI.
+- [Flat Win32](skills/dynwinrt/references/win32.md): primitives, handles and cleanup.
+- [Errors](skills/dynwinrt/references/errors.md): stable codes and retry policy.
+- [Desktop agent](skills/dynwinrt/references/desktop-agent.md): bounded, read-first workflows.
+
+Paths above are package-relative. With `skill install --include-llms`, use the adjacent SKILL.md and references/*.md instead.
+
+## Runtime entry points
+
+- WinRT: `@microsoft/dynwinrt` or `dynwinrt`. Generated WinAppSDK registration uses `/winappsdk` on npm; Python discovers the `dynwinrt.winappsdk` entry point group, not a module. Initialize via the runtime root.
+- Classic COM: `@microsoft/dynwinrt/com` or `dynwinrt.com`.
+- Flat Win32: `@microsoft/dynwinrt/win32` or `dynwinrt.win32`.
+- Explicit unsafe surfaces only: `@microsoft/dynwinrt/com/unsafe`, `@microsoft/dynwinrt/win32/unsafe`, `dynwinrt.com.unsafe`, `dynwinrt.win32.unsafe`.
+
+## CLI
+
+- `dynwinrt-codegen capabilities --json`: check features and ABI requirements.
+- `dynwinrt-codegen search Uri --json`: find names.
+- `dynwinrt-codegen inspect Windows.Foundation.Uri --json`: verify signatures.
+- `dynwinrt-codegen generate --json --target Windows.Foundation:Uri --output generated`: emit JS and declarations; add `--lang py` for Python.
+- `dynwinrt-codegen skill print` or `dynwinrt-codegen skill install --dry-run`: read or preview the offline skill.
+
+## Optional
+
+- [Generator guide](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md)
+- [Samples](https://github.com/microsoft/dynwinrt/tree/main/samples)
+- [Troubleshooting](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md)

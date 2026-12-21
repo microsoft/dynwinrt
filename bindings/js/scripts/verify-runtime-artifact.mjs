@@ -41,6 +41,10 @@ function artifactFile(target) {
 
 for (const [name, target] of Object.entries(manifest.exports)) {
   if (name === './package.json') continue
+  if (name === './llms.txt' || name === './skill') {
+    artifactFile(target)
+    continue
+  }
   artifactFile(target.types)
   if (name === './auto-init' && !modules.get('.').hasPackageIdentity()) {
     // Unlike passive facades, this entry requires application configuration without identity.
