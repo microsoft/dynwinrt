@@ -274,7 +274,7 @@ fn plain_value(
   Ok(match (typ.kind(), kind) {
     (Bool, Js::Boolean) => V::Bool(bool::from_unknown(item)?),
     (HString, Js::String) => V::HString(JsHString::from_unknown(item)?.0),
-    (Object | Interface(_) | Delegate(_) | RuntimeClass(_) | Parameterized(_), Js::Null) => V::Null,
+    (kind, Js::Null) if kind.is_com_pointer() => V::Null,
     (I64, Js::BigInt | Js::Number) => V::I64(js_i64(Either::from_unknown(item)?, "i64")?),
     (U64, Js::BigInt | Js::Number) => V::U64(js_u64(Either::from_unknown(item)?, "u64")?),
     (expected, Js::Number) => {

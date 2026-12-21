@@ -448,8 +448,9 @@ for GUIDs, structs, arrays and FillArray buffers.
 
 `DynWin32Function.invoke` (including functions from `DynWin32Unsafe.bind`)
 also accepts mixed inputs, e.g. `mulDiv.invoke([6, DynWin32.i32(7), 2])`.
-Use booleans for `bool32`, non-negative pointer-width integers for handles,
-and `null` or `undefined` only for nullable handles. Generic data pointers
+Use booleans for `bool32` and non-negative pointer-width integers for handles.
+Like `DynWin32.handle(0n)`, `0` and `0n` pass zero bits even for non-nullable
+handles, whereas `null` and `undefined` require `nullable: true`. Generic data pointers
 accept `Buffer` or `Uint8Array` storage, or `null` when nullable. Supply enough
 storage for the native call. Numeric addresses require `DynWin32Unsafe.pointer`;
 use `DynWin32.wideString` for UTF-16 strings rather than guessing an encoding.

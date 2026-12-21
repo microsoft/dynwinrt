@@ -648,7 +648,13 @@ test('Win32 plain inputs follow the bound slot and never infer pointer addresses
     dll: 'user32.dll', entryPoint: 'IsWindow', returnType: 'bool32',
     parameters: [{ type: 'handle', direction: 'in', nullable }],
   })
-  for (const handle of [0, 0n, null, undefined]) {
+  for (const nullable of [false, true]) {
+    const fn = isWindow(nullable)
+    for (const handle of [0, 0n, DynWin32.handle(0n)]) {
+      t.false(DynWin32.toBoolean(fn.invoke([handle]).returnValue!))
+    }
+  }
+  for (const handle of [null, undefined]) {
     t.false(DynWin32.toBoolean(isWindow(true).invoke([handle]).returnValue!))
   }
   for (const bad of [null, undefined, -1, -1n, 2 ** 53, 1n << 64n]) {

@@ -515,6 +515,31 @@ test('plain WinRT inputs preserve UTF-16, null and mixed wrappers without JS box
   }
 })
 
+test('invoke and invokeAll accept plain null for all async interface inputs', (t) => {
+  const signature = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.iAsyncAction())
+    .addIn(DynWinRtType.iAsyncActionWithProgress(DynWinRtType.u32()))
+    .addIn(DynWinRtType.iAsyncOperation(DynWinRtType.hstring()))
+    .addIn(DynWinRtType.iAsyncOperationWithProgress(DynWinRtType.hstring(), DynWinRtType.u32()))
+    .addOut(DynWinRtType.boolType())
+  const { type, plan } = fixture('83746481-0557-4840-8057-9cf10998b93c', [
+    { name: 'AllNull', vtableIndex: 6, signature },
+  ], 'Tests.INullAsyncInputs')
+  const owner = DynWinRtImplementation.create([plan], (_index, _slot, args) => [
+    DynWinRtValue.boolValue(args.length === 4 && args.every(arg => arg.isNull())),
+  ])
+  const view = viewOf(owner, type.iid())
+  const method = type.method(6)
+  const inputs = [null, null, null, null]
+  try {
+    t.true(method.invoke(view, inputs).toBool())
+    t.true(method.invokeAll(view, inputs)[0].toBool())
+  } finally {
+    owner.dispose()
+    view.release()
+  }
+})
+
 test('recursive structs and arrays retain their HSTRING and interface fields', (t) => {
   const innerType = DynWinRtType.structType('Tests.NodeReverseInner', [
     DynWinRtType.hstring(),
