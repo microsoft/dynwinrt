@@ -220,6 +220,7 @@ test('package facades exactly partition native exports', (t) => {
     'win32RestoreBitmap', 'win32BitmapRestored',
     'DynWin32',
     'DynWin32Unsafe',
+    'DynWin32Callback',
     'win32Bind',
     'win32CarrierKind',
     'win32HandleBits',
@@ -422,7 +423,7 @@ test('package facades exactly partition native exports', (t) => {
     ...safeWin32Names, 'DynWin32CallResult', 'DynWin32Function',
   ]
   const unsafeWin32Names = [
-    ...abiWin32Names, 'DynWin32Unsafe',
+    ...abiWin32Names, 'DynWin32Unsafe', 'DynWin32Callback',
   ]
   for (const facade of [
     winrtCjsRuntime,

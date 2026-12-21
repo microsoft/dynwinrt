@@ -96,6 +96,25 @@ def test_unsafe_callback_enum_windows():
         win32_unsafe.create_callback([], "u8", lambda: 0, fallback=-1)
 
 
+def test_nested_win32_callback_after_ctypes_detach():
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import ctypes as c
+from dynwinrt.win32.unsafe import create_callback
+F = c.WINFUNCTYPE(c.c_int32)
+with create_callback([], 'i32', lambda: 42) as inner:
+    g = F(inner.address)
+    with create_callback([], 'i32', lambda: g()) as outer:
+        print(F(outer.address)(), outer.take_error(), sep=', ')
+"""],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "42, None"
+
+
 def test_callback_foreign_thread_fallback():
     with win32_unsafe.create_callback([], "i32", lambda: 3, fallback=-9) as cb:
         invoke = ctypes.WINFUNCTYPE(ctypes.c_int32)(cb.address)

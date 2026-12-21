@@ -144,7 +144,7 @@ fn create_callback(
     let inspect = inspect.unbind();
     let inner = Arc::new(
         Win32Callback::new(types, result, Some(fallback), move |args| {
-            crate::runtime::with_python_callback(|py| {
+            crate::runtime::with_win32_callback(|py| {
                 let invoke = || -> PyResult<V> {
                     let args = args
                         .iter()
