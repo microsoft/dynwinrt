@@ -88,6 +88,8 @@ get_error_info = _native_com.get_error_info
 get_running_object_table = _native_com.get_running_object_table
 co_get_object = _native_com.co_get_object
 
+from ._dispatch import DynComDispatch as DynComDispatch
+
 __all__ = [
     "HANDLE",
     "HWND",
@@ -141,6 +143,7 @@ __all__ = [
     "DynComSafeArrayBound",
     "DynComSafeArray",
     "DynComPropVariant",
+    "DynComDispatch",
     "DynComDispatchParams",
     "DynComExcepInfo",
     "DynComDispatchInvokeResult",

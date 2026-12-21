@@ -1309,6 +1309,42 @@ unsafe ABI, the caller is responsible for preserving this distinction.
 
 ## 9. Automation values
 
+In an initialized COM apartment, pass a managed value or generated `IDispatch`
+wrapper to `DynComDispatch`. The helper queries its own reference, so closing
+it does not close the source. For a `Scripting.Dictionary` named `source`:
+
+```js
+import { DynComDispatch } from "@microsoft/dynwinrt/com";
+using dict = new DynComDispatch(source);
+dict.put("Item", "hello", "key");
+using item = dict.get("Item", "key");
+console.log(item?.toStringValue()); // hello
+```
+
+```python
+from dynwinrt.com import DynComDispatch
+
+with DynComDispatch(source) as d:
+    d.put("Item", "hello", "key")
+    item = d.get("Item", "key")
+    if item is not None:
+        with item:
+            print(item.to_str())  # hello
+```
+
+`getDispId` / `get_disp_id` resolves a name with LCID 0. `call` invokes a
+method; `get` reads a property. Both return caller-owned variants (including
+`VT_EMPTY`) or `null` / `None`. Release even ignored results. `put` and
+`putRef` / `put_ref` take the value before any indices and return nothing.
+Use a dispatch helper for `VT_DISPATCH` or a managed COM value for `VT_UNKNOWN`.
+Strings become BSTRs, booleans become `VT_BOOL`, and nullish inputs become
+`VT_EMPTY`. JS numbers use signed 32-bit integers when possible and doubles
+otherwise; Python uses signed 32-bit `int` and double `float`. Pass explicit
+variants for other tags, including `DynComVariant.missing()` for an omitted
+argument. Variants and SAFEARRAYs are borrowed. Failed invocations retain
+`hresult`, argument error (`argErr` / `arg_err`) and EXCEPINFO snapshots
+(`excepInfo` / `excep_info`) without requiring cleanup of the exception.
+
 These value types are available from the safe `/com` entry point:
 
 ```js

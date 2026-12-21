@@ -14,6 +14,7 @@ from dynwinrt.com import (
     DynComAllocation,
     DynComBitmapCopy,
     DynComCapturePacketCopy,
+    DynComDispatch,
     DynComDispatchParams,
     DynComFormatEtc,
     DynComOwnedHandle,
@@ -218,6 +219,11 @@ def check_dispatch_wic_infra_interop(
     init_win: IInitializeWithWindow,
     hwnd: HWND,
 ) -> None:
+    with DynComDispatch(dispatch) as dynamic:
+        assert_type(dynamic.get_disp_id("xml"), int)
+        dynamic.put("async", False)
+        assert_type(dynamic.call("loadXML", "<root/>"), DynComVariant | None)
+        dynamic.get("Item", [])  # type: ignore[arg-type]
     ids: list[int] = dispatch.get_ids_of_names(
         "00000000-0000-0000-0000-000000000000", ["loadXML"], 0
     )

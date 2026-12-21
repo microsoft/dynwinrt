@@ -365,6 +365,7 @@ test('package facades exactly partition native exports', (t) => {
     [
       ...nativeKeys.filter((name) => safeComNames.has(name)),
       'DynComClsCtx',
+      'DynComDispatch',
       'asHandle',
       'asHwnd',
       'projectAs',
@@ -375,6 +376,7 @@ test('package facades exactly partition native exports', (t) => {
     [
       ...nativeKeys.filter((name) => abiComNames.has(name)),
       'DynComClsCtx',
+      'DynComDispatch',
       'asHandle',
       'asHwnd',
       'projectAs',
@@ -391,6 +393,7 @@ test('package facades exactly partition native exports', (t) => {
     [
       ...nativeKeys.filter((name) => unsafeComNames.has(name)),
       'DynComClsCtx',
+      'DynComDispatch',
       'asHandle',
       'asHwnd',
       'projectAs',
@@ -476,6 +479,7 @@ test('package facades exactly partition native exports', (t) => {
   t.is(winrtCjsRuntime.WinGuid, comCjsRuntime.WinGuid)
   t.is(comCjsRuntime.initializeCom, comAbiCjsRuntime.initializeCom)
   t.is(comCjsRuntime.projectAs, comAbiCjsRuntime.projectAs)
+  t.is(comCjsRuntime.DynComDispatch, comAbiCjsRuntime.DynComDispatch)
   t.is(comCjsRuntime.getErrorInfo, comAbiCjsRuntime.getErrorInfo)
   t.is(comCjsRuntime.coGetObject, comAbiCjsRuntime.coGetObject)
   t.is(comCjsRuntime.getRunningObjectTable, comAbiCjsRuntime.getRunningObjectTable)
