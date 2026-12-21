@@ -176,9 +176,11 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
                 raise ValueError("Unknown implementation interface index")
             return dispatchers[index](slot, args)
 
-        owner = DynWinRTImplementation.create(
-            [item.plan for item in descriptors], callback, agile=agile
-        )
+        plans = [item.plan for item in descriptors]
+        if agile:
+            owner = DynWinRTImplementation.create(plans, callback, agile=True)
+        else:
+            owner = DynWinRTImplementation.create(plans, callback)
         return DynWinRTImplementationHandle(owner, interface.from_implementation)
 
     @property

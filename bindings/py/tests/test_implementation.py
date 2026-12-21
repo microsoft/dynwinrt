@@ -3,6 +3,7 @@
 
 """Standalone WinRT implementations, called through real native vtables."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 import gc
@@ -1146,6 +1147,25 @@ def test_foreign_python_thread_releases_last_owner_and_handler_captures(cycle):
     finally:
         if gc_enabled:
             gc.enable()
+
+
+def test_agile_concurrent_owner_access():
+    plan, _ = _stringable()
+    start = threading.Barrier(8)
+
+    def access():
+        with RoApartment(1):
+            start.wait(timeout=10)
+            for _ in range(1_000):
+                owner.to_value().release()
+                assert not owner.is_closed
+                assert owner.take_error() is None
+
+    with DynWinRTImplementation.create([plan], lambda *_: [], agile=True) as owner:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            workers = [executor.submit(access) for _ in range(8)]
+            for worker in workers:
+                worker.result(timeout=60)
 
 
 def test_agile_implementation_on_native_threadpool_worker():
