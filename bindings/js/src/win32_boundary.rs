@@ -284,9 +284,12 @@ pub fn win32_function_entry_point(value: &DynWin32Function) -> String {
 pub fn win32_invoke(
   env: Env,
   value: &DynWin32Function,
-  #[napi(ts_arg_type = "DynWin32Value[]")] args: Unknown,
+  #[napi(
+    ts_arg_type = "readonly (DynWin32Value | number | bigint | boolean | Uint8Array | null | undefined)[]"
+  )]
+  args: Unknown,
 ) -> napi::Result<DynWin32CallResult> {
-  value.invoke(env, super::specification::arguments(&args)?)
+  super::input::invoke(env, value, &args)
 }
 
 #[napi]

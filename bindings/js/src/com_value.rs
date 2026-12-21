@@ -1729,6 +1729,12 @@ impl Drop for super::ValueOwner {
 pub(crate) fn collect_invocation_leases(
   args: &[&DynWinRTValue],
 ) -> napi::Result<NativeInvocationLeases> {
+  invocation_leases(args.iter().copied())
+}
+
+pub(crate) fn invocation_leases<'a>(
+  args: impl Iterator<Item = &'a DynWinRTValue>,
+) -> napi::Result<NativeInvocationLeases> {
   let mut raw_memory = Vec::new();
   let mut raw_com = Vec::new();
   for arg in args {
