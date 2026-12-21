@@ -3,8 +3,7 @@
 
 //! Standalone, metadata-planned WinRT interface implementations.
 //!
-//! These objects are non-agile. Only IUnknown/IInspectable identity operations
-//! are available independently of the creating thread. Method callbacks are
+//! Objects are owner-thread bound unless explicitly planned as agile. Method callbacks are
 //! synchronous and must return every declared output before ownership is
 //! published to the native caller.
 
@@ -68,14 +67,20 @@ pub type WinRtImplementationCallback =
 
 struct Control {
     owner_thread: ThreadId,
+    threading: WinRtThreadingPolicy,
     closed: AtomicBool,
     callback: Mutex<Option<WinRtImplementationCallback>>,
     last_error: Mutex<Option<String>>,
 }
 
 impl Control {
+    fn wrong_thread(&self) -> bool {
+        self.threading == WinRtThreadingPolicy::OwnerThread
+            && thread::current().id() != self.owner_thread
+    }
+
     fn callback(&self) -> windows_core::Result<WinRtImplementationCallback> {
-        if thread::current().id() != self.owner_thread {
+        if self.wrong_thread() {
             return Err(error(
                 RPC_E_WRONG_THREAD,
                 "WinRT implementation callbacks require the creating thread; no cross-apartment dispatcher is installed",
@@ -130,7 +135,7 @@ pub struct WinRtImplementation {
 // The only IUnknown stored here is our canonical, atomically owned Host, never
 // an arbitrary apartment-bound object. Control state and callback destruction
 // are thread-safe. Moving/releasing a controller does not grant callback
-// agility: to_value and native dispatch still enforce the owner thread.
+// agility: to_value and native dispatch enforce the selected policy.
 unsafe impl Send for WinRtImplementation {}
 unsafe impl Sync for WinRtImplementation {}
 
@@ -147,6 +152,7 @@ impl WinRtImplementation {
         }
         let control = Arc::new(Control {
             owner_thread: thread::current().id(),
+            threading: plan.threading,
             closed: AtomicBool::new(false),
             callback: Mutex::new(Some(callback)),
             last_error: Mutex::new(None),
@@ -163,7 +169,7 @@ impl WinRtImplementation {
     }
 
     pub fn to_value(&self) -> windows_core::Result<WinRTValue> {
-        if thread::current().id() != self.control.owner_thread {
+        if self.control.wrong_thread() {
             return Err(error(
                 RPC_E_WRONG_THREAD,
                 "WinRT implementation owner belongs to another thread",
@@ -248,8 +254,8 @@ struct Host {
 }
 
 // All native storage is immutable after publication, refcounts are atomic, and
-// callback/control state is synchronized. This does NOT grant WinRT agility:
-// dispatch rejects foreign threads before accessing language resources.
+// callback/control state is synchronized. Only explicitly agile callbacks
+// may access language resources from foreign threads.
 unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
@@ -295,6 +301,7 @@ impl Host {
         name: HSTRING,
     ) -> windows_core::Result<IUnknown> {
         let weak_policy = match plan.threading {
+            WinRtThreadingPolicy::Agile => identity::WeakReferencePolicy::Agile,
             WinRtThreadingPolicy::OwnerThread => {
                 identity::WeakReferencePolicy::ApartmentBound(control.owner_thread)
             }
@@ -376,8 +383,18 @@ impl Host {
         }
         let host = unsafe { &*this.cast::<Self>() };
         let iid = unsafe { &*iid };
-        let view = if *iid == IUnknown::IID || *iid == IInspectable::IID {
+        let agile = host.plan.threading == WinRtThreadingPolicy::Agile;
+        let view = if *iid == IUnknown::IID
+            || *iid == IInspectable::IID
+            || (agile && *iid == windows_core::imp::IAgileObject::IID)
+        {
             this
+        } else if agile && *iid == windows_core::imp::IMarshal::IID {
+            // The marshaler takes an owned reference to the canonical identity.
+            return unsafe {
+                identity::add_ref::<Self>(this);
+                windows_core::imp::marshaler(IUnknown::from_raw(this), result)
+            };
         } else if let Some(index) = host.iids.iter().position(|candidate| candidate == iid) {
             ptr::from_ref(host.views[index].as_ref()).cast_mut().cast()
         } else if *iid == IWeakReferenceSource::IID {

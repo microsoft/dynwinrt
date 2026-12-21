@@ -156,7 +156,7 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
         self._condition = _implementation_threading.Condition(_implementation_threading.Lock())
 
     @staticmethod
-    def _create(interface, handlers, additional, interfaces):
+    def _create(interface, handlers, additional, interfaces, *, agile=False):
         descriptors = [interface.implementation(handlers), *additional]
         for entry in interfaces:
             if (
@@ -176,7 +176,9 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
                 raise ValueError("Unknown implementation interface index")
             return dispatchers[index](slot, args)
 
-        owner = DynWinRTImplementation.create([item.plan for item in descriptors], callback)
+        owner = DynWinRTImplementation.create(
+            [item.plan for item in descriptors], callback, agile=agile
+        )
         return DynWinRTImplementationHandle(owner, interface.from_implementation)
 
     @property

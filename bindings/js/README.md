@@ -657,13 +657,25 @@ Low-level composition primitives: `DynWinRtMethodHandle.invokeComposed(...)`,
 `DynWinRtCompositionOwner` (`disconnect()`, `dispose()`, `[Symbol.dispose]()`,
 `isClosed`, `isAlive`, `takeError()`).
 
+### Native-Thread Callbacks & Threading Matrix
+
+| API | Entry from a native background thread |
+| --- | --- |
+| JS `DynWinRtDelegate.create()` (void notifications) | Supported. `ManagedTsfn` queues work on the JS event loop. |
+| JS `createWithSignature()` (results/out parameters) and `.implement()` | Owner thread only. |
+| Python delegates and `DynWinRTImplementation.create(..., agile=True)` | Synchronous on the caller, acquiring the GIL on GIL-enabled builds. |
+| Python generated `.implement()` and `agile=False` (default) | Owner thread only. |
+
+Use notifications for `AudioGraph.QuantumStarted`, `ThreadPool` or `DeviceWatcher`
+instead of polling. A foreign-thread `S_OK` means queued, not executed. The
+queue holds 1,024 pending calls per delegate; a full or closing queue returns
+`E_FAIL` without blocking. Keep handlers short. Do not rely on JS running
+before the native callback returns or meeting a real-time audio deadline.
+
 Generated input-only void callbacks receive `Byte[]` as a Node `Buffer`, not
 a `DynWinRtArray`. An array of delegates, including closed generic delegates,
 arrives as `Array<DynWinRtValue | null>`. An `IReference<T>` argument is
-delivered as `T | null`, not as an `IReference_*` wrapper. Input-only void
-delegates still use `create()` and retain their existing cross-thread TSFN queue behavior.
-Success on that path means queued, not that
-the JavaScript callback has finished. No blocking cross-thread result bridge is
+delivered as `T | null`, not as an `IReference_*` wrapper. No blocking cross-thread result bridge is
 provided. The full-signature factory's cleanup TSFN does not keep Node alive.
 
 Existing `on*` and `once*` subscriptions keep their notification arguments:

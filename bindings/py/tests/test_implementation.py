@@ -1148,7 +1148,69 @@ def test_foreign_python_thread_releases_last_owner_and_handler_captures(cycle):
             gc.enable()
 
 
-def test_foreign_python_thread_to_value_reports_core_wrong_thread_error():
+def test_agile_implementation_on_native_threadpool_worker():
+    pool_iid = WinGUID.parse("b6bf67dd-84bd-44f8-ac1c-93ebcb9dba91")
+    work_iid = WinGUID.parse("1d1a8b8b-fa66-414f-9cbd-b65fc99d17fa")
+    pool = DynWinRTType.register_interface("Windows.System.Threading.IThreadPoolStatics", pool_iid)
+    pool = pool.add_method(
+        "RunAsync",
+        DynWinRTMethodSig().add_in(DynWinRTType.delegate(work_iid)).add_out(DynWinRTType.i_async_action()),
+    )
+    signature = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_in(DynWinRTType.i32_type())
+        .add_out(DynWinRTType.hstring())
+    )
+    plan, typ = _interface("Test.IAgileFormat", [("Format", signature)])
+    creator = threading.get_native_id()
+    calls = []
+    results = []
+
+    def dispatch(index, slot, args):
+        calls.append((threading.get_native_id(), index, slot))
+        return [DynWinRTValue.from_hstring(f"{args[0].to_string()}:{args[1].to_int()}")]
+
+    def work(action):
+        try:
+            local = _view(owner, typ)
+            try:
+                owner.release()
+                inputs = [DynWinRTValue.from_hstring("worker"), DynWinRTValue.from_i32(42)]
+                results.append(typ.method(6).invoke(retained, inputs).to_string())
+                owner.dispose()
+                try:
+                    typ.method(6).invoke(local, inputs)
+                except OSError as error:
+                    results.append(error.winerror)
+            finally:
+                local.release()
+        finally:
+            action.release()
+
+    with DynWinRTImplementation.create([plan], dispatch, agile=True) as owner:
+        retained = _view(owner, typ)
+        factory = DynWinRTValue.activation_factory("Windows.System.Threading.ThreadPool").cast(pool_iid)
+        delegate = DynWinRtDelegate.create(work_iid, [DynWinRTType.i_async_action()], work)
+        try:
+            operation = pool.method(6).invoke(factory, [delegate.to_value()])
+            try:
+                operation.wait()
+            finally:
+                operation.release()
+        finally:
+            delegate.release()
+            factory.release()
+            retained.release()
+        assert owner.is_closed
+        assert results == ["worker:42", CLOSED]
+        [(worker, index, slot)] = calls
+        assert worker != creator
+        assert (index, slot) == (0, 6)
+
+
+@pytest.mark.parametrize("options", [{}, {"agile": False}])
+def test_foreign_python_thread_to_value_reports_core_wrong_thread_error(options):
     plan, _typ = _stringable()
     entered = []
 
@@ -1156,7 +1218,7 @@ def test_foreign_python_thread_to_value_reports_core_wrong_thread_error():
         entered.append(True)
         raise AssertionError("wrong-thread access must not enter a callback")
 
-    with DynWinRTImplementation.create([plan], callback) as owner:
+    with DynWinRTImplementation.create([plan], callback, **options) as owner:
         errors = []
 
         def access_on_worker():

@@ -147,6 +147,111 @@ fn standalone_inspectable_has_canonical_identity_public_iids_and_weak_references
 }
 
 #[test]
+fn agile_views_and_weak_references_share_identity_across_mta_threads() {
+    use windows_core::imp::{IAgileObject, IMarshal};
+    crate::test_apartment::initialize_mta();
+    let table = MetadataTable::new();
+    let owner = WinRtImplementation::new(
+        WinRtImplementationPlan::new(
+            vec![stringable_definition(&table)],
+            WinRtThreadingPolicy::Agile,
+        )
+        .unwrap(),
+        Arc::new(|_, _, _| Ok(vec![WinRTValue::HString("agile".into())])),
+        None,
+    )
+    .unwrap();
+    let view: IStringable = query(&owner, &IStringable::IID).cast().unwrap();
+    let canonical = view.cast::<IUnknown>().unwrap();
+    assert_eq!(
+        view.cast::<IAgileObject>().unwrap().as_raw(),
+        canonical.as_raw()
+    );
+    assert_eq!(
+        canonical
+            .cast::<IMarshal>()
+            .unwrap()
+            .cast::<IUnknown>()
+            .unwrap(),
+        canonical
+    );
+    let source = view.cast::<IWeakReferenceSource>().unwrap();
+    let weak = unsafe { source.GetWeakReference().unwrap() };
+    weak.cast::<IAgileObject>().unwrap();
+    weak.cast::<IMarshal>().unwrap();
+    let weak = view.downgrade().unwrap();
+    thread::scope(|scope| {
+        let owner = &owner;
+        scope.spawn(move || {
+            crate::test_apartment::initialize_mta();
+            let resolved = weak.upgrade().unwrap();
+            assert_eq!(
+                resolved.cast::<IUnknown>().unwrap(),
+                owner.to_value().unwrap().as_object().unwrap()
+            );
+            assert_eq!(resolved.ToString().unwrap(), "agile");
+        });
+    });
+}
+
+#[test]
+fn agile_disconnect_preserves_concurrent_calls_but_rejects_later_calls() {
+    let table = MetadataTable::new();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let owner = WinRtImplementation::new(
+        WinRtImplementationPlan::new(
+            vec![stringable_definition(&table)],
+            WinRtThreadingPolicy::Agile,
+        )
+        .unwrap(),
+        Arc::new(move |_, _, _| {
+            let (resume, wait) = std::sync::mpsc::channel();
+            entered.send(resume).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Ok(vec![WinRTValue::HString("completed".into())])
+        }),
+        None,
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                crate::test_apartment::initialize_mta();
+                let view = query(&owner, &IStringable::IID)
+                    .cast::<IStringable>()
+                    .unwrap();
+                assert_eq!(view.ToString().unwrap(), "completed");
+                assert_eq!(view.ToString().unwrap_err().code(), RO_E_CLOSED);
+            });
+        }
+        let resumes: Vec<_> = (0..2)
+            .map(|_| {
+                ready
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+            })
+            .collect();
+        scope
+            .spawn(|| {
+                crate::test_apartment::initialize_mta();
+                owner.disconnect().unwrap();
+                let view = query(&owner, &IStringable::IID)
+                    .cast::<IStringable>()
+                    .unwrap();
+                assert_eq!(view.ToString().unwrap_err().code(), RO_E_CLOSED);
+                owner.dispose().unwrap();
+                assert_eq!(owner.to_value().unwrap_err().code(), RO_E_CLOSED);
+            })
+            .join()
+            .unwrap();
+        for resume in resumes {
+            resume.send(()).unwrap();
+        }
+    });
+}
+
+#[test]
 fn release_and_dispose_have_distinct_native_retention_semantics() {
     let table = MetadataTable::new();
     let owner = create(vec![stringable_definition(&table)], |_, _, _| {

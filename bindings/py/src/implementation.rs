@@ -486,12 +486,13 @@ impl DynWinRTImplementation {
 #[pymethods]
 impl DynWinRTImplementation {
     #[staticmethod]
-    #[pyo3(signature = (interfaces, callback, runtime_class_name=None))]
+    #[pyo3(signature = (interfaces, callback, runtime_class_name=None, *, agile=false))]
     fn create(
         py: Python<'_>,
         interfaces: Vec<DynWinRTInterfacePlan>,
         callback: Py<PyAny>,
         runtime_class_name: Option<&str>,
+        agile: bool,
     ) -> PyResult<Py<Self>> {
         ensure_python_callbacks_open()?;
         // PyGILState attachment targets the main interpreter. Do not accept a
@@ -512,9 +513,10 @@ impl DynWinRTImplementation {
                 "cannot create a WinRT implementation while the interpreter is shutting down",
             ));
         }
-        let threading = WinRtThreadingPolicy::OwnerThread;
-        let agile = match threading {
-            WinRtThreadingPolicy::OwnerThread => false,
+        let threading = if agile {
+            WinRtThreadingPolicy::Agile
+        } else {
+            WinRtThreadingPolicy::OwnerThread
         };
         let plan = WinRtImplementationPlan::new(
             interfaces
@@ -568,10 +570,12 @@ impl DynWinRTImplementation {
         // WinRtImplementation's pure-Rust Host is atomically refcounted and
         // thread-safe to release from any thread, while method access follows
         // the implementation's WinRtThreadingPolicy (OwnerThread => non-agile).
-        tracked_detached_value(
-            py,
-            DetachedValue::with_thread_policy(value, self.agile, true),
-        )
+        let detached = if self.agile {
+            DetachedValue::with_known_agility(value, true)
+        } else {
+            DetachedValue::with_thread_policy(value, false, true)
+        };
+        tracked_detached_value(py, detached)
     }
 
     /// Drop this owner's native reference without disconnecting retained views.
