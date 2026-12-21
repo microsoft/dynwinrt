@@ -407,7 +407,8 @@ Electron ASAR-aware and bundler-safe:
   and fails closed with an explicit error if a bundled DLL remains packed inside
   `.asar`.
 - **Bundlers (Vite / `electron-vite` / Rollup / esbuild / webpack)**:
-  - Always externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
+  - Except for [Node SEA bundles](#node-single-executable-applications-sea),
+    externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
     `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Node and
     Electron main-process builds. `@microsoft/dynwinrt` uses Windows-only
     `createRequire` loading without nonexistent cross-OS optional package
@@ -436,6 +437,39 @@ Electron ASAR-aware and bundler-safe:
       or bundle directory and verify SHA-256 digests before registering or
       initializing DLLs; bundling without copying `_native/` fails closed with
       an explicit bundler diagnostic.
+
+### Node Single Executable Applications (SEA)
+
+For a standalone Windows app without `node_modules`, bundle the JavaScript
+from `@microsoft/dynwinrt` into **both** the embedded CommonJS entry and any
+separate Worker script (for example, with esbuild `--bundle --platform=node
+--format=cjs`). Keep the matching native addon on disk, not in SEA assets:
+
+```text
+MyApp.exe
+dynwinrt.win32-x64-msvc.node
+worker.cjs
+```
+
+Copy the addon from the matching runtime release. Replace `x64` with `arm64`
+or `ia32` for that Node executable's `process.arch`. The SEA loader checks
+beside `process.execPath` first, then `dist/`, `node_modules/@microsoft/dynwinrt/dist/`
+and `node_modules/@microsoft/dynwinrt-win32-<arch>-msvc/` under the executable
+directory, before checking the bundle directory and its local packages.
+
+```js
+// Embedded entry
+const { Worker } = require('node:worker_threads')
+const { dirname, join } = require('node:path')
+new Worker(join(dirname(process.execPath), 'worker.cjs')).on('message', console.log)
+```
+
+```js
+// Worker source, bundled as worker.cjs
+const { parentPort } = require('node:worker_threads')
+const { getWindowsDirectory } = require('@microsoft/dynwinrt')
+parentPort.postMessage(getWindowsDirectory())
+```
 
 ### Plain arguments to low-level calls
 
