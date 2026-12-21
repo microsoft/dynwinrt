@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import {
   assertNoDispatcherQueueImports,
+  assertNoDpapiImports,
   assertNoEagerWin32Imports,
   assertNoUiHelperImports,
   readPeImports,
@@ -21,7 +22,8 @@ for (const file of files) {
   const combined = readPeImports(bytes, { includeDelayImports: true })
   assertNoUiHelperImports(combined)
   assertNoDispatcherQueueImports(combined)
-  // The existing optional-subsystem policy permits delay imports.
+  assertNoDpapiImports(combined)
+  // Other optional subsystems permit delay imports.
   assertNoEagerWin32Imports(ordinary)
   console.log(`Verified production native import policies: ${file}`)
 }

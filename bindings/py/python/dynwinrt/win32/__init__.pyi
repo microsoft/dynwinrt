@@ -5,7 +5,7 @@ import asyncio
 import os
 import sys
 from collections.abc import Generator, Mapping, Sequence
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from types import TracebackType
 from typing import Any, Generic, Literal, NamedTuple, SupportsIndex, TypeAlias, final
 from typing_extensions import TypeVar as _DefaultTypeVar
@@ -114,6 +114,9 @@ __all__ = [
     "signed_hiword",
     "load_icon_from_file",
     "read_clipboard_text",
+    "DpapiScope",
+    "protect_data",
+    "unprotect_data",
     "write_clipboard_text",
     "clear_clipboard",
     "DynWin32Resource",
@@ -133,6 +136,23 @@ __all__ = [
     "require_subsystem",
 ]
 
+
+class DpapiScope(IntEnum):
+    CURRENT_USER = 0
+    LOCAL_MACHINE = 4
+
+def protect_data(
+    data: bytes | bytearray | memoryview,
+    *,
+    entropy: bytes | bytearray | memoryview | None = None,
+    description: str | None = None,
+    scope: DpapiScope = DpapiScope.CURRENT_USER,
+) -> bytes: ...
+def unprotect_data(
+    data: bytes | bytearray | memoryview,
+    *,
+    entropy: bytes | bytearray | memoryview | None = None,
+) -> tuple[bytes, str | None]: ...
 
 class Win32Subsystem(StrEnum):
     WINSOCK = "winsock"

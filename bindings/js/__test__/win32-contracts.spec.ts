@@ -31,6 +31,51 @@ import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
 
+test('Win32 DPAPI rejects inherited options without evaluating getters', (t) => {
+  const data = Buffer.from('example')
+  const entropy = Buffer.from('context')
+  class Options {
+    get entropy() {
+      t.fail('inherited entropy getter must not run')
+      return entropy
+    }
+  }
+  const inherited = new Options()
+  const error = { instanceOf: TypeError, message: /'entropy' must be an own property/ }
+  t.throws(() => safe.protectData(data, inherited), error)
+  class Scope {
+    get scope() { return safe.DpapiScope.LocalMachine }
+  }
+  class Description {
+    get description() { return 'settings' }
+  }
+  t.throws(() => safe.protectData(data, new Scope()), { instanceOf: TypeError, message: /'scope' must be an own property/ })
+  t.throws(() => safe.protectData(data, new Description()), {
+    instanceOf: TypeError, message: /'description' must be an own property/,
+  })
+  const blob = safe.protectData(data, { entropy })
+  t.throws(() => safe.unprotectData(blob, inherited), error)
+  t.throws(() => safe.unprotectData(blob))
+  t.deepEqual(safe.unprotectData(blob, { entropy }).data, data)
+})
+
+test('Win32 DPAPI validates options and preserves sliced byte views', (t) => {
+  const data = Uint8Array.of(1, 0, 255).subarray(1)
+  const entropy = Buffer.from('salt')
+  const blob: Buffer = safe.protectData(data, { entropy, description: 'key', scope: safe.DpapiScope.CurrentUser })
+  t.true(Buffer.isBuffer(blob))
+  t.deepEqual(safe.unprotectData(blob, { entropy }), { data: Buffer.from([0, 255]), description: 'key' })
+  t.throws(() => safe.unprotectData(blob, { entropy: Buffer.from('wrong') }))
+  t.throws(() => safe.protectData(data, { description: 'bad\0text' }), { message: /NUL/ })
+  t.throws(() => safe.protectData(new Uint8Array(new SharedArrayBuffer(1))), { message: /Shared/ })
+  // @ts-expect-error flags cannot be passed as a scope
+  t.throws(() => safe.protectData(data, { scope: 4 }), { instanceOf: TypeError })
+  // @ts-expect-error entropy must be bytes
+  t.throws(() => safe.protectData(data, { entropy: 'salt' }), { instanceOf: TypeError })
+  // @ts-expect-error scope is encoded in the blob
+  t.throws(() => safe.unprotectData(blob, { scope: safe.DpapiScope.LocalMachine }))
+})
+
 test('Win32 selection guards lease both owners and read back independent bitmap buffers', (t) => {
   const createDc = DynWin32Function.bind({
     dll: 'gdi32.dll', entryPoint: 'CreateCompatibleDC',
@@ -433,6 +478,9 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'signedLoword',
       'signedHiword',
       'loadIconFromFile',
+      'DpapiScope',
+      'protectData',
+      'unprotectData',
       'readClipboardText',
       'writeClipboardText',
       'clearClipboard',

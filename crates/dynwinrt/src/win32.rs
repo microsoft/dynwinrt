@@ -64,6 +64,9 @@ pub mod module;
 use module::SystemModule;
 #[path = "win32_clipboard.rs"]
 mod clipboard;
+#[path = "win32_dpapi.rs"]
+mod dpapi;
+pub use dpapi::{DpapiScope, DpapiUnprotectResult, protect_data, unprotect_data};
 #[path = "win32_enum.rs"]
 pub mod enumeration;
 #[path = "win32_gdi.rs"]

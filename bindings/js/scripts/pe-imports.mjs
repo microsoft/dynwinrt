@@ -148,7 +148,14 @@ export function readPeImports(bytes, { includeDelayImports = false } = {}) {
   return imports
 }
 
-const optionalSubsystemDlls = new Set(['mapi32.dll', 'gdiplus.dll', 'ws2_32.dll', 'mfplat.dll'])
+const optionalSubsystemDlls = new Set(['mapi32.dll', 'gdiplus.dll', 'ws2_32.dll', 'mfplat.dll', 'crypt32.dll'])
+
+/** @param {PeImport[]} imports */
+export function assertNoDpapiImports(imports) {
+  if (imports.some(({ dll }) => win32.basename(dll).toLowerCase() === 'crypt32.dll')) {
+    throw new Error('DPAPI must resolve dynamically; ordinary and delay imports of crypt32.dll are forbidden')
+  }
+}
 
 /**
  * Production forbids these DLL descriptors entirely. The test-hooks-only
@@ -275,7 +282,10 @@ function verifyAddonFiles(directory, inspect, { testHooksAddon } = {}) {
 export function verifyAddonImports(directory, { testHooksAddon } = {}) {
   return verifyAddonFiles(
     directory,
-    (bytes, addon) => assertNoEagerWin32Imports(readPeImports(bytes), { testHooks: addon === testHooksAddon }),
+    (bytes, addon) => {
+      assertNoDpapiImports(readPeImports(bytes, { includeDelayImports: true }))
+      assertNoEagerWin32Imports(readPeImports(bytes), { testHooks: addon === testHooksAddon })
+    },
     { testHooksAddon },
   )
 }

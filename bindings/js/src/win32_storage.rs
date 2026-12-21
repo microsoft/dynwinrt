@@ -78,6 +78,20 @@ pub(super) fn unsigned64(value: &Unknown) -> napi::Result<u64> {
 }
 
 pub(super) fn buffer_info(env: sys::napi_env, raw: sys::napi_value) -> napi::Result<BufferInfo> {
+  checked_byte_view(
+    env,
+    raw,
+    MAX_BUFFER_BYTES,
+    "Invalid or excessive Win32 native buffer extent (64 MiB maximum)",
+  )
+}
+
+pub(super) fn checked_byte_view(
+  env: sys::napi_env,
+  raw: sys::napi_value,
+  maximum: usize,
+  reason: &str,
+) -> napi::Result<BufferInfo> {
   if !js_storage::is_typed_array(env, raw, None)? {
     return Err(napi::Error::from_reason(
       "Expected Buffer or Uint8Array native storage",
@@ -101,8 +115,8 @@ pub(super) fn buffer_info(env: sys::napi_env, raw: sys::napi_value) -> napi::Res
       pointer: info.pointer,
       length: info.elements,
     },
-    MAX_BUFFER_BYTES,
-    "Invalid or excessive Win32 native buffer extent (64 MiB maximum)",
+    maximum,
+    reason,
   )
 }
 

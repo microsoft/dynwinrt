@@ -1258,6 +1258,72 @@ pub(crate) struct DynWin32Resource {
     inner: ManuallyDrop<Arc<OwnedResource>>,
 }
 
+struct DpapiInput(AlignedSnapshot);
+
+impl Drop for DpapiInput {
+    fn drop(&mut self) {
+        for word in &mut self.0.words {
+            unsafe { ptr::write_volatile(word, 0) };
+        }
+    }
+}
+
+fn with_dpapi_inputs<T: Send>(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    entropy: Option<&Bound<'_, PyAny>>,
+    call: impl FnOnce(&[u8], Option<&[u8]>) -> dynwinrt::Result<T> + Send,
+) -> PyResult<T> {
+    let data = DpapiInput(snapshot_readonly_buffer(
+        py,
+        data,
+        "data",
+        u32::MAX as usize,
+    )?);
+    let entropy = entropy
+        .map(|v| snapshot_readonly_buffer(py, v, "entropy", u32::MAX as usize).map(DpapiInput))
+        .transpose()?;
+    py.detach(move || call(data.0.as_bytes(), entropy.as_ref().map(|v| v.0.as_bytes())))
+        .map_err(map_win32_error)
+}
+
+#[pyfunction(signature = (data, machine, entropy=None, description=None))]
+fn protect_data<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    machine: bool,
+    entropy: Option<&Bound<'py, PyAny>>,
+    description: Option<String>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    use dynwinrt::win32::DpapiScope;
+    let scope = if machine {
+        DpapiScope::LocalMachine
+    } else {
+        DpapiScope::CurrentUser
+    };
+    let blob = with_dpapi_inputs(py, data, entropy, |bytes, salt| {
+        dynwinrt::win32::protect_data(bytes, salt, description.as_deref(), scope)
+    })?;
+    Ok(PyBytes::new(py, &blob))
+}
+
+#[pyfunction(signature = (data, entropy=None))]
+fn unprotect_data<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    entropy: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(Bound<'py, PyBytes>, Option<String>)> {
+    let mut result = with_dpapi_inputs(py, data, entropy, dynwinrt::win32::unprotect_data)?;
+    let bytes = PyBytes::new_with(py, result.data.len(), |dst| {
+        dst.copy_from_slice(&result.data);
+        Ok(())
+    });
+    for byte in &mut result.data {
+        unsafe { ptr::write_volatile(byte, 0) };
+    }
+    Ok((bytes?, result.description))
+}
+
 fn with_clipboard_owner<T: Send>(
     py: Python<'_>,
     owner: Option<&Bound<'_, PyAny>>,
@@ -5201,6 +5267,8 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
 
     m.add_function(wrap_pyfunction!(load_icon_from_file, &m)?)?;
     m.add_function(wrap_pyfunction!(read_clipboard_text, &m)?)?;
+    m.add_function(wrap_pyfunction!(protect_data, &m)?)?;
+    m.add_function(wrap_pyfunction!(unprotect_data, &m)?)?;
     m.add_function(wrap_pyfunction!(write_clipboard_text, &m)?)?;
     m.add_function(wrap_pyfunction!(clear_clipboard, &m)?)?;
     m.add_function(wrap_pyfunction!(init_winsock, &m)?)?;
