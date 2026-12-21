@@ -91,11 +91,18 @@ impl Receipt {
         self.requested
             .extend(requests.iter().map(|(ns, name)| format!("{ns}.{name}")));
         self.has_winrt = winrt;
-        if winrt && self.runtime == "@microsoft/dynwinrt" {
-            self.subpaths.insert(format!(
-                "winrt-support/v{}",
-                javascript::lifetime::WINRT_SUPPORT_VERSION
-            ));
+        if winrt {
+            self.subpaths
+                .extend(javascript::lifetime::support_subpath(&self.runtime));
+        }
+    }
+
+    pub fn runtime_import(&mut self, import: &str) {
+        if let Some(path) = import
+            .strip_prefix(&self.runtime)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            self.subpaths.insert(path.to_owned());
         }
     }
 
@@ -176,13 +183,19 @@ impl Receipt {
         let Some((path, content)) = files.first() else {
             return;
         };
-        if self.python_package.is_some() || support.is_none() {
-            self.subpaths.extend(["com".into(), "com/abi".into()]);
-        }
-        if files.iter().any(|(path, _)| path == "_com_runtime.js")
-            && self.runtime == "@microsoft/dynwinrt"
-        {
-            self.subpaths.insert(com::COM_SUPPORT_SUBPATH.into());
+        if self.python_package.is_none() {
+            if support.is_some() {
+                self.runtime_import(&com::unsafe_ir::javascript::com_unsafe_runtime_import_name());
+            } else {
+                let abi = com::com_runtime_import_name();
+                self.runtime_import(&abi);
+                self.runtime_import(&com::com_public_import_name());
+                if files.iter().any(|(path, _)| path == "_com_runtime.js")
+                    && let Some(import) = com::com_support_import(&abi)
+                {
+                    self.runtime_import(&import);
+                }
+            }
         }
         let (module, symbols) = if let Some(pkg) = &self.python_package {
             (
@@ -196,7 +209,6 @@ impl Receipt {
             (format!("com/{path}"), collect_com_cjs_exports(content))
         };
         let (symbol, status) = if let Some(support) = support {
-            self.subpaths.insert("com/unsafe".into());
             (support.unsafe_class.clone(), "unsafe_companion_only")
         } else {
             let Some(symbol) = symbols.get(name).or_else(|| symbols.first()) else {
@@ -221,7 +233,6 @@ impl Receipt {
         functions: &BTreeMap<String, String>,
         omissions: &[win32::OmittedExport],
     ) {
-        self.subpaths.extend(["win32".into(), "win32/abi".into()]);
         if !omissions.is_empty() {
             self.warnings.insert(format!(
                 "{ns}.Apis: {} unsupported exports omitted",
@@ -278,7 +289,26 @@ impl Receipt {
         let mut files = tx.generated_files.as_ref().unwrap().write().unwrap();
         files.retain(|name| view.is_file(name));
         let py = self.python_package.is_some();
-        let mut namespaces = BTreeMap::new();
+        let mut namespaces = BTreeMap::<String, BTreeMap<&str, String>>::new();
+        if py {
+            // Python projections import additional helpers depending on the selected types.
+            for path in files
+                .iter()
+                .filter(|p| p.ends_with(".py") || p.ends_with(".pyi"))
+            {
+                let source = view.read_to_string(path).map_err(|e| e.to_string())?;
+                for line in source.lines() {
+                    let line = line.trim_start();
+                    if let Some(module) = line
+                        .strip_prefix("from dynwinrt.")
+                        .or_else(|| line.strip_prefix("import dynwinrt."))
+                        .and_then(|rest| rest.split_whitespace().next())
+                    {
+                        self.subpaths.insert(module.to_owned());
+                    }
+                }
+            }
+        }
         let mut verified = BTreeSet::new();
         for mut export in std::mem::take(&mut self.exports) {
             let (ns, _) = export.full_name.rsplit_once('.').unwrap();
@@ -314,7 +344,14 @@ impl Receipt {
                     _ => "com/index.js".into(),
                 }
             };
-            namespaces.entry(ns.to_owned()).or_insert(entry);
+            let bucket = match (export.api_surface, export.status) {
+                ("com", "unsafe_companion_only") => "comUnsafe",
+                (surface, _) => surface,
+            };
+            namespaces
+                .entry(ns.to_owned())
+                .or_default()
+                .insert(bucket, entry);
             verified.insert(export);
         }
         self.exports = verified;
@@ -340,7 +377,7 @@ impl Receipt {
         let contract = match &self.python_package {
             Some(_) => {
                 json!({"package":self.runtime,"abiVersion":package::PYTHON_RUNTIME_ABI_VERSION,
-                "requiredSubpaths":self.subpaths.iter().map(|s| s.replace('/',".")).collect::<Vec<_>>()})
+                "requiredSubpaths":self.subpaths})
             }
             None => {
                 json!({"package":self.runtime,"supportVersion":javascript::lifetime::WINRT_SUPPORT_VERSION,

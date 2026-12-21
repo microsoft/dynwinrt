@@ -291,8 +291,8 @@ pub(super) fn generate(
     let mut stale_files = Vec::new();
     for namespace in namespaces {
         let directory = namespace_directory(namespace)?;
-        let mut generated_namespace =
-            win32::generate_namespace(winmd, namespace, &runtime_import(import_name, &directory))?;
+        let runtime = runtime_import(import_name, &directory);
+        let mut generated_namespace = win32::generate_namespace(winmd, namespace, &runtime)?;
         if winappsdk {
             let relative = Path::new("win32").join(&directory);
             generated_namespace.js = super::winappsdk_output::javascript_registration(
@@ -316,6 +316,8 @@ pub(super) fn generate(
             return Err(format!("Duplicate Win32 exports in `{namespace}`"));
         }
         if let Some(r) = &mut receipt {
+            r.runtime_import(&win32::javascript::public_runtime_import(&runtime));
+            r.runtime_import(&win32::javascript::abi_runtime_import(&runtime));
             r.win32(
                 namespace,
                 &directory,

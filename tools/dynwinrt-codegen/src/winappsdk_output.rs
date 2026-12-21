@@ -852,6 +852,10 @@ pub(crate) fn owns(output: &OutputView<'_>, relative: &Path) -> Result<bool, Str
 }
 
 impl Bundle {
+    pub(crate) fn javascript_import(&self) -> String {
+        format!("{}/winappsdk", self.manifest.runtime_import)
+    }
+
     pub(crate) fn architectures(&self) -> BTreeSet<String> {
         self.manifest.configuration.dlls.keys().cloned().collect()
     }
@@ -881,9 +885,8 @@ impl Bundle {
                 );
             }
         } else {
-            let import =
-                serde_json::to_string(&format!("{}/winappsdk", self.manifest.runtime_import))
-                    .map_err(|error| format!("Invalid runtime import: {error}"))?;
+            let import = serde_json::to_string(&self.javascript_import())
+                .map_err(|error| format!("Invalid runtime import: {error}"))?;
             if package_uses_esm(output) {
                 let config_json =
                     serde_json::to_string(&self.manifest.configuration).map_err(|error| {

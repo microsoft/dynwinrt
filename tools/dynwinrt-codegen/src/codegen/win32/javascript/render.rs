@@ -741,7 +741,7 @@ fn replace_exact_module_basename(value: &str, from: &str, to: &str) -> Option<St
     (basename == from).then(|| format!("{prefix}{to}"))
 }
 
-fn public_runtime_import(runtime_import: &str) -> String {
+pub fn public_runtime_import(runtime_import: &str) -> String {
     if let Some(prefix) = runtime_import
         .strip_suffix("/win32/abi")
         .or_else(|| runtime_import.strip_suffix("/win32/unsafe"))
@@ -758,7 +758,7 @@ fn public_runtime_import(runtime_import: &str) -> String {
     }
 }
 
-fn abi_runtime_import(runtime_import: &str) -> String {
+pub fn abi_runtime_import(runtime_import: &str) -> String {
     if runtime_import.ends_with("/win32/abi") {
         runtime_import.to_string()
     } else if let Some(prefix) = runtime_import.strip_suffix("/win32/unsafe") {

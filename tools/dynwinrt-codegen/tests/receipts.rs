@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod common;
 mod support;
 
 use serde_json::Value;
@@ -224,7 +225,11 @@ fn repeated_namespaces_do_not_advertise_transitive_exports() {
     let namespaces = value["entrypoints"]["namespaces"].as_object().unwrap();
     assert_eq!(namespaces.len(), 2);
     for ns in ["Windows.Data.Json", "Windows.Foundation.Metadata"] {
-        assert!(dir.join(namespaces[ns].as_str().unwrap()).is_file());
+        assert_eq!(namespaces[ns], serde_json::json!({"winrt":"index.js"}));
+        assert!(
+            dir.join(namespaces[ns]["winrt"].as_str().unwrap())
+                .is_file()
+        );
         assert!(value["exports"].as_array().unwrap().iter().any(|e| {
             e["fullName"]
                 .as_str()
@@ -235,6 +240,189 @@ fn repeated_namespaces_do_not_advertise_transitive_exports() {
     assert!(value["exports"].as_array().unwrap().iter().all(|e| {
         namespaces.contains_key(e["fullName"].as_str().unwrap().rsplit_once('.').unwrap().0)
     }));
+}
+
+#[test]
+fn mixed_namespaces_resolve_each_surface_and_safety_level() {
+    let Some(winmd) = support::resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("receipt-mixed");
+    let xml = "Windows.Win32.Data.Xml.XmlLite";
+    let shell = "Windows.Win32.UI.Shell";
+    for lang in ["js", "py"] {
+        let dir = tmp.path().join(format!("mixed_{lang}"));
+        let receipt = json(
+            &generate(&winmd, &dir)
+                .args([
+                    "--json",
+                    "--lang",
+                    lang,
+                    "--target",
+                    &format!("{xml}:IXmlReader,IXmlWriter"),
+                    "--target",
+                    &format!("{shell}:ITaskbarList,Apis"),
+                ])
+                .output()
+                .unwrap(),
+        );
+        let namespaces = &receipt["entrypoints"]["namespaces"];
+        assert_eq!(namespaces[xml].as_object().unwrap().len(), 2);
+        assert_eq!(namespaces[shell].as_object().unwrap().len(), 2);
+        if lang == "py" {
+            assert_eq!(
+                receipt["runtimeContract"]["requiredSubpaths"],
+                serde_json::json!([
+                    "com",
+                    "com._projection_v1",
+                    "com.abi",
+                    "com.unsafe",
+                    "win32",
+                    "win32.abi"
+                ])
+            );
+        }
+        let mut checks = Vec::new();
+        for (ns, bucket, symbol) in [
+            (xml, "com", "IXmlWriter"),
+            (xml, "comUnsafe", "IXmlReaderUnsafe"),
+            (shell, "com", "ITaskbarList"),
+            (
+                shell,
+                "win32",
+                if lang == "py" {
+                    "assoc_is_dangerous"
+                } else {
+                    "assocIsDangerous"
+                },
+            ),
+        ] {
+            let entry = namespaces[ns][bucket].as_str().unwrap();
+            let export = receipt["exports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["symbol"] == symbol)
+                .unwrap();
+            let module = export["module"].as_str().unwrap();
+            let barrel = if lang == "py" {
+                dir.join(entry.strip_prefix("mixed_py.").unwrap().replace('.', "/"))
+                    .join("__init__.py")
+            } else {
+                dir.join(entry)
+            };
+            assert!(fs::read_to_string(barrel).unwrap().contains(symbol));
+            checks.push((entry, module, symbol));
+        }
+        // Codegen-only jobs do not build native bindings. When installed, resolve
+        // the barrel and leaf independently and compare the actual exported values.
+        let mut command = if lang == "js" {
+            let runtime = support::repo_root().join("bindings/js");
+            if !runtime.join("dist/winrt.js").is_file() {
+                eprintln!("Skipping live JS receipt imports: build bindings/js first");
+                continue;
+            }
+            let mut cmd = Command::new("node");
+            cmd.args([
+                "-e",
+                r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+fs.mkdirSync('node_modules/@microsoft', {recursive: true});
+fs.symlinkSync(process.argv[1], 'node_modules/@microsoft/dynwinrt', 'junction');
+for (const [entry, leaf, symbol] of JSON.parse(process.argv[2])) {
+  const value = require('./' + entry)[symbol];
+  assert.notEqual(value, undefined);
+  assert.equal(value, require('./' + leaf)[symbol]);
+}
+"#,
+            ])
+            .arg(runtime);
+            cmd
+        } else {
+            let mut cmd = Command::new(common::resolve_python());
+            cmd.args(["-c", r#"
+import importlib, importlib.util, json, sys
+if importlib.util.find_spec("dynwinrt") is None:
+    sys.exit(77)
+for entry, leaf, symbol in json.loads(sys.argv[1]):
+    assert getattr(importlib.import_module(entry), symbol) is getattr(importlib.import_module(leaf), symbol)
+"#]).env("PYTHONPATH", tmp.path());
+            cmd
+        };
+        let out = command
+            .current_dir(&dir)
+            .arg(serde_json::to_string(&checks).unwrap())
+            .output()
+            .unwrap();
+        if lang == "py" && out.status.code() == Some(77) {
+            eprintln!("Skipping live Python receipt imports: install dynwinrt first");
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn custom_runtime_subpaths_match_emitted_imports() {
+    let (Some(winmd), Some(native)) = (
+        support::resolve_windows_winmd(),
+        support::resolve_win32_winmd(),
+    ) else {
+        return;
+    };
+    let tmp = support::TempDir::new("receipt-runtime");
+    for (metadata, target, expected) in [
+        (&winmd, "Windows.Foundation:Uri", vec![]),
+        (&native, "Windows.Win32.UI.Shell:ITaskbarList", vec![]),
+        (&native, "Windows.Win32.Data.Xml.XmlLite:IXmlReader", vec![]),
+        (
+            &native,
+            "Windows.Win32.System.SystemInformation:Apis",
+            vec!["abi"],
+        ),
+    ] {
+        let dir = tmp.path().join(target.split_once(':').unwrap().1);
+        let receipt = json(
+            &generate(metadata, &dir)
+                .args([
+                    "--json",
+                    "--json-verbose",
+                    "--import-name",
+                    "custom-runtime",
+                    "--target",
+                    target,
+                ])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(receipt["runtimeContract"]["package"], "custom-runtime");
+        assert_eq!(
+            receipt["runtimeContract"]["requiredSubpaths"],
+            serde_json::json!(expected)
+        );
+        let mut imports = std::collections::BTreeSet::new();
+        for file in receipt["generatedFiles"].as_array().unwrap() {
+            let path = file.as_str().unwrap();
+            if !path.ends_with(".js") && !path.ends_with(".d.ts") {
+                continue;
+            }
+            let source = fs::read_to_string(dir.join(path)).unwrap();
+            for specifier in source
+                .split(['\'', '"'])
+                .filter(|s| s.starts_with("custom-runtime"))
+            {
+                imports.insert(specifier.to_owned());
+            }
+        }
+        let mut required = std::collections::BTreeSet::from(["custom-runtime".to_owned()]);
+        required.extend(expected.iter().map(|s| format!("custom-runtime/{s}")));
+        assert_eq!(imports, required, "{target}");
+    }
 }
 
 #[test]

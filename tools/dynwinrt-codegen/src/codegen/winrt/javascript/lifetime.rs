@@ -2222,6 +2222,14 @@ pub struct SupportCapabilities(std::collections::BTreeSet<&'static str>);
 
 pub const WINRT_SUPPORT_VERSION: u32 = 1;
 
+fn winrt_support_path() -> String {
+    format!("winrt-support/v{WINRT_SUPPORT_VERSION}")
+}
+
+pub fn support_subpath(runtime: &str) -> Option<String> {
+    (runtime == "@microsoft/dynwinrt").then(winrt_support_path)
+}
+
 impl SupportCapabilities {
     // Inspect emitted call sites, not runtime imports (which include unused types)
     // or the original metadata (which may contain unsupported signatures). Retained
@@ -2273,15 +2281,16 @@ impl SupportCapabilities {
             required.remove("structs");
         }
         let capabilities = serde_json::to_string(&required).unwrap();
+        let subpath = winrt_support_path();
         let mut js = match format {
             JavaScriptModuleFormat::Cjs => format!(
                 "'use strict';\n\
                      const runtime = require('@microsoft/dynwinrt');\n\
-                     const {{ createWinrtSupport }} = require('@microsoft/dynwinrt/winrt-support/v{WINRT_SUPPORT_VERSION}');\n",
+                     const {{ createWinrtSupport }} = require('@microsoft/dynwinrt/{subpath}');\n",
             ),
             JavaScriptModuleFormat::Esm => format!(
                 "import * as runtime from '@microsoft/dynwinrt';\n\
-                     import {{ createWinrtSupport }} from '@microsoft/dynwinrt/winrt-support/v{WINRT_SUPPORT_VERSION}';\n",
+                     import {{ createWinrtSupport }} from '@microsoft/dynwinrt/{subpath}';\n",
             ),
         };
         writeln!(

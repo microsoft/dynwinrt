@@ -1468,6 +1468,11 @@ fn run() -> Result<(), String> {
                 !com_interfaces.is_empty() || !com_coclasses.is_empty() || native_audio_completion;
             if let Some(r) = &mut receipt {
                 r.select(&winrt_namespaces, &class_requests, has_winrt_selection);
+                if lang == "js"
+                    && let Some(bundle) = &bootstrap
+                {
+                    r.runtime_import(&bundle.javascript_import());
+                }
             }
 
             if !win32_namespaces.is_empty() && !matches!(lang.as_str(), "js" | "py") {
@@ -6135,7 +6140,7 @@ fn write_lifetime_module_with_runtime_view(
     output.ensure_safe_destination("lifetime.js")?;
     output.ensure_safe_destination("lifetime.d.ts")?;
     let shim;
-    let js = if runtime_import == "@microsoft/dynwinrt" {
+    let js = if javascript::lifetime::support_subpath(runtime_import).is_some() {
         let mut capabilities = javascript::lifetime::SupportCapabilities::default();
         for (name, module) in &plan.modules {
             if matches!(name.as_str(), "lifetime" | "_runtime_classes") {

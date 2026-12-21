@@ -92,6 +92,11 @@ The version 1 `generate` receipt includes the resolved options and output direct
 `runtimeContract`, `entrypoints`, requested `exports` (not transitive dependencies),
 `importExamples`, `generatedFileCount`, `wheelPath`, and `warnings`. Check each
 export's `status`: `unsafe_companion_only` is not a safe COM binding.
+Each `entrypoints.namespaces[namespace]` maps the emitted `winrt`, `com`,
+`comUnsafe` and `win32` surfaces to their entrypoints. Only emitted keys
+appear, so safe and unsafe siblings can share a namespace without hiding
+each other. `runtimeContract.requiredSubpaths` lists imports relative to
+the runtime package (including declaration imports), excluding the root.
 File paths are relative to the output directory with `/` separators. Run JS
 examples from that directory; Python examples use the installed package name.
 
