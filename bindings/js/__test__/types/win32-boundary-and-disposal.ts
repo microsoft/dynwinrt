@@ -42,6 +42,17 @@ import {
 import type * as Win32Tier1 from '../../dist/win32.js'
 import type * as Win32AbiTier2 from '../../dist/win32-abi.js'
 
+{
+  using callback = DynWin32Unsafe.createCallback({ parameters: ['handle', 'pointer'], returnType: 'bool32' }, () => 0)
+  const address: bigint = callback.address
+  const error: string | null = callback.takeError()
+  void [address, error]
+  // @ts-expect-error void is not a parameter ABI
+  DynWin32Unsafe.createCallback({ parameters: ['void'], returnType: 'void' }, () => {})
+  // @ts-expect-error callbacks are not available on the safe facade
+  SafeDynWin32.createCallback({ parameters: [], returnType: 'void' }, () => {})
+}
+
 function bitmapUsage(dc: DynWin32Resource<'HDC'>, bitmap: DynWin32Resource<'HBITMAP'>): void {
   {
     using guard: DynWin32SelectedBitmap = selectBitmap(dc, bitmap)

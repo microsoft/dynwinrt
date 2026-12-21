@@ -37,8 +37,17 @@ from ..abi import (
 _native_win32: _Any = _import_module("dynwinrt.dynwinrt")._win32
 
 DynWin32Unsafe = _native_win32.DynWin32Unsafe
+DynWin32Callback = _native_win32.DynWin32Callback
+
+
+def create_callback(parameters, return_type, callback, *, fallback=0):
+    """Keep the result alive until all native callers have unregistered and drained."""
+    return _native_win32.create_callback(parameters, return_type, callback, fallback)
+
 
 __all__ = [
+    "DynWin32Callback",
+    "create_callback",
     "DynWin32Unsafe",
     "Win32Subsystem",
     "DynWin32",

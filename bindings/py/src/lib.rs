@@ -27,6 +27,7 @@ mod tracking;
 mod utf16;
 mod values;
 mod win32;
+mod win32_callback;
 mod win32_error;
 mod win32_io;
 mod win32_message_window;

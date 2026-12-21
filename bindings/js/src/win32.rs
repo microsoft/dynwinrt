@@ -26,6 +26,8 @@ mod bitmap;
 pub(super) mod boundary;
 #[path = "win32_call_error.rs"]
 mod call_error;
+#[path = "win32_callback.rs"]
+mod callback;
 #[path = "win32_input.rs"]
 mod input;
 #[path = "win32_io.rs"]
