@@ -23,7 +23,6 @@ const asyncAnswer: Promise<number> = support.withProjectedLifetimeScope(async ()
 declare const type: ProjectedType<runtime.WinRtObject>
 const view = support.projectAs(runtime.DynWinRtValue.nullValue(), type)
 unwrapNativeValue(view).release()
-support.unwrapNativeValue(view).release()
 // @ts-expect-error native window handles are not projected values
 unwrapNativeValue(123)
 const owner: ProjectedCompositionOwner | null = support.getCompositionOwner(view)

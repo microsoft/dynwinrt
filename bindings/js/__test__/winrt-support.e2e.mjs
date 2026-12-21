@@ -49,7 +49,6 @@ test('both entries check the actual addon against the generated contract', () =>
     ])
     const raw = runtime.DynWinRtValue.activationFactory('Windows.Foundation.Uri')
     api.unwrapNativeValue(raw).release()
-    api.createWinrtSupport(runtime, 1).unwrapNativeValue(raw).release()
     raw.release()
     assert.throws(() => api.unwrapNativeValue(raw), /released/)
     assert.equal(api.WINRT_SUPPORT_VERSION, 1)
@@ -475,7 +474,7 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
   typecheck('--declaration', '--emitDeclarationOnly')
   const entry = `import { createWinrtSupport, WINRT_SUPPORT_VERSION } from '@microsoft/dynwinrt/winrt-support/v1';
     import * as runtime from '@microsoft/dynwinrt';
-    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 44) throw Error('contract');`
+    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 43) throw Error('contract');`
   run('--input-type=module', '-e', entry)
   const bundle = (contents) =>
     buildSync({

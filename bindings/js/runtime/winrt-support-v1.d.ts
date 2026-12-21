@@ -81,7 +81,6 @@ export interface WinrtSupport {
   ): Array<T | null>
   /** Borrows the input. The returned view owns an independent reference. */
   projectAs<T extends WinRtObject>(value: DynWinRtValue | WinRtObject, type: ProjectedType<T>): T
-  unwrapNativeValue(value: DynWinRtValue | WinRtObject): DynWinRtValue
   releaseProjected(...values: Array<WinRtObject | DynWinRtValue | null | undefined>): void
   createProjectedLifetimeScope(): ProjectedLifetimeScope
   withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => PromiseLike<T>): Promise<T>
