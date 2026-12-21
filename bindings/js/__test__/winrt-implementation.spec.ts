@@ -737,6 +737,11 @@ test('reentrant calls, owner release and disposal do not deadlock or destroy act
     if (depth++ === 0) {
       const inner = toString.getString(view)
       owner.dispose()
+      t.true(owner.isClosed)
+      owner.release()
+      owner.disconnect()
+      owner.dispose()
+      t.throws(() => owner.toValue())
       return [DynWinRtValue.hstring(`outer:${inner}`)]
     }
     owner.release()

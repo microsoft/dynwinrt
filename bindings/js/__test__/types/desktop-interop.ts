@@ -22,6 +22,7 @@ import {
   createGraphicsCaptureItemForMonitor,
   unwrapNativeValue,
   enterWinappsdk,
+  findWinappsdkBootstrapDll,
   getDisplayIdFromMonitor,
   getIconFromIconId,
   getIconIdFromIcon,
@@ -51,6 +52,11 @@ function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: B
   createGraphicsCaptureItemForMonitor('1')
   // @ts-expect-error a numeric handle is not a WinRT object
   unwrapNativeValue(1n)
+
+  const dll: string | null = findWinappsdkBootstrapDll({ major: 2, minor: 2, arch: 'arm64', searchRoots: ['.'] })
+  if (dll) initWinappsdk(2, 2, dll)
+  // @ts-expect-error unsupported bootstrap architecture
+  findWinappsdkBootstrapDll({ arch: 'x86' })
   initializeWithWindow(value, 0x10000)
   initializeWithWindow(value, 0x10000n)
   initializeWithWindow(wrapper, hwndBuf)

@@ -495,6 +495,7 @@ def test_apartment_constants_name_the_ro_init_models():
                     with RoApartment(RO_INIT_MULTITHREADED):
                         pass
                 except OSError as error:
+                    assert "dedicated worker thread" in error.strerror
                     observed.append(error.winerror)
         except BaseException as error:
             errors.append(repr(error))

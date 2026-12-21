@@ -149,12 +149,14 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
 
 ## P3 — Developer experience & performance
 
-- [ ] **Auto-detect the WinAppSDK Bootstrap DLL for unpackaged apps**.
-      Initialization now returns a typed error when neither
-      `bootstrap_dll_path` nor `WINAPPSDK_BOOTSTRAP_DLL_PATH` is supplied, but
-      it does not search restored `~/.winapp/packages`,
-      `~/.nuget/packages/microsoft.windowsappsdk.*`, or installed framework
-      locations.
+- [x] **Opt-in WinAppSDK Bootstrap DLL discovery**. `findWinappsdkBootstrapDll`
+      and `find_winappsdk_bootstrap_dll` search local restores and package caches
+      without loading DLLs. Initialization remains explicit; installed framework
+      directories are not scanned.
+
+- [x] **Desktop HRESULT guidance**. JS and Python append remediation hints for
+      apartment, thread, package identity and class registration failures while
+      preserving the signed HRESULT and Windows description.
 
 - [ ] **JavaScript error message enrichment**. Preserve restricted WinRT error
       information alongside HRESULTs. Python already exposes the signed HRESULT

@@ -594,6 +594,8 @@ writeFacade('winrt', winrtExports, [
   '  readonly OnPackageIdentityNoop: 16',
   '}',
   'export type WinAppSdkInitializeOptions = number',
+  '/** Locate a candidate without loading it; version filters require a versioned path. */',
+  "export declare function findWinappsdkBootstrapDll(options?: { major?: number; minor?: number; arch?: 'x64' | 'arm64'; searchRoots?: readonly string[] }): string | null",
   '/** Full parameter bag for `initWinappsdk(options)` and `enterWinappsdk(options)`. */',
   'export interface WinAppSdkBootstrapOptions {',
   '  readonly major?: number',
@@ -1419,6 +1421,7 @@ function writeFacade(
     ...exports.map((value) => `module.exports.${value} = native.${value}`),
     ...(name === 'winrt' ? [
       "const winappsdkInternal = require('./winappsdk-internal.cjs')",
+      'module.exports.findWinappsdkBootstrapDll = winappsdkInternal.findWinappsdkBootstrapDll',
       'module.exports.initWinappsdk = winappsdkInternal.createInitializer(native.initWinappsdk)',
       'module.exports.enterWinappsdk = winappsdkInternal.createInitializer(native.enterWinappsdk)',
       'module.exports.WinAppSdkInitializeOptions = winappsdkInternal.WinAppSdkInitializeOptions',

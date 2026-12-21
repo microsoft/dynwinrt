@@ -10855,7 +10855,7 @@ pub(crate) mod tests {
             let outputs = Mutex::new(Some(dynwinrt::WinRTValue::Array(
                 dynwinrt::ArrayData::from_values(element, &[item]),
             )));
-            let mut host = WinRtImplementation::new(
+            let host = WinRtImplementation::new(
                 plan,
                 Arc::new(move |_, _, _| Ok(vec![outputs.lock().unwrap().take().unwrap()])),
                 None,
@@ -11494,7 +11494,7 @@ pub(crate) mod tests {
             .unwrap();
             let observed = Arc::new(Mutex::new(Vec::new()));
             let callback_observed = observed.clone();
-            let mut owner = WinRtImplementation::new(
+            let owner = WinRtImplementation::new(
                 plan,
                 Arc::new(move |_, slot, args| {
                     assert_eq!(slot, 6);
@@ -11717,7 +11717,7 @@ pub(crate) mod tests {
 
             let observed = Arc::new(Mutex::new(Vec::new()));
             let callback_observed = observed.clone();
-            let mut owner = WinRtImplementation::new(
+            let owner = WinRtImplementation::new(
                 plan,
                 Arc::new(move |_, slot, args| {
                     let gil = unsafe { pyo3::ffi::PyGILState_Check() };
@@ -12180,7 +12180,7 @@ pub(crate) mod tests {
             .unwrap();
 
             let worker_delegate = delegate.clone();
-            let mut owner = WinRtImplementation::new(
+            let owner = WinRtImplementation::new(
                 plan,
                 Arc::new(move |_, slot, args| {
                     invoke_python_callback_from_worker_thread(&worker_delegate);

@@ -48,22 +48,13 @@ struct Environment {
 struct ImplementationState {
   env_key: usize,
   id: u64,
-  native: RefCell<WinRtImplementation>,
+  native: WinRtImplementation,
 }
 
 impl crate::apartment_owners::ApartmentOwner for ImplementationState {
-  fn check(&self) -> napi::Result<()> {
-    self
-      .native
-      .try_borrow_mut()
-      .map(drop)
-      .map_err(|_| napi::Error::from_reason("Active WinRT implementation borrow"))
-  }
-
   fn disconnect(&self) -> napi::Result<()> {
     self
       .native
-      .borrow_mut()
       .dispose()
       .map_err(|error| napi::Error::from_reason(error.to_string()))?;
     forget_implementation(self.env_key, self.id);
@@ -97,7 +88,7 @@ fn environment(env: Env) -> napi::Result<Rc<Environment>> {
       .map(|(_, state)| state)
       .collect::<Vec<_>>();
     for state in states {
-      if let Err(error) = state.native.borrow_mut().dispose() {
+      if let Err(error) = state.native.dispose() {
         dynwinrt::diagnostics::stderr_ln!(
           "[dynwinrt] WinRT implementation environment cleanup: {error}"
         );
@@ -220,7 +211,7 @@ native_class! {
 
 impl Drop for DynWinRtImplementation {
   fn drop(&mut self) {
-    self.state.native.borrow_mut().release();
+    self.state.native.release();
   }
 }
 
@@ -293,7 +284,7 @@ impl DynWinRtImplementation {
     let state = Rc::new(ImplementationState {
       env_key,
       id,
-      native: RefCell::new(native),
+      native,
     });
     crate::apartment_owners::register(&state);
     environment
@@ -314,7 +305,6 @@ impl DynWinRtImplementation {
     self
       .state
       .native
-      .borrow()
       .to_value()
       .map(DynWinRTValue::new)
       .map_err(|error| binding_error(env, error))
@@ -323,7 +313,7 @@ impl DynWinRtImplementation {
   /// Drops only this owner's native reference. Retained views remain callable.
   #[napi]
   pub fn release(&self) {
-    self.state.native.borrow_mut().release();
+    self.state.native.release();
   }
 
   /// Disconnects callbacks on every view, retaining this owner's reference.
@@ -332,7 +322,6 @@ impl DynWinRtImplementation {
     self
       .state
       .native
-      .borrow()
       .disconnect()
       .map_err(|error| binding_error(env, error))
   }
@@ -341,24 +330,24 @@ impl DynWinRtImplementation {
   /// Repeated calls are harmless; an active callback may finish before cleanup.
   #[napi]
   pub fn dispose(&self, env: Env) -> napi::Result<()> {
-    forget_implementation(self.state.env_key, self.state.id);
     self
       .state
       .native
-      .borrow_mut()
       .dispose()
-      .map_err(|error| binding_error(env, error))
+      .map_err(|error| binding_error(env, error))?;
+    forget_implementation(self.state.env_key, self.state.id);
+    Ok(())
   }
 
   #[napi(getter)]
   pub fn is_closed(&self) -> bool {
-    self.state.native.borrow().is_closed()
+    self.state.native.is_closed()
   }
 
   /// Returns and clears the latest native dispatch/validation error.
   #[napi]
   pub fn take_error(&self) -> Option<String> {
-    self.state.native.borrow().take_error()
+    self.state.native.take_error()
   }
 }
 

@@ -4,12 +4,133 @@
 'use strict'
 
 const { createHash } = require('node:crypto')
-const { readFileSync, statSync } = require('node:fs')
-const { dirname, isAbsolute, join, resolve } = require('node:path')
-const { resolveUnpackedFile } = require('./asar.cjs')
+const { readFileSync, readdirSync, statSync } = require('node:fs')
+const os = require('node:os')
+const { basename, dirname, isAbsolute, join, resolve, sep } = require('node:path')
+const { findAsarUnpackedPath, isExistingDirectory, isExistingFile, resolveUnpackedFile } = require('./asar.cjs')
 
 const configurations = new Map()
 const dllName = 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
+
+// NuGet uses <id>/<version>; winapp also restores <id>.<version>.
+const sdkVersion =
+  /^(?:microsoft\.windowsappsdk(?:\.[a-z][\w-]*)*\.)?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([a-z0-9-]+(?:\.[a-z0-9-]+)*))?(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$/i
+
+function compareVersions(a, b) {
+  for (let i = 1; i <= 4; i++) {
+    const diff = BigInt(a[i] ?? 0) - BigInt(b[i] ?? 0)
+    if (diff) return diff > 0 ? 1 : -1
+  }
+  if (!a[5] || !b[5]) return Number(!a[5]) - Number(!b[5])
+  const left = a[5].split('.')
+  const right = b[5].split('.')
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const x = left[i]
+    const y = right[i]
+    if (x === y) continue
+    const numericX = /^\d+$/.test(x)
+    const numericY = /^\d+$/.test(y)
+    if (numericX !== numericY) return numericX ? -1 : 1
+    if (!numericX) return x > y ? 1 : -1
+    if (BigInt(x) !== BigInt(y)) return BigInt(x) > BigInt(y) ? 1 : -1
+  }
+  return left.length - right.length
+}
+
+function directories(root) {
+  const dir = findAsarUnpackedPath(root) ?? root
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || (entry.isSymbolicLink() && isExistingDirectory(join(dir, entry.name))))
+      .map((entry) => entry.name)
+      .sort()
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code)) return []
+    throw error
+  }
+}
+
+function findWinappsdkBootstrapDll(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Object.keys(options).some((key) => !['major', 'minor', 'arch', 'searchRoots'].includes(key))) {
+    throw new TypeError('Expected Windows App SDK discovery options: major, minor, arch, searchRoots')
+  }
+  const { major, minor, arch = process.arch, searchRoots = [] } = options
+  if (!['x64', 'arm64'].includes(arch)) throw new TypeError('arch must be x64 or arm64')
+  for (const value of [major, minor]) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 65535)) {
+      throw new TypeError('major and minor must be integers between 0 and 65535')
+    }
+  }
+  if (!Array.isArray(searchRoots) || searchRoots.some((root) => typeof root !== 'string' || !root.trim() || root.includes('\0'))) {
+    throw new TypeError('searchRoots must be an array of nonempty paths without NUL')
+  }
+
+  const native = join('runtimes', `win-${arch}`, 'native', dllName)
+  function candidate(file) {
+    const path = resolve(file)
+    if (!isExistingFile(findAsarUnpackedPath(path) ?? path)) return null
+    const parts = dirname(path).split(sep).reverse()
+    const target = /^(?:win-)?(x64|arm64|x86|arm)$/i.exec(parts[0].toLowerCase() === 'native' ? parts[1] : parts[0])
+    if (target && target[1].toLowerCase() !== arch) return null
+    if (major !== undefined || minor !== undefined) {
+      if (!path.toLowerCase().endsWith(sep + native.toLowerCase())) return null
+      const packageDir = parts[3]
+      if (!/^microsoft\.windowsappsdk/i.test(packageDir) && !/^microsoft\.windowsappsdk/i.test(parts[4])) return null
+      const version = sdkVersion.exec(packageDir)
+      if (!version || (major !== undefined && Number(version[1]) !== major) ||
+          (minor !== undefined && Number(version[2]) !== minor)) return null
+    }
+    return resolveUnpackedFile(path, 'Windows App SDK bootstrap DLL').path
+  }
+
+  function packages(caches) {
+    let best = null
+    for (const cache of caches) {
+      for (const id of directories(cache)) {
+        if (!/^microsoft\.windowsappsdk/i.test(id)) continue
+        const root = join(cache, id)
+        const versions = sdkVersion.test(id) ? [root] : directories(root).map((name) => join(root, name))
+        for (const dir of versions) {
+          const version = sdkVersion.exec(basename(dir))
+          if (!version || (best && compareVersions(version, best.version) <= 0)) continue
+          const path = candidate(join(dir, native))
+          if (path) best = { version, path }
+        }
+      }
+    }
+    return best?.path ?? null
+  }
+
+  const override = process.env.WINAPPSDK_BOOTSTRAP_DLL_PATH
+  const explicit = override && candidate(override)
+  if (explicit) return explicit
+  for (const root of searchRoots) {
+    const path = (basename(root).toLowerCase() === dllName.toLowerCase() ? candidate(root) : null)
+      ?? candidate(join(root, dllName)) ?? candidate(join(root, '.winapp', 'bin', arch, dllName))
+      ?? packages([join(root, '.winapp', 'packages')]) ?? candidate(join(root, native))
+      ?? packages([root])
+    if (path) return path
+  }
+  const executable = dirname(process.execPath)
+  const app = process.argv[1] ? dirname(resolve(process.argv[1])) : executable
+  for (const root of new Set([process.cwd(), app, executable])) {
+    const path = candidate(join(root, '.winapp', 'bin', arch, dllName)) ?? packages([join(root, '.winapp', 'packages')])
+    if (path) return path
+  }
+  const adjacent = candidate(join(executable, dllName))
+  if (adjacent) return adjacent
+  let home
+  try {
+    home = os.homedir()
+  } catch {
+    // A profile is optional for service accounts with an explicit NuGet cache.
+  }
+  const caches = home ? [join(home, '.winapp', 'packages')] : []
+  const nuget = process.env.NUGET_PACKAGES || (home && join(home, '.nuget', 'packages'))
+  if (nuget) caches.push(nuget)
+  return packages(caches)
+}
 
 function configuration(source, value) {
   const invalid = (reason) => new TypeError(`Invalid Windows App SDK configuration from ${source}: ${reason}`)
@@ -195,5 +316,6 @@ function createInitializer(initialize) {
 }
 
 module.exports.registerConfig = registerConfig
+module.exports.findWinappsdkBootstrapDll = findWinappsdkBootstrapDll
 module.exports.createInitializer = createInitializer
 module.exports.WinAppSdkInitializeOptions = WinAppSdkInitializeOptions

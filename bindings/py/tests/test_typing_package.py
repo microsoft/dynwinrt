@@ -17,9 +17,20 @@ def test_wheel_contains_typing_metadata():
     assert (package_dir / "auto_init.py").is_file()
 
 
-def test_installed_auto_init_module_is_typed(tmp_path):
+def test_installed_auto_init_and_bootstrap_discovery_are_typed(tmp_path):
     consumer = tmp_path / "consumer.py"
-    consumer.write_text("import dynwinrt.auto_init\n", encoding="utf-8")
+    consumer.write_text(
+        """
+import dynwinrt.auto_init
+from pathlib import Path
+from typing import assert_type
+from dynwinrt import find_winappsdk_bootstrap_dll
+
+assert_type(find_winappsdk_bootstrap_dll(major=2, minor=2, arch="arm64", search_roots=[Path(".")]), str | None)
+find_winappsdk_bootstrap_dll(arch="x86")  # type: ignore[arg-type]
+""",
+        encoding="utf-8",
+    )
     result = subprocess.run(
         [sys.executable, "-m", "mypy", "--strict", "--no-incremental",
          "--cache-dir", str(tmp_path / "cache"), str(consumer)],

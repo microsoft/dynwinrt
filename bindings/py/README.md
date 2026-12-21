@@ -1263,6 +1263,13 @@ bootstrap = init_winappsdk(2, 5, bootstrap_dll_path=bootstrap_dll)
 `WINAPPSDK_BOOTSTRAP_DLL_PATH`. Installed generated packages never alter that
 explicit two-version-argument path.
 
+For an opt-in filesystem search, call `dynwinrt.find_winappsdk_bootstrap_dll(
+major=1, minor=8, arch="x64", search_roots=["."])`. All arguments are optional.
+It returns an absolute path or `None` without loading the DLL or changing
+`init_winappsdk`. Version filters skip unversioned paths. Verify the candidate
+before passing it as `bootstrap_dll_path`.
+See [search order and HRESULT hints](../../docs/guides/troubleshooting.md#find-a-restored-bootstrap-dll-without-loading-it).
+
 When bindings were generated with the paired
 [`--winappsdk-version` / `--winappsdk-bootstrap-path` options](../../tools/dynwinrt-codegen/python/README.md#windows-app-sdk-configuration),
 install their package normally or editable. The same initializer can then discover
