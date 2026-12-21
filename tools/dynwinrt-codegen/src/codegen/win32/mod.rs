@@ -36,6 +36,15 @@ use crate::win32_metadata::RawApis;
 pub use javascript::{GeneratedOutput, OmittedFunction, ProjectionResult};
 pub use python::{GeneratedPyOutput, PyProjectionResult};
 
+pub fn validate_container(namespace: &str, name: &str) -> Result<(), String> {
+    if name != "Apis" {
+        return Err(format!(
+            "Flat Win32 generation currently supports Apis containers, not {namespace}.{name}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn generate_apis_py_files(raw: &RawApis) -> (GeneratedPyOutput, Vec<OmittedFunction>) {
     python::generate_apis_files(raw)
 }
