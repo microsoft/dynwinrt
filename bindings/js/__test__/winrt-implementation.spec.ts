@@ -395,7 +395,7 @@ test('scalar and enum ABI aliases survive synchronous callbacks without JS numer
     type: DynWinRtType
     value: DynWinRtValue
     read(value: DynWinRtValue): unknown
-    expected: unknown
+    expected: number | boolean | bigint
   }> = [
     { type: DynWinRtType.boolType(), value: DynWinRtValue.boolValue(true), read: (v) => v.toBool(), expected: true },
     { type: DynWinRtType.i8Type(), value: DynWinRtValue.i8Value(-12), read: (v) => v.toNumber(), expected: -12 },
@@ -461,7 +461,15 @@ test('scalar and enum ABI aliases survive synchronous callbacks without JS numer
   })
   const view = viewOf(owner, type.iid())
   cases.forEach(({ value, read, expected }, index) => {
-    t.is(read(type.method(index + 6).invoke(view, [value])), expected)
+    const method = type.method(index + 6)
+    t.is(read(method.invoke(view, [value])), expected)
+    t.is(read(method.invoke(view, [expected])), expected)
+    t.is(read(method.invokeAll(view, [expected])[0]), expected)
+    if (typeof expected === 'bigint') {
+      for (const invalid of [Number.MAX_SAFE_INTEGER + 1, 1n << 64n, -(1n << 63n) - 1n]) {
+        t.throws(() => method.invoke(view, [invalid]), { instanceOf: TypeError, message: /argument 0/ })
+      }
+    }
   })
   type.method(setterSlot).setU32(view, 0xffffffff)
   for (const invalid of [-1, 2 ** 32, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -469,6 +477,42 @@ test('scalar and enum ABI aliases survive synchronous callbacks without JS numer
   }
   owner.dispose()
   view.release()
+})
+
+test('plain WinRT inputs preserve UTF-16, null and mixed wrappers without JS boxing', (t) => {
+  const signature = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring()).addIn(DynWinRtType.object()).addIn(DynWinRtType.i32())
+    .addOut(DynWinRtType.hstring()).addOut(DynWinRtType.i32())
+  const { type, plan } = fixture('11533a80-7a20-4236-9882-5e137004dbe3', [
+    { name: 'Echo', vtableIndex: 6, signature },
+  ], 'Tests.IPlainInputs')
+  let calls = 0
+  const owner = DynWinRtImplementation.create([plan], (_index, _slot, args) => {
+    calls++
+    t.true(args[1].isNull())
+    return [args[0], args[2]]
+  })
+  const view = viewOf(owner, type.iid())
+  const method = type.method(6)
+  const text = 'hello \u{1f30d}\0\ud800X\udfff'
+  const wrapped = DynWinRtValue.i32(42)
+  try {
+    t.is(method.invoke(view, [text, null, 42]).toString(), text)
+    const values = method.invokeAll(view, [text, null, wrapped])
+    t.is(values[0].toString(), text)
+    t.is(values[1].toNumber(), 42)
+    for (const invalid of [NaN, Infinity, 1.5, 2 ** 31, true, '42', 42n]) {
+      t.throws(() => method.invoke(view, [text, null, invalid]), { instanceOf: TypeError, message: /argument 2.*I32/ })
+    }
+    t.throws(() => method.invokeAll(view, [text, false, 0]), { message: /argument 1.*Object/ })
+    t.throws(() => method.invoke(view, [null, null, 0]), { message: /argument 0.*HString/ })
+    wrapped.release()
+    t.throws(() => method.invokeAll(view, [text, null, wrapped]), { message: /released/i })
+    t.is(calls, 2)
+  } finally {
+    owner.dispose()
+    view.release()
+  }
 })
 
 test('recursive structs and arrays retain their HSTRING and interface fields', (t) => {

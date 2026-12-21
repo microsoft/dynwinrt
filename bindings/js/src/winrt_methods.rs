@@ -9,8 +9,8 @@ use crate::{
   DynWinRtOverrideInterfaceSpec, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{Array, BigInt, Either, Function, PromiseRaw, Unknown},
-  Env,
+  bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Function, PromiseRaw, Unknown},
+  Env, ValueType,
 };
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, GUID};
@@ -200,6 +200,112 @@ fn checked_winrt_args(args: &[&DynWinRTValue]) -> napi::Result<Vec<dynwinrt::Win
     .collect()
 }
 
+enum Input<'a> {
+  Wrapped(&'a DynWinRTValue),
+  Plain(dynwinrt::WinRTValue),
+}
+
+impl<'a> Input<'a> {
+  fn wrapped(&self) -> Option<&'a DynWinRTValue> {
+    match self {
+      Self::Wrapped(value) => Some(value),
+      Self::Plain(_) => None,
+    }
+  }
+
+  fn into_value(self) -> napi::Result<dynwinrt::WinRTValue> {
+    match self {
+      Self::Wrapped(value) => value.clone_checked_winrt_value(),
+      Self::Plain(value) => Ok(value),
+    }
+  }
+}
+
+fn read_inputs<'a>(
+  env: Env,
+  method: &dynwinrt::MethodHandle,
+  args: Array<'a>,
+) -> napi::Result<Vec<Input<'a>>> {
+  let mut types = method.in_param_types();
+  let mut inputs = Vec::new();
+  for index in 0..args.len() {
+    let item = args
+      .get::<Unknown>(index)?
+      .ok_or_else(|| napi::Error::from_reason("Missing WinRT value"))?;
+    let typ = types.next();
+    let kind = item.get_type()?;
+    let input = if kind == ValueType::Object {
+      // The array element's local handle roots this checked native reference for the call.
+      Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
+        crate::winrt_error::throw_type_error(
+          env,
+          format!(
+            "argument {index}: expected DynWinRtValue for {:?}: {}",
+            typ.map(|t| t.kind()),
+            e.reason
+          ),
+        )
+      })?)
+    } else {
+      let typ = typ.ok_or_else(|| {
+        crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
+      })?;
+      Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
+        crate::winrt_error::throw_type_error(
+          env,
+          format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
+        )
+      })?)
+    };
+    inputs.push(input);
+  }
+  Ok(inputs)
+}
+
+fn plain_value(
+  typ: &dynwinrt::TypeHandle,
+  item: Unknown,
+  kind: ValueType,
+) -> napi::Result<dynwinrt::WinRTValue> {
+  use crate::js_numbers::*;
+  use dynwinrt::{TypeKind::*, WinRTValue as V};
+  use ValueType as Js;
+  let invalid = || napi::Error::from_reason("incompatible input; use an explicit DynWinRtValue");
+  Ok(match (typ.kind(), kind) {
+    (Bool, Js::Boolean) => V::Bool(bool::from_unknown(item)?),
+    (HString, Js::String) => V::HString(JsHString::from_unknown(item)?.0),
+    (Object | Interface(_) | Delegate(_) | RuntimeClass(_) | Parameterized(_), Js::Null) => V::Null,
+    (I64, Js::BigInt | Js::Number) => V::I64(js_i64(Either::from_unknown(item)?, "i64")?),
+    (U64, Js::BigInt | Js::Number) => V::U64(js_u64(Either::from_unknown(item)?, "u64")?),
+    (expected, Js::Number) => {
+      let n = f64::from_unknown(item)?;
+      match expected {
+        I8 => V::I8(js_i8(n, "i8")?),
+        U8 => V::U8(js_u8(n, "u8")?),
+        I16 => V::I16(js_i16(n, "i16")?),
+        U16 | Char16 => V::U16(js_u16(n, "u16")?),
+        I32 => V::I32(js_i32(n, "i32")?),
+        U32 => V::U32(js_u32(n, "u32")?),
+        HResult => V::HResult(windows::core::HRESULT(js_i32(n, "HRESULT")?)),
+        Enum(_) => {
+          let value = if typ.underlying_kind() == U32 {
+            i64::from(js_u32(n, "enum")?)
+          } else {
+            i64::from(js_i32(n, "enum")?)
+          };
+          typ
+            .enum_value(value)
+            .map_err(|e| napi::Error::from_reason(e.message()))?
+        }
+        F32 => V::F32(js_f32(n, "f32")?),
+        F64 => V::F64(n),
+        _ => return Err(invalid()),
+      }
+    }
+    _ => return Err(invalid()),
+  })
+}
+
 #[inline]
 fn invoke_single_or_first(
   handle: &dynwinrt::MethodHandle,
@@ -284,31 +390,36 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
+    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = crate::winrt_array::read_values(args)?;
+    let args = read_inputs(env, &self.0, args)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
-    let _leases = com_value::collect_invocation_leases(&args)?;
+    let _leases = com_value::invocation_leases(args.iter().filter_map(Input::wrapped))?;
     let result = match args.as_slice() {
       [] => invoke_single_or_first(&self.0, raw, &[]),
-      [arg0] => {
+      [Input::Plain(value)] => invoke_single_or_first(&self.0, raw, std::slice::from_ref(value)),
+      [Input::Wrapped(arg0)] => {
         // Borrow under `ActiveBorrowGuard` (zero COM AddRef/Release) while
         // pinning physical lifetime across any synchronous JS reentrant `arg.release()`.
         let borrowed_arg = arg0.borrow_checked_winrt_value()?;
         invoke_single_or_first(&self.0, raw, std::slice::from_ref(&*borrowed_arg))
       }
-      [arg0, arg1] => {
+      [Input::Wrapped(arg0), Input::Wrapped(arg1)] => {
         let owned_args = [
           arg0.clone_checked_winrt_value()?,
           arg1.clone_checked_winrt_value()?,
         ];
         invoke_single_or_first(&self.0, raw, &owned_args)
       }
-      many => {
-        let wrt_args = checked_winrt_args(many)?;
+      _ => {
+        let wrt_args = args
+          .into_iter()
+          .map(Input::into_value)
+          .collect::<napi::Result<Vec<_>>>()?;
         invoke_single_or_first(&self.0, raw, &wrt_args)
       }
     }
@@ -347,15 +458,19 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
+    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = crate::winrt_array::read_values(args)?;
+    let args = read_inputs(env, &self.0, args)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
-    let _leases = com_value::collect_invocation_leases(&args)?;
-    let wrt_args = checked_winrt_args(&args)?;
+    let _leases = com_value::invocation_leases(args.iter().filter_map(Input::wrapped))?;
+    let wrt_args = args
+      .into_iter()
+      .map(Input::into_value)
+      .collect::<napi::Result<Vec<_>>>()?;
     let results = self
       .0
       .invoke(raw, &wrt_args)

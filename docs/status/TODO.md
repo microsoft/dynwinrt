@@ -163,7 +163,7 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       through `.winerror` and includes restricted error text when Windows
       provides it.
 
-- [ ] **Value-type inputs to `invoke()`**. `invoke()` currently requires `DynWinRtValue` wrappers per argument (`+~0.6-1.6 µs / arg`). Accept raw JS values (`number`/`string`/`bool`) and dispatch via `in_param_types()` on `MethodHandle`.
+- [x] **Value-type inputs to `invoke()`**. WinRT `invoke()` and `invokeAll()` use `MethodHandle::in_param_types()` to convert plain JS inputs without per-argument JS wrappers. Flat Win32 `invoke()` uses its bound parameter descriptors.
 
 - [ ] **Stack-allocated return path**. `Ok(vec![out])` heap-allocates per call. `SmallVec<[WinRTValue; 2]>` for the common single-out shape.
 

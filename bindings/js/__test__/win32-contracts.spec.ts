@@ -619,6 +619,57 @@ cleanupNativeTest('Win32 cleanup failure native owners survive transport, retrie
   t.regex(child.stdout, /PASS Win32 cleanup error native recovery and lifetime/)
 })
 
+test('Win32 plain inputs follow the bound slot and never infer pointer addresses', (t) => {
+  const spec = {
+    dll: 'kernel32.dll', entryPoint: 'MulDiv', returnType: 'i32',
+    parameters: Array.from({ length: 3 }, () => ({ type: 'i32', direction: 'in' })),
+  }
+  for (const fn of [DynWin32Function.bind(spec), DynWin32Unsafe.bind(spec)]) {
+    t.is(DynWin32.toNumber(fn.invoke([6, 7, 2]).returnValue!), 21)
+    t.is(DynWin32.toNumber(fn.invoke([6, DynWin32.i32(7), 2]).returnValue!), 21)
+    for (const bad of [NaN, Infinity, 1.5, 2 ** 31, -(2 ** 31) - 1, false, 1n, null]) {
+      t.throws(() => fn.invoke([6, bad, 2]), { instanceOf: TypeError, message: /argument 1.*I32/ })
+    }
+  }
+  const length = DynWin32Unsafe.bind({
+    ...spec, entryPoint: 'lstrlenW', parameters: [{ type: 'pointer', direction: 'in' }],
+  })
+  t.is(DynWin32.toNumber(length.invoke([Buffer.from('hello\0', 'utf16le')]).returnValue!), 5)
+  t.is(DynWin32.toNumber(length.invoke([DynWin32.wideString('hello')]).returnValue!), 5)
+  for (const bad of [0, 0n, null]) {
+    t.throws(() => length.invoke([bad]), { instanceOf: TypeError, message: /argument 0.*Pointer/ })
+  }
+  const moduleHandle = DynWin32Unsafe.bind({
+    ...spec, entryPoint: 'GetModuleHandleW', returnType: 'handle',
+    parameters: [{ type: 'pointer', direction: 'in', nullable: true }],
+  })
+  t.not(DynWin32.toBigint(moduleHandle.invoke([null]).returnValue!), 0n)
+  const isWindow = (nullable: boolean) => DynWin32Unsafe.bind({
+    dll: 'user32.dll', entryPoint: 'IsWindow', returnType: 'bool32',
+    parameters: [{ type: 'handle', direction: 'in', nullable }],
+  })
+  for (const handle of [0, 0n, null, undefined]) {
+    t.false(DynWin32.toBoolean(isWindow(true).invoke([handle]).returnValue!))
+  }
+  for (const bad of [null, undefined, -1, -1n, 2 ** 53, 1n << 64n]) {
+    t.throws(() => isWindow(false).invoke([bad]), { instanceOf: TypeError, message: /argument 0.*Handle/ })
+  }
+})
+
+test('Win32 plain integers preserve wide bits and reject overflow before dispatch', (t) => {
+  const mask = DynWin32Unsafe.bind({
+    dll: 'kernel32.dll', entryPoint: 'VerSetConditionMask', returnType: 'u64',
+    parameters: ['u64', 'u32', 'u8'].map(type => ({ type, direction: 'in' })),
+  })
+  for (const input of [8, 1n << 56n]) {
+    const wrapped = mask.invoke([DynWin32.u64(BigInt(input)), DynWin32.u32(1), DynWin32.u8(1)])
+    t.is(DynWin32.toBigint(mask.invoke([input, 1, 1]).returnValue!), DynWin32.toBigint(wrapped.returnValue!))
+  }
+  for (const args of [[-1n, 1, 1], [1n << 64n, 1, 1], [2 ** 53, 1, 1], [0, -1, 1], [0, 1, 256]]) {
+    t.throws(() => mask.invoke(args), { instanceOf: TypeError })
+  }
+})
+
 test('Win32 invocation errors without cleanup retain their messages and user-thrown values', (t) => {
   const mulDiv = DynWin32Function.bind({
     dll: 'kernel32.dll',
