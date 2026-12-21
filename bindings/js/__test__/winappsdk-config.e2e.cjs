@@ -44,6 +44,51 @@ function runtime(t) {
   return { ...helpers, init, calls }
 }
 
+test('discovery ranks matching packages without registering or loading a DLL', (t) => {
+  const { findWinappsdkBootstrapDll: find, init, calls } = runtime(t)
+  const { root } = fixture(t)
+  const cache = join(root, '.winapp', 'packages')
+  function install(id, arch = 'x64') {
+    const dir = join(cache, id, 'runtimes', `win-${arch}`, 'native')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, dllName)
+    writeFileSync(path, 'not a DLL')
+    return path
+  }
+  const opts = { searchRoots: [root], arch: 'x64' }
+  install(join('microsoft.windowsappsdk', '1.8.9'))
+  const preview = install(join('microsoft.windowsappsdk', '1.8.10-preview.10'))
+  install('Microsoft.WindowsAppSDK.Foundation.1.8.10-preview.2')
+  assert.equal(find(opts), preview)
+  const stable = install('Microsoft.WindowsAppSDK.Foundation.1.8.10')
+  const newer = install('Microsoft.WindowsAppSDK.2.2.1')
+  install('Microsoft.WindowsAppSDK.3.0.0', 'arm64')
+  assert.equal(find(opts), newer)
+  process.env[environment] = newer
+  assert.equal(find({ ...opts, major: 1, minor: 8 }), stable)
+  assert.equal(find({ ...opts, major: 65535 }), null)
+  assert.throws(() => find({ arch: 'x86' }), /arch/)
+  assert.throws(() => find({ minor: -1 }), /minor/)
+  assert.throws(() => init(), /No generated Windows App SDK configuration/)
+  assert.deepEqual(calls, [])
+})
+
+test('discovery respects overrides and resolves physical Electron unpacked paths', (t) => {
+  const { findWinappsdkBootstrapDll: find } = runtime(t)
+  const { root } = fixture(t)
+  const archive = join(root, 'app.asar')
+  writeFileSync(archive, '')
+  const dir = join(`${archive}.unpacked`, '.winapp', 'bin', 'arm64')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, dllName), '')
+  const opts = { searchRoots: [archive], arch: 'arm64' }
+  process.env[environment] = join(root, 'missing.dll')
+  assert.equal(find(opts), join(dir, dllName))
+  process.env[environment] = join(root, dllName)
+  writeFileSync(process.env[environment], '')
+  assert.equal(find(opts), process.env[environment])
+})
+
 test('missing configuration and partial versions fail without initializing', (t) => {
   const { init, calls } = runtime(t)
   assert.throws(() => init(), /No generated Windows App SDK configuration/)

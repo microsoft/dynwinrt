@@ -168,10 +168,55 @@ STA later. Importing `dynwinrt` / `@microsoft/dynwinrt` never initializes COM.
 > intentionally requires an **explicit** `bootstrap_dll_path`,
 > `WINAPPSDK_BOOTSTRAP_DLL_PATH`, or a SHA-256-verified generated-package
 > bootstrap configuration (`dynwinrt.winappsdk` entry point in Python,
-> `@microsoft/dynwinrt/winappsdk` registration in JS). It deliberately does
+> `@microsoft/dynwinrt/winappsdk` registration in JS). Initialization does
 > **not** scan `~/.nuget/packages` or system directories at runtime so an
 > application cannot silently load an unverified or mismatched
 > `Microsoft.WindowsAppRuntime.Bootstrap.dll`.
+
+### Find a restored Bootstrap DLL without loading it
+
+```js
+const { findWinappsdkBootstrapDll } = require('@microsoft/dynwinrt')
+console.log(findWinappsdkBootstrapDll({ major: 1, minor: 8, searchRoots: ['.'] }))
+```
+
+```python
+from dynwinrt import find_winappsdk_bootstrap_dll
+print(find_winappsdk_bootstrap_dll(major=1, minor=8, search_roots=["."]))
+```
+
+These opt-in helpers return an absolute path or `null` / `None`. They do not
+load a DLL, verify its contents, register configuration, or change later
+initialization. Check that the path, version and architecture are trusted before
+passing the result explicitly to the initializer. For deployment prefer a
+digest-verified generated bundle.
+
+1. An existing `WINAPPSDK_BOOTSTRAP_DLL_PATH` wins if it matches the filters.
+2. Custom roots are tried in order: the DLL itself or directly inside the root,
+   `.winapp/bin/<arch>`, `.winapp/packages`, `runtimes/win-<arch>/native`,
+   then the root as a package cache.
+3. The working, script and executable directories are checked for `.winapp/bin/<arch>`
+   and `.winapp/packages`, then the directory beside the executable for the DLL.
+4. Across `~/.winapp/packages` and `NUGET_PACKAGES` (default `~/.nuget/packages`),
+   the highest matching `Microsoft.WindowsAppSDK*` package version with a
+   `runtimes/win-<arch>/native` DLL wins. Versions compare numerically, with a
+   stable release ahead of its prereleases. Equal versions use cache order,
+   then sorted directory names.
+
+`arch` defaults to the running process (`x64` or `arm64` only). Architecture
+is inferred from the layout, not the binary. Either `major` or `minor` can be
+specified independently; filtered searches skip unversioned paths, including
+environment overrides and ordinary `.winapp/bin` copies. Omit both filters to
+include those files. Electron needs the DLL unpacked beside its ASAR archive.
+
+### Desktop HRESULT hints
+
+Use the signed `error.hresult` (JS) or `exc.winerror` (Python) for programmatic
+checks. The bindings append guidance to the Windows description for
+`CO_E_NOTINITIALIZED` (initialize the apartment), `RPC_E_CHANGED_MODE` (avoid
+mixing STA and MTA), `RPC_E_WRONG_THREAD` (dispatch to the owner),
+`APPMODEL_ERROR_NO_PACKAGE` (provide identity or use a desktop alternative),
+and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
 
 ### `Windows App SDK bootstrap DLL path is required` or `No generated Windows App SDK configuration is installed`
 

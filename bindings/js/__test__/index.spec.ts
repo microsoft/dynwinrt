@@ -292,6 +292,7 @@ test('package facades exactly partition native exports', (t) => {
     'WinAppSdkInitializeOptions',
     'WinRtPropertyValue',
     'dateToWinrtDateTime',
+    'findWinappsdkBootstrapDll',
     'isTypedPropertyValue',
     'msToWinrtTimeSpan',
     'objectValueView',

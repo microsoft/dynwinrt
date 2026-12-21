@@ -7,6 +7,30 @@ use napi::{
   bindgen_prelude::{JsObjectValue, Object},
   sys, Env, Property, PropertyAttributes,
 };
+use windows::core::HRESULT;
+use windows::Win32::Foundation::{
+  CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, RPC_E_WRONG_THREAD,
+};
+
+const NO_PACKAGE: HRESULT = HRESULT(0x80073D54u32 as i32);
+
+fn with_hint(code: i32, mut message: String) -> String {
+  let hint = match HRESULT(code) {
+    CO_E_NOTINITIALIZED => "Initialize COM/WinRT on this thread with enterRoApartment() (use RO_INIT_SINGLETHREADED for UI threads).",
+    RPC_E_CHANGED_MODE => "Do not mix STA and MTA on one thread; use a dedicated worker thread for a different apartment model.",
+    RPC_E_WRONG_THREAD => "Dispatch the call back to the object's owning UI/STA thread.",
+    NO_PACKAGE => "Provide package identity with MSIX or sparse package registration, or use an unpackaged alternative such as GetForWindow where supported.",
+    REGDB_E_CLASSNOTREG => "For an unregistered class, initialize the Windows App SDK with initWinappsdk() or register the component directory with addComponentDllDirectory().",
+    _ => return message,
+  };
+  if !message.contains(hint) {
+    if !message.is_empty() {
+      message.push(' ');
+    }
+    message.push_str(hint);
+  }
+  message
+}
 
 pub(crate) const CODE_GENERIC_FAILURE: &str = "GenericFailure";
 pub(crate) const CODE_WINRT_CANCELED: &str = "ERR_WINRT_CANCELED";
@@ -45,7 +69,7 @@ impl WinRtErrorPayload {
 
   pub(crate) fn from_hresult(hresult: i32, message: impl Into<String>) -> Self {
     Self {
-      message: message.into(),
+      message: with_hint(hresult, message.into()),
       hresult: Some(hresult),
       code: Some(CODE_GENERIC_FAILURE),
     }
@@ -53,7 +77,7 @@ impl WinRtErrorPayload {
 
   pub(crate) fn from_hresult_async(hresult: i32, message: impl Into<String>) -> Self {
     Self {
-      message: message.into(),
+      message: with_hint(hresult, message.into()),
       hresult: Some(hresult),
       code: None,
     }
@@ -126,6 +150,34 @@ impl WinRtErrorPayload {
       }
       other => Self::generic_async(format!("Async operation failed: {}", other.message())),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn hresult_guidance_preserves_signed_code_and_description_once() {
+    for (code, action) in [
+      (0x800401F0u32, "enterRoApartment"),
+      (0x80010106, "dedicated worker"),
+      (0x8001010E, "owning UI/STA"),
+      (0x80073D54, "sparse package"),
+      (0x80040154, "addComponentDllDirectory"),
+    ] {
+      let hr = code as i32;
+      let error = windows::core::Error::from_hresult(HRESULT(hr));
+      let sync = WinRtErrorPayload::from_windows(error.clone());
+      let queued = WinRtErrorPayload::from_windows_async(error.clone());
+      assert_eq!(sync.hresult, Some(hr));
+      assert_eq!(queued.hresult, Some(hr));
+      assert!(sync.message.starts_with(&error.message()));
+      assert!(sync.message.contains(action));
+      assert_eq!(queued.message, sync.message);
+      assert_eq!(with_hint(hr, sync.message.clone()), sync.message);
+    }
+    assert_eq!(with_hint(-1, "original".into()), "original");
   }
 }
 

@@ -12,6 +12,7 @@ from ._contract import (
 )
 from ._winappsdk import (
     WinAppSDKInitializeOptions as WinAppSDKInitializeOptions,
+    find_winappsdk_bootstrap_dll as find_winappsdk_bootstrap_dll,
     init_winappsdk as init_winappsdk,
 )
 
@@ -40,6 +41,7 @@ __all__ = [
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
     "WinAppSDKInitializeOptions",
+    "find_winappsdk_bootstrap_dll",
 ]
 
 

@@ -4,19 +4,39 @@
 use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyOSError, PyRuntimeError};
 use pyo3::prelude::*;
-use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
+use windows::Win32::Foundation::{
+    CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, RPC_E_WRONG_THREAD,
+};
 use windows::core::HRESULT;
 
 #[cfg(test)]
 pub(crate) static UNRAISABLE_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Guidance appended to the Windows description of specific HRESULTs.
-const HRESULT_HINTS: &[(HRESULT, &str)] = &[(
-    CO_E_NOTINITIALIZED,
-    "COM/WinRT is not initialized on this thread; ordinary WinRT APIs initialize \
+const HRESULT_HINTS: &[(HRESULT, &str)] = &[
+    (
+        CO_E_NOTINITIALIZED,
+        "COM/WinRT is not initialized on this thread; ordinary WinRT APIs initialize \
      an implicit MTA automatically, or use `with dynwinrt.RoApartment():` \
      (`RO_INIT_SINGLETHREADED` for STA/UI threads) when explicit apartment control is needed.",
-)];
+    ),
+    (
+        RPC_E_CHANGED_MODE,
+        "Do not mix STA and MTA on one thread; use a dedicated worker thread for a different apartment model.",
+    ),
+    (
+        RPC_E_WRONG_THREAD,
+        "Dispatch the call back to the object's owning UI/STA thread.",
+    ),
+    (
+        HRESULT(0x80073D54u32 as i32),
+        "Provide package identity with MSIX or sparse package registration, or use an unpackaged alternative such as GetForWindow where supported.",
+    ),
+    (
+        REGDB_E_CLASSNOTREG,
+        "For an unregistered class, initialize the Windows App SDK with init_winappsdk() or register the component directory with add_component_dll_directory().",
+    ),
+];
 
 fn hresult_hint(code: HRESULT) -> Option<&'static str> {
     HRESULT_HINTS
@@ -91,11 +111,9 @@ fn windows_error(error: windows::core::Error, context: Option<&str>) -> PyErr {
     };
     // A hint explains how to fix the failure; it never changes the error.
     let message = match hresult_hint(error.code()) {
-        Some(hint) => match description.trim_end() {
-            "" => hint.to_owned(),
-            text => format!("{text} {hint}"),
-        },
-        None => description,
+        Some(hint) if description.is_empty() => hint.to_owned(),
+        Some(hint) if !description.contains(hint) => format!("{description} {hint}"),
+        _ => description,
     };
     // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
     PyOSError::new_err((0, message, Option::<String>::None, error.code().0))
@@ -141,6 +159,30 @@ mod tests {
             value.getattr("errno").unwrap().extract().unwrap(),
             value.getattr("strerror").unwrap().extract().unwrap(),
         )
+    }
+
+    #[test]
+    fn desktop_errors_preserve_signed_code_and_description_once() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (code, action) in [
+                (0x800401F0u32, "RoApartment"),
+                (0x80010106, "dedicated worker"),
+                (0x8001010E, "owning UI/STA"),
+                (0x80073D54, "sparse package"),
+                (0x80040154, "add_component_dll_directory"),
+            ] {
+                let hr = HRESULT(code as i32);
+                let error = windows::core::Error::from_hresult(hr);
+                let (winerror, _, message) = os_error_fields(py, map_windows_error(error.clone()));
+                assert_eq!(winerror, hr.0);
+                assert!(message.starts_with(&error.message()));
+                assert!(message.contains(action));
+                let (_, _, repeated) =
+                    os_error_fields(py, map_windows_error_with_context(error, &message));
+                assert_eq!(repeated.matches(action).count(), 1);
+            }
+        });
     }
 
     #[test]
