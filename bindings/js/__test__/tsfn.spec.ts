@@ -793,34 +793,20 @@ if (!hasTestHooks) {
     t.true(fired)
   })
 
-  test.serial('production delegate TSFN applies a finite queue limit', async (t) => {
-    const native = runtime as TsfnTestRuntime & {
-      DynWinRtDelegate: {
-        create(iid: unknown, paramTypes: unknown[], callback: () => void): unknown
-      }
-      WinGuid: {
-        parse(value: string): unknown
-      }
-    }
-    let callbacks = 0
-    const delegate = native.DynWinRtDelegate.create(
-      native.WinGuid.parse('e2923908-eac9-44f4-b05a-891a84728a18'),
-      [],
-      () => {
-        callbacks += 1
-      },
-    )
-    native.tsfnTestRetainDelegate(delegate)
-
-    const results = native.tsfnTestInvokeRetainedDelegateOnThreadMany(1_030)
-    t.is(results.succeeded, 1_024)
-    t.is(results.failed, 6)
-    t.is(callbacks, 0)
-    while (callbacks < results.succeeded) {
-      await new Promise((resolve) => setImmediate(resolve))
-    }
-    t.is(callbacks, results.succeeded)
-    native.tsfnTestReleaseRetainedDelegate()
+  test.serial('MTA delegate bursts recover from backpressure and exit after apartment teardown', async (t) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./tsfn-burst-child.mjs', import.meta.url))], {
+      timeout: 20_000,
+      windowsHide: true,
+    })
+    let stderr = ''
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    })
+    t.is(code, 0, stderr)
   })
 
   test.serial('element factory uses TsfnLifecycle, enforces thread/COM boundaries, and releases cleanly', async (t) => {
