@@ -4,7 +4,7 @@
 'use strict'
 
 const { createRequire } = require('node:module')
-const { dirname, join } = require('node:path')
+const { dirname, isAbsolute, join } = require('node:path')
 const { findAsarUnpackedPath, isExistingFile } = require('./asar.cjs')
 
 const ARCH_ADDON_FILES = Object.freeze({
@@ -19,6 +19,14 @@ const ARCH_PACKAGES = Object.freeze({
   ia32: '@microsoft/dynwinrt-win32-ia32-msvc',
 })
 
+function detectNodeSea() {
+  try {
+    return require('node:sea').isSea() === true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Load the platform-specific `@microsoft/dynwinrt` native `.node` addon in a
  * way that is safe for Electron `app.asar` (`app.asar.unpacked` preference)
@@ -29,7 +37,6 @@ function resolveNativeBinding(baseDir, options = {}) {
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
   const fileExists = options.exists ?? isExistingFile
-  const loadModule = options.load ?? createRequire(join(baseDir, 'index.js'))
 
   if (platform !== 'win32') {
     throw new Error(
@@ -38,12 +45,16 @@ function resolveNativeBinding(baseDir, options = {}) {
   }
 
   const addonFile = ARCH_ADDON_FILES[arch]
-  if (!addonFile) {
+  if (!Object.hasOwn(ARCH_ADDON_FILES, arch)) {
     throw new Error(
       `@microsoft/dynwinrt does not support Windows architecture ${arch}; supported architectures: x64, arm64, ia32`,
     )
   }
 
+  const isSea = options.isSea ?? detectNodeSea()
+  const execPath = options.execPath ?? process.execPath
+  const hasBase = typeof baseDir === 'string' && isAbsolute(baseDir)
+  const loadModule = options.load ?? createRequire(isSea ? execPath : join(baseDir, 'index.js'))
   const errors = []
   const tried = []
   const statFn = options.stat
@@ -56,6 +67,37 @@ function resolveNativeBinding(baseDir, options = {}) {
       errors.push({ candidate, error })
       return null
     }
+  }
+
+  // SEA bundles can have a virtual __dirname. Only load exact files, never
+  // a package entry point or a module found through NODE_PATH.
+  if (isSea) {
+    const execDir = dirname(execPath)
+    const packageFiles = (dir) => [
+      join(dir, 'node_modules', '@microsoft', 'dynwinrt', 'dist', addonFile),
+      join(dir, 'node_modules', ARCH_PACKAGES[arch], addonFile),
+    ]
+    const candidates = new Set([
+      join(execDir, addonFile),
+      join(execDir, 'dist', addonFile),
+      ...packageFiles(execDir),
+      ...(hasBase ? [join(baseDir, addonFile), ...packageFiles(baseDir)] : []),
+    ])
+    for (const candidate of candidates) {
+      if (fileExists(candidate)) {
+        const binding = tryLoad(candidate)
+        if (binding) return binding
+      } else {
+        tried.push(`${candidate} (not found)`)
+      }
+    }
+    const last = errors.at(-1)
+    throw new Error(
+      `Failed to load @microsoft/dynwinrt native binding for ${platform}/${arch}. ` +
+        `Place ${addonFile} beside the Node SEA executable ${execPath}. Tried: ${tried.join(', ')}.` +
+        (last ? ` ${last.candidate}: ${last.error?.message ?? last.error}` : ''),
+      last ? { cause: last.error } : undefined,
+    )
   }
 
   // 1. Inside an actual Electron ASAR archive file, prefer the real unpacked
