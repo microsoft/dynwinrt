@@ -16,7 +16,7 @@ must be avoided by callers.
 from __future__ import annotations
 
 import os as _os
-from enum import StrEnum as _StrEnum
+from enum import IntEnum as _IntEnum, StrEnum as _StrEnum
 from importlib import import_module as _import_module
 from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any, NamedTuple as _NamedTuple
 
@@ -215,6 +215,31 @@ class DynWin32MessageWindow:
         self.close()
 
 
+class DpapiScope(_IntEnum):
+    CURRENT_USER = 0
+    LOCAL_MACHINE = 4
+
+
+def protect_data(
+    data: bytes | bytearray | memoryview,
+    *,
+    entropy: bytes | bytearray | memoryview | None = None,
+    description: str | None = None,
+    scope: DpapiScope = DpapiScope.CURRENT_USER,
+) -> bytes:
+    if not isinstance(scope, DpapiScope):
+        raise TypeError("scope must be a DpapiScope")
+    return _native_win32.protect_data(data, scope is DpapiScope.LOCAL_MACHINE, entropy, description)
+
+
+def unprotect_data(
+    data: bytes | bytearray | memoryview,
+    *,
+    entropy: bytes | bytearray | memoryview | None = None,
+) -> tuple[bytes, str | None]:
+    return _native_win32.unprotect_data(data, entropy)
+
+
 class Win32Subsystem(_StrEnum):
     """Supported safe optional Win32 subsystem identifiers."""
 
@@ -292,6 +317,9 @@ __all__ = [
     "signed_hiword",
     "load_icon_from_file",
     "read_clipboard_text",
+    "DpapiScope",
+    "protect_data",
+    "unprotect_data",
     "write_clipboard_text",
     "clear_clipboard",
     "DynWin32Resource",

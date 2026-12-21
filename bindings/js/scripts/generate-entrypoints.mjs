@@ -762,6 +762,7 @@ const win32NativeExports = [
   'win32WindowRegisterHotKey', 'win32WindowUnregisterHotKey',
   'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
   'win32ReadClipboardText', 'win32WriteClipboardText', 'win32ClearClipboard',
+  'win32ProtectData', 'win32UnprotectData',
   'win32RestoreBitmap', 'win32BitmapRestored',
   'DynWin32', 'DynWin32Unsafe', 'win32CarrierKind',
   'win32NativeStructBytes', 'win32NativeStructLength',
@@ -1277,6 +1278,7 @@ for (const { file, names, dynWin32Runtime, omittedDynWin32Methods, includeFuncti
     "'use strict'",
     "const runtime = require('./win32-internal.js')",
     ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-message-window.js'), 'utf8')] : []),
+    ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-dpapi.js'), 'utf8')] : []),
     ...(file === 'win32' ? [
       'module.exports.DynWin32SelectedBitmap = runtime.DynWin32SelectedBitmap',
       'module.exports.selectBitmap = runtime.safeDynWin32.selectBitmap',
@@ -1296,6 +1298,7 @@ for (const { file, names, dynWin32Runtime, omittedDynWin32Methods, includeFuncti
     "export type { DynWin32CleanupFailure, DynWin32ResultTarget } from './index.js'",
     `export type { ${win32HandleTypeExports.join(', ')} } from './win32-handles.js'`,
     ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-message-window.d.ts'), 'utf8')] : []),
+    ...(file === 'win32' ? [readFileSync(join(packageDir, 'runtime', 'win32-dpapi.d.ts'), 'utf8')] : []),
     ...(file === 'win32' ? [
       "export { DynWin32SelectedBitmap } from './index.js'",
       "export type { DynWin32BitmapBgra } from './index.js'",

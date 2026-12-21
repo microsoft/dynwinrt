@@ -777,6 +777,20 @@ subpaths:
   utility initialization. Never imported by Tier 1 or safe generated Win32
   modules.
 
+For synchronous, non-interactive Windows DPAPI protection:
+
+```js
+const { protectData, unprotectData } = require('@microsoft/dynwinrt/win32')
+const blob = protectData(Buffer.from('example'), { description: 'settings' })
+const { data, description } = unprotectData(blob) // Buffer and 'settings'
+```
+
+Inputs accept `Uint8Array` or `Buffer`. Supply the same optional `entropy`
+bytes in both options objects. Protection defaults to `DpapiScope.CurrentUser`;
+`scope: DpapiScope.LocalMachine` lets other users on the computer decrypt
+with the same entropy. Descriptions are not secret and return `null` when
+empty or omitted.
+
 On `@microsoft/dynwinrt/win32`, `readClipboardText(ownerHwnd?)` returns a
 string (including `''`) or `null` when text is unavailable. `writeClipboardText(text, ownerHwnd?)`
 replaces **all formats**; `clearClipboard(ownerHwnd?)` removes them. Pass a

@@ -12,6 +12,22 @@ separate from WinRT activation and Classic COM vtables.
 > codegen versions, regenerate Win32 bindings when upgrading, and validate the
 > APIs you rely on in your target environment.
 
+## Windows data protection (DPAPI)
+
+`protect_data` and `unprotect_data` use a cached System32 `crypt32.dll`
+function table, not generated pointer bindings. Both forbid UI and pass
+null reserved and prompt arguments. Protection defaults to the current user;
+machine scope lets other users on the computer decrypt with the same entropy.
+Descriptions are non-secret UTF-16 text; omitted and empty descriptions
+both project as absent.
+
+Input blobs borrow bytes for one call. Python snapshots inputs before
+releasing the GIL and wipes the snapshots after use. An output guard owns
+both DPAPI allocations, wipes blob bytes before `LocalFree`, and frees the
+description even on conversion errors. Caller buffers and returned plaintext
+remain the caller's responsibility. Native failures capture `GetLastError`
+before cleanup.
+
 ## Text clipboard
 
 The safe Win32 helpers copy `CF_UNICODETEXT` under a scoped clipboard lock.

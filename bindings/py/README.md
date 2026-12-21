@@ -1787,6 +1787,22 @@ Use `gdip_save_image_to_file` with the PNG
 encoder CLSID `557CF406-1A04-11D3-9A73-0000F81EF32E` and no encoder parameters.
 See the [round trip](../../tests/e2e/runners/win32_py/screenshot_png.py).
 
+### Windows data protection (DPAPI)
+
+```python
+from dynwinrt.win32 import protect_data, unprotect_data
+
+blob = protect_data(b"example", description="settings")
+assert unprotect_data(blob) == (b"example", "settings")
+```
+
+Both calls forbid UI and release the GIL during DPAPI work. Data and optional
+`entropy=` accept `bytes`, `bytearray`, or contiguous byte `memoryview`s over
+those types. Use the same entropy for both calls. The default is
+`DpapiScope.CURRENT_USER`; `scope=DpapiScope.LOCAL_MACHINE` lets other users
+on the computer decrypt with the same entropy. Descriptions are not secret
+and return `None` when omitted or empty.
+
 ### Text clipboard
 
 On `dynwinrt.win32`, `read_clipboard_text(owner_hwnd=None)` returns a `str`
