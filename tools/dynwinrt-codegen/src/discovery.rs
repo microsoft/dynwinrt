@@ -57,9 +57,9 @@ fn lookup<'a>(
     query: Query,
     lang: &str,
 ) -> Result<Vec<Entry<'a>>, String> {
-    let (family, limit) = match &query {
-        Query::Exact(_) => ("all", 1),
-        Query::Search { family, limit, .. } => (*family, *limit),
+    let family = match &query {
+        Query::Exact(_) => "all",
+        Query::Search { family, .. } => *family,
     };
     let mut entries = Vec::new();
     for def in index.all() {
@@ -121,9 +121,27 @@ fn lookup<'a>(
             _ => {}
         }
     }
-    entries.sort_by(|a, b| a.full_name.cmp(&b.full_name).then(a.kind.cmp(b.kind)));
-    entries.dedup_by(|a, b| a.full_name == b.full_name && a.kind == b.kind);
-    entries.truncate(limit);
+    entries.sort_by(|a, b| {
+        a.full_name
+            .cmp(&b.full_name)
+            .then(a.family.cmp(b.family))
+            .then(a.kind.cmp(b.kind))
+    });
+    entries.dedup_by(|a, b| a.full_name == b.full_name && a.family == b.family && a.kind == b.kind);
+    match query {
+        Query::Search { limit, .. } => entries.truncate(limit),
+        Query::Exact(name) if entries.len() > 1 => {
+            let kinds = entries
+                .iter()
+                .map(|e| format!("{} {}", e.family, e.kind))
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "Ambiguous metadata name `{name}`: {}",
+                kinds.join(", ")
+            ));
+        }
+        Query::Exact(_) => {}
+    }
     if entries.iter().any(|e| e.family == "com") {
         let session =
             classic::ComMetadataSession::try_open(paths)?.ok_or("Cannot load COM metadata")?;
@@ -183,6 +201,12 @@ fn flat_status(entries: &mut [Entry], paths: &str, lang: &str) -> Result<(), Str
             .push(entry);
     }
     for ((ns, container), members) in containers {
+        if let Err(reason) = win32::validate_container(&ns, &container) {
+            for entry in members {
+                entry.support(Err(reason.clone()));
+            }
+            continue;
+        }
         let mut functions = BTreeMap::new();
         let mut types = BTreeMap::new();
         let mut reasons = BTreeMap::new();
@@ -359,18 +383,30 @@ fn details<'a>(entry: Entry<'a>, lang: &'a str) -> Result<Details<'a>, String> {
             .collect::<Vec<_>>()
             .join(", ");
         let name = m.name();
-        let (kind, short) = match name.split_once('_') {
-            Some(("get" | "put" | "set", short)) => ("property", short),
-            Some(("add" | "remove", short)) => ("event", short),
-            _ if name == ".ctor" => ("constructor", name),
-            _ => ("method", name),
+        let (kind, short, event_prefix) = match name.split_once('_') {
+            Some(("get" | "put" | "set", short)) => ("property", short, None),
+            Some(("add", short)) => ("event", short, Some("on")),
+            Some(("remove", short)) => ("event", short, Some("off")),
+            _ if name == ".ctor" => ("constructor", name, None),
+            _ => ("method", name, None),
         };
         let projected_name = if entry.family == "winrt" && kind != "constructor" {
-            Some(if lang == "py" {
-                winrt::python::naming::to_snake_case(short)
+            let projected = if lang == "py" {
+                let suffix = winrt::python::naming::to_snake_case(short);
+                match event_prefix {
+                    Some(prefix) => format!("{prefix}_{suffix}"),
+                    None => suffix,
+                }
             } else {
-                winrt::javascript::naming::to_camel_case(short)
-            })
+                let suffix = winrt::javascript::naming::to_camel_case(short);
+                match event_prefix {
+                    Some(prefix) => {
+                        format!("{prefix}{}", winrt::javascript::naming::capitalize(&suffix))
+                    }
+                    None => suffix,
+                }
+            };
+            Some(projected)
         } else {
             entry.projected_name.clone()
         };

@@ -82,6 +82,127 @@ fn winrt_search_inspection_and_missing_name() {
 }
 
 #[test]
+fn inspection_names_match_event_and_property_accessors() {
+    let Some(path) = support::resolve_windows_winmd() else {
+        return;
+    };
+    for (lang, on, off) in [
+        ("js", "onLoggingEnabled", "offLoggingEnabled"),
+        ("py", "on_logging_enabled", "off_logging_enabled"),
+    ] {
+        for (class, expected) in [
+            (
+                "Windows.Foundation.Diagnostics.LoggingChannel",
+                [("add_LoggingEnabled", on), ("remove_LoggingEnabled", off)],
+            ),
+            (
+                "Windows.Storage.Streams.Buffer",
+                [("get_Length", "length"), ("put_Length", "length")],
+            ),
+        ] {
+            let details = json(&path, &["inspect", class, "--lang", lang]);
+            for (name, projected) in expected {
+                let method = details["methods"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["name"] == name)
+                    .unwrap();
+                assert_eq!(method["projected_name"], projected, "{lang}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn discovery_rejects_non_apis_projection_and_ambiguous_exact_names() {
+    use windows_metadata::{
+        MethodAttributes, MethodImplAttributes, PInvokeAttributes, Signature, Type, TypeAttributes,
+        writer,
+    };
+    let scratch = support::TempDir::new("discovery");
+    let path = scratch.path().join("fixture.winmd");
+    let mut file = writer::File::new("Test");
+    let ns = "Windows.Win32.Test";
+    let object = file.TypeRef("System", "Object");
+    file.TypeDef(
+        ns,
+        "Other",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::Abstract,
+    );
+    for name in ["GetCurrentProcessId", "Probe"] {
+        let method = file.MethodDef(
+            name,
+            &Signature {
+                return_type: Type::U32,
+                ..Default::default()
+            },
+            MethodAttributes::Public,
+            MethodImplAttributes::PreserveSig,
+        );
+        file.ImplMap(
+            method,
+            PInvokeAttributes::CallConvPlatformapi,
+            name,
+            "KERNEL32.dll",
+        );
+    }
+    let value = file.TypeRef("System", "ValueType");
+    file.TypeDef(
+        ns,
+        "Probe",
+        writer::TypeDefOrRef::TypeRef(value),
+        TypeAttributes::Public | TypeAttributes::Sealed,
+    );
+    // The writer has no MethodAttributes::Static. Locate the two MethodDef
+    // rows by their RVA, PreserveSig and Public prefix and set the static bit.
+    let mut bytes = file.into_stream();
+    let rows = bytes
+        .windows(8)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0, 0, 0, 0, 0x80, 0, 6, 0]).then_some(i))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        bytes[row + 6] |= 0x10;
+    }
+    std::fs::write(&path, bytes).unwrap();
+    let name = "Windows.Win32.Test.GetCurrentProcessId";
+    let rows = json(&path, &["search", name]);
+    assert_eq!(rows[0]["status"], "safe-incomplete");
+    for lang in ["js", "py"] {
+        let info = json(&path, &["inspect", name, "--lang", lang]);
+        assert_eq!(info["status"], "safe-incomplete");
+        assert!(
+            info["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Apis containers, not Windows.Win32.Test.Other")
+        );
+        assert_eq!(info["export"], "GetCurrentProcessId");
+    }
+    let ambiguous = "Windows.Win32.Test.Probe";
+    assert_eq!(
+        json(&path, &["search", ambiguous])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["inspect", ambiguous, "--json", "--winmd"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    for fragment in ["Ambiguous", ambiguous, "function", "struct"] {
+        assert!(error.contains(fragment), "{error}");
+    }
+}
+
+#[test]
 fn native_discovery_uses_complete_projections_and_reports_blockers() {
     let Some(path) = support::resolve_win32_winmd() else {
         return;

@@ -169,6 +169,69 @@ fn mixed_targets_generate_both_languages_and_fail_atomically() {
 }
 
 #[test]
+fn new_selectors_do_not_emit_reference_only_roots() {
+    let scratch = TempDir::new("reference-roots");
+    let path = scratch.path().join("probe.winmd");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nullable_collection_inputs.winmd"),
+        &path,
+    )
+    .unwrap();
+    let spec = scratch.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"version":1,"refs":["probe.winmd"],"classes":["Tests.IProbe"]}"#,
+    )
+    .unwrap();
+    let out = scratch.path().join("output");
+    for args in [
+        vec!["--spec", spec.to_str().unwrap()],
+        vec!["--target", "Tests:IProbe", "--ref", path.to_str().unwrap()],
+        vec!["--target", "Tests", "--ref", path.to_str().unwrap()],
+    ] {
+        let result = run_codegen(&args, &out);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && !out.exists(), "{args:?}");
+        assert!(
+            error.contains("Tests") && error.contains("resolution-only"),
+            "{error}"
+        );
+    }
+
+    // A same-namespace sibling is an emit input unless explicitly marked as a ref.
+    use windows_metadata::{TypeAttributes, writer};
+    let mut file = writer::File::new("Emit");
+    let base = file.TypeRef("System", "Object");
+    file.TypeDef(
+        "Tests",
+        "Widget",
+        writer::TypeDefOrRef::TypeRef(base),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let emit = scratch.path().join("emit.winmd");
+    fs::write(&emit, file.into_stream()).unwrap();
+    let emit = emit.to_str().unwrap();
+    assert_ok(&run_codegen(
+        &["--target", "Tests:IProbe", "--winmd", emit, "--dry-run"],
+        &out,
+    ));
+    assert_ok(&run_codegen(
+        &[
+            "--target",
+            "Tests",
+            "--winmd",
+            emit,
+            "--ref",
+            path.to_str().unwrap(),
+        ],
+        &out,
+    ));
+    assert!(out.join("tests/Widget.js").is_file());
+    assert!(!out.join("tests/IProbe.js").exists());
+}
+
+#[test]
 fn spec_resolves_relative_inputs_and_honors_explicit_cli_defaults() {
     let Some(windows) = common::resolve_windows_winmd() else {
         return;

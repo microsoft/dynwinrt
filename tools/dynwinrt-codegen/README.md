@@ -111,8 +111,10 @@ respectively. Explicit CLI options override the corresponding `lang`, `output`,
 `module_format`, `runtime_classes` and `import_name` defaults individually;
 the usual language restrictions still apply. Relative output and CLI paths
 use the working directory. With `--target` or nonempty spec metadata lists,
-only emit paths trigger sibling discovery. Older invocations retain their
-existing sibling discovery behavior.
+only emit paths trigger sibling discovery. References can resolve dependencies
+but cannot be selected as generation roots, even when they share an emit
+directory. Explicit emit inputs take precedence over duplicate references.
+Older invocations retain their existing sibling discovery behavior.
 
 ```json
 {
@@ -238,7 +240,7 @@ Native results include JS `status` (`safe-complete` or `safe-incomplete`)
 and a `reason` for incomplete projections. Flat structs and enums are checked
 against exports of their namespace's `Apis` container, not standalone generation.
 `inspect` requires an exact name, returns one object with `--json`, and exits
-nonzero on a miss. Signatures use metadata names; `--lang js|py` selects
+nonzero on a miss or when multiple kinds match the same full name. Signatures use metadata names; `--lang js|py` selects
 projected names and native checks (default `js`).
 
 `dynwinrt-codegen capabilities` prints the command's supported features, one

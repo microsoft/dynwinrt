@@ -931,10 +931,11 @@ fn run() -> Result<(), String> {
             }
 
             let ref_namespaces: HashSet<String> = ref_namespaces_vec.into_iter().collect();
-            let winmd = if legacy_inputs {
+            let restrict_roots = !legacy_inputs && !ref_paths.is_empty();
+            let (winmd, emit_files) = if legacy_inputs {
                 // Existing CLI and v1 selector-only specs may rely on siblings of CLI refs.
                 winmd_parts.extend(ref_paths);
-                meta::expand_winmd_paths(&winmd_parts.join(";"))
+                meta::expand_winmd_paths_with_refs(&winmd_parts.join(";"), &[])
             } else {
                 meta::expand_winmd_paths_with_refs(&winmd_parts.join(";"), &ref_paths)
             };
@@ -943,7 +944,13 @@ fn run() -> Result<(), String> {
             > = std::cell::OnceCell::new();
             let get_metadata_session = || -> Result<Option<&meta::MetadataSession>, String> {
                 metadata_session_cell
-                    .get_or_init(|| meta::MetadataSession::try_open(&winmd))
+                    .get_or_init(|| {
+                        if restrict_roots {
+                            meta::MetadataSession::try_open_for_generation(&winmd, emit_files)
+                        } else {
+                            meta::MetadataSession::try_open(&winmd)
+                        }
+                    })
                     .as_ref()
                     .map(|session| session.as_ref())
                     .map_err(Clone::clone)
@@ -1084,6 +1091,32 @@ fn run() -> Result<(), String> {
                     } => (namespaces, classes, namespace_mode, from_spec),
                 };
 
+            if restrict_roots {
+                let session = get_metadata_session()?.ok_or("No emit metadata loaded")?;
+                let emit_namespaces = session.list_namespaces();
+                for ns in &requested_namespaces {
+                    if !emit_namespaces.contains(ns) {
+                        return Err(format!(
+                            "Namespace `{ns}` not found in emit metadata; references are resolution-only"
+                        ));
+                    }
+                }
+                for (ns, cls) in &class_requests {
+                    let root = if ns == com_metadata::completion::AUDIO_NAMESPACE
+                        && cls == com_metadata::completion::AUDIO_EXPORT
+                    {
+                        "Apis"
+                    } else {
+                        cls
+                    };
+                    if !session.has_emit_type(ns, root) {
+                        return Err(format!(
+                            "Target `{ns}.{cls}` not found in emit metadata; references are resolution-only"
+                        ));
+                    }
+                }
+            }
+
             let first_com_for_win32 = |ns: &str| {
                 if let Some(session) = get_metadata_session()? {
                     com_metadata::first_classic_com_interface_in_namespace_with_session(session, ns)
@@ -1102,6 +1135,13 @@ fn run() -> Result<(), String> {
                     && first_com.is_none()
                     && win32_type_index.has_flat_functions(ns, "Apis")?
                 {
+                    if restrict_roots
+                        && !get_metadata_session()?.is_some_and(|s| s.has_emit_type(ns, "Apis"))
+                    {
+                        return Err(format!(
+                            "`{ns}.Apis` not found in emit metadata; references are resolution-only"
+                        ));
+                    }
                     win32_namespaces.insert(ns.clone());
                 } else {
                     if let Some(interface) = first_com {
@@ -1152,11 +1192,7 @@ fn run() -> Result<(), String> {
                         win32_type_index.has_flat_functions(ns, cls)?
                     };
                     if has_flat {
-                        if cls != "Apis" {
-                            return Err(format!(
-                                "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
-                            ));
-                        }
+                        win32::validate_container(ns, cls)?;
                         win32_namespaces.insert(ns.clone());
                         continue;
                     }
