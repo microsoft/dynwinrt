@@ -205,9 +205,12 @@ digest-verified generated bundle.
 
 `arch` defaults to the running process (`x64` or `arm64` only). Architecture
 is inferred from the layout, not the binary. Either `major` or `minor` can be
-specified independently; filtered searches skip unversioned paths, including
-environment overrides and ordinary `.winapp/bin` copies. Omit both filters to
-include those files. Electron needs the DLL unpacked beside its ASAR archive.
+specified independently; filtered searches require a `Microsoft.WindowsAppSDK*`
+package with a nested or appended version immediately above `runtimes`. They skip
+unversioned overrides and ordinary `.winapp/bin` copies even under a versioned
+application directory. Omit both filters to
+include those files. Without a user profile, explicit `NUGET_PACKAGES` and
+local paths still work. Electron needs the DLL unpacked beside its ASAR archive.
 
 ### Desktop HRESULT hints
 

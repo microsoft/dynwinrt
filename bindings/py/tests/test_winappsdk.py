@@ -57,6 +57,30 @@ def test_discovery_ranks_packages_without_initializing(tmp_path, monkeypatch, na
     assert not native_calls[0]
 
 
+def test_discovery_ignores_app_version_and_works_without_profile(tmp_path, monkeypatch):
+    find = dynwinrt.find_winappsdk_bootstrap_dll
+    app = tmp_path / "42.7.0" / "app"
+    local = app / ".winapp" / "bin" / "x64" / DLL
+    cache = tmp_path / "nuget"
+    sdk = cache / "Microsoft.WindowsAppSDK" / "42.7.1" / "runtimes" / "win-x64" / "native" / DLL
+    for file in (local, sdk):
+        file.parent.mkdir(parents=True)
+        file.touch()
+    for key in ("USERPROFILE", "HOMEPATH", "HOMEDRIVE", "HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NUGET_PACKAGES", str(cache))
+    monkeypatch.setenv(ENVIRONMENT, str(local))
+    assert find(arch="x64", search_roots=[app]) == str(local)
+    assert find(arch="x64", major=42, minor=7, search_roots=[app]) == str(sdk)
+    monkeypatch.delenv(ENVIRONMENT)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    monkeypatch.setattr(sys, "argv", [])
+    monkeypatch.chdir(tmp_path)
+    adjacent = tmp_path / DLL
+    adjacent.touch()
+    assert find(arch="x64") == str(adjacent)
+
+
 def test_discovery_prefers_override_then_custom_roots_then_cwd(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     find = dynwinrt.find_winappsdk_bootstrap_dll

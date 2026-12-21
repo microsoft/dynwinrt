@@ -24,6 +24,7 @@ fn with_hint(code: i32, mut message: String) -> String {
     _ => return message,
   };
   if !message.contains(hint) {
+    message.truncate(message.trim_end().len());
     if !message.is_empty() {
       message.push(' ');
     }
@@ -178,6 +179,13 @@ mod tests {
       assert_eq!(with_hint(hr, sync.message.clone()), sync.message);
     }
     assert_eq!(with_hint(-1, "original".into()), "original");
+    let hr = RPC_E_CHANGED_MODE.0;
+    let hint = with_hint(hr, String::new());
+    assert_eq!(with_hint(hr, " \r\n".into()), hint);
+    assert_eq!(
+      with_hint(hr, "original \r\n".into()),
+      format!("original {hint}")
+    );
   }
 }
 

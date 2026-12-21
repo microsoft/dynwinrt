@@ -5,9 +5,9 @@
 
 const { createHash } = require('node:crypto')
 const { readFileSync, readdirSync, statSync } = require('node:fs')
-const { homedir } = require('node:os')
+const os = require('node:os')
 const { basename, dirname, isAbsolute, join, resolve, sep } = require('node:path')
-const { findAsarUnpackedPath, isExistingFile, resolveUnpackedFile } = require('./asar.cjs')
+const { findAsarUnpackedPath, isExistingDirectory, isExistingFile, resolveUnpackedFile } = require('./asar.cjs')
 
 const configurations = new Map()
 const dllName = 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
@@ -38,13 +38,14 @@ function compareVersions(a, b) {
 }
 
 function directories(root) {
+  const dir = findAsarUnpackedPath(root) ?? root
   try {
-    return readdirSync(findAsarUnpackedPath(root) ?? root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || (entry.isSymbolicLink() && isExistingDirectory(join(dir, entry.name))))
       .map((entry) => entry.name)
       .sort()
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return []
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code)) return []
     throw error
   }
 }
@@ -65,6 +66,7 @@ function findWinappsdkBootstrapDll(options = {}) {
     throw new TypeError('searchRoots must be an array of nonempty paths without NUL')
   }
 
+  const native = join('runtimes', `win-${arch}`, 'native', dllName)
   function candidate(file) {
     const path = resolve(file)
     if (!isExistingFile(findAsarUnpackedPath(path) ?? path)) return null
@@ -72,14 +74,16 @@ function findWinappsdkBootstrapDll(options = {}) {
     const target = /^(?:win-)?(x64|arm64|x86|arm)$/i.exec(parts[0].toLowerCase() === 'native' ? parts[1] : parts[0])
     if (target && target[1].toLowerCase() !== arch) return null
     if (major !== undefined || minor !== undefined) {
-      const version = parts.map((part) => sdkVersion.exec(part)).find(Boolean)
+      if (!path.toLowerCase().endsWith(sep + native.toLowerCase())) return null
+      const packageDir = parts[3]
+      if (!/^microsoft\.windowsappsdk/i.test(packageDir) && !/^microsoft\.windowsappsdk/i.test(parts[4])) return null
+      const version = sdkVersion.exec(packageDir)
       if (!version || (major !== undefined && Number(version[1]) !== major) ||
           (minor !== undefined && Number(version[2]) !== minor)) return null
     }
     return resolveUnpackedFile(path, 'Windows App SDK bootstrap DLL').path
   }
 
-  const native = join('runtimes', `win-${arch}`, 'native', dllName)
   function packages(caches) {
     let best = null
     for (const cache of caches) {
@@ -114,10 +118,18 @@ function findWinappsdkBootstrapDll(options = {}) {
     const path = candidate(join(root, '.winapp', 'bin', arch, dllName)) ?? packages([join(root, '.winapp', 'packages')])
     if (path) return path
   }
-  return candidate(join(executable, dllName)) ?? packages([
-    join(homedir(), '.winapp', 'packages'),
-    process.env.NUGET_PACKAGES || join(homedir(), '.nuget', 'packages'),
-  ])
+  const adjacent = candidate(join(executable, dllName))
+  if (adjacent) return adjacent
+  let home
+  try {
+    home = os.homedir()
+  } catch {
+    // A profile is optional for service accounts with an explicit NuGet cache.
+  }
+  const caches = home ? [join(home, '.winapp', 'packages')] : []
+  const nuget = process.env.NUGET_PACKAGES || (home && join(home, '.nuget', 'packages'))
+  if (nuget) caches.push(nuget)
+  return packages(caches)
 }
 
 function configuration(source, value) {

@@ -109,14 +109,19 @@ fn windows_error(error: windows::core::Error, context: Option<&str>) -> PyErr {
         Some(context) => format!("{context}: {}", error.message()),
         None => error.message(),
     };
-    // A hint explains how to fix the failure; it never changes the error.
-    let message = match hresult_hint(error.code()) {
-        Some(hint) if description.is_empty() => hint.to_owned(),
-        Some(hint) if !description.contains(hint) => format!("{description} {hint}"),
-        _ => description,
-    };
+    let message = with_hint(error.code(), description);
     // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
     PyOSError::new_err((0, message, Option::<String>::None, error.code().0))
+}
+
+fn with_hint(code: HRESULT, description: String) -> String {
+    match hresult_hint(code) {
+        Some(hint) if !description.contains(hint) => match description.trim_end() {
+            "" => hint.to_owned(),
+            text => format!("{text} {hint}"),
+        },
+        _ => description,
+    }
 }
 
 pub(crate) fn map_dynwinrt_error(error: dynwinrt::Error) -> PyErr {
@@ -190,6 +195,11 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let hint = hresult_hint(CO_E_NOTINITIALIZED).expect("CO_E_NOTINITIALIZED hint");
+            assert_eq!(with_hint(CO_E_NOTINITIALIZED, " \r\n".into()), hint);
+            assert_eq!(
+                with_hint(CO_E_NOTINITIALIZED, "original \r\n".into()),
+                format!("original {hint}")
+            );
             let not_initialized = windows::core::Error::from_hresult(CO_E_NOTINITIALIZED);
             let (winerror, errno, message) =
                 os_error_fields(py, map_windows_error(not_initialized.clone()));

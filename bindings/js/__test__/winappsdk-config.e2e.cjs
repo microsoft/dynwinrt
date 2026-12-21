@@ -5,7 +5,7 @@
 
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs')
+const { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
@@ -71,6 +71,35 @@ test('discovery ranks matching packages without registering or loading a DLL', (
   assert.throws(() => find({ minor: -1 }), /minor/)
   assert.throws(() => init(), /No generated Windows App SDK configuration/)
   assert.deepEqual(calls, [])
+})
+
+test('only SDK package versions match filters, including junctions without a user profile', (t) => {
+  const { findWinappsdkBootstrapDll: find } = runtime(t)
+  const { root } = fixture(t)
+  const app = join(root, '42.7.0', 'app')
+  const bin = join(app, '.winapp', 'bin', 'x64')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(bin, dllName), '')
+  process.env[environment] = join(bin, dllName)
+  const cache = join(root, 'nuget')
+  const id = join(cache, 'Microsoft.WindowsAppSDK')
+  const actual = join(root, 'store')
+  const native = join('runtimes', 'win-x64', 'native')
+  mkdirSync(join(actual, native), { recursive: true })
+  writeFileSync(join(actual, native, dllName), '')
+  mkdirSync(id, { recursive: true })
+  const version = join(id, '42.7.1')
+  symlinkSync(actual, version, 'junction')
+  const previous = process.env.NUGET_PACKAGES
+  t.after(() => {
+    if (previous === undefined) delete process.env.NUGET_PACKAGES
+    else process.env.NUGET_PACKAGES = previous
+  })
+  process.env.NUGET_PACKAGES = cache
+  t.mock.method(require('node:os'), 'homedir', () => { throw new Error('no profile') })
+  const opts = { searchRoots: [app], arch: 'x64' }
+  assert.equal(find(opts), join(bin, dllName))
+  assert.equal(find({ ...opts, major: 42, minor: 7 }), join(version, native, dllName))
 })
 
 test('discovery respects overrides and resolves physical Electron unpacked paths', (t) => {

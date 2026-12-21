@@ -173,6 +173,8 @@ def find_winappsdk_bootstrap_dll(
     if any(not root.strip() or "\0" in root for root in roots):
         raise ValueError("search_roots must contain nonempty paths without NUL")
 
+    native = Path("runtimes", f"win-{architecture}", "native", _DLL)
+
     def candidate(file: Path) -> str | None:
         if not file.is_file():
             return None
@@ -182,14 +184,20 @@ def find_winappsdk_bootstrap_dll(
         if match and match[1].lower() != architecture:
             return None
         if major is not None or minor is not None:
-            version = next((m for part in reversed(parent.parts) if (m := _SDK_VERSION.fullmatch(part))), None)
+            if not file.absolute().match(str(native)):
+                return None
+            package = parent.parents[2]
+            if not any(
+                name.lower().startswith("microsoft.windowsappsdk")
+                for name in (package.name, package.parent.name)
+            ):
+                return None
+            version = _SDK_VERSION.fullmatch(package.name)
             if not version or (major is not None and int(version[1]) != major) or (
                 minor is not None and int(version[2]) != minor
             ):
                 return None
         return str(file.resolve())
-
-    native = Path("runtimes", f"win-{architecture}", "native", _DLL)
 
     def packages(*caches: Path) -> str | None:
         best = None
@@ -231,11 +239,14 @@ def find_winappsdk_bootstrap_dll(
         path = candidate(root / ".winapp" / "bin" / architecture / _DLL) or packages(root / ".winapp" / "packages")
         if path:
             return path
-    home = Path.home()
-    return candidate(executable / _DLL) or packages(
-        home / ".winapp" / "packages",
-        Path(os.environ.get("NUGET_PACKAGES") or home / ".nuget" / "packages"),
-    )
+    if path := candidate(executable / _DLL):
+        return path
+    nuget = os.environ.get("NUGET_PACKAGES")
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return packages(Path(nuget)) if nuget else None
+    return packages(home / ".winapp" / "packages", Path(nuget) if nuget else home / ".nuget" / "packages")
 
 
 def _resource_path(config: _Configuration) -> str:
