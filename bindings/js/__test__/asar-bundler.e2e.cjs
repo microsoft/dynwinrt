@@ -52,6 +52,14 @@ test('SEA loads only the matching addon in executable-first order, then checks t
   }
 })
 
+test('non-SEA loading rejects a relative base instead of searching beside node.exe', () => {
+  const execPath = join(tmpdir(), 'My App', 'node.exe')
+  assert.throws(
+    () => nativeLoader.resolveNativeBinding('virtual', { platform: 'win32', arch: 'x64', isSea: false, execPath }),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  )
+})
+
 test('SEA diagnostics include every tried path and retain native load errors without a real bundle directory', () => {
   const dir = join(tmpdir(), 'My App')
   const execPath = join(dir, 'MyApp.exe')

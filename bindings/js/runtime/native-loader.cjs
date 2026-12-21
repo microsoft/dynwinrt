@@ -54,7 +54,7 @@ function resolveNativeBinding(baseDir, options = {}) {
   const isSea = options.isSea ?? detectNodeSea()
   const execPath = options.execPath ?? process.execPath
   const hasBase = typeof baseDir === 'string' && isAbsolute(baseDir)
-  const loadModule = options.load ?? createRequire(isSea || !hasBase ? execPath : join(baseDir, 'index.js'))
+  const loadModule = options.load ?? createRequire(isSea ? execPath : join(baseDir, 'index.js'))
   const errors = []
   const tried = []
   const statFn = options.stat
@@ -99,8 +99,6 @@ function resolveNativeBinding(baseDir, options = {}) {
       last ? { cause: last.error } : undefined,
     )
   }
-
-  if (!hasBase) baseDir = dirname(execPath)
 
   // 1. Inside an actual Electron ASAR archive file, prefer the real unpacked
   //    `.node` file directly so loading never depends on Electron extracting
