@@ -166,7 +166,7 @@ enum TerminalResolutionScope {
     Unverified,
 }
 
-struct MetadataContext {
+pub(crate) struct MetadataContext {
     index: reader::Index,
     hashes: Vec<String>,
     files: Vec<FileMetadataInfo>,
@@ -1238,7 +1238,7 @@ impl MetadataContext {
         Self::build(index, hashes, files)
     }
 
-    fn load(paths: &str) -> Result<Self, String> {
+    pub(crate) fn load(paths: &str) -> Result<Self, String> {
         let (index, hashes, files) = load_validated_index(read_metadata_files(paths)?, true)?;
         Self::build(index, hashes, files)
     }
@@ -1798,12 +1798,20 @@ pub fn has_flat_functions(
 
 pub fn parse_apis(winmd_paths: &str, namespace: &str, class_name: &str) -> Option<RawApis> {
     let index = MetadataContext::load(winmd_paths).ok()?;
+    parse_apis_with_context(&index, namespace, class_name)
+}
+
+pub(crate) fn parse_apis_with_context(
+    index: &MetadataContext,
+    namespace: &str,
+    class_name: &str,
+) -> Option<RawApis> {
     let definition = index.get(namespace, class_name).next()?;
     let functions = definition
         .methods()
-        .filter_map(|method| parse_function(&index, namespace, class_name, &method))
+        .filter_map(|method| parse_function(index, namespace, class_name, &method))
         .collect::<Vec<_>>();
-    let constants = parse_container_constants(&index, &definition);
+    let constants = parse_container_constants(index, &definition);
     (!functions.is_empty()).then(|| RawApis {
         namespace: namespace.to_string(),
         class_name: class_name.to_string(),

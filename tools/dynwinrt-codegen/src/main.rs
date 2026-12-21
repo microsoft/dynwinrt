@@ -110,7 +110,8 @@ fn resolve_dependencies_for_lang_with_session(
     }
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum CliModuleFormat {
     Cjs,
     Esm,
@@ -125,7 +126,8 @@ impl CliModuleFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum CliRuntimeClassesMode {
     Eager,
     #[value(name = "on-demand")]
@@ -145,6 +147,34 @@ impl CliRuntimeClassesMode {
 enum Commands {
     /// Print supported machine-readable capabilities, one per line.
     Capabilities,
+
+    /// Find metadata names by case-insensitive substring.
+    Search {
+        query: String,
+        /// Semicolon-separated metadata files (default: Windows SDK).
+        #[arg(long, value_name = "PATH")]
+        winmd: Option<String>,
+        #[arg(long, default_value = "all", value_parser = ["all", "winrt", "com", "win32"])]
+        kind: String,
+        #[arg(long, value_name = "PREFIX")]
+        namespace: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a fully qualified metadata name, its signatures and projection status.
+    Inspect {
+        full_name: String,
+        /// Semicolon-separated metadata files (default: Windows SDK).
+        #[arg(long, value_name = "PATH")]
+        winmd: Option<String>,
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Measure complete safe Classic COM interface generation.
     ComCensus {
@@ -223,7 +253,7 @@ enum Commands {
         /// Generate one or more namespaces (e.g. "Microsoft.Windows.AI.Imaging").
         /// Repeat `--namespace` (or pass a comma-separated list) to generate multiple
         /// namespaces in a single batch invocation. If omitted (along with `--class-name`
-        /// and `--spec`), generates all non-Windows namespaces found in the winmd files.
+        /// `--target` and `--spec`), generates all non-Windows namespaces found in the winmd files.
         #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append)]
         namespace: Vec<String>,
 
@@ -236,9 +266,13 @@ enum Commands {
 
         /// Path to a JSON batch specification file selecting multiple namespaces and/or
         /// fully qualified classes in one invocation.
-        /// Schema: {"version": 1, "namespaces": [...], "classes": [...]}.
+        /// Version 1 also accepts winmds, refs and generation defaults. Explicit flags override defaults.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"])]
         spec: Option<String>,
+
+        /// Repeat to mix entire namespaces with Namespace:Class1,Class2 selections.
+        #[arg(long, value_name = "SPEC", conflicts_with_all = ["spec", "namespace", "class"])]
+        target: Vec<String>,
 
         /// Additional .winmd files for type resolution only (no code generated).
         /// Paths separated by ';'. Sibling .winmd files are NOT auto-discovered.
@@ -251,22 +285,22 @@ enum Commands {
         #[arg(long = "ref-list", value_name = "FILE")]
         ref_list: Option<String>,
 
-        /// Target language. `js` emits .js + .d.ts (recommended for Node consumers).
+        /// Target language. `js` (default) emits .js + .d.ts (recommended for Node consumers).
         /// `py` emits .py + .pyi and a py.typed marker.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[arg(long, value_parser = ["js", "py"])]
+        lang: Option<String>,
 
-        /// Dedicated codegen-owned output directory.
+        /// Dedicated codegen-owned output directory (default: ./generated).
         /// For Python, this is the installable project root; package sources are in src/<import_name>.
         /// Existing contents may be replaced or removed; do not store handwritten files here.
-        #[arg(long, default_value = "./generated", value_name = "DIR")]
-        output: String,
+        #[arg(long, value_name = "DIR")]
+        output: Option<String>,
 
         /// Custom import name for the dynwinrt runtime package in generated JS/TS files.
         /// Defaults to "@microsoft/dynwinrt".
         /// Bootstrap bundling requires an npm package name, not a file path or package subpath.
-        #[arg(long, default_value = "@microsoft/dynwinrt", value_name = "NAME")]
-        import_name: String,
+        #[arg(long, value_name = "NAME")]
+        import_name: Option<String>,
 
         /// Validate metadata and resolve dependencies without writing files
         #[arg(long)]
@@ -408,7 +442,7 @@ fn run_com_census(winmd: &str, lang: &str, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerateBatchSpec {
     version: u32,
@@ -416,6 +450,15 @@ struct GenerateBatchSpec {
     namespaces: Vec<String>,
     #[serde(default)]
     classes: Vec<String>,
+    #[serde(default)]
+    winmds: Vec<String>,
+    #[serde(default)]
+    refs: Vec<String>,
+    lang: Option<String>,
+    output: Option<String>,
+    module_format: Option<CliModuleFormat>,
+    runtime_classes: Option<CliRuntimeClassesMode>,
+    import_name: Option<String>,
 }
 
 const GENERATE_BATCH_SPEC_VERSION: u32 = 1;
@@ -483,10 +526,10 @@ fn parse_qualified_spec_class(raw: &str) -> Result<(String, String), String> {
     Ok((ns, cls.to_string()))
 }
 
-fn read_batch_spec_file(path: &str) -> Result<BatchSelection, String> {
+fn read_batch_spec_file(path: &str) -> Result<GenerateBatchSpec, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read --spec file '{}': {e}", path))?;
-    let spec: GenerateBatchSpec = serde_json::from_str(&content)
+    let mut spec: GenerateBatchSpec = serde_json::from_str(&content)
         .map_err(|e| format!("Invalid --spec JSON in '{}': {e}", path))?;
     if spec.version != GENERATE_BATCH_SPEC_VERSION {
         return Err(format!(
@@ -494,6 +537,45 @@ fn read_batch_spec_file(path: &str) -> Result<BatchSelection, String> {
             spec.version, path, GENERATE_BATCH_SPEC_VERSION
         ));
     }
+    let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+    for input in spec.winmds.iter_mut().chain(&mut spec.refs) {
+        if input.trim().is_empty() || input.contains(';') {
+            return Err(format!(
+                "Invalid --spec metadata path `{input}` in '{path}'"
+            ));
+        }
+        *input = parent.join(&*input).to_string_lossy().into_owned();
+    }
+    Ok(spec)
+}
+
+fn parse_targets(targets: &[String]) -> Result<GenerateBatchSpec, String> {
+    let mut spec = GenerateBatchSpec::default();
+    for target in targets {
+        let (ns, names) = target
+            .split_once(':')
+            .map_or((target.as_str(), None), |(ns, names)| (ns, Some(names)));
+        let ns = validate_namespace_name(ns, &format!("--target `{target}`"))?;
+        if let Some(names) = names {
+            for name in names.split(',').map(str::trim) {
+                if name.is_empty()
+                    || name.contains(['.', ':', ';'])
+                    || name.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "Invalid class `{name}` in --target `{target}`; expected Namespace:Class1,Class2"
+                    ));
+                }
+                spec.classes.push(format!("{ns}.{name}"));
+            }
+        } else {
+            spec.namespaces.push(ns);
+        }
+    }
+    Ok(spec)
+}
+
+fn spec_selection(spec: &GenerateBatchSpec, path: &str) -> Result<BatchSelection, String> {
     let mut seen_ns = HashSet::new();
     let mut namespaces = Vec::with_capacity(spec.namespaces.len());
     for raw in &spec.namespaces {
@@ -528,11 +610,7 @@ fn read_batch_spec_file(path: &str) -> Result<BatchSelection, String> {
 fn resolve_batch_selection(
     namespace_args: &[String],
     class_name: Option<&str>,
-    spec_path: Option<&str>,
 ) -> Result<BatchSelection, String> {
-    if let Some(path) = spec_path {
-        return read_batch_spec_file(path);
-    }
     let namespaces = parse_namespace_args(namespace_args)?;
     match (namespaces.as_slice(), class_name) {
         ([], None) => Ok(BatchSelection::AllNonWindowsNamespaces),
@@ -604,12 +682,53 @@ fn parse_class_requests(
         .collect()
 }
 
+fn discovery_paths(winmd: Option<String>) -> Result<String, String> {
+    let paths = winmd
+        .or_else(find_windows_sdk_winmd)
+        .ok_or("Could not auto-detect Windows.winmd; provide --winmd")?;
+    validate_winmd_paths(
+        &paths.split(';').map(String::from).collect::<Vec<_>>(),
+        "winmd",
+    )?;
+    Ok(paths)
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Capabilities => {
             print_capabilities();
+        }
+        Commands::Search {
+            query,
+            winmd,
+            kind,
+            namespace,
+            limit,
+            json,
+        } => {
+            return dynwinrt_codegen::discovery::search(
+                &discovery_paths(winmd)?,
+                &query,
+                &kind,
+                namespace.as_deref(),
+                limit,
+                json,
+            );
+        }
+        Commands::Inspect {
+            full_name,
+            winmd,
+            lang,
+            json,
+        } => {
+            return dynwinrt_codegen::discovery::inspect(
+                &discovery_paths(winmd)?,
+                &full_name,
+                &lang,
+                json,
+            );
         }
         Commands::ComCensus { winmd, lang, json } => {
             run_com_census(&winmd, &lang, json)?;
@@ -644,6 +763,7 @@ fn run() -> Result<(), String> {
             namespace,
             class_name,
             spec,
+            target,
             ref_winmd,
             ref_list,
             lang,
@@ -660,6 +780,27 @@ fn run() -> Result<(), String> {
             module_format,
             runtime_classes,
         } => {
+            let defaults = match &spec {
+                Some(path) => read_batch_spec_file(path)?,
+                None => parse_targets(&target)?,
+            };
+            let batch_selection = if spec.is_some() || !target.is_empty() {
+                spec_selection(&defaults, spec.as_deref().unwrap_or("--target"))?
+            } else {
+                resolve_batch_selection(&namespace, class_name.as_deref())?
+            };
+            let lang = lang.or(defaults.lang).unwrap_or_else(|| "js".into());
+            if !matches!(lang.as_str(), "js" | "py") {
+                return Err(format!("Invalid --spec lang `{lang}`; expected js or py"));
+            }
+            let output = output
+                .or(defaults.output)
+                .unwrap_or_else(|| "./generated".into());
+            let import_name = import_name
+                .or(defaults.import_name)
+                .unwrap_or_else(|| "@microsoft/dynwinrt".into());
+            let module_format = module_format.or(defaults.module_format);
+            let runtime_classes = runtime_classes.or(defaults.runtime_classes);
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
             }
@@ -695,8 +836,6 @@ fn run() -> Result<(), String> {
                      and unsealed base-class returns."
                 );
             }
-            let batch_selection =
-                resolve_batch_selection(&namespace, class_name.as_deref(), spec.as_deref())?;
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
                 winappsdk_version.as_deref(),
@@ -704,7 +843,9 @@ fn run() -> Result<(), String> {
             )?;
             let native_dll_inputs = native_dll_output::parse_inputs(&native_dll_path)?;
             // Collect winmd paths from --folder and/or --winmd
-            let mut winmd_parts: Vec<String> = Vec::new();
+            let legacy_inputs =
+                defaults.winmds.is_empty() && defaults.refs.is_empty() && target.is_empty();
+            let mut winmd_parts = defaults.winmds;
 
             if let Some(ref dir) = folder {
                 let dir_path = Path::new(dir);
@@ -751,7 +892,7 @@ fn run() -> Result<(), String> {
             }
 
             // Collect ref winmd paths from --ref and --ref-list.
-            let mut ref_paths: Vec<String> = Vec::new();
+            let mut ref_paths = defaults.refs;
             if let Some(ref r) = ref_winmd {
                 ref_paths.extend(r.split(';').filter(|s| !s.is_empty()).map(String::from));
             }
@@ -777,7 +918,11 @@ fn run() -> Result<(), String> {
                         "For reproducible generation, pass Windows SDK metadata via --ref or --ref-list."
                     );
                     winmd_parts.push(sdk_winmd);
-                } else if folder.is_none() && winmd.is_none() && winmd_list.is_none() {
+                } else if winmd_parts.is_empty()
+                    && folder.is_none()
+                    && winmd.is_none()
+                    && winmd_list.is_none()
+                {
                     return Err(
                         "Could not auto-detect Windows.winmd. Please provide --winmd or --folder."
                             .into(),
@@ -785,19 +930,14 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            // Ref namespaces are excluded from generation and ref paths are appended
-            // to the loaded metadata set for type resolution.
-            let ref_namespaces: HashSet<String> = if !ref_paths.is_empty() {
-                winmd_parts.extend(ref_paths.iter().cloned());
-                ref_namespaces_vec.into_iter().collect()
+            let ref_namespaces: HashSet<String> = ref_namespaces_vec.into_iter().collect();
+            let winmd = if legacy_inputs {
+                // Existing CLI and v1 selector-only specs may rely on siblings of CLI refs.
+                winmd_parts.extend(ref_paths);
+                meta::expand_winmd_paths(&winmd_parts.join(";"))
             } else {
-                HashSet::new()
+                meta::expand_winmd_paths_with_refs(&winmd_parts.join(";"), &ref_paths)
             };
-
-            let winmd_joined = winmd_parts.join(";");
-
-            // Auto-discover sibling .winmd files in the same directories
-            let winmd = meta::expand_winmd_paths(&winmd_joined);
             let metadata_session_cell: std::cell::OnceCell<
                 Result<Option<meta::MetadataSession>, String>,
             > = std::cell::OnceCell::new();
@@ -9328,6 +9468,10 @@ fn print_capabilities() {
         "input.spec",
         "selector.namespace-class",
         "selector.multi-namespace",
+        "selector.target",
+        "input.spec.winmds",
+        "search",
+        "inspect",
     ] {
         println!("{}", capability);
     }
@@ -9399,6 +9543,33 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn targets_use_batch_deduplication_and_reject_empty_segments() {
+        let targets = parse_targets(&["A.B:C,D".into(), "E.F".into(), "A.B:C".into()]).unwrap();
+        let BatchSelection::Explicit {
+            namespaces,
+            classes,
+            ..
+        } = spec_selection(&targets, "--target").unwrap()
+        else {
+            panic!("expected explicit batch")
+        };
+        assert_eq!(namespaces, ["E.F"]);
+        assert_eq!(
+            classes,
+            [("A.B".into(), "C".into()), ("A.B".into(), "D".into())]
+        );
+        for invalid in [
+            "", ":Uri", "A..B", "A:", "A:B,", "A:,B", "A:B,,C", "A:B:C", "A:B.C",
+        ] {
+            assert!(
+                parse_targets(&[invalid.into()])
+                    .unwrap_err()
+                    .contains("--target")
+            );
+        }
+    }
 
     fn ensure_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
         ensure_javascript_layout_inventory_view(&OutputView::direct(output_dir))

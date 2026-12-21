@@ -59,9 +59,10 @@ package.
 | `--winmd PATH[;PATH...]` | Metadata file paths. Sibling `.winmd` files are discovered automatically. The Windows SDK is auto-detected when no input supplies `Windows.*` metadata. |
 | `--winmd-list FILE` | Newline-separated metadata paths to emit; blank lines and `#` comments are ignored. |
 | `--folder DIR` | Load every `.winmd` file directly inside a directory. |
-| `--namespace NS` | Generate one or more namespaces. Repeat `--namespace` (or pass a comma-separated list) to generate multiple namespaces in one batch invocation. Without `--namespace`, `--class-name`, or `--spec`, generate all non-`Windows.*` namespaces in the input. |
+| `--namespace NS` | Generate one or more namespaces. Repeat `--namespace` (or pass a comma-separated list) to generate multiple namespaces in one batch invocation. Without a selector, generate all non-`Windows.*` namespaces in the input. |
 | `--class-name NAME[,NAME...]` | Generate specific classes, public interfaces, non-generic WinRT delegates, or native `Apis` containers. Use fully qualified names, or unqualified names together with a single `--namespace`. Cannot be combined with multiple `--namespace` values. |
 | `--spec FILE` | Path to a JSON batch manifest (`{"version": 1, "namespaces": [...], "classes": [...]}`) selecting multiple namespaces and/or fully qualified classes in one shared-session, single-transaction invocation. Conflicts with `--namespace` and `--class-name`. |
+| `--target SPEC` | Repeat `Namespace` or `Namespace:Class1,Class2` for one atomic batch. Cannot be combined with `--namespace`, `--class-name`, or `--spec`. |
 | `--ref PATH[;PATH...]` | Metadata used only for type resolution. Sibling discovery is disabled for references. |
 | `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
 | `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
@@ -95,13 +96,36 @@ dynwinrt-codegen generate `
   --output .\generated
 ```
 
-Or drive a multi-target batch (including mixed namespaces and fully qualified classes) from a JSON `--spec` file:
+Mix a whole namespace with individual classes without merging output directories:
+
+```powershell
+dynwinrt-codegen generate --target Windows.Foundation:Uri,PropertyValue `
+  --target Windows.Storage.Streams:Buffer --target Windows.Data.Json
+```
+
+Or use a JSON `--spec` file. Version 1 still accepts just `namespaces` and/or
+`classes`. Optional `winmds` and `refs` contain one path per entry, relative
+to the spec file or absolute. They add to the CLI emit inputs (`--winmd`,
+`--winmd-list`, `--folder`) and resolution inputs (`--ref`, `--ref-list`),
+respectively. Explicit CLI options override the corresponding `lang`, `output`,
+`module_format`, `runtime_classes` and `import_name` defaults individually;
+the usual language restrictions still apply. Relative output and CLI paths
+use the working directory. With `--target` or nonempty spec metadata lists,
+only emit paths trigger sibling discovery. Older invocations retain their
+existing sibling discovery behavior.
 
 ```json
 {
   "version": 1,
-  "namespaces": ["Windows.Foundation", "Windows.Storage"],
-  "classes": ["Windows.Data.Xml.Dom.XmlDocument"]
+  "winmds": ["metadata/Contoso.winmd", "metadata/Fabrikam.winmd"],
+  "refs": ["sdk/Windows.winmd"],
+  "lang": "js",
+  "module_format": "esm",
+  "runtime_classes": "on-demand",
+  "import_name": "@microsoft/dynwinrt",
+  "output": "generated",
+  "namespaces": ["Contoso.Controls"],
+  "classes": ["Fabrikam.Storage.Reader"]
 }
 ```
 
@@ -197,6 +221,25 @@ contracts; unsupported APIs remain explicit diagnostics.
 See the [supported capabilities and contract architecture](../../docs/architecture/flat-win32-contracts.md).
 
 ### Other commands
+
+```powershell
+dynwinrt-codegen search uri --namespace Windows.Foundation --limit 10 --json
+dynwinrt-codegen inspect Windows.Foundation.Uri --lang py
+dynwinrt-codegen search TaskbarList --kind com --winmd .\Windows.Win32.winmd
+dynwinrt-codegen inspect Windows.Win32.UI.Shell.SHCreateItemFromParsingName --winmd .\Windows.Win32.winmd --json
+```
+
+Both commands read only the supplied `--winmd` files (separate paths with
+`;` inside quotes), defaulting to the installed Windows SDK. `search` matches
+case-insensitive substrings of full names, filters by namespace prefix and
+`--kind all|winrt|com|win32`, and returns up to 50 sorted results by default.
+`--json` returns an array with `full_name`, `namespace`, `family`, and `kind`.
+Native results include JS `status` (`safe-complete` or `safe-incomplete`)
+and a `reason` for incomplete projections. Flat structs and enums are checked
+against exports of their namespace's `Apis` container, not standalone generation.
+`inspect` requires an exact name, returns one object with `--json`, and exits
+nonzero on a miss. Signatures use metadata names; `--lang js|py` selects
+projected names and native checks (default `js`).
 
 `dynwinrt-codegen capabilities` prints the command's supported features, one
 machine-readable value per line.

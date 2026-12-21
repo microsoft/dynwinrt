@@ -2008,13 +2008,22 @@ fn collect_all_refs_from_interfaces(
 /// Expand winmd paths by discovering sibling .winmd files in the same directories.
 /// Returns a new `;`-separated path string with siblings appended.
 pub fn expand_winmd_paths(winmd_paths: &str) -> String {
+    expand_winmd_paths_with_refs(winmd_paths, &[])
+}
+
+/// Include explicit references without scanning their directories for siblings.
+pub fn expand_winmd_paths_with_refs(winmd_paths: &str, refs: &[String]) -> String {
     let explicit: Vec<&str> = winmd_paths.split(';').filter(|s| !s.is_empty()).collect();
 
     let mut all_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     // Add explicit paths first
-    for p in &explicit {
+    for p in explicit
+        .iter()
+        .copied()
+        .chain(refs.iter().map(String::as_str))
+    {
         let canonical = Path::new(p)
             .canonicalize()
             .map(|c| c.to_string_lossy().to_string())
