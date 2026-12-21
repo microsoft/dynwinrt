@@ -109,6 +109,13 @@ def test_unwrap_native_value_owns_an_independent_reference():
     with pytest.raises(OSError) as caught:
         dynwinrt.get_window_native_handle(wrapper)
     assert caught.value.winerror == E_NOINTERFACE
+    info = dynwinrt.inspect_error(caught.value)
+    assert info.surface == caught.value.dynwinrt_surface == "winrt"
+    assert info.code == caught.value.dynwinrt_code == "ERR_NO_INTERFACE"
+    assert info.hresult == E_NOINTERFACE and info.hresult_hex == "0x80004002"
+    assert info.win32_error is None
+    assert info.remediation == caught.value.dynwinrt_remediation
+    assert info.retryable is caught.value.dynwinrt_retryable is False
     uri.release()
     with pytest.raises(RuntimeError, match="released"):
         dynwinrt.unwrap_native_value(wrapper)

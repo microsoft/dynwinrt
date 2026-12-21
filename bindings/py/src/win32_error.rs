@@ -10,6 +10,9 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+use dynwinrt::error_catalog::{
+    ErrorLanguage, ErrorSurface, classify_call_error, classify_dynwinrt_error,
+};
 use dynwinrt::win32::{CallError, OwnedResource, ResultTarget};
 use pyo3::exceptions::{
     PyMemoryError, PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError,
@@ -20,6 +23,7 @@ use pyo3::types::{PyTuple, PyType};
 use windows::core::HRESULT;
 
 use crate::com_automation::{NativeSend, drop_detached_if_attached};
+use crate::errors::{annotate, os_error};
 use crate::win32::DynWin32Resource;
 
 const E_INVALIDARG: HRESULT = HRESULT(0x8007_0057_u32 as i32);
@@ -28,49 +32,47 @@ const E_NOTIMPL: HRESULT = HRESULT(0x8000_4001_u32 as i32);
 
 static CALL_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
+pub(crate) fn is_call_error(exc: &Bound<'_, pyo3::exceptions::PyBaseException>) -> bool {
+    CALL_ERROR_TYPE
+        .get(exc.py())
+        .is_some_and(|ty| exc.is_instance(ty.bind(exc.py())).unwrap_or(false))
+}
+
 /// Maps a `windows_core::Error` from a Win32 runtime/cleanup operation to a
 /// Python `OSError` preserving its Windows error / HRESULT code in `winerror`.
 pub(crate) fn map_win32_windows_error(error: windows::core::Error) -> PyErr {
-    PyOSError::new_err((0, error.message(), Option::<String>::None, error.code().0))
+    os_error(ErrorSurface::Win32, error.message(), error.code().0)
 }
 
 /// Maps a `dynwinrt::Error` from Win32 descriptor, spec, or subsystem validation
 /// to the most idiomatic Python exception type while preserving `winerror` on
 /// native OS failures.
 pub(crate) fn map_win32_error(error: dynwinrt::Error) -> PyErr {
-    match error {
-        dynwinrt::Error::WindowsError(err) => {
-            let code = err.code();
-            if code == E_INVALIDARG {
-                PyValueError::new_err(err.message())
-            } else if code == E_OUTOFMEMORY {
-                PyMemoryError::new_err(err.message())
-            } else if code == E_NOTIMPL {
-                PyNotImplementedError::new_err(err.message())
-            } else {
-                map_win32_windows_error(err)
-            }
-        }
-        other => PyRuntimeError::new_err(other.message()),
-    }
+    map_error(error, true)
 }
 
 /// Maps a `dynwinrt::Error` from a native subsystem lifecycle call (where
 /// non-invalid-arg errors should preserve OS `winerror`).
 pub(crate) fn map_win32_os_error(error: dynwinrt::Error) -> PyErr {
-    match error {
+    map_error(error, false)
+}
+
+fn map_error(error: dynwinrt::Error, descriptor: bool) -> PyErr {
+    let class = classify_dynwinrt_error(&error, ErrorLanguage::Python);
+    let (err, hr) = match error {
         dynwinrt::Error::WindowsError(err) => {
-            let code = err.code();
-            if code == E_INVALIDARG {
-                PyValueError::new_err(err.message())
-            } else if code == E_OUTOFMEMORY {
-                PyMemoryError::new_err(err.message())
-            } else {
-                map_win32_windows_error(err)
-            }
+            let hr = err.code();
+            let exc = match hr {
+                E_INVALIDARG => PyValueError::new_err(err.message()),
+                E_OUTOFMEMORY => PyMemoryError::new_err(err.message()),
+                E_NOTIMPL if descriptor => PyNotImplementedError::new_err(err.message()),
+                _ => return map_win32_windows_error(err),
+            };
+            (exc, Some(hr.0))
         }
-        other => PyRuntimeError::new_err(other.message()),
-    }
+        other => (PyRuntimeError::new_err(other.message()), None),
+    };
+    annotate(err, ErrorSurface::Win32, class, hr)
 }
 
 /// Describes one owned native result whose cleanup failed during a flat Win32
@@ -246,16 +248,18 @@ class DynWin32CallError(OSError):
 /// `DynWin32CallError(OSError)` preserving `winerror`, `.cleanup_failures`,
 /// and `.retry_cleanup()`.
 pub(crate) fn raise_call_error(py: Python<'_>, context: &str, error: CallError) -> PyErr {
+    let class = classify_call_error(&error, ErrorLanguage::Python);
     let winerror: Option<i32> = match error.source_error() {
         dynwinrt::Error::WindowsError(err) => Some(err.code().0),
         _ => None,
     };
     let message = format!("{context}{}", error.message());
     let Some(err_type) = CALL_ERROR_TYPE.get(py) else {
-        return match winerror {
+        let err = match winerror {
             Some(code) => PyOSError::new_err((0, message, Option::<String>::None, code)),
             None => PyOSError::new_err(message),
         };
+        return annotate(err, ErrorSurface::Win32, class, winerror);
     };
     let state = match Py::new(
         py,
@@ -270,7 +274,12 @@ pub(crate) fn raise_call_error(py: Python<'_>, context: &str, error: CallError) 
         .bind(py)
         .call_method1("_from_native", (message, winerror, state))
     {
-        Ok(instance) => PyErr::from_value(instance),
+        Ok(instance) => annotate(
+            PyErr::from_value(instance),
+            ErrorSurface::Win32,
+            class,
+            winerror,
+        ),
         Err(err) => err,
     }
 }

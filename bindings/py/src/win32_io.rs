@@ -41,11 +41,20 @@ static RELAY_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static COMPLETIONS: LazyLock<Result<PyCompletionRelay, String>> =
     LazyLock::new(PyCompletionRelay::new);
 
+fn last_error(message: impl Into<String>, code: u32) -> PyErr {
+    use dynwinrt::error_catalog::{ErrorLanguage, ErrorSurface, classify_win32_error};
+    let err = PyOSError::new_err((0, message.into(), Option::<String>::None, code as i32));
+    crate::errors::annotate(
+        err,
+        ErrorSurface::Win32,
+        classify_win32_error(code, ErrorLanguage::Python),
+        None,
+    )
+}
+
 fn map_io_error(error: IoError) -> PyErr {
     match error.code() {
-        Some(code) => {
-            PyOSError::new_err((0, error.to_string(), Option::<String>::None, code as i32))
-        }
+        Some(code) => last_error(error.to_string(), code),
         None => {
             let msg = error.to_string();
             if msg.contains("requires") || msg.contains("exceeds") || msg.contains("Invalid") {
@@ -587,12 +596,10 @@ impl DynWin32OverlappedOperation {
             )),
             OverlappedOpState::CancelledBeforeStart => {
                 *guard = OverlappedOpState::CancelledBeforeStart;
-                Err(PyOSError::new_err((
-                    0,
+                Err(last_error(
                     "OVERLAPPED operation was cancelled before starting",
-                    Option::<String>::None,
-                    ERROR_OPERATION_ABORTED as i32,
-                )))
+                    ERROR_OPERATION_ABORTED,
+                ))
             }
         }
     }

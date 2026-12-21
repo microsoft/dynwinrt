@@ -254,6 +254,7 @@ pub(crate) fn generate(
     namespaces: &BTreeSet<String>,
     pyi: bool,
     dry_run: bool,
+    mut receipt: Option<&mut crate::receipt::Receipt>,
 ) -> Result<Vec<PathBuf>, String> {
     let win32_view = output.scoped("win32");
     let existing = read_py_win32_manifest_view(&win32_view)?;
@@ -297,6 +298,15 @@ pub(crate) fn generate(
         if exports.len() != generated_ns.exports.len() {
             return Err(format!("Duplicate Python Win32 exports in `{namespace}`"));
         }
+        if let Some(r) = &mut receipt {
+            r.win32(
+                namespace,
+                &directory,
+                &exports,
+                &generated_ns.functions,
+                &generated_ns.omissions,
+            );
+        }
         for omitted in &generated_ns.omissions {
             eprintln!(
                 "warning: omitting flat Win32 export `{namespace}::{}`: {}",
@@ -330,7 +340,7 @@ pub(crate) fn generate(
 
     if dry_run {
         for (_, generated_ns) in generated {
-            println!(
+            progress!(
                 "Would generate flat Win32 Python {}.Apis ({} exports, {} omitted)",
                 generated_ns.namespace,
                 generated_ns.exports.len(),
@@ -354,7 +364,7 @@ pub(crate) fn generate(
             win32_view.write_str(&pyi_rel, &generated_ns.pyi)?;
             tracked_paths.insert(Path::new("win32").join(&pyi_rel));
         }
-        println!(
+        progress!(
             "Generated flat Win32 Python {}.Apis ({} exports, {} omitted)",
             generated_ns.namespace,
             generated_ns.exports.len(),

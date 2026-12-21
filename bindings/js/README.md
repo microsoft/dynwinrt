@@ -1516,6 +1516,28 @@ time and reject returned Promises/thenables safely; cross-thread `ManagedTsfn`
 callbacks preserve Node.js `AsyncLocalStorage` identically to same-thread
 callbacks.
 
+## Inspecting errors
+
+Import `inspectError` from the package root for WinRT, Classic COM and flat
+Win32 failures, including Promise rejections and projected lifetime errors:
+
+```ts
+import { inspectError } from '@microsoft/dynwinrt'
+
+function report(error: unknown) {
+  const info = inspectError(error)
+  console.error(info.surface, info.code, info.hresultHex, info.remediation)
+}
+```
+
+`DynErrorInfo` reports the stable catalog `code` (also `error.dynwinrtCode`
+on native errors), `surface`, `retryable`, and, when available, a signed
+`hresult`, `hresultHex`, unsigned `win32Error`, `stage` and `remediation`.
+Existing `error.code` values such as `GenericFailure` are unchanged. Numeric
+errors without a native marker have surface `unknown`; classification never
+depends on localized message text. For `ERR_WIN32_CLEANUP_FAILED`, retry
+**cleanup only** using the original `DynWin32CallError`, not the native call.
+
 ## Platform support
 
 - **Windows 10 / 11** — x64 and arm64 native binaries shipped via `napi-rs` prebuilds

@@ -26,7 +26,9 @@ use dynwinrt::com::completion::{
     CompletionError, CompletionSignal, NativeSignalSink, OneShotContract, OneShotPlan,
     OwnerOperation, ResultArgument, StartArgument,
 };
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+#[cfg(test)]
+use pyo3::exceptions::PyOSError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, RPC_E_WRONG_THREAD};
@@ -135,14 +137,26 @@ fn attach_stage(py: Python<'_>, err: PyErr, stage: &'static str) -> PyErr {
 }
 
 fn map_completion_error(py: Python<'_>, error: CompletionError) -> PyErr {
+    use dynwinrt::error_catalog::{ErrorLanguage, ErrorSurface, classify_code};
     let stage = error.stage;
-    let err = if let Some(hr) = error.hresult {
-        PyOSError::new_err((0, error.message, Option::<String>::None, hr.0))
-    } else if matches!(stage, "descriptor" | "input") {
+    if let Some(hr) = error.hresult {
+        return attach_stage(
+            py,
+            crate::errors::os_error(ErrorSurface::Com, error.message, hr.0),
+            stage,
+        );
+    }
+    let err = if matches!(stage, "descriptor" | "input") {
         PyValueError::new_err(error.message)
     } else {
         PyRuntimeError::new_err(error.message)
     };
+    let err = crate::errors::annotate(
+        err,
+        ErrorSurface::Com,
+        classify_code("ERR_UNKNOWN", ErrorLanguage::Python),
+        None,
+    );
     attach_stage(py, err, stage)
 }
 

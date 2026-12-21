@@ -68,12 +68,46 @@ package.
 | `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
 | `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
 | `--import-name NAME` | Runtime imported by generated JavaScript (default `@microsoft/dynwinrt`). Bootstrap bundling requires an npm package name, not a file path or package subpath. |
-| `--dry-run` | Validate metadata, dependencies, ABI contracts, and layout without writing files. |
+| `--dry-run` | Validate metadata, dependencies, ABI contracts, and layout without publishing output. |
+| `--json` | Print a single JSON receipt on success, sending progress and warnings to stderr. |
+| `--json-verbose` | Include sorted `generatedFiles` in `--json` or `--manifest`. |
+| `--manifest PATH` | Atomically replace a receipt file outside `--output` in an existing directory. Incompatible with `--dry-run`. |
 | `--pyi` | With `--lang py`, explicitly request the default type stubs; retained for compatibility. |
 | `--no-pyi` | With `--lang py`, omit `.pyi` files and `py.typed`. |
 | `--winappsdk-version MAJOR.MINOR` | Stable Windows App SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
 | `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle into generated Python or JavaScript packages; repeat for multiple inputs. |
+
+### Machine-readable output
+
+```powershell
+dynwinrt-codegen capabilities --json
+dynwinrt-codegen generate --target Windows.Foundation:Uri --output .\generated `
+  --json --json-verbose --manifest .\receipt.json
+```
+
+`capabilities` lists one feature per line by default. Its version 1 JSON object
+includes `codegenVersion`, the same `capabilities` list, and `runtimeAbi` versions.
+The version 1 `generate` receipt includes the resolved options and output directory,
+`runtimeContract`, `entrypoints`, requested `exports` (not transitive dependencies),
+`importExamples`, `generatedFileCount`, `wheelPath`, and `warnings`. Check each
+export's `status`: `unsafe_companion_only` is not a safe COM binding.
+Each `entrypoints.namespaces[namespace]` maps the emitted `winrt`, `com`,
+`comUnsafe` and `win32` surfaces to their entrypoints. Only emitted keys
+appear, so safe and unsafe siblings can share a namespace without hiding
+each other. `runtimeContract.requiredSubpaths` lists imports relative to
+the runtime package (including declaration imports), excluding the root.
+For example, `--import-name @microsoft/dynwinrt/com` reports the package
+`@microsoft/dynwinrt` and lists `com` alongside any sibling imports.
+File paths are relative to the output directory with `/` separators. Run JS
+examples from that directory; Python examples use the installed package name.
+
+`--dry-run --json` renders into a disposable staging directory to count planned
+files accurately, then discards it without publishing bindings or a wheel.
+`--manifest` alone keeps human-readable stdout; combined with `--json` it writes
+the same bytes as stdout. Check the exit status before consuming a receipt.
+Report-only COM targets still fail: even when a diagnostic `support.json` is
+persisted, no callable export or success receipt is published.
 
 ### Examples
 

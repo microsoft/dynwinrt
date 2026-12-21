@@ -950,7 +950,7 @@ fn collect_py_com_modules_view(
     Ok(())
 }
 
-fn parse_py_dunder_all(content: &str) -> BTreeSet<String> {
+pub(crate) fn parse_py_dunder_all(content: &str) -> BTreeSet<String> {
     let mut exports = BTreeSet::new();
     for line in content.lines() {
         let trimmed = line.trim();

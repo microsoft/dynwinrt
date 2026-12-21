@@ -8,4 +8,4 @@ pub(crate) mod project;
 pub(crate) mod render;
 
 pub use ir::{OmittedFunction, ProjectionResult};
-pub use render::GeneratedOutput;
+pub use render::{GeneratedOutput, abi_runtime_import, public_runtime_import};

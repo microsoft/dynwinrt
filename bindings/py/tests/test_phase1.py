@@ -2568,8 +2568,10 @@ def test_ibuffer_as_memoryview_zero_copy_flags_and_release_guard():
     cloned.release()
 
     # Release must fail closed while any memoryview or slice remains active.
-    with pytest.raises(BufferError):
+    with pytest.raises(BufferError) as err:
         value.release()
+    info = dynwinrt.inspect_error(err.value)
+    assert info.surface == "winrt" and info.code == "ERR_WINRT_MEMORY_BUFFER_IN_USE"
     assert not value.is_released()
     mv1.release()
     with pytest.raises(BufferError):

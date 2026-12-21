@@ -370,12 +370,21 @@ fn javascript_bootstrap_accepts_scoped_and_unscoped_package_names() {
         "dynwinrt.runtime",
     ] {
         let fixture = Fixture::new();
-        succeeded(
-            fixture
-                .command("js", true)
-                .args(["--import-name", runtime])
-                .output()
-                .unwrap(),
+        let result = fixture
+            .command("js", true)
+            .args(["--import-name", runtime, "--json"])
+            .output()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        succeeded(result);
+        let expected = if runtime == "@microsoft/dynwinrt" {
+            vec!["winappsdk", "winrt-support/v1"]
+        } else {
+            vec!["winappsdk"]
+        };
+        assert_eq!(
+            receipt["runtimeContract"]["requiredSubpaths"],
+            serde_json::json!(expected)
         );
         let package: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap())

@@ -30,7 +30,7 @@ use crate::com_input::{
     snapshot_bytes_like,
 };
 use crate::com_value::AlignedBlock;
-use crate::errors::map_dynwinrt_error;
+use crate::errors::map_com_dynwinrt_error as map_dynwinrt_error;
 use crate::runtime::WinGUID;
 
 const MAX_NATIVE_AGGREGATE_DEPTH: usize = 64;

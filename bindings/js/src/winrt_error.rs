@@ -3,25 +3,17 @@
 
 use std::ptr;
 
+use dynwinrt::error_catalog::{
+  self as catalog, ErrorClassification, ErrorLanguage::JavaScript, ErrorSurface,
+};
 use napi::{
-  bindgen_prelude::{JsObjectValue, Object},
+  bindgen_prelude::{JsObjectValue, Object, ToNapiValue},
   sys, Env, Property, PropertyAttributes,
 };
-use windows::core::HRESULT;
-use windows::Win32::Foundation::{
-  CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, RPC_E_WRONG_THREAD,
-};
-
-const NO_PACKAGE: HRESULT = HRESULT(0x80073D54u32 as i32);
 
 fn with_hint(code: i32, mut message: String) -> String {
-  let hint = match HRESULT(code) {
-    CO_E_NOTINITIALIZED => "Initialize COM/WinRT on this thread with enterRoApartment() (use RO_INIT_SINGLETHREADED for UI threads).",
-    RPC_E_CHANGED_MODE => "Do not mix STA and MTA on one thread; use a dedicated worker thread for a different apartment model.",
-    RPC_E_WRONG_THREAD => "Dispatch the call back to the object's owning UI/STA thread.",
-    NO_PACKAGE => "Provide package identity with MSIX or sparse package registration, or use an unpackaged alternative such as GetForWindow where supported.",
-    REGDB_E_CLASSNOTREG => "For an unregistered class, initialize the Windows App SDK with initWinappsdk() or register the component directory with addComponentDllDirectory().",
-    _ => return message,
+  let Some(hint) = catalog::desktop_hint(code, JavaScript) else {
+    return message;
   };
   if !message.contains(hint) {
     message.truncate(message.trim_end().len());
@@ -41,6 +33,9 @@ pub(crate) struct WinRtErrorPayload {
   pub(crate) message: String,
   pub(crate) hresult: Option<i32>,
   pub(crate) code: Option<&'static str>,
+  surface: ErrorSurface,
+  classification: ErrorClassification,
+  win32_error: Option<u32>,
 }
 
 impl WinRtErrorPayload {
@@ -49,22 +44,24 @@ impl WinRtErrorPayload {
       message: message.into(),
       hresult: None,
       code: Some(CODE_GENERIC_FAILURE),
+      surface: ErrorSurface::WinRt,
+      classification: catalog::classify_code("", JavaScript),
+      win32_error: None,
     }
   }
 
   pub(crate) fn generic_async(message: impl Into<String>) -> Self {
     Self {
-      message: message.into(),
-      hresult: None,
       code: None,
+      ..Self::generic(message)
     }
   }
 
   pub(crate) fn canceled(message: impl Into<String>) -> Self {
     Self {
-      message: message.into(),
-      hresult: None,
       code: Some(CODE_WINRT_CANCELED),
+      classification: catalog::classify_code(CODE_WINRT_CANCELED, JavaScript),
+      ..Self::generic(message)
     }
   }
 
@@ -73,14 +70,16 @@ impl WinRtErrorPayload {
       message: with_hint(hresult, message.into()),
       hresult: Some(hresult),
       code: Some(CODE_GENERIC_FAILURE),
+      surface: ErrorSurface::WinRt,
+      classification: catalog::classify_hresult(hresult, JavaScript),
+      win32_error: catalog::extract_win32_error(hresult),
     }
   }
 
   pub(crate) fn from_hresult_async(hresult: i32, message: impl Into<String>) -> Self {
     Self {
-      message: with_hint(hresult, message.into()),
-      hresult: Some(hresult),
       code: None,
+      ..Self::from_hresult(hresult, message)
     }
   }
 
@@ -99,64 +98,192 @@ impl WinRtErrorPayload {
     Self::from_hresult(error.code().0, message)
   }
 
+  pub(crate) fn com(mut self) -> Self {
+    self.surface = ErrorSurface::Com;
+    self
+  }
+
+  pub(crate) fn win32(error: &dynwinrt::Error, message: String) -> Self {
+    let hresult = error_hresult(error);
+    Self {
+      message,
+      hresult,
+      code: Some(CODE_GENERIC_FAILURE),
+      surface: ErrorSurface::Win32,
+      classification: catalog::classify_dynwinrt_error(error, JavaScript),
+      win32_error: hresult.and_then(catalog::extract_win32_error),
+    }
+  }
+
+  pub(crate) fn win32_io(win32_error: Option<u32>, message: String) -> Self {
+    Self {
+      surface: ErrorSurface::Win32,
+      hresult: win32_error.map(catalog::hresult_from_win32),
+      win32_error,
+      classification: win32_error.map_or_else(
+        || catalog::classify_code("", JavaScript),
+        |code| catalog::classify_win32_error(code, JavaScript),
+      ),
+      ..Self::generic(message)
+    }
+  }
+
   pub(crate) fn from_dynwinrt(error: dynwinrt::Error) -> Self {
-    match error {
-      dynwinrt::Error::WindowsError(err) => {
-        let hresult = err.code().0;
-        let message = dynwinrt::Error::WindowsError(err).message();
-        Self::from_hresult(hresult, message)
-      }
-      dynwinrt::Error::Canceled => Self::canceled(dynwinrt::Error::Canceled.message()),
-      dynwinrt::Error::MemoryBufferInUse { .. } => Self {
-        code: Some("ERR_WINRT_MEMORY_BUFFER_IN_USE"),
-        ..Self::generic(error.message())
+    let classification = catalog::classify_dynwinrt_error(&error, JavaScript);
+    let hresult = error_hresult(&error);
+    let message = error.message();
+    Self {
+      message: if let Some(hr) = hresult {
+        with_hint(hr, message)
+      } else {
+        message
       },
-      other => Self::generic(other.message()),
+      hresult,
+      code: Some(match error {
+        dynwinrt::Error::Canceled | dynwinrt::Error::MemoryBufferInUse { .. } => {
+          classification.code
+        }
+        _ => CODE_GENERIC_FAILURE,
+      }),
+      surface: ErrorSurface::WinRt,
+      classification,
+      win32_error: hresult.and_then(catalog::extract_win32_error),
     }
   }
 
   pub(crate) fn from_dynwinrt_async(error: dynwinrt::Error) -> Self {
-    match error {
-      dynwinrt::Error::WindowsError(err) => {
-        let hresult = err.code().0;
-        let message = dynwinrt::Error::WindowsError(err).message();
-        Self::from_hresult_async(hresult, message)
-      }
-      dynwinrt::Error::Canceled => Self::canceled(dynwinrt::Error::Canceled.message()),
-      other => Self::generic_async(other.message()),
+    let mut payload = Self::from_dynwinrt(error);
+    if payload.code != Some(CODE_WINRT_CANCELED) {
+      payload.code = None;
     }
+    payload
   }
 
   pub(crate) fn from_dynwinrt_with_context(error: dynwinrt::Error, prefix: &str) -> Self {
-    match error {
-      dynwinrt::Error::WindowsError(err) => {
-        let hresult = err.code().0;
-        let message = dynwinrt::Error::WindowsError(err).message();
-        Self::from_hresult(hresult, format!("{prefix}: {message}"))
-      }
-      dynwinrt::Error::Canceled => {
-        Self::canceled(format!("{prefix}: {}", dynwinrt::Error::Canceled.message()))
-      }
-      other => Self::generic(format!("{prefix}: {}", other.message())),
+    let mut payload = Self::from_dynwinrt(error);
+    payload.message = format!("{prefix}: {}", payload.message);
+    if payload.code != Some(CODE_WINRT_CANCELED) {
+      payload.code = Some(CODE_GENERIC_FAILURE);
     }
+    payload
   }
 
   pub(crate) fn from_async_error(error: dynwinrt::Error) -> Self {
-    match error {
-      dynwinrt::Error::Canceled => Self::canceled("Async operation was canceled"),
-      dynwinrt::Error::WindowsError(err) => {
-        let hresult = err.code().0;
-        let message = dynwinrt::Error::WindowsError(err).message();
-        Self::from_hresult_async(hresult, format!("Async operation failed: {message}"))
-      }
-      other => Self::generic_async(format!("Async operation failed: {}", other.message())),
-    }
+    let mut payload = Self::from_dynwinrt_async(error);
+    payload.message = if payload.code == Some(CODE_WINRT_CANCELED) {
+      "Async operation was canceled".into()
+    } else {
+      format!("Async operation failed: {}", payload.message)
+    };
+    payload
   }
+}
+
+pub(crate) fn error_hresult(error: &dynwinrt::Error) -> Option<i32> {
+  match error {
+    dynwinrt::Error::WindowsError(err) => Some(err.code().0),
+    _ => None,
+  }
+}
+
+fn field<T: ToNapiValue>(env: &Env, name: &str, value: T) -> napi::Result<Property> {
+  Ok(
+    Property::new()
+      .with_utf8_name(name)?
+      .with_napi_value(env, value)?
+      .with_property_attributes(
+        PropertyAttributes::Writable
+          | PropertyAttributes::Enumerable
+          | PropertyAttributes::Configurable,
+      ),
+  )
+}
+
+pub(crate) fn diagnostic_fields(
+  env: &Env,
+  classification: ErrorClassification,
+  surface: ErrorSurface,
+  code_field: &str,
+) -> napi::Result<Vec<Property>> {
+  let mut fields = vec![
+    field(env, code_field, classification.code)?,
+    field(env, "surface", surface.as_str())?,
+    field(env, "retryable", classification.retryable)?,
+  ];
+  if let Some(hint) = classification.remediation {
+    fields.push(field(env, "remediation", hint)?);
+  }
+  Ok(fields)
+}
+
+fn add_numbers(
+  env: &Env,
+  fields: &mut Vec<Property>,
+  hresult: Option<i32>,
+  win32_error: Option<u32>,
+) -> napi::Result<()> {
+  if let Some(hr) = hresult {
+    fields.push(field(env, "hresult", hr)?);
+    fields.push(field(env, "hresultHex", catalog::format_hresult_hex(hr))?);
+  }
+  if let Some(code) = win32_error {
+    fields.push(field(env, "win32Error", code)?);
+  }
+  Ok(())
+}
+
+// The facade forwards only primitive diagnostic fields, never the original
+// object, its localized message, or any cleanup resources.
+#[napi_derive::napi]
+pub fn inspect_error<'env>(
+  env: Env,
+  hresult: Option<i32>,
+  win32_error: Option<u32>,
+  surface: Option<String>,
+  code: Option<String>,
+  stage: Option<String>,
+) -> napi::Result<Object<'env>> {
+  let mut surface = match surface.as_deref() {
+    Some("winrt") => ErrorSurface::WinRt,
+    Some("com") => ErrorSurface::Com,
+    Some("win32") => ErrorSurface::Win32,
+    _ => ErrorSurface::Unknown,
+  };
+  let mut classification = catalog::classify_code(code.as_deref().unwrap_or_default(), JavaScript);
+  if classification.code == "ERR_UNKNOWN" {
+    if let Some(last) =
+      win32_error.filter(|_| hresult.is_none() || code.as_deref() == Some("ERR_WIN32_LAST_ERROR"))
+    {
+      classification = catalog::classify_win32_error(last, JavaScript);
+    } else if let Some(hr) = hresult {
+      classification = catalog::classify_hresult(hr, JavaScript);
+    }
+  } else if surface == ErrorSurface::Unknown {
+    surface = if classification.code == "ERR_WIN32_CLEANUP_FAILED" {
+      ErrorSurface::Win32
+    } else {
+      ErrorSurface::WinRt
+    };
+  }
+  let mut fields = diagnostic_fields(&env, classification, surface, "code")?;
+  add_numbers(
+    &env,
+    &mut fields,
+    hresult.or_else(|| win32_error.map(catalog::hresult_from_win32)),
+    win32_error.or_else(|| hresult.and_then(catalog::extract_win32_error)),
+  )?;
+  if let Some(stage) = stage.filter(|_| surface != ErrorSurface::Unknown) {
+    fields.push(field(&env, "stage", stage)?);
+  }
+  let mut info = Object::new(&env)?;
+  info.define_properties(&fields)?;
+  Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use windows::{core::HRESULT, Win32::Foundation::RPC_E_CHANGED_MODE};
 
   #[test]
   fn hresult_guidance_preserves_signed_code_and_description_once() {
@@ -215,18 +342,15 @@ pub(crate) fn create_error_value(
   })?;
   let mut error = ptr::null_mut();
   napi::check_status!(unsafe { sys::napi_create_error(env, code_val, msg_val, &mut error) })?;
-  if let Some(hresult) = payload.hresult {
-    let env_wrap = Env::from_raw(env);
-    let mut obj = Object::from_raw(env, error);
-    obj.define_properties(&[Property::new()
-      .with_utf8_name("hresult")?
-      .with_napi_value(&env_wrap, hresult)?
-      .with_property_attributes(
-        PropertyAttributes::Writable
-          | PropertyAttributes::Enumerable
-          | PropertyAttributes::Configurable,
-      )])?;
-  }
+  let env_wrap = Env::from_raw(env);
+  let mut fields = diagnostic_fields(
+    &env_wrap,
+    payload.classification,
+    payload.surface,
+    "dynwinrtCode",
+  )?;
+  add_numbers(&env_wrap, &mut fields, payload.hresult, payload.win32_error)?;
+  Object::from_raw(env, error).define_properties(&fields)?;
   Ok(error)
 }
 
@@ -236,9 +360,6 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
     && pending
   {
     return napi::Error::new(napi::Status::PendingException, String::new());
-  }
-  if payload.hresult.is_none() && payload.code == Some(CODE_GENERIC_FAILURE) {
-    return napi::Error::from_reason(payload.message);
   }
   match create_error_value(env.raw(), &payload) {
     Ok(error) => {
@@ -263,6 +384,21 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
 
 pub(crate) fn throw_dynwinrt(env: Env, error: dynwinrt::Error) -> napi::Error {
   throw_payload(env, WinRtErrorPayload::from_dynwinrt(error))
+}
+
+pub(crate) fn throw_com(env: Env, error: dynwinrt::Error) -> napi::Error {
+  throw_payload(env, WinRtErrorPayload::from_dynwinrt(error).com())
+}
+
+pub(crate) fn throw_com_windows(
+  env: Env,
+  error: &windows::core::Error,
+  message: impl Into<String>,
+) -> napi::Error {
+  throw_payload(
+    env,
+    WinRtErrorPayload::from_windows_with_message(error, message).com(),
+  )
 }
 
 pub(crate) fn throw_dynwinrt_context(

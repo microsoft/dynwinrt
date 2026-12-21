@@ -17,10 +17,10 @@ use std::sync::{
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+#[cfg(test)]
+use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
-use pyo3::exceptions::{
-    PyBufferError, PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyBufferError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
@@ -76,7 +76,10 @@ use crate::com_value::{
     drain_foreign_com_drops, enqueue_foreign_com_drop_with_slots, enqueue_foreign_payload,
     has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
 };
-use crate::errors::{map_dynwinrt_error, map_windows_error};
+use crate::errors::{
+    map_com_dynwinrt_error as map_dynwinrt_error, map_com_hresult, os_error, with_hint,
+};
+use dynwinrt::error_catalog::{ErrorLanguage, ErrorSurface, classify_code};
 
 /// Map a `windows::core::Error` raised by a Classic COM operation to a Python
 /// `OSError(winerror=signed_hr)`, attaching thread-local `IErrorInfo`
@@ -95,9 +98,9 @@ pub(crate) fn map_com_windows_error(error: windows::core::Error) -> PyErr {
         } else {
             format!("{base} ({detail})")
         };
-        return PyOSError::new_err((0, message, Option::<String>::None, hr.0));
+        return os_error(ErrorSurface::Com, message, hr.0);
     }
-    map_windows_error(error)
+    map_com_hresult(error)
 }
 
 /// Map a `dynwinrt::Error` raised by a Classic COM operation to a Python
@@ -146,13 +149,7 @@ impl DetachedComError {
                 format!("{base} ({detail})")
             }
         } else if hr == CO_E_NOTINITIALIZED {
-            const HINT: &str = "COM/WinRT is not initialized on this thread; ordinary WinRT APIs \
-                initialize an implicit MTA automatically, or use `with dynwinrt.RoApartment():` \
-                (`RO_INIT_SINGLETHREADED` for STA/UI threads) when explicit apartment control is needed.";
-            match base.trim_end() {
-                "" => HINT.to_owned(),
-                text => format!("{text} {HINT}"),
-            }
+            with_hint(hr, base)
         } else {
             base
         };
@@ -175,17 +172,30 @@ impl DetachedComError {
     }
 
     pub(crate) fn into_py_err(self) -> PyErr {
-        match self {
+        let (err, code) = match self {
             Self::OsError { hresult, message } => {
-                PyOSError::new_err((0, message, Option::<String>::None, hresult))
+                return os_error(ErrorSurface::Com, message, hresult);
             }
-            Self::Canceled => PyCancelledError::new_err("WinRT async operation was canceled"),
-            Self::IndexOutOfBounds { index, len } => {
-                PyIndexError::new_err(format!("Index {index} out of bounds (len {len})"))
-            }
-            Self::Buffer(message) => PyBufferError::new_err(message),
-            Self::Runtime(message) => PyRuntimeError::new_err(message),
-        }
+            Self::Canceled => (
+                PyCancelledError::new_err("WinRT async operation was canceled"),
+                "ERR_WINRT_CANCELED",
+            ),
+            Self::IndexOutOfBounds { index, len } => (
+                PyIndexError::new_err(format!("Index {index} out of bounds (len {len})")),
+                "ERR_UNKNOWN",
+            ),
+            Self::Buffer(message) => (
+                PyBufferError::new_err(message),
+                "ERR_WINRT_MEMORY_BUFFER_IN_USE",
+            ),
+            Self::Runtime(message) => (PyRuntimeError::new_err(message), "ERR_UNKNOWN"),
+        };
+        crate::errors::annotate(
+            err,
+            ErrorSurface::Com,
+            classify_code(code, ErrorLanguage::Python),
+            None,
+        )
     }
 }
 use crate::runtime::{

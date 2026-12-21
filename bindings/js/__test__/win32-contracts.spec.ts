@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import { DynCom, DynComMethodSig, DynWinRtValue, initializeCom } from '../dist/com-unsafe.js'
-import { DynWinRtType, WinGuid } from '../dist/winrt.js'
+import { DynWinRtType, WinGuid, inspectError } from '../dist/winrt.js'
 import {
   DynWin32,
   DynWin32Callback,
@@ -655,6 +655,27 @@ test('Win32 cleanup errors have a read-only typed recovery surface on both Win32
   t.is(typeof typecheck, 'function')
 })
 
+test('Win32 bind errors retain HRESULT and legacy code without a cleanup carrier', (t) => {
+  const error = t.throws(() =>
+    DynWin32Function.bind({
+      dll: 'kernel32.dll',
+      entryPoint: 'DynWinrtNonexistentExport',
+      parameters: [],
+      returnType: 'u32',
+    }),
+  ) as Error & { code: string; dynwinrtCode: string }
+  t.is(error.code, 'GenericFailure')
+  t.is(error.dynwinrtCode, 'ERR_WINDOWS_HRESULT')
+  t.deepEqual(inspectError(error), {
+    code: 'ERR_WINDOWS_HRESULT',
+    surface: 'win32',
+    retryable: false,
+    hresult: 0x8007007f | 0,
+    hresultHex: '0x8007007F',
+    win32Error: 127,
+  })
+})
+
 test('Win32 cleanup error facade retains recovery on projection failures without native fixtures', (t) => {
   const child = spawnSync(
     process.execPath,
@@ -742,6 +763,9 @@ test('Win32 invocation errors without cleanup retain their messages and user-thr
   })
   const ordinary = t.throws(() => mulDiv.invoke([DynWin32.u32(1), DynWin32.i32(2), DynWin32.i32(3)]))!
   t.false(ordinary instanceof DynWin32CallError)
+  t.is(inspectError(ordinary).code, 'ERR_INVALID_ARGUMENT')
+  t.is(inspectError(ordinary).surface, 'win32')
+  t.is(inspectError(ordinary).win32Error, 87)
   t.regex(ordinary.message, /^DynWin32Function kernel32\.dll!MulDiv: /)
   t.false('cleanupFailures' in ordinary)
   t.false('retryCleanup' in ordinary)

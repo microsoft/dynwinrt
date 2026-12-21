@@ -19,6 +19,7 @@ use napi_derive::napi;
 use windows::Win32::Foundation::HANDLE;
 
 use super::{com, win32_subsystem, DynWin32SubsystemContext, DynWinRTValue, WinGUID};
+use crate::winrt_error::{throw_payload, WinRtErrorPayload};
 
 #[path = "win32_bitmap.rs"]
 mod bitmap;
@@ -44,6 +45,15 @@ fn map_win32_error(error: dynwinrt::Error) -> napi::Error {
   napi::Error::from_reason(error.message())
 }
 
+pub(super) fn win32_error(env: Env) -> impl FnOnce(dynwinrt::Error) -> napi::Error {
+  move |error| throw_payload(env, WinRtErrorPayload::win32(&error, error.message()))
+}
+
+fn throw_win32_windows(env: Env, error: windows::core::Error) -> napi::Error {
+  let message = error.to_string();
+  throw_payload(env, WinRtErrorPayload::win32(&error.into(), message))
+}
+
 #[napi(object)]
 pub struct DynWin32MonitorSnapshot {
   pub monitor: BigInt,
@@ -61,24 +71,25 @@ fn window_snapshot(items: Vec<usize>) -> Vec<BigInt> {
 }
 
 fn with_enum_handle<T>(
+  env: Env,
   input: Option<Unknown>,
   cleanup: dynwinrt::win32::Cleanup,
   call: impl FnOnce(usize) -> dynwinrt::Result<T>,
 ) -> napi::Result<T> {
   use dynwinrt::win32::Value;
   let Some(input) = input else {
-    return call(0).map_err(map_win32_error);
+    return call(0).map_err(win32_error(env));
   };
   match handle_value(input, true)?.value {
     Value::Resource(resource) => {
-      let lease = resource.lease(cleanup).map_err(map_win32_error)?;
+      let lease = resource.lease(cleanup).map_err(win32_error(env))?;
       call(lease.raw())
     }
     Value::Handle(bits) => call(bits),
     Value::Null => call(0),
     _ => return Err(napi::Error::from_reason("Expected a Win32 handle")),
   }
-  .map_err(map_win32_error)
+  .map_err(win32_error(env))
 }
 
 #[napi(object)]
@@ -1170,11 +1181,12 @@ pub struct DynWin32Resource(Arc<dynwinrt::win32::OwnedResource>);
 boundary::carrier!(DynWin32Resource, 3, "DynWin32Resource");
 
 fn with_clipboard_owner<T>(
+  env: Env,
   owner: Option<Unknown>,
   call: impl FnOnce(Option<usize>) -> dynwinrt::Result<T>,
 ) -> napi::Result<T> {
   let Some(value) = owner else {
-    return call(None).map_err(map_win32_error);
+    return call(None).map_err(win32_error(env));
   };
   if let Ok(resource) =
     unsafe { <&DynWin32Resource>::from_napi_value(value.value().env, value.raw()) }
@@ -1182,10 +1194,10 @@ fn with_clipboard_owner<T>(
     let lease = resource
       .0
       .lease(dynwinrt::win32::Cleanup::DestroyWindow)
-      .map_err(map_win32_error)?;
-    return call(Some(lease.raw())).map_err(map_win32_error);
+      .map_err(win32_error(env))?;
+    return call(Some(lease.raw())).map_err(win32_error(env));
   }
-  call(Some(extract_handle_bits(&value, false)?)).map_err(map_win32_error)
+  call(Some(extract_handle_bits(&value, false)?)).map_err(win32_error(env))
 }
 
 #[napi]
@@ -1228,9 +1240,10 @@ fn with_dpapi_inputs<T>(
     )
   };
   let entropy = entropy.as_ref().map(view).transpose()?;
+  let env = Env::from_raw(data.value().env);
   let data = view(&data)?;
   // Both non-shared views are rooted arguments; no JS runs during the synchronous call.
-  unsafe { call(data.bytes(), entropy.as_ref().map(|v| v.bytes())) }.map_err(map_win32_error)
+  unsafe { call(data.bytes(), entropy.as_ref().map(|v| v.bytes())) }.map_err(win32_error(env))
 }
 
 #[napi(object)]
@@ -1252,8 +1265,8 @@ pub fn win32_unprotect_data(
 }
 
 #[napi]
-pub fn win32_read_clipboard_text(owner: Option<Unknown>) -> napi::Result<Option<String>> {
-  with_clipboard_owner(owner, dynwinrt::win32::read_clipboard_text)?
+pub fn win32_read_clipboard_text(env: Env, owner: Option<Unknown>) -> napi::Result<Option<String>> {
+  with_clipboard_owner(env, owner, dynwinrt::win32::read_clipboard_text)?
     .map(|units| {
       String::from_utf16(&units).map_err(|_| napi::Error::from_reason("Invalid clipboard UTF-16"))
     })
@@ -1261,16 +1274,20 @@ pub fn win32_read_clipboard_text(owner: Option<Unknown>) -> napi::Result<Option<
 }
 
 #[napi]
-pub fn win32_write_clipboard_text(text: Unknown, owner: Option<Unknown>) -> napi::Result<()> {
+pub fn win32_write_clipboard_text(
+  env: Env,
+  text: Unknown,
+  owner: Option<Unknown>,
+) -> napi::Result<()> {
   let units = storage::utf16(text.value().env, text.raw())?;
-  with_clipboard_owner(owner, |hwnd| {
+  with_clipboard_owner(env, owner, |hwnd| {
     dynwinrt::win32::write_clipboard_text(&units, hwnd)
   })
 }
 
 #[napi]
-pub fn win32_clear_clipboard(owner: Option<Unknown>) -> napi::Result<()> {
-  with_clipboard_owner(owner, dynwinrt::win32::clear_clipboard)
+pub fn win32_clear_clipboard(env: Env, owner: Option<Unknown>) -> napi::Result<()> {
+  with_clipboard_owner(env, owner, dynwinrt::win32::clear_clipboard)
 }
 
 #[napi]
@@ -1284,7 +1301,7 @@ pub fn win32_load_icon_from_file(
   let units = storage::utf16(path.value().env, path.raw())?;
   dynwinrt::win32::load_icon_from_file(&units, width as i32, height as i32)
     .map(DynWin32Resource)
-    .map_err(map_win32_error)
+    .map_err(win32_error(Env::from_raw(path.value().env)))
 }
 
 impl DynWin32Resource {
@@ -1304,11 +1321,8 @@ impl DynWin32Resource {
     self.0.has_active_async_io()
   }
 
-  pub fn close(&self) -> napi::Result<()> {
-    self
-      .0
-      .close()
-      .map_err(|error| napi::Error::from_reason(error.to_string()))
+  pub fn close(&self) -> windows::core::Result<()> {
+    self.0.close()
   }
 }
 
@@ -1333,10 +1347,6 @@ impl DynWin32Function {
       capture_last_error: false,
       return_delivery_guaranteed: false,
     }
-  }
-
-  pub fn bind(spec: DynWin32FunctionSpec) -> napi::Result<Self> {
-    bind_function(spec)
   }
 
   pub fn dll(&self) -> String {
@@ -1418,7 +1428,8 @@ impl DynWin32Function {
     subsystem: String,
     args: Vec<&DynWin32Value>,
   ) -> napi::Result<DynWin32CallResult> {
-    let _subsystem_guard = win32_subsystem::call_guard(context, &subsystem)?;
+    let _subsystem_guard =
+      win32_subsystem::call_guard(context, &subsystem).map_err(win32_error(env))?;
     self.invoke_impl(env, args)
   }
 }
@@ -1628,7 +1639,7 @@ impl DynWin32Function {
     for (index, owner, base_offset, writable) in leased_inputs {
       let mut lease = owner.backing.lease();
       let base_ptr = if writable {
-        lease.as_mut_ptr().map_err(map_win32_error)?
+        lease.as_mut_ptr().map_err(win32_error(env))?
       } else {
         lease.as_ptr().cast_mut()
       };
@@ -1686,18 +1697,27 @@ impl DynWin32Function {
     if self.plan.has_com_outputs() {
       let (mut kind, mut qualifier) = Default::default();
       unsafe { windows::Win32::System::Com::CoGetApartmentType(&mut kind, &mut qualifier) }
-        .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
+        .map_err(|e| {
+          let message = e.message();
+          throw_payload(env, WinRtErrorPayload::win32(&e.into(), message))
+        })?;
     }
     match unsafe { self.plan.invoke(values) } {
       Ok(result) => Ok(result),
       Err(error) => Err(match failure {
         Some(failure) => failure.raise(error),
-        None => napi::Error::from_reason(format!(
-          "DynWin32Function {}!{}: {}",
-          self.plan.dll(),
-          self.plan.entry_point(),
-          error.message()
-        )),
+        None => throw_payload(
+          env,
+          WinRtErrorPayload::win32(
+            error.source_error(),
+            format!(
+              "DynWin32Function {}!{}: {}",
+              self.plan.dll(),
+              self.plan.entry_point(),
+              error.message()
+            ),
+          ),
+        ),
       }),
     }
   }
@@ -1739,19 +1759,21 @@ native_class! {
 #[napi]
 impl DynWin32 {
   #[napi]
-  pub fn enum_windows() -> napi::Result<Vec<BigInt>> {
+  pub fn enum_windows(env: Env) -> napi::Result<Vec<BigInt>> {
     enumeration::windows()
       .map(window_snapshot)
-      .map_err(map_win32_error)
+      .map_err(win32_error(env))
   }
 
   #[napi]
   pub fn enum_child_windows(
+    env: Env,
     #[napi(ts_arg_type = "bigint | number | DynWin32Resource<'HWND'> | null")] parent: Option<
       Unknown,
     >,
   ) -> napi::Result<Vec<BigInt>> {
     with_enum_handle(
+      env,
       parent,
       dynwinrt::win32::Cleanup::DestroyWindow,
       enumeration::child_windows,
@@ -1760,14 +1782,15 @@ impl DynWin32 {
   }
 
   #[napi]
-  pub fn enum_thread_windows(thread_id: f64) -> napi::Result<Vec<BigInt>> {
+  pub fn enum_thread_windows(env: Env, thread_id: f64) -> napi::Result<Vec<BigInt>> {
     enumeration::thread_windows(crate::js_numbers::js_u32(thread_id, "threadId")?)
       .map(window_snapshot)
-      .map_err(map_win32_error)
+      .map_err(win32_error(env))
   }
 
   #[napi]
   pub fn enum_display_monitors(
+    env: Env,
     #[napi(ts_arg_type = "bigint | number | DynWin32Resource<'HDC'> | null")] hdc: Option<Unknown>,
     clip: Option<Vec<f64>>,
   ) -> napi::Result<Vec<DynWin32MonitorSnapshot>> {
@@ -1784,7 +1807,7 @@ impl DynWin32 {
       Some(_) => return Err(napi::Error::from_reason("Expected four RECT coordinates")),
     };
     Ok(
-      with_enum_handle(hdc, dynwinrt::win32::Cleanup::DeleteDC, |bits| {
+      with_enum_handle(env, hdc, dynwinrt::win32::Cleanup::DeleteDC, |bits| {
         enumeration::display_monitors(bits, clip)
       })?
       .into_iter()
@@ -1800,33 +1823,34 @@ impl DynWin32 {
   }
 
   #[napi]
-  pub fn initialize_winsock() -> napi::Result<DynWin32SubsystemContext> {
-    win32_subsystem::initialize("winsock")
+  pub fn initialize_winsock(env: Env) -> napi::Result<DynWin32SubsystemContext> {
+    win32_subsystem::initialize("winsock").map_err(win32_error(env))
   }
 
   #[napi]
-  pub fn initialize_gdi_plus() -> napi::Result<DynWin32SubsystemContext> {
-    win32_subsystem::initialize("gdiplus")
+  pub fn initialize_gdi_plus(env: Env) -> napi::Result<DynWin32SubsystemContext> {
+    win32_subsystem::initialize("gdiplus").map_err(win32_error(env))
   }
 
   #[napi]
-  pub fn initialize_media_foundation() -> napi::Result<DynWin32SubsystemContext> {
-    win32_subsystem::initialize("mediaFoundation")
+  pub fn initialize_media_foundation(env: Env) -> napi::Result<DynWin32SubsystemContext> {
+    win32_subsystem::initialize("mediaFoundation").map_err(win32_error(env))
   }
 
   /// Requires an installed, configured MAPI provider of the process architecture.
   /// The Windows system stub alone is insufficient and may display native UI.
   #[napi]
-  pub fn initialize_mapi_utilities() -> napi::Result<DynWin32SubsystemContext> {
-    win32_subsystem::initialize("mapiUtilities")
+  pub fn initialize_mapi_utilities(env: Env) -> napi::Result<DynWin32SubsystemContext> {
+    win32_subsystem::initialize("mapiUtilities").map_err(win32_error(env))
   }
 
   #[napi]
   pub fn require_subsystem(
+    env: Env,
     context: &DynWin32SubsystemContext,
     #[napi(ts_arg_type = "string")] subsystem: specification::Name,
   ) -> napi::Result<()> {
-    win32_subsystem::require(context, &subsystem)
+    win32_subsystem::require(context, &subsystem).map_err(win32_error(env))
   }
 
   #[napi]
@@ -1917,10 +1941,11 @@ impl DynWin32 {
 
   #[napi]
   pub fn resource(
+    env: Env,
     value: &DynWin32Resource,
     #[napi(ts_arg_type = "string")] cleanup: specification::Name,
   ) -> napi::Result<DynWin32Value> {
-    let cleanup = descriptor::parse_cleanup(&cleanup).map_err(map_win32_error)?;
+    let cleanup = descriptor::parse_cleanup(&cleanup).map_err(win32_error(env))?;
     if cleanup == dynwinrt::win32::Cleanup::None || value.0.cleanup() != cleanup {
       return Err(napi::Error::from_reason(
         "Managed Win32 resource cleanup does not match the consuming API",
@@ -2196,10 +2221,11 @@ impl DynWin32 {
 
   #[napi]
   pub fn create_native_struct(
+    env: Env,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
     #[napi(ts_arg_type = "Buffer | Uint8Array | null")] bytes: Option<Unknown>,
   ) -> napi::Result<DynWin32NativeStruct> {
-    let parsed = AggregateDescriptor::cached(&descriptor).map_err(map_win32_error)?;
+    let parsed = AggregateDescriptor::cached(&descriptor).map_err(win32_error(env))?;
     let storage = NativeAggregateStorage::from_descriptor(
       &parsed,
       bytes
@@ -2218,7 +2244,7 @@ impl DynWin32 {
     #[napi(ts_arg_type = "DynWin32NativeStruct")] value: Unknown<'_>,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
   ) -> napi::Result<()> {
-    let expected = AggregateDescriptor::cached(&descriptor).map_err(map_win32_error)?;
+    let expected = AggregateDescriptor::cached(&descriptor).map_err(win32_error(env))?;
     let actual = unsafe { <&DynWin32NativeStruct>::from_napi_value(env.raw(), value.raw()) }
       .map_err(|_| {
         crate::winrt_error::throw_type_error(
@@ -2363,6 +2389,7 @@ impl DynWin32 {
 
   #[napi]
   pub fn set_native_struct_handle(
+    env: Env,
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
     #[napi(ts_arg_type = "string")] field: specification::Name,
@@ -2374,7 +2401,7 @@ impl DynWin32 {
   ) -> napi::Result<()> {
     let root = validate_root_native_struct(value, &descriptor)?;
     let expected_cleanup = match expected_cleanup {
-      Some(name) => descriptor::parse_cleanup(&name).map_err(map_win32_error)?,
+      Some(name) => descriptor::parse_cleanup(&name).map_err(win32_error(env))?,
       None => dynwinrt::win32::Cleanup::None,
     };
     let handle = handle_value(input, nullable.unwrap_or(true))?;
@@ -2472,6 +2499,7 @@ impl DynWin32 {
 
   #[napi]
   pub fn set_native_struct_pointer(
+    env: Env,
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
     #[napi(ts_arg_type = "string")] field: specification::Name,
@@ -2479,7 +2507,7 @@ impl DynWin32 {
   ) -> napi::Result<()> {
     let root = validate_root_native_struct(value, &descriptor)?;
     pointer.validate()?;
-    let (index, meta) = root.pointer_field(&field).map_err(map_win32_error)?;
+    let (index, meta) = root.pointer_field(&field).map_err(win32_error(env))?;
     let offset = meta.offset;
     let (bits, owner) = match (&pointer.value, &pointer.pointer_owner) {
       (dynwinrt::win32::Value::Null, _) => (0usize, None),
@@ -2606,6 +2634,7 @@ impl DynWin32 {
 
   #[napi]
   pub fn to_native_struct(
+    env: Env,
     value: &DynWin32Value,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
   ) -> napi::Result<DynWin32NativeStruct> {
@@ -2619,7 +2648,7 @@ impl DynWin32 {
         "native aggregate return identity mismatch",
       ));
     }
-    let parsed = AggregateDescriptor::cached(&descriptor).map_err(map_win32_error)?;
+    let parsed = AggregateDescriptor::cached(&descriptor).map_err(win32_error(env))?;
     let storage = NativeAggregateStorage::from_descriptor(&parsed, Some(bytes))?;
     Ok(DynWin32NativeStruct::from_root(parsed, storage))
   }
@@ -3489,9 +3518,10 @@ native_class! {
 impl DynWin32Unsafe {
   #[napi]
   pub fn bind(
+    env: Env,
     #[napi(ts_arg_type = "DynWin32FunctionSpec")] spec: Unknown,
   ) -> napi::Result<DynWin32Function> {
-    bind_function(specification::function_spec(spec)?)
+    bind_function(env, specification::function_spec(spec)?)
   }
 
   #[napi]
@@ -3599,14 +3629,14 @@ fn native_struct_by_value(
   })
 }
 
-fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
-  let parsed = descriptor::parse_function_spec(spec.into()).map_err(map_win32_error)?;
+fn bind_function(env: Env, spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
+  let parsed = descriptor::parse_function_spec(spec.into()).map_err(win32_error(env))?;
   let inputs = input::slots(&parsed);
   let return_type = parsed.plan_spec.return_type;
   let has_return_aggregate = parsed.plan_spec.return_aggregate.is_some();
   let capture_last_error = parsed.plan_spec.capture_last_error;
   let return_delivery_guaranteed = parsed.return_delivery_guaranteed;
-  let plan = unsafe { parsed.bind() }.map_err(map_win32_error)?;
+  let plan = unsafe { parsed.bind() }.map_err(win32_error(env))?;
   Ok(DynWin32Function {
     plan,
     inputs,

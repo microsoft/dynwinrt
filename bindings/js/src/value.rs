@@ -1128,9 +1128,20 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn cast(&self, env: Env, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self
-      .cast_native(iid)?
-      .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "QueryInterface failed"))
+    self.cast_native(iid)?.map_err(|e| {
+      let payload = crate::winrt_error::WinRtErrorPayload::from_dynwinrt_with_context(
+        e,
+        "QueryInterface failed",
+      );
+      crate::winrt_error::throw_payload(
+        env,
+        if self.com_binding().is_some() {
+          payload.com()
+        } else {
+          payload
+        },
+      )
+    })
   }
 
   /// Query the base-class implementation of `iid` for a composed WinRT object,

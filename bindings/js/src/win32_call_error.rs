@@ -3,6 +3,8 @@
 
 use std::{ptr, sync::Arc};
 
+use crate::winrt_error::{diagnostic_fields, error_hresult, throw_payload, WinRtErrorPayload};
+use dynwinrt::error_catalog::{self as catalog, ErrorLanguage::JavaScript, ErrorSurface};
 use dynwinrt::win32::{CallError, ResultTarget};
 use napi::{
   bindgen_prelude::{JsObjectValue, Object, ToNapiValue},
@@ -55,11 +57,29 @@ impl PreparedCallError {
         },
       )
     }?;
-    Object::from_raw(env.raw(), object).define_properties(&[
+    let mut fields = diagnostic_fields(
+      &env,
+      catalog::classify_code("ERR_WIN32_CLEANUP_FAILED", JavaScript),
+      ErrorSurface::Win32,
+      "dynwinrtCode",
+    )?;
+    fields.extend([
       Property::new()
         .with_utf8_name("message")?
-        .with_getter(message_getter)
+        .with_getter(error_getter::<MESSAGE>)
         .with_property_attributes(PropertyAttributes::Configurable),
+      Property::new()
+        .with_utf8_name("hresult")?
+        .with_getter(error_getter::<HRESULT>)
+        .with_property_attributes(PropertyAttributes::Enumerable),
+      Property::new()
+        .with_utf8_name("hresultHex")?
+        .with_getter(error_getter::<HEX>)
+        .with_property_attributes(PropertyAttributes::Enumerable),
+      Property::new()
+        .with_utf8_name("win32Error")?
+        .with_getter(error_getter::<LAST_ERROR>)
+        .with_property_attributes(PropertyAttributes::Enumerable),
       Property::new()
         .with_utf8_name("name")?
         .with_napi_value(&env, "DynWin32CallError")?
@@ -68,7 +88,8 @@ impl PreparedCallError {
         .with_utf8_name("code")?
         .with_napi_value(&env, "GenericFailure")?
         .with_property_attributes(PropertyAttributes::Configurable | PropertyAttributes::Writable),
-    ])?;
+    ]);
+    Object::from_raw(env.raw(), object).define_properties(&fields)?;
     Ok(Self { env, object, state })
   }
 
@@ -76,7 +97,13 @@ impl PreparedCallError {
     // The callback's handle scope roots this object until napi_throw takes over.
     let state = unsafe { &mut *self.state };
     if error.cleanup_failures().is_empty() {
-      return napi::Error::from_reason(format!("{}{}", state.context, error.message()));
+      return throw_payload(
+        self.env,
+        WinRtErrorPayload::win32(
+          error.source_error(),
+          format!("{}{}", state.context, error.message()),
+        ),
+      );
     }
     state.error = Some(error);
     // No allocation, coercion, or user-controlled toString/cause access occurs
@@ -92,7 +119,12 @@ impl PreparedCallError {
   }
 }
 
-unsafe extern "C" fn message_getter(
+const MESSAGE: u8 = 0;
+const HRESULT: u8 = 1;
+const HEX: u8 = 2;
+const LAST_ERROR: u8 = 3;
+
+unsafe extern "C" fn error_getter<const FIELD: u8>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
@@ -110,7 +142,29 @@ unsafe extern "C" fn message_getter(
         )
       })?;
       let value = unsafe { &*boundary::unwrap::<DynWin32CallError>(env, receiver)? };
-      unsafe { String::to_napi_value(env, value.message()?) }
+      if FIELD == MESSAGE {
+        return unsafe { String::to_napi_value(env, value.message()?) };
+      }
+      let error = value.error()?;
+      let hr = error_hresult(error.source_error()).or_else(|| {
+        error
+          .cleanup_failures()
+          .first()
+          .map(|failure| failure.error().code().0)
+      });
+      if let Some(hr) = hr {
+        match FIELD {
+          HRESULT => return unsafe { i32::to_napi_value(env, hr) },
+          HEX => return unsafe { String::to_napi_value(env, catalog::format_hresult_hex(hr)) },
+          LAST_ERROR => {
+            if let Some(last) = catalog::extract_win32_error(hr) {
+              return unsafe { u32::to_napi_value(env, last) };
+            }
+          }
+          _ => unreachable!(),
+        }
+      }
+      unsafe { <()>::to_napi_value(env, ()) }
     })();
     match result {
       Ok(value) => value,
@@ -121,7 +175,7 @@ unsafe extern "C" fn message_getter(
     }
   })
   .unwrap_or_else(|| {
-    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in Win32 call error message getter");
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in Win32 call error getter");
     ptr::null_mut()
   })
 }
@@ -190,16 +244,23 @@ pub fn win32_call_error_cleanup_failures<'env>(
 }
 
 #[napi]
-pub fn win32_call_error_retry_cleanup(value: &DynWin32CallError) -> napi::Result<()> {
+pub fn win32_call_error_retry_cleanup(env: Env, value: &DynWin32CallError) -> napi::Result<()> {
   value
     .error()?
     .retry_cleanup()
-    .map_err(|error| napi::Error::from_reason(error.to_string()))
+    .map_err(|error| super::throw_win32_windows(env, error))
 }
 
 #[cfg(feature = "test-hooks")]
 #[napi]
-pub fn win32_test_cleanup_failure(env: Env) -> napi::Result<()> {
+pub fn win32_test_cleanup_failure(env: Env, no_cleanup: Option<bool>) -> napi::Result<()> {
+  if no_cleanup == Some(true) {
+    let error = windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED);
+    return Err(
+      PreparedCallError::new(env, "DynWin32Function test!noCleanup: ".into())?
+        .raise(CallError::from(dynwinrt::Error::WindowsError(error))),
+    );
+  }
   let plan = dynwinrt::win32::test_cleanup_failure_plan()
     .map_err(|error| napi::Error::from_reason(error.message()))?;
   super::DynWin32Function::from_test_plan(plan)

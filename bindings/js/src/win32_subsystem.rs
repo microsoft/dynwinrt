@@ -7,10 +7,6 @@ use dynwinrt::win32::subsystem::{
   self, SubsystemContext as CoreSubsystemContext, SubsystemLease as CoreSubsystemLease,
 };
 
-fn map_error(error: dynwinrt::Error) -> napi::Error {
-  napi::Error::from_reason(error.message())
-}
-
 pub struct DynWin32SubsystemContext {
   inner: CoreSubsystemContext,
 }
@@ -29,27 +25,27 @@ impl DynWin32SubsystemContext {
     self.inner.closed()
   }
 
-  pub fn close(&self) -> napi::Result<()> {
-    self.inner.close().map_err(map_error)
+  pub fn close(&self) -> dynwinrt::Result<()> {
+    self.inner.close()
   }
 }
 
-pub(super) fn initialize(subsystem: &str) -> napi::Result<DynWin32SubsystemContext> {
+pub(super) fn initialize(subsystem: &str) -> dynwinrt::Result<DynWin32SubsystemContext> {
   Ok(DynWin32SubsystemContext {
-    inner: subsystem::initialize(subsystem).map_err(map_error)?,
+    inner: subsystem::initialize(subsystem)?,
   })
 }
 
-pub(super) fn require(context: &DynWin32SubsystemContext, subsystem: &str) -> napi::Result<()> {
-  subsystem::require(&context.inner, subsystem).map_err(map_error)
+pub(super) fn require(context: &DynWin32SubsystemContext, subsystem: &str) -> dynwinrt::Result<()> {
+  subsystem::require(&context.inner, subsystem)
 }
 
 pub(super) fn call_guard<'a>(
   context: &'a DynWin32SubsystemContext,
   subsystem: &str,
-) -> napi::Result<SubsystemCallGuard<'a>> {
+) -> dynwinrt::Result<SubsystemCallGuard<'a>> {
   Ok(SubsystemCallGuard {
-    _lease: subsystem::call_guard(&context.inner, subsystem).map_err(map_error)?,
+    _lease: subsystem::call_guard(&context.inner, subsystem)?,
   })
 }
 
@@ -135,7 +131,7 @@ mod tests {
       .unwrap_or_else(|error| error.into_inner());
     let winsock = initialize("winsock").unwrap();
     let error = require(&winsock, "gdiplus").unwrap_err();
-    assert!(error.reason.contains("received winsock"));
+    assert!(error.message().contains("received winsock"));
     winsock.close().unwrap();
   }
 
@@ -217,13 +213,13 @@ mod tests {
         Ok(context) => context,
         Err(error)
           if kind != SubsystemKind::Winsock
-            && (error.reason.starts_with("0x8007007E:")
-              || error.reason.starts_with("0x8007007F:")) =>
+            && (error.message().starts_with("0x8007007E:")
+              || error.message().starts_with("0x8007007F:")) =>
         {
           assert_eq!(lease_count(kind), 0);
           continue;
         }
-        Err(error) => panic!("{} initialization failed: {error}", kind.name()),
+        Err(error) => panic!("{} initialization failed: {}", kind.name(), error.message()),
       };
       let second = initialize(kind.name()).unwrap();
       first.close().unwrap();

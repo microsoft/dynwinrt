@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from enum import IntEnum, IntFlag
 from os import PathLike
 from types import TracebackType
-from typing import Any, Awaitable, Callable, ClassVar, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Self, Sequence, SupportsIndex, TypeVar, Union, final, overload
+from typing import Any, Awaitable, Callable, ClassVar, Final, Generic, List, Literal, Mapping, NamedTuple, Optional, ParamSpec, Protocol, Self, Sequence, SupportsIndex, TypeVar, Union, final, overload
 from uuid import UUID
 
 if sys.version_info >= (3, 12):
@@ -34,7 +34,21 @@ class _DynWinRTProjectableClass: ...
 class _DynWinRTRuntimeClass(_DynWinRTProjectableClass): ...
 
 
+class DynErrorInfo(NamedTuple):
+    code: str
+    surface: Literal["winrt", "com", "win32", "unknown"]
+    hresult: int | None
+    hresult_hex: str | None
+    win32_error: int | None
+    stage: str | None
+    remediation: str | None
+    retryable: bool
+
+def inspect_error(exc: BaseException) -> DynErrorInfo: ...
+
 __all__ = [
+    "DynErrorInfo",
+    "inspect_error",
     "AsyncEventScope",
     "AsyncStatus",
     "RUNTIME_ABI_VERSION",

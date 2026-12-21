@@ -23,7 +23,9 @@ use std::sync::{
 };
 use std::thread::{self, ThreadId};
 
-use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
+#[cfg(test)]
+use pyo3::exceptions::PyOSError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PySequence, PyString, PyTuple};
 use windows::Win32::Foundation::E_POINTER;
@@ -4341,12 +4343,11 @@ impl DynComDispatchInvokeResult {
         } else {
             format!("{base} ({})", details.join("; "))
         };
-        Err(PyOSError::new_err((
-            0,
+        Err(crate::errors::os_error(
+            dynwinrt::error_catalog::ErrorSurface::Com,
             message,
-            Option::<String>::None,
             hr.0,
-        )))
+        ))
     }
 
     fn release(&self, py: Python<'_>) -> PyResult<()> {

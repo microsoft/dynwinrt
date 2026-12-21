@@ -5701,7 +5701,7 @@ impl DynWinRTValue {
     fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
         let count = self.active_buffer_exports();
         if count > 0 {
-            return Err(PyBufferError::new_err(format!(
+            return Err(crate::errors::buffer_in_use(format!(
                 "cannot release a WinRT buffer while {count} exported memoryview(s) are still active; release all memoryviews and retry"
             )));
         }
@@ -8801,7 +8801,7 @@ impl DynWinRTArray {
     pub(crate) fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
         let count = self.active_buffer_exports();
         if count > 0 {
-            return Err(PyBufferError::new_err(format!(
+            return Err(crate::errors::buffer_in_use(format!(
                 "cannot release a DynWinRTArray while {count} exported memoryview(s) are still active; release all memoryviews and retry"
             )));
         }

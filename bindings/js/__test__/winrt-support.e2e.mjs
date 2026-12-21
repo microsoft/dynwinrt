@@ -29,7 +29,7 @@ test('support is not part of the runtime root', () => {
     WinAppSdkInitializeOptions WinGUID WinGuid WinRtPropertyValue addComponentDllDirectory componentDllDirectories
     dateToWinrtDateTime enterRoApartment enterWinappsdk findWinappsdkBootstrapDll getComputerName getDisplayIdFromMonitor getIconFromIconId
     getIconIdFromIcon getMonitorFromDisplayId getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
-    getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow isTypedPropertyValue msToWinrtTimeSpan
+    getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow inspectError isTypedPropertyValue msToWinrtTimeSpan
     objectValueView rawGetI32 rawGetString registerWinuiDispatcherQueue roInitialize roUninitialize sameWinrtObject
     shutdownWinappsdk toWinrtObject toWinrtObjectWithOwnership typedPropertyValue unboxObject unregisterWinuiDispatcherQueue
     createGraphicsCaptureItemForWindow createGraphicsCaptureItemForMonitor getDataTransferManagerForWindow
@@ -308,7 +308,15 @@ test('nested packages and concurrent async runs own only their own projections',
   inner.dispose()
   assert.deepEqual(log, ['manual', 'child', 'inner'])
   const nested = a.createProjectedLifetimeScope()
-  assert.throws(() => outer.dispose(), { code: a.ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION })
+  assert.throws(() => outer.dispose(), (error) => {
+    assert.equal(error.code, a.ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION)
+    const info = runtime.inspectError(error)
+    assert.equal(info.code, error.code)
+    assert.equal(info.surface, 'winrt')
+    assert.equal(info.retryable, false)
+    assert.equal(typeof info.remediation, 'string')
+    return true
+  })
   nested.dispose()
   outer.dispose()
   outer.dispose()

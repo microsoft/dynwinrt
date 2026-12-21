@@ -24,6 +24,7 @@ import {
   initializeCom,
 } from '../dist/com.js'
 import { DynCom, DynComMethodSig } from '../dist/com-abi.js'
+import { inspectError } from '../dist/winrt.js'
 import {
   DynComRawCleanup,
   DynComRawMemory,
@@ -189,6 +190,12 @@ test('Classic COM structured errors attach .hresult and .code while preserving .
     DynCom.coCreateInstance(bogusClsid, IID_ISHELL_LINK_W),
   ) as DynComError
   t.is(coCreateErr.hresult, REGDB_E_CLASSNOTREG)
+  t.is(coCreateErr.dynwinrtCode, 'ERR_CLASS_NOT_REGISTERED')
+  t.is(coCreateErr.surface, 'com')
+  t.is(coCreateErr.hresultHex, '0x80040154')
+  t.is(coCreateErr.retryable, false)
+  t.regex(coCreateErr.remediation!, /addComponentDllDirectory/)
+  t.is(inspectError(coCreateErr).surface, 'com')
   t.is(coCreateErr.code, 'GenericFailure')
   t.regex(coCreateErr.message, /0x80040154/i)
 
@@ -206,10 +213,13 @@ test('Classic COM structured errors attach .hresult and .code while preserving .
   // Raw COM QI failure attaches E_NOINTERFACE .hresult.
   const shellLink = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
   try {
+    const qi = t.throws(() => shellLink.cast(IID_BOGUS)) as DynComError
+    t.is(inspectError(qi).surface, 'com')
     const rawQiErr = t.throws(() =>
       DynComRawOwnedComPointer.queryInterface(shellLink, IID_BOGUS),
     ) as DynComError
     t.is(rawQiErr.hresult, E_NOINTERFACE)
+    t.is(rawQiErr.surface, 'com')
     t.is(rawQiErr.code, 'GenericFailure')
   } finally {
     shellLink.release()
@@ -226,6 +236,8 @@ test('Classic COM structured errors attach .hresult and .code while preserving .
   try {
     const invokeErr = t.throws(() => iface.method(3).invoke(sink, [])) as DynComError
     t.is(invokeErr.hresult, E_ACCESSDENIED)
+    t.is(invokeErr.win32Error, 5)
+    t.is(inspectError(invokeErr).code, 'ERR_ACCESS_DENIED')
     t.is(invokeErr.code, 'GenericFailure')
     t.regex(invokeErr.message, /0x80070005/i)
   } finally {

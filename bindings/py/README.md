@@ -202,6 +202,30 @@ WinRT HRESULT failures raise `OSError` (or a standard `OSError` subclass) with
 the signed HRESULT in `error.winerror`. The exception message preserves
 restricted WinRT error information when Windows provides it.
 
+## Inspecting failures
+
+`dynwinrt.inspect_error(exc)` returns an immutable `DynErrorInfo` without parsing
+localized messages or changing how exceptions are caught:
+
+```python
+try:
+    operation()
+except OSError as exc:
+    info = dynwinrt.inspect_error(exc)
+    print(info.surface, info.code, info.hresult_hex, info.remediation)
+    raise
+```
+
+The result includes a signed `hresult`, uppercase `hresult_hex`, `win32_error`,
+and COM `stage` when available. Native errors can also carry `dynwinrt_code`,
+`dynwinrt_surface`, `dynwinrt_remediation`, and `dynwinrt_retryable` attributes.
+For `ERR_WIN32_CLEANUP_FAILED`, `retryable` refers to the retained
+`DynWin32CallError.retry_cleanup()` operation, **not** repeating the call.
+An unmarked `OSError` with `winerror` is classified numerically; an unmarked
+`asyncio.CancelledError` reports `ERR_WINRT_CANCELED`. Both have surface
+`"unknown"` rather than claiming a native origin. Other unrelated exceptions
+report `ERR_UNKNOWN` and `retryable=False`.
+
 ## Python-native values
 
 Generated collection projections implement the standard `collections.abc`

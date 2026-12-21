@@ -274,6 +274,7 @@ pub(super) fn generate(
     import_name: &str,
     dry_run: bool,
     winappsdk: bool,
+    mut receipt: Option<&mut crate::receipt::Receipt>,
 ) -> Result<(), String> {
     let existing = read_manifest(output)?;
     if existing.is_none() && output.exists("win32") && !output.read_dir("win32")?.is_empty() {
@@ -290,8 +291,8 @@ pub(super) fn generate(
     let mut stale_files = Vec::new();
     for namespace in namespaces {
         let directory = namespace_directory(namespace)?;
-        let mut generated_namespace =
-            win32::generate_namespace(winmd, namespace, &runtime_import(import_name, &directory))?;
+        let runtime = runtime_import(import_name, &directory);
+        let mut generated_namespace = win32::generate_namespace(winmd, namespace, &runtime)?;
         if winappsdk {
             let relative = Path::new("win32").join(&directory);
             generated_namespace.js = super::winappsdk_output::javascript_registration(
@@ -313,6 +314,17 @@ pub(super) fn generate(
             .collect::<BTreeSet<_>>();
         if exports.len() != generated_namespace.exports.len() {
             return Err(format!("Duplicate Win32 exports in `{namespace}`"));
+        }
+        if let Some(r) = &mut receipt {
+            r.runtime_import(&win32::javascript::public_runtime_import(&runtime));
+            r.runtime_import(&win32::javascript::abi_runtime_import(&runtime));
+            r.win32(
+                namespace,
+                &directory,
+                &exports,
+                &generated_namespace.functions,
+                &generated_namespace.omissions,
+            );
         }
         for omitted in &generated_namespace.omissions {
             eprintln!(
@@ -368,7 +380,7 @@ pub(super) fn generate(
     validate(&manifest)?;
     if dry_run {
         for (_, generated) in generated {
-            println!(
+            progress!(
                 "Would generate flat Win32 {}.Apis ({} exports, {} omitted)",
                 generated.namespace,
                 generated.exports.len(),
@@ -384,7 +396,7 @@ pub(super) fn generate(
         for (file, content) in generated.extra_files {
             write_javascript(output, &relative.join(file), &content)?;
         }
-        println!(
+        progress!(
             "Generated flat Win32 {}.Apis ({} exports, {} omitted)",
             generated.namespace,
             generated.exports.len(),

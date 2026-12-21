@@ -969,7 +969,7 @@ fn create_completion_error_value(
     Some(hr) => WinRtErrorPayload::from_hresult(hr.0, error.message.clone()),
     None => WinRtErrorPayload::generic(error.message.clone()),
   };
-  let value = winrt_error::create_error_value(env, &payload)?;
+  let value = winrt_error::create_error_value(env, &payload.com())?;
   let stage = unsafe { String::to_napi_value(env, error.stage.to_owned()) }?;
   status("Set native completion stage", unsafe {
     sys::napi_set_named_property(env, value, c"stage".as_ptr(), stage)
