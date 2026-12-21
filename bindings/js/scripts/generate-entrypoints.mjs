@@ -17,7 +17,10 @@ export const { ${supportExports} } = support
 writeFileSync(join(distDir, 'winrt-support-v1.esm.mjs'), `import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
 import { types as utilTypes } from 'node:util'
 import { createRequire } from 'node:module'
-function unwrapNativeValue(value) { return createRequire(import.meta.url)('@microsoft/dynwinrt').unwrapNativeValue(value) }
+function unwrapNativeValue(value) {
+  const load = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
+  return load('@microsoft/dynwinrt').unwrapNativeValue(value)
+}
 ${support}
 export { ${supportExports} }
 `)

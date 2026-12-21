@@ -476,11 +476,11 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     import * as runtime from '@microsoft/dynwinrt';
     if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 43) throw Error('contract');`
   run('--input-type=module', '-e', entry)
-  const bundle = (contents) =>
+  const bundle = (contents, format = 'esm') =>
     buildSync({
       stdin: { contents, resolveDir: cwd },
       platform: 'node',
-      format: 'esm',
+      format,
       bundle: true,
       write: false,
     }).outputFiles[0].text
@@ -494,6 +494,13 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     await support.withProjectedLifetimeScope(async () => { await Promise.resolve() });`)
   writeFileSync(join(cwd, 'bundle.mjs'), bundled)
   run('bundle.mjs')
+  const unwrap = `import { unwrapNativeValue } from '@microsoft/dynwinrt/winrt-support/v1';
+    import { createRequire } from 'node:module';
+    const raw = createRequire(__filename)('@microsoft/dynwinrt').DynWinRtValue.i32(42);
+    unwrapNativeValue(raw).release();
+    if (raw.toNumber() !== 42) throw Error('lost original value');`
+  writeFileSync(join(cwd, 'unwrap.cjs'), bundle(unwrap, 'cjs'))
+  run('unwrap.cjs')
   run(
     '--input-type=module',
     '-e',

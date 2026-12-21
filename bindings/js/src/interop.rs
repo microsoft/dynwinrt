@@ -301,6 +301,7 @@ fn extract_winrt_receiver(
 /// Return an independently releasable copy of a raw or projected WinRT value.
 #[napi(ts_args_type = "value: DynWinRtValue | { readonly _obj: DynWinRtValue }")]
 pub fn unwrap_native_value(env: Env, value: Unknown) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   with_native_value(env, &value, "unwrapNativeValue()", |native| {
     native.clone_owned()
   })
@@ -308,6 +309,7 @@ pub fn unwrap_native_value(env: Env, value: Unknown) -> napi::Result<DynWinRTVal
 
 #[napi(ts_args_type = "window: DynWinRtValue | { readonly _obj: DynWinRtValue }")]
 pub fn get_window_native_handle(env: Env, window: Unknown) -> napi::Result<BigInt> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   with_native_value(env, &window, "getWindowNativeHandle()", |native| {
     let value = native.borrow_checked_winrt_value()?;
     dynwinrt::get_window_native_handle(&value)
@@ -341,6 +343,7 @@ pub fn get_for_window(
     return Err(napi::Error::from_reason("vtableSlot must be a number"));
   }
   let slot = parse_handle_numeric_only(&vtable_slot, "vtableSlot")?;
+  let _call = crate::initialization::NativeCallGuard::enter();
   window_result(
     env,
     dynwinrt::get_for_window(&class_name, interop_iid.0, hwnd, target_iid.0, slot),
@@ -352,6 +355,7 @@ pub fn create_graphics_capture_item_for_window(
   env: Env,
   hwnd: Unknown,
 ) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   window_result(
     env,
     dynwinrt::create_graphics_capture_item_for_window(parse_hwnd(&hwnd, "hwnd")?),
@@ -363,6 +367,7 @@ pub fn create_graphics_capture_item_for_monitor(
   env: Env,
   hmonitor: Unknown,
 ) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   window_result(
     env,
     dynwinrt::create_graphics_capture_item_for_monitor(parse_hwnd(&hmonitor, "hmonitor")?),
@@ -374,6 +379,7 @@ pub fn get_data_transfer_manager_for_window(
   env: Env,
   hwnd: Unknown,
 ) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   window_result(
     env,
     dynwinrt::get_data_transfer_manager_for_window(parse_hwnd(&hwnd, "hwnd")?),
@@ -382,6 +388,7 @@ pub fn get_data_transfer_manager_for_window(
 
 #[napi(ts_args_type = "hwnd: bigint | number | Buffer | Uint8Array")]
 pub fn show_share_ui_for_window(env: Env, hwnd: Unknown) -> napi::Result<()> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   dynwinrt::show_share_ui_for_window(parse_hwnd(&hwnd, "hwnd")?)
     .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
 }
@@ -391,6 +398,7 @@ pub fn get_system_media_transport_controls_for_window(
   env: Env,
   hwnd: Unknown,
 ) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   window_result(
     env,
     dynwinrt::get_system_media_transport_controls_for_window(parse_hwnd(&hwnd, "hwnd")?),

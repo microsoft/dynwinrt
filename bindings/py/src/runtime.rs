@@ -5363,14 +5363,27 @@ impl DynWinRTValue {
 
     pub(crate) fn clone_owned(&self, py: Python<'_>) -> PyResult<Py<Self>> {
         let current = self.probe_access_owner();
-        let (source, weak_parent, context, async_state) = {
+        let (source, weak_parent, context) = {
             let state = self.lock_state()?;
             self.ensure_live_state(&state, current)?;
+            let value = state.value.as_ref().ok_or_else(released_receiver_error)?;
+            match value.as_ref() {
+                dynwinrt::WinRTValue::Async(_) => {
+                    return Err(PyTypeError::new_err(
+                        "Cannot unwrap a single-shot WinRT async operation",
+                    ));
+                }
+                dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(..) => {
+                    return Err(PyTypeError::new_err(
+                        "Cannot unwrap native pointer storage as a WinRT value",
+                    ));
+                }
+                _ => {}
+            }
             (
-                PinnedArcReceiver(state.value.clone().ok_or_else(released_receiver_error)?),
+                PinnedArcReceiver(value.clone()),
                 state.weak_parent.clone(),
                 state.com_context.clone(),
-                state.async_state.clone(),
             )
         };
         let value = detach_native(py, source, |source| (*source.0).clone());
@@ -5382,12 +5395,7 @@ impl DynWinRTValue {
             identity_raw: None,
             known_iid: self.known_iid,
         };
-        let result =
-            tracked_detached_value_impl(py, detached, context, self.ownership.thread_owner())?;
-        if async_state.is_some() {
-            result.get().lock_state()?.async_state = async_state;
-        }
-        Ok(result)
+        tracked_detached_value_impl(py, detached, context, self.ownership.thread_owner())
     }
 
     pub(crate) fn snapshot_live_arc(&self) -> PyResult<Arc<dynwinrt::WinRTValue>> {

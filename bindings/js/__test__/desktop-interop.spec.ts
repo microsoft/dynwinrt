@@ -365,6 +365,7 @@ test('DynWinRtValue exposes IAsyncInfo asyncId, asyncStatus, asyncErrorCode and 
   try {
     const op = outputType.method(7).invoke(output, [])
     try {
+      t.throws(() => unwrapNativeValue(op), { message: /single-shot WinRT async operation/ })
       const id = op.asyncId()
       t.is(typeof id, 'number')
       t.true(Number.isInteger(id) && id >= 0)

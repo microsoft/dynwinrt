@@ -275,7 +275,8 @@ try {
 
 `unwrapNativeValue` (also available from `@microsoft/dynwinrt/winrt-support/v1`)
 clones a live projected wrapper's native value or a raw `DynWinRtValue`.
-Release the returned copy yourself. Released inputs throw.
+Release the returned copy yourself. Released values, single-shot async operations
+and native pointer storage cannot be unwrapped.
 
 `createGraphicsCaptureItemForMonitor(hmonitor)`, `getDataTransferManagerForWindow(hwnd)`
 and `getSystemMediaTransportControlsForWindow(hwnd)` also return owned values.

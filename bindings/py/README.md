@@ -1334,7 +1334,8 @@ finally:
 ```
 
 `unwrap_native_value` clones a live projected wrapper's native value or a raw
-`DynWinRTValue`. Release the returned copy yourself. Released inputs raise.
+`DynWinRTValue`. Release the returned copy yourself. Released values, single-shot
+async operations and native pointer storage cannot be unwrapped.
 `create_graphics_capture_item_for_monitor(hmonitor)`, `get_data_transfer_manager_for_window(hwnd)`
 and `get_system_media_transport_controls_for_window(hwnd)` also return owned values.
 `show_share_ui_for_window(hwnd)` opens the share UI. Use a nonzero borrowed
