@@ -597,6 +597,30 @@ test('UI helper production checks scan every architecture and Python extensions 
   }
 })
 
+for (const wide of [false, true]) {
+  test(`Win32 DPAPI rejects delay-only crypt32 imports in ${wide ? 'PE32+' : 'PE32'} addons and wheels`, (t) => {
+    const directory = mkdtempSync(fileURLToPath(new URL('../target-pe-imports-', import.meta.url)))
+    t.teardown(() => rmSync(directory, { recursive: true, force: true }))
+    const { bytes, directory: headers } = delayFixture(wide)
+    bytes.fill(0, headers + 8, headers + 16)
+    bytes.fill(0, 0x340, 0x360)
+    bytes.write('CRYPT32.dll\0', 0x450)
+    bytes.write('CryptProtectData\0', 0x4d2)
+    t.deepEqual(readPeImports(bytes), [])
+    t.deepEqual(readPeImports(bytes, { includeDelayImports: true }), [
+      { dll: 'CRYPT32.dll', symbols: ['CryptProtectData', 23] },
+    ])
+    writeFileSync(join(directory, 'dpapi.node'), bytes)
+    t.throws(() => verifyAddonImports(directory), { message: /dpapi\.node:.*crypt32\.dll/ })
+    const script = fileURLToPath(new URL('../scripts/check-ui-helper-imports.mjs', import.meta.url))
+    const pyd = join(directory, 'dpapi.pyd')
+    writeFileSync(pyd, bytes)
+    const child = spawnSync(process.execPath, [script, pyd], { encoding: 'utf8' })
+    t.not(child.status, 0)
+    t.regex(child.stderr, /crypt32\.dll/)
+  })
+}
+
 test('UI helper CLI permits optional Win32 delay-only imports but still rejects their ordinary imports', (t) => {
   const directory = mkdtempSync(fileURLToPath(new URL('../target-pe-imports-', import.meta.url)))
   const script = fileURLToPath(new URL('../scripts/check-ui-helper-imports.mjs', import.meta.url))

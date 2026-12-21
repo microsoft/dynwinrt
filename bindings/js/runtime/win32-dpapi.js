@@ -11,6 +11,11 @@ function dpapiOptions(options, allowed) {
   for (const key of Object.keys(options)) {
     if (!allowed.includes(key)) throw new TypeError(`Unknown DPAPI option: ${key}`)
   }
+  for (const key of allowed) {
+    if (key in options && !Object.hasOwn(options, key)) {
+      throw new TypeError(`DPAPI option '${key}' must be an own property`)
+    }
+  }
   const entropy = Object.hasOwn(options, 'entropy') ? options.entropy : undefined
   if (entropy !== undefined && !require('node:util').types.isUint8Array(entropy)) {
     throw new TypeError('Expected DPAPI entropy to be a Uint8Array or Buffer')

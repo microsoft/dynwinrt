@@ -31,6 +31,34 @@ import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
 
+test('Win32 DPAPI rejects inherited options without evaluating getters', (t) => {
+  const data = Buffer.from('example')
+  const entropy = Buffer.from('context')
+  class Options {
+    get entropy() {
+      t.fail('inherited entropy getter must not run')
+      return entropy
+    }
+  }
+  const inherited = new Options()
+  const error = { instanceOf: TypeError, message: /'entropy' must be an own property/ }
+  t.throws(() => safe.protectData(data, inherited), error)
+  class Scope {
+    get scope() { return safe.DpapiScope.LocalMachine }
+  }
+  class Description {
+    get description() { return 'settings' }
+  }
+  t.throws(() => safe.protectData(data, new Scope()), { instanceOf: TypeError, message: /'scope' must be an own property/ })
+  t.throws(() => safe.protectData(data, new Description()), {
+    instanceOf: TypeError, message: /'description' must be an own property/,
+  })
+  const blob = safe.protectData(data, { entropy })
+  t.throws(() => safe.unprotectData(blob, inherited), error)
+  t.throws(() => safe.unprotectData(blob))
+  t.deepEqual(safe.unprotectData(blob, { entropy }).data, data)
+})
+
 test('Win32 DPAPI validates options and preserves sliced byte views', (t) => {
   const data = Uint8Array.of(1, 0, 255).subarray(1)
   const entropy = Buffer.from('salt')
