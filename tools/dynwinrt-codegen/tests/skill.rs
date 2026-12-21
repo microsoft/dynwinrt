@@ -231,28 +231,60 @@ fn all_preflights_before_writing_and_preserves_unrelated_files() {
     }
 }
 
-#[test]
-fn linked_ancestor_blocks_even_forced_install() {
-    let temp = TempDir::new("skill");
-    let outside = TempDir::new("outside");
-    let link = temp.path().join(".agents");
+fn link_directory(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
-    assert!(
-        Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(outside.path())
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let created = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|output| output.status.success());
     #[cfg(unix)]
-    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let created = std::os::unix::fs::symlink(target, link).is_ok();
+    if !created {
+        eprintln!("Skipping link check: could not create {}", link.display());
+    }
+    created
+}
+
+#[test]
+fn linked_workspace_parent_is_allowed_but_managed_links_are_not() {
+    let temp = TempDir::new("skill");
+    let workspace = TempDir::new("workspace");
+    let outside = TempDir::new("outside");
+    let link = temp.path().join("linked");
+    if !link_directory(&link, workspace.path()) {
+        return;
+    }
+    let root = link.join("project");
+    receipt(install(&root, &[]), "skill.install");
+    assert!(
+        workspace
+            .path()
+            .join("project/.agents/skills/dynwinrt/SKILL.md")
+            .is_file()
+    );
+
+    let blocked = link.join("blocked");
+    fs::create_dir_all(blocked.join(".agents")).unwrap();
+    if !link_directory(&blocked.join(".agents").join("skills"), outside.path()) {
+        return;
+    }
     for args in [vec!["--force"], vec!["--dry-run"]] {
-        let out = install(temp.path(), &args);
+        let out = install(&blocked, &args);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("link or reparse point"));
         assert!(entries(outside.path()).is_empty());
     }
+}
+
+#[test]
+fn target_directory_cannot_be_a_file() {
+    let temp = TempDir::new("skill");
+    let file = temp.path().join("project");
+    fs::write(&file, "keep").unwrap();
+    let out = install(&file, &["--dry-run", "--force"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a directory"));
+    assert_eq!(fs::read(file).unwrap(), b"keep");
 }

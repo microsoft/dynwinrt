@@ -67,8 +67,9 @@ and a manifest of byte lengths and SHA-256 digests for every file.
 or `.claude/skills/dynwinrt/` (`claude`). `all` selects all three once.
 Paths are relative to `--target-dir` (current directory by default).
 `--include-llms` puts `llms.txt` beside each `SKILL.md`.
-Identical files are skipped. Links and reparse points are rejected; differing
-files block the whole plan unless `--force` is given. `--dry-run` validates
+Identical files are skipped. The workspace may be reached through a junction,
+but links and reparse points beneath `--target-dir` on installation paths are
+rejected. Differing files block the whole plan unless `--force` is given. `--dry-run` validates
 without writing; `writtenFiles` in its JSON receipt lists planned writes.
 
 ## Generate

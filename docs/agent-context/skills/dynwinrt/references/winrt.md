@@ -185,9 +185,10 @@ Keep the UI message pump running. Release UI objects before Bootstrap shutdown.
   or `dw.find_winappsdk_bootstrap_dll(major=1, minor=8)` searches without
   loading. Handle `null` / `None`, verify the candidate and architecture,
   then pass `bootstrapDllPath` in JS initializer options or
-  `bootstrap_dll_path` in Python with the matching version. These searches
-  are opt-in; an invalid `WINAPPSDK_BOOTSTRAP_DLL_PATH` override is not
-  silently ignored.
+  `bootstrap_dll_path` in Python with the matching version. The opt-in
+  finders check `WINAPPSDK_BOOTSTRAP_DLL_PATH` first and continue searching
+  if it is not a matching candidate. In contrast, `initWinappsdk` and
+  `init_winappsdk` reject an invalid path when using that override.
 - **Node Single Executable Application (SEA):** bundle the JS runtime into
   the CommonJS entry and each worker. Ship the matching native addon on
   disk beside `process.execPath`, not embedded as an asset. The SEA loader

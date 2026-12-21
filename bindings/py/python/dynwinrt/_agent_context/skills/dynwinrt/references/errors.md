@@ -35,7 +35,7 @@ Numeric details, stage and remediation may be absent. `surface` is `winrt`,
   time, back off and observe cancellation. Recheck state before any write.
 - Cleanup failure is **not** permission to repeat a call. Keep the original
   `DynWin32CallError`, inspect retained failures and retry only cleanup with
-  `err.retryCleanup()` or `exc.retry_cleanup()`. Surface any further failure.
+  `DynWin32CallError.retryCleanup(err)` or `exc.retry_cleanup()`. Surface any further failure.
 - Otherwise stop. Correct the cause or propagate the error. Do not turn
   cancellation into a generic retry or silently fall back to unsafe bindings.
 

@@ -136,7 +136,7 @@ impl Skill {
                         let path = name
                             .split('/')
                             .fold(target.clone(), |dir, part| dir.join(part));
-                        match plan(&path, content, force)
+                        match plan(&target_dir, &path, content, force)
                             .map_err(|e| format!("{}: {e}", path.display()))?
                         {
                             Change::Unchanged => unchanged.push(path),
@@ -147,7 +147,7 @@ impl Skill {
                 let mut written = Vec::new();
                 for (path, content, change) in writes {
                     if !dry_run {
-                        write_file(&path, content, change)
+                        write_file(&target_dir, &path, content, change)
                             .map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                     written.push(path);
@@ -182,8 +182,8 @@ enum Change {
     Replace,
 }
 
-fn plan(path: &Path, content: &str, force: bool) -> io::Result<Change> {
-    if !validate(path)? {
+fn plan(root: &Path, path: &Path, content: &str, force: bool) -> io::Result<Change> {
+    if !validate(root, path)? {
         return Ok(Change::Create);
     }
     if fs::read(fs_path(path))? == content.as_bytes() {
@@ -195,17 +195,26 @@ fn plan(path: &Path, content: &str, force: bool) -> io::Result<Change> {
     Err(io::Error::other("file differs; use --force to replace it"))
 }
 
-// Check parents from the root down before reading even an unchanged file.
-fn validate(path: &Path) -> io::Result<bool> {
-    let ancestors = path.ancestors().collect::<Vec<_>>();
-    for entry in ancestors
-        .into_iter()
-        .rev()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let metadata = match fs::symlink_metadata(fs_path(entry)) {
+// The caller selects the workspace, which may itself be reached through a junction.
+// Only the managed entries below it must be free of links and reparse points.
+fn validate(root: &Path, path: &Path) -> io::Result<bool> {
+    match fs::metadata(fs_path(root)) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "not a directory: {}",
+                root.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mut entry = root.to_path_buf();
+    for component in path.strip_prefix(root).map_err(io::Error::other)? {
+        entry.push(component);
+        let metadata = match fs::symlink_metadata(fs_path(&entry)) {
             Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
         if is_link_or_reparse_point(&metadata) {
@@ -227,10 +236,10 @@ fn validate(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn write_file(path: &Path, content: &str, change: Change) -> io::Result<()> {
+fn write_file(root: &Path, path: &Path, content: &str, change: Change) -> io::Result<()> {
     let parent = path.parent().unwrap();
     fs::create_dir_all(fs_path(parent))?;
-    validate(path)?;
+    validate(root, path)?;
     let destination = fs_path(path);
     if !matches!(change, Change::Replace) {
         return fs::File::create_new(destination)?.write_all(content.as_bytes());
