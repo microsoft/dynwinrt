@@ -14,7 +14,7 @@ WinRT InterfaceMeta + MethodMeta
   -> WinRtImplementationPlan
   -> immutable IInspectable identity and independent interface views
   -> private native_callback static thunks / cached libffi closures
-  -> owner-thread language callback
+  -> synchronous language callback under the selected threading policy
   -> prepared, owned outputs
   -> native caller
 ```
@@ -89,20 +89,31 @@ decrement to trigger destruction of this separately allocated dynamic host.
 
 Native weak references expire after the last strong reference is released.
 IWeakReferenceSource is infrastructure, not a user-supplied interface plan.
-The target host is owner-thread-bound (`WinRtThreadingPolicy::OwnerThread`) and
+By default the target host is owner-thread-bound (`WinRtThreadingPolicy::OwnerThread`) and
 does not expose IAgileObject or a free-threaded marshaler. Its native
 weak-reference object is likewise apartment-bound (`WeakReferencePolicy::ApartmentBound`):
 it does not expose IAgileObject or a free-threaded marshaler, and foreign-thread
 `Resolve` calls fail closed with `RPC_E_WRONG_THREAD` before upgrading
-`Weak<Host>` (only explicitly agile composed hosts use `WeakReferencePolicy::Agile`
-and the pinned windows-core marshaler helper encapsulated in `identity.rs`).
+`Weak<Host>`. With `WinRtThreadingPolicy::Agile`, every view forwards QI to the
+canonical identity, which exposes `IAgileObject` and the free-threaded marshaler
+(`IMarshal`). Its `WeakReferencePolicy::Agile` weak reference also exposes both
+interfaces and permits foreign-thread `Resolve`.
 
 ## Threading and lifetime
 
-The only supported callback policy is synchronous, same-owner-thread
-dispatch. The native host compares thread identity before entering a language
-binding. A foreign-thread call returns `RPC_E_WRONG_THREAD`, even if the caller
-has an otherwise valid native reference. Identity, reference counting,
+### Native-Thread Callbacks & Threading Matrix
+
+| API | Entry from a native background thread |
+| --- | --- |
+| JS `DynWinRtDelegate.create()` (void notifications) | Asynchronous `ManagedTsfn` delivery on the JS event loop; `E_FAIL` if full or closing. |
+| JS `createWithSignature()` (results/out parameters) and `.implement()` | Owner thread only. |
+| Python delegates and `DynWinRTImplementation.create(..., agile=True)` | Synchronous interpreter entry on the caller, acquiring the GIL where enabled. |
+| Python generated `.implement()` and `agile=False` (default) | Owner thread only. |
+
+`OwnerThread` rejects foreign `to_value()` and method calls with
+`RPC_E_WRONG_THREAD` before language entry. `Agile` permits both, without
+serializing concurrent handlers or moving captured objects between apartments.
+Identity, reference counting,
 IInspectable metadata queries, and weak-reference operations do not enter
 the language runtime.
 
@@ -317,14 +328,14 @@ its unraisable-exception convention at the native callback boundary.
 
 Generic interface implementations, uninstantiated generic types, nested
 arrays, unknown layouts, ABI-only pointer/out-value descriptors, asynchronous
-language handlers, and cross-thread language dispatch are outside this
+language handlers, and synchronous cross-thread dispatch to JavaScript are outside this
 release. Existing closed generic, delegate, nullable-reference, and native
 async **values** can cross supported method contracts; this does not enable
 user-defined generic implementations or automatic awaiting.
 
 The Python binding rejects subinterpreters because its existing GIL attachment
 path targets the main interpreter. Node callback state is scoped to its N-API
-environment. These language-runtime gates supplement the native owner-thread
+environment. These language-runtime gates supplement the native threading
 policy rather than replacing it.
 
 The generated descriptor is a complete metadata contract, not permission to

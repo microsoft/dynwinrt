@@ -276,6 +276,8 @@ pub fn tsfn_test_invoke_retained_delegate_on_thread() -> napi::Result<i32> {
 pub fn tsfn_test_invoke_retained_delegate_on_thread_many(
   count: u32,
 ) -> napi::Result<TsfnDelegateInvokeStats> {
+  use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
   let raw = RETAINED_DELEGATE.load(Ordering::SeqCst);
   if raw == 0 {
     return Err(napi::Error::from_reason(
@@ -283,6 +285,8 @@ pub fn tsfn_test_invoke_retained_delegate_on_thread_many(
     ));
   }
   thread::spawn(move || {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
     let mut succeeded = 0;
     let mut failed = 0;
     for _ in 0..count {
@@ -292,10 +296,11 @@ pub fn tsfn_test_invoke_retained_delegate_on_thread_many(
         failed += 1;
       }
     }
-    TsfnDelegateInvokeStats { succeeded, failed }
+    unsafe { RoUninitialize() };
+    Ok(TsfnDelegateInvokeStats { succeeded, failed })
   })
   .join()
-  .map_err(|_| napi::Error::from_reason("TSFN delegate test thread panicked"))
+  .map_err(|_| napi::Error::from_reason("TSFN delegate test thread panicked"))?
 }
 
 #[napi]
