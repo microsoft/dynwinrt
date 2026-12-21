@@ -1122,7 +1122,7 @@ The low-level runtime surface is:
 - `DynWinRTImplementationDescriptor(plan, dispatch)`: a generated interface
   plan and synchronous `dispatch(vtable_index, args)` callable.
 - `DynWinRTImplementation.create(interfaces, callback,
-  runtime_class_name=None)`: the native owner. Its callback receives
+  runtime_class_name=None, *, agile=False)`: the native owner. Its callback receives
   `(interface_index, vtable_index, list[DynWinRTValue])` and must return a
   `list[DynWinRTValue]` in signature output order, with any logical return last.
   A void callback returns `[]`, not `None`.
@@ -1135,12 +1135,34 @@ outbound `DynWinRTMethodHandle` calls still take a preallocated array value for
 a fill-array argument. `DynWinRTValue.from_hresult()` constructs an exact
 signed HRESULT value, including for typed HRESULT arrays.
 
-Callbacks are synchronous and run only on the creating native thread, with a
+#### Native-Thread Callbacks & Threading Matrix
+
+| API | Entry from a native background thread |
+| --- | --- |
+| Python delegates and `DynWinRTImplementation.create(..., agile=True)` | Synchronous on the caller, acquiring the GIL on GIL-enabled builds. |
+| Python generated `.implement()` and `agile=False` (default) | Owner thread only. |
+| JS `DynWinRtDelegate.create()` (void notifications) | `ManagedTsfn` queues work asynchronously on the JS event loop. |
+| JS `createWithSignature()` (results/out parameters) and `.implement()` | Owner thread only. |
+
+To opt in with generated handlers, reuse their descriptor:
+
+```python
+descriptor = IStringable.implementation(handlers)
+with DynWinRTImplementation.create(
+    [descriptor.plan], lambda index, slot, args: descriptor.dispatch(slot, args), agile=True
+) as owner:
+    view = IStringable.from_implementation(owner)
+    # Pass the view to the native consumer while the owner is connected.
+```
+
+Synchronize shared state: calls may overlap, especially on free-threaded
+Python. Agility does not make captured apartment-bound objects thread-safe.
+Callbacks are synchronous and run with a
 fresh copy of the `contextvars` context captured at creation. Reentrant calls
 are supported. Async callables and coroutine/awaitable results are rejected;
 no event loop is scheduled or blocked. Already-created native WinRT async
 values can be passed through like other managed native values. Arbitrary
-generic interface implementations, cross-thread dispatch, and Python
+generic interface implementations and Python
 subinterpreters are not supported.
 
 Callable wrappers for received native delegates can prepare a reusable

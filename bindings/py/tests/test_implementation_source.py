@@ -3,6 +3,7 @@
 
 """Shipped management source and its real native lifecycle paths."""
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import inspect
 import json
@@ -158,6 +159,21 @@ def test_lazy_primary_view_release_and_retained_native_alias(closable):
             alias._obj.release()
     assert calls == ["close", "close"]
     handle.dispose()
+
+
+def test_agile_handle_dispatches_cached_primary_view_on_worker(closable):
+    interface, _ = closable
+    calls = []
+
+    def close():
+        calls.append("closed")
+        return []
+
+    with DynWinRTImplementationHandle._create(interface, close, (), (), agile=True) as handle:
+        view = handle.value
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(view.close).result(timeout=10)
+        assert calls == ["closed"]
 
 
 def test_release_without_projecting_and_dispose_on_context_exception(closable):

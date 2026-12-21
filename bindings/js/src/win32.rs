@@ -28,6 +28,8 @@ pub(super) mod boundary;
 mod call_error;
 #[path = "win32_callback.rs"]
 mod callback;
+#[path = "win32_input.rs"]
+mod input;
 #[path = "win32_io.rs"]
 mod io;
 pub use io::DynWin32OverlappedOperation;
@@ -1312,6 +1314,7 @@ impl DynWin32Resource {
 
 pub struct DynWin32Function {
   plan: Arc<dynwinrt::win32::CallPlan>,
+  inputs: Vec<Option<input::Slot>>,
   return_type: Option<dynwinrt::win32::Type>,
   has_return_aggregate: bool,
   capture_last_error: bool,
@@ -1324,6 +1327,7 @@ impl DynWin32Function {
   pub(super) fn from_test_plan(plan: Arc<dynwinrt::win32::CallPlan>) -> Self {
     Self {
       plan,
+      inputs: Vec::new(),
       return_type: None,
       has_return_aggregate: false,
       capture_last_error: false,
@@ -3597,6 +3601,7 @@ fn native_struct_by_value(
 
 fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
   let parsed = descriptor::parse_function_spec(spec.into()).map_err(map_win32_error)?;
+  let inputs = input::slots(&parsed);
   let return_type = parsed.plan_spec.return_type;
   let has_return_aggregate = parsed.plan_spec.return_aggregate.is_some();
   let capture_last_error = parsed.plan_spec.capture_last_error;
@@ -3604,6 +3609,7 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
   let plan = unsafe { parsed.bind() }.map_err(map_win32_error)?;
   Ok(DynWin32Function {
     plan,
+    inputs,
     return_type,
     has_return_aggregate,
     capture_last_error,

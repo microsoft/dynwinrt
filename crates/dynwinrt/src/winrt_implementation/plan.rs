@@ -14,10 +14,12 @@ use crate::{
 
 use super::{invalid_argument, reserved_iid, values::ValuePlan};
 
-/// The first release deliberately does not marshal language callbacks.
+/// Callbacks run synchronously on the calling thread, without a dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinRtThreadingPolicy {
     OwnerThread,
+    /// Opt in only when the handler and its captures support concurrent entry.
+    Agile,
 }
 
 /// One complete WinRT method contract, including all output parameters.

@@ -407,7 +407,8 @@ Electron ASAR-aware and bundler-safe:
   and fails closed with an explicit error if a bundled DLL remains packed inside
   `.asar`.
 - **Bundlers (Vite / `electron-vite` / Rollup / esbuild / webpack)**:
-  - Always externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
+  - Except for [Node SEA bundles](#node-single-executable-applications-sea),
+    externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
     `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Node and
     Electron main-process builds. `@microsoft/dynwinrt` uses Windows-only
     `createRequire` loading without nonexistent cross-OS optional package
@@ -436,6 +437,61 @@ Electron ASAR-aware and bundler-safe:
       or bundle directory and verify SHA-256 digests before registering or
       initializing DLLs; bundling without copying `_native/` fails closed with
       an explicit bundler diagnostic.
+
+### Node Single Executable Applications (SEA)
+
+For a standalone Windows app without `node_modules`, bundle the JavaScript
+from `@microsoft/dynwinrt` into **both** the embedded CommonJS entry and any
+separate Worker script (for example, with esbuild `--bundle --platform=node
+--format=cjs`). Keep the matching native addon on disk, not in SEA assets:
+
+```text
+MyApp.exe
+dynwinrt.win32-x64-msvc.node
+worker.cjs
+```
+
+Copy the addon from the matching runtime release. Replace `x64` with `arm64`
+or `ia32` for that Node executable's `process.arch`. The SEA loader checks
+beside `process.execPath` first, then `dist/`, `node_modules/@microsoft/dynwinrt/dist/`
+and `node_modules/@microsoft/dynwinrt-win32-<arch>-msvc/` under the executable
+directory, before checking the bundle directory and its local packages.
+
+```js
+// Embedded entry
+const { Worker } = require('node:worker_threads')
+const { dirname, join } = require('node:path')
+new Worker(join(dirname(process.execPath), 'worker.cjs')).on('message', console.log)
+```
+
+```js
+// Worker source, bundled as worker.cjs
+const { parentPort } = require('node:worker_threads')
+const { getWindowsDirectory } = require('@microsoft/dynwinrt')
+parentPort.postMessage(getWindowsDirectory())
+```
+
+### Plain arguments to low-level calls
+
+`DynWinRtMethodHandle.invoke` and `invokeAll` accept plain inputs alongside
+`DynWinRtValue` wrappers. For example, a method taking `(HString, Int32)` can
+use `method.invoke(obj, ['hello', 42])`. The declared type selects the native
+value directly, without creating a JS wrapper for each primitive. Strings keep
+their UTF-16 code units. Use `null` for object references and explicit wrappers
+for GUIDs, structs, arrays and FillArray buffers.
+
+`DynWin32Function.invoke` (including functions from `DynWin32Unsafe.bind`)
+also accepts mixed inputs, e.g. `mulDiv.invoke([6, DynWin32.i32(7), 2])`.
+Use booleans for `bool32` and non-negative pointer-width integers for handles.
+Like `DynWin32.handle(0n)`, `0` and `0n` pass zero bits even for non-nullable
+handles, whereas `null` and `undefined` require `nullable: true`. Generic data pointers
+accept `Buffer` or `Uint8Array` storage, or `null` when nullable. Supply enough
+storage for the native call. Numeric addresses require `DynWin32Unsafe.pointer`;
+use `DynWin32.wideString` for UTF-16 strings rather than guessing an encoding.
+Resource and aggregate contracts still require explicit wrappers.
+
+Both APIs require numbers within the declared integer range, with no rounding
+or string coercion. For 64-bit integers use `bigint` or a safe integer `number`.
 
 ### Standalone WinRT interface implementations
 
@@ -657,13 +713,25 @@ Low-level composition primitives: `DynWinRtMethodHandle.invokeComposed(...)`,
 `DynWinRtCompositionOwner` (`disconnect()`, `dispose()`, `[Symbol.dispose]()`,
 `isClosed`, `isAlive`, `takeError()`).
 
+### Native-Thread Callbacks & Threading Matrix
+
+| API | Entry from a native background thread |
+| --- | --- |
+| JS `DynWinRtDelegate.create()` (void notifications) | Supported. `ManagedTsfn` queues work on the JS event loop. |
+| JS `createWithSignature()` (results/out parameters) and `.implement()` | Owner thread only. |
+| Python delegates and `DynWinRTImplementation.create(..., agile=True)` | Synchronous on the caller, acquiring the GIL on GIL-enabled builds. |
+| Python generated `.implement()` and `agile=False` (default) | Owner thread only. |
+
+Use notifications for `AudioGraph.QuantumStarted`, `ThreadPool` or `DeviceWatcher`
+instead of polling. A foreign-thread `S_OK` means queued, not executed. The
+queue holds 1,024 pending calls per delegate; a full or closing queue returns
+`E_FAIL` without blocking. Keep handlers short. Do not rely on JS running
+before the native callback returns or meeting a real-time audio deadline.
+
 Generated input-only void callbacks receive `Byte[]` as a Node `Buffer`, not
 a `DynWinRtArray`. An array of delegates, including closed generic delegates,
 arrives as `Array<DynWinRtValue | null>`. An `IReference<T>` argument is
-delivered as `T | null`, not as an `IReference_*` wrapper. Input-only void
-delegates still use `create()` and retain their existing cross-thread TSFN queue behavior.
-Success on that path means queued, not that
-the JavaScript callback has finished. No blocking cross-thread result bridge is
+delivered as `T | null`, not as an `IReference_*` wrapper. No blocking cross-thread result bridge is
 provided. The full-signature factory's cleanup TSFN does not keep Node alive.
 
 Existing `on*` and `once*` subscriptions keep their notification arguments:

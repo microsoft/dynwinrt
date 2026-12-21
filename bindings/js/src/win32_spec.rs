@@ -338,6 +338,13 @@ pub(super) fn function_spec(value: Unknown) -> napi::Result<DynWin32FunctionSpec
 }
 
 pub(super) fn arguments<'a>(value: &'a Unknown) -> napi::Result<Vec<&'a DynWin32Value>> {
+  map_arguments(value, |_, item| <&DynWin32Value>::from_unknown(item))
+}
+
+pub(super) fn map_arguments<'a, T>(
+  value: &'a Unknown,
+  mut read: impl FnMut(usize, Unknown<'a>) -> napi::Result<T>,
+) -> napi::Result<Vec<T>> {
   let env = value.value().env;
   let raw = value.raw();
   let mut is_array = false;
@@ -364,7 +371,9 @@ pub(super) fn arguments<'a>(value: &'a Unknown) -> napi::Result<Vec<&'a DynWin32
   for index in 0..count {
     let mut element = ptr::null_mut();
     napi::check_status!(unsafe { sys::napi_get_element(env, raw, index, &mut element) })?;
-    arguments.push(unsafe { <&DynWin32Value>::from_napi_value(env, element) }?);
+    arguments.push(read(index as usize, unsafe {
+      Unknown::from_napi_value(env, element)
+    }?)?);
   }
   Ok(arguments)
 }

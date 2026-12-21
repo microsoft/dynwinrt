@@ -405,7 +405,7 @@ pub(crate) fn register_override_callback(
 
 #[pyclass(frozen, weakref, module = "dynwinrt")]
 pub struct DynWinRTImplementation {
-    native: Mutex<Option<WinRtImplementation>>,
+    native: Mutex<Option<Arc<WinRtImplementation>>>,
     callback: Weak<CallbackCell>,
     interpreter: Arc<InterpreterState>,
     agile: bool,
@@ -427,57 +427,31 @@ impl Drop for DynWinRTImplementation {
     }
 }
 
-struct NativeLease<'a> {
-    slot: &'a Mutex<Option<WinRtImplementation>>,
-    value: Option<WinRtImplementation>,
-}
-
-impl Drop for NativeLease<'_> {
-    fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
-        debug_assert!(slot.is_none());
-        *slot = self.value.take();
-    }
-}
-
 impl DynWinRTImplementation {
-    fn with_native<T>(
-        &self,
-        action: impl FnOnce(&mut WinRtImplementation) -> PyResult<T>,
-    ) -> PyResult<T> {
-        let value = self
-            .native
+    fn native(&self) -> PyResult<Arc<WinRtImplementation>> {
+        // The core synchronizes operations. Never hold the binding lock across
+        // native Release or callback destruction, which may reenter Python.
+        self.native
             .lock()
             .map_err(|_| PyRuntimeError::new_err("WinRT implementation owner state is poisoned"))?
-            .take()
-            .ok_or_else(|| {
-                PyRuntimeError::new_err("WinRT implementation owner has an active native operation")
-            })?;
-        let mut lease = NativeLease {
-            slot: &self.native,
-            value: Some(value),
-        };
-        // Restore the controller even on unwind, without holding a binding
-        // state lock across native AddRef/Release, disconnection, or destruction.
-        action(lease.value.as_mut().expect("the lease owns the controller"))
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("WinRT implementation owner is unavailable"))
     }
 
     fn disconnect_native(&self, release: bool, only_if_unique: bool) -> PyResult<()> {
-        // Keep the cell alive until the controller is restored. Dropping the
-        // captured handler can then reenter this owner through a finalizer.
+        // Keep the cell alive until native cleanup completes. Dropping the
+        // captured handler can reenter this owner through a finalizer.
         // An in-flight native callback retains its own root until it returns.
         let callback = self.callback.upgrade();
-        self.with_native(|native| {
-            if only_if_unique && !native.has_unique_native_reference() {
-                return Ok(());
-            }
-            if release {
-                native.dispose().map_err(map_windows_error)?;
-            } else {
-                native.disconnect().map_err(map_windows_error)?;
-            }
-            Ok(())
-        })?;
+        let native = self.native()?;
+        if only_if_unique && !native.has_unique_native_reference() {
+            return Ok(());
+        }
+        if release {
+            native.dispose().map_err(map_windows_error)?;
+        } else {
+            native.disconnect().map_err(map_windows_error)?;
+        }
         drop(callback);
         Ok(())
     }
@@ -486,12 +460,13 @@ impl DynWinRTImplementation {
 #[pymethods]
 impl DynWinRTImplementation {
     #[staticmethod]
-    #[pyo3(signature = (interfaces, callback, runtime_class_name=None))]
+    #[pyo3(signature = (interfaces, callback, runtime_class_name=None, *, agile=false))]
     fn create(
         py: Python<'_>,
         interfaces: Vec<DynWinRTInterfacePlan>,
         callback: Py<PyAny>,
         runtime_class_name: Option<&str>,
+        agile: bool,
     ) -> PyResult<Py<Self>> {
         ensure_python_callbacks_open()?;
         // PyGILState attachment targets the main interpreter. Do not accept a
@@ -512,9 +487,10 @@ impl DynWinRTImplementation {
                 "cannot create a WinRT implementation while the interpreter is shutting down",
             ));
         }
-        let threading = WinRtThreadingPolicy::OwnerThread;
-        let agile = match threading {
-            WinRtThreadingPolicy::OwnerThread => false,
+        let threading = if agile {
+            WinRtThreadingPolicy::Agile
+        } else {
+            WinRtThreadingPolicy::OwnerThread
         };
         let plan = WinRtImplementationPlan::new(
             interfaces
@@ -551,7 +527,7 @@ impl DynWinRTImplementation {
         let output = Py::new(
             py,
             Self {
-                native: Mutex::new(Some(native)),
+                native: Mutex::new(Some(Arc::new(native))),
                 callback: Arc::downgrade(&callback),
                 interpreter,
                 agile,
@@ -562,25 +538,24 @@ impl DynWinRTImplementation {
     }
 
     fn to_value(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.with_native(|native| native.to_value().map_err(map_windows_error))?;
+        let value = self.native()?.to_value().map_err(map_windows_error)?;
         detach_native(py, (), |_| dynwinrt::ensure_winrt_apartment())
             .map_err(map_dynwinrt_error)?;
         // WinRtImplementation's pure-Rust Host is atomically refcounted and
         // thread-safe to release from any thread, while method access follows
         // the implementation's WinRtThreadingPolicy (OwnerThread => non-agile).
-        tracked_detached_value(
-            py,
-            DetachedValue::with_thread_policy(value, self.agile, true),
-        )
+        let detached = if self.agile {
+            DetachedValue::with_known_agility(value, true)
+        } else {
+            DetachedValue::with_thread_policy(value, false, true)
+        };
+        tracked_detached_value(py, detached)
     }
 
     /// Drop this owner's native reference without disconnecting retained views.
     fn release(&self) -> PyResult<()> {
         let callback = self.callback.upgrade();
-        self.with_native(|native| {
-            native.release();
-            Ok(())
-        })?;
+        self.native()?.release();
         drop(callback);
         Ok(())
     }
@@ -596,12 +571,11 @@ impl DynWinRTImplementation {
 
     #[getter]
     fn is_closed(&self) -> PyResult<bool> {
-        Ok(self.interpreter.stopping.load(Ordering::Acquire)
-            || self.with_native(|native| Ok(native.is_closed()))?)
+        Ok(self.interpreter.stopping.load(Ordering::Acquire) || self.native()?.is_closed())
     }
 
     fn take_error(&self) -> PyResult<Option<String>> {
-        self.with_native(|native| Ok(native.take_error()))
+        Ok(self.native()?.take_error())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
@@ -609,7 +583,7 @@ impl DynWinRTImplementation {
             return Err(map_windows_error(closed_error()));
         }
         // A released owner may still have live native aliases.
-        slf.with_native(|native| native.to_value().map_err(map_windows_error))?;
+        slf.native()?.to_value().map_err(map_windows_error)?;
         Ok(slf)
     }
 
@@ -628,7 +602,7 @@ impl DynWinRTImplementation {
         // try_lock also avoids GC deadlocks during reentrant native cleanup.
         if let Ok(slot) = self.native.try_lock() {
             if let Some(native) = slot.as_ref() {
-                if native.has_unique_native_reference() {
+                if Arc::strong_count(native) == 1 && native.has_unique_native_reference() {
                     if let Some(callback) = self.callback.upgrade() {
                         if let Ok(captured) = callback.callback.try_lock() {
                             if let Some(captured) = captured.as_ref() {
@@ -775,7 +749,7 @@ mod tests {
             let owner = Bound::new(
                 py,
                 DynWinRTImplementation {
-                    native: Mutex::new(Some(native)),
+                    native: Mutex::new(Some(Arc::new(native))),
                     callback: Weak::new(),
                     interpreter: Arc::new(InterpreterState::default()),
                     agile: false,
@@ -870,7 +844,7 @@ mod tests {
             let owner = Bound::new(
                 py,
                 DynWinRTImplementation {
-                    native: Mutex::new(Some(native)),
+                    native: Mutex::new(Some(Arc::new(native))),
                     callback: Arc::downgrade(&cell),
                     interpreter,
                     agile: false,
@@ -987,7 +961,7 @@ mod tests {
         )
         .unwrap();
         let owner = DynWinRTImplementation {
-            native: Mutex::new(Some(native)),
+            native: Mutex::new(Some(Arc::new(native))),
             callback: Weak::new(),
             interpreter: Arc::new(InterpreterState::default()),
             agile: false,
@@ -1042,7 +1016,7 @@ mod tests {
             let owner = Bound::new(
                 py,
                 DynWinRTImplementation {
-                    native: Mutex::new(Some(native)),
+                    native: Mutex::new(Some(Arc::new(native))),
                     callback: Weak::new(),
                     interpreter: Arc::new(InterpreterState::default()),
                     agile: false,

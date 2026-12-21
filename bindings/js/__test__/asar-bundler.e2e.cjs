@@ -16,6 +16,81 @@ const distDir = join(packageRoot, 'dist')
 const asar = require('../runtime/asar.cjs')
 const nativeLoader = require('../runtime/native-loader.cjs')
 
+test('SEA loads only the matching addon in executable-first order, then checks the bundle', () => {
+  const dir = join(tmpdir(), 'My App')
+  const execPath = join(dir, 'MyApp.exe')
+  const base = join(dir, 'scripts')
+  for (const arch of ['x64', 'arm64', 'ia32']) {
+    const file = `dynwinrt.win32-${arch}-msvc.node`
+    const candidates = [
+      join(dir, file),
+      join(dir, 'dist', file),
+      join(dir, 'node_modules', '@microsoft', 'dynwinrt', 'dist', file),
+      join(dir, 'node_modules', '@microsoft', `dynwinrt-win32-${arch}-msvc`, file),
+      join(base, file),
+      join(base, 'node_modules', '@microsoft', 'dynwinrt', 'dist', file),
+      join(base, 'node_modules', '@microsoft', `dynwinrt-win32-${arch}-msvc`, file),
+    ]
+    const options = { platform: 'win32', arch, execPath, load: (path) => path }
+    for (const [index, expected] of candidates.entries()) {
+      const checked = []
+      const result = nativeLoader.resolveNativeBinding(base, {
+        ...options,
+        isSea: true,
+        exists(path) {
+          checked.push(path)
+          return candidates.indexOf(path) >= index
+        },
+      })
+      assert.equal(result, expected)
+      assert.deepEqual(checked, candidates.slice(0, index + 1))
+    }
+    assert.equal(
+      nativeLoader.resolveNativeBinding(base, { ...options, isSea: false, exists: () => true }),
+      join(base, file),
+    )
+  }
+})
+
+test('non-SEA loading rejects a relative base instead of searching beside node.exe', () => {
+  const execPath = join(tmpdir(), 'My App', 'node.exe')
+  assert.throws(
+    () => nativeLoader.resolveNativeBinding('virtual', { platform: 'win32', arch: 'x64', isSea: false, execPath }),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  )
+})
+
+test('SEA diagnostics include every tried path and retain native load errors without a real bundle directory', () => {
+  const dir = join(tmpdir(), 'My App')
+  const execPath = join(dir, 'MyApp.exe')
+  const file = 'dynwinrt.win32-x64-msvc.node'
+  const options = { platform: 'win32', arch: 'x64', execPath, isSea: true }
+  for (const base of [undefined, '', 'virtual', dir]) {
+    const checked = []
+    assert.throws(
+      () => nativeLoader.resolveNativeBinding(base, { ...options, exists: (path) => void checked.push(path) }),
+      (error) => {
+        assert.ok(error.message.includes(`Place ${file} beside the Node SEA executable ${execPath}`))
+        assert.equal(checked.length, 4)
+        for (const path of checked) assert.ok(error.message.includes(path))
+        return true
+      },
+    )
+  }
+  const cause = new Error('dlopen failed')
+  assert.throws(
+    () =>
+      nativeLoader.resolveNativeBinding(dir, {
+        ...options,
+        exists: (path) => path === join(dir, file),
+        load() {
+          throw cause
+        },
+      }),
+    (error) => error.cause === cause && error.message.includes(join(dir, 'dist', file)),
+  )
+})
+
 test('asar path helpers rewrite lexical .asar segments and distinguish real .asar files from physical directories', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dynwinrt-asar-classify-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
