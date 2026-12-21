@@ -4412,7 +4412,7 @@ fn type_needs_bridge_import(typ: &ComType) -> bool {
     }
 }
 
-fn com_runtime_import_name() -> String {
+pub fn com_runtime_import_name() -> String {
     let import_name = crate::codegen::project::get_import_name();
     if import_name == "@microsoft/dynwinrt" {
         format!("{import_name}/com/abi")
@@ -4434,7 +4434,7 @@ fn com_runtime_import_name_for_module(namespace: &str) -> String {
     )
 }
 
-fn com_public_import_name() -> String {
+pub fn com_public_import_name() -> String {
     let import_name = crate::codegen::project::get_import_name();
     if import_name == "@microsoft/dynwinrt" {
         format!("{import_name}/com")

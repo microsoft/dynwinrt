@@ -32,7 +32,7 @@ use crate::com_value::{
     ComOwner, DynComValue, ForeignComDropQueue, RawComPtr, current_thread_foreign_drops,
     decrement_tracked_handle, enqueue_foreign_imalloc_drop, increment_tracked_handle,
 };
-use crate::errors::map_windows_error;
+use crate::errors::map_com_hresult as map_windows_error;
 use crate::runtime::{
     SameThreadNative, detach_native, log_unsafe_native_owner_drop, total_managed_apartment_depth,
 };

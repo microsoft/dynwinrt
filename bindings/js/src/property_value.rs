@@ -233,20 +233,9 @@ fn throw_unsupported_property_type(env: Env, property_type: PropertyType) -> nap
     HRESULT(0x80004001_u32 as i32),
     format!("Unsupported WinRT IPropertyValue type: {}", property_type.0),
   ));
-  let message = error.message();
+  let payload = crate::winrt_error::WinRtErrorPayload::from_dynwinrt_async(error);
   let raw_env = env.raw();
-  let mut msg_val = ptr::null_mut();
-  let mut err_obj = ptr::null_mut();
-  if unsafe {
-    sys::napi_create_string_utf8(
-      raw_env,
-      message.as_ptr().cast(),
-      message.len() as isize,
-      &mut msg_val,
-    ) == sys::Status::napi_ok
-      && sys::napi_create_error(raw_env, ptr::null_mut(), msg_val, &mut err_obj)
-        == sys::Status::napi_ok
-  } {
+  if let Ok(err_obj) = crate::winrt_error::create_error_value(raw_env, &payload) {
     if let (Ok(sym), Ok(pt_val)) = (
       symbol_for(raw_env, "dynwinrt.unsupportedPropertyType"),
       unsafe { i32::to_napi_value(raw_env, property_type.0) },
@@ -257,7 +246,7 @@ fn throw_unsupported_property_type(env: Env, property_type: PropertyType) -> nap
       return napi::Error::new(napi::Status::PendingException, String::new());
     }
   }
-  napi::Error::from_reason(message)
+  napi::Error::from_reason(payload.message)
 }
 
 fn parse_unbox_options(options: Option<Unknown<'_>>) -> napi::Result<bool> {

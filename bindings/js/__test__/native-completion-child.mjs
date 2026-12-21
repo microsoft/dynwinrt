@@ -63,6 +63,9 @@ if (scenario === 'render-smoke') {
   configure('mta')
   await assert.rejects(activateAudioInterfaceAsync(path, IAudioClient), (error) => {
     assert.equal(error.stage, 'apartment')
+    assert.equal(error.dynwinrtCode, 'ERR_COM_NOT_INITIALIZED')
+    assert.equal(error.surface, 'com')
+    assert.equal(winrt.inspectError(error).stage, error.stage)
     assert.equal(error.hresult, 0x800401f0 | 0)
     return true
   })

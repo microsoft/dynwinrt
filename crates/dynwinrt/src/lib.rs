@@ -14,6 +14,7 @@ pub mod com;
 mod composition;
 #[doc(hidden)]
 pub mod diagnostics;
+pub mod error_catalog;
 mod ibuffer;
 mod interfaces;
 mod interop;

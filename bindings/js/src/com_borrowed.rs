@@ -14,7 +14,7 @@ fn invalid(message: impl Into<String>) -> napi::Error {
 }
 
 fn native_error(env: Env, error: dynwinrt::Error) -> napi::Error {
-  crate::winrt_error::throw_dynwinrt(env, error)
+  crate::winrt_error::throw_com(env, error)
 }
 
 #[derive(Deserialize)]

@@ -90,6 +90,8 @@ pub struct OmittedExport {
 #[derive(Clone, Debug)]
 pub struct GeneratedNamespace {
     pub namespace: String,
+    /// Projected function symbol to original metadata name.
+    pub functions: std::collections::BTreeMap<String, String>,
     pub js: String,
     pub dts: String,
     pub extra_files: Vec<(String, String)>,
@@ -108,6 +110,8 @@ pub fn has_flat_functions(
 #[derive(Clone, Debug)]
 pub struct GeneratedPyNamespace {
     pub namespace: String,
+    /// Projected function symbol to original metadata name.
+    pub functions: std::collections::BTreeMap<String, String>,
     pub py: String,
     pub pyi: String,
     pub exports: Vec<String>,
@@ -135,6 +139,23 @@ pub fn generate_namespace_py(
     let output = python::render_apis(&projection.projected);
     Ok(GeneratedPyNamespace {
         namespace: namespace.into(),
+        functions: projection
+            .projected
+            .functions
+            .iter()
+            .flat_map(|f| {
+                std::iter::once(&f.py_name)
+                    .chain(&f.unicode_alias)
+                    .map(|name| (name.clone(), f.metadata_name.clone()))
+            })
+            .chain(
+                projection
+                    .projected
+                    .async_functions
+                    .iter()
+                    .map(|f| (f.py_name.clone(), f.metadata_name.clone())),
+            )
+            .collect(),
         py: output.py,
         pyi: output.pyi,
         exports: output.exports,
@@ -176,6 +197,23 @@ pub fn generate_namespace(
     let output = render::render(&projection.projected, runtime_import);
     Ok(GeneratedNamespace {
         namespace: namespace.into(),
+        functions: projection
+            .projected
+            .functions
+            .iter()
+            .flat_map(|f| {
+                std::iter::once(&f.js_name)
+                    .chain(&f.unicode_alias)
+                    .map(|name| (name.clone(), f.metadata_name.clone()))
+            })
+            .chain(
+                projection
+                    .projected
+                    .async_functions
+                    .iter()
+                    .map(|f| (f.js_name.clone(), f.metadata_name.clone())),
+            )
+            .collect(),
         js: output.js,
         dts: output.dts,
         extra_files: output.extra_files,

@@ -8,6 +8,7 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { runInNewContext } = require('node:vm')
 const native = require('../../dist/index.js')
+const { inspectError } = require('../../dist/winrt.js')
 
 if (typeof native.win32TestCleanupFailure !== 'function') {
   throw new Error('Win32 cleanup recovery requires the test-hooks addon')
@@ -20,6 +21,17 @@ main().catch((error) => {
 
 async function main() {
   const { DynWin32, DynWin32CallError, DynWin32Function, DynWin32Resource } = require('../../dist/win32-unsafe.js')
+  const ordinary = capture(() => native.win32TestCleanupFailure(true))
+  assert.match(ordinary.message, /^DynWin32Function test!noCleanup: 0x80070005: /)
+  assert.equal(ordinary.code, 'GenericFailure')
+  assert.equal(ordinary.dynwinrtCode, 'ERR_ACCESS_DENIED')
+  assert.equal(ordinary.surface, 'win32')
+  assert.equal(ordinary.win32Error, 5)
+  assert.equal(ordinary.hresultHex, '0x80070005')
+  assert.equal(ordinary.hresult, 0x80070005 | 0)
+  assert.equal(ordinary.retryable, false)
+  assert.equal(typeof ordinary.remediation, 'string')
+  assert.equal(inspectError(ordinary).code, ordinary.dynwinrtCode)
   assert.equal(typeof global.gc, 'function')
   const setInformation = DynWin32Function.bind({
     dll: 'kernel32.dll',
@@ -55,7 +67,7 @@ async function main() {
     assert.equal(result.succeeded, true, `SetHandleInformation: ${result.lastError}`)
   }
   const inspect = (resource) => getInformation.invoke([DynWin32.handle(resource)])
-  const capture = (call) => {
+  function capture(call) {
     try {
       call()
     } catch (error) {
@@ -122,6 +134,18 @@ async function main() {
     assert.ok(error instanceof Error)
     assert.ok(error instanceof DynWin32CallError)
     assert.equal(error.name, 'DynWin32CallError')
+    assert.equal(error.code, 'GenericFailure')
+    assert.equal(error.dynwinrtCode, 'ERR_WIN32_CLEANUP_FAILED')
+    assert.equal(error.surface, 'win32')
+    assert.equal(error.retryable, true)
+    assert.equal(error.win32Error, 6)
+    assert.equal(error.hresult, 0x80070006 | 0)
+    assert.equal(error.hresultHex, '0x80070006')
+    assert.equal(typeof error.remediation, 'string')
+    assert.deepEqual(inspectError(error), {
+      code: error.dynwinrtCode, surface: 'win32', hresult: error.hresult,
+      hresultHex: error.hresultHex, win32Error: 6, remediation: error.remediation, retryable: true,
+    })
     assert.equal(error.message, nativeMessage)
     const records = error.cleanupFailures
     assert.equal(records.length, 1)

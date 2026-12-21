@@ -4,7 +4,7 @@
 'use strict'
 
 const {
-  DynCom, DynComDispatchParams, DynComMethodSig, DynComSafeArray, DynComVariant, DynWinRtValue, WinGuid,
+  DynCom, DynComDispatchParams, DynComMethodSig, DynComSafeArray, DynComVariant, DynWinRtValue, WinGuid, inspectError,
 } = require('./index.js')
 
 const IID = WinGuid.parse('00020400-0000-0000-c000-000000000046')
@@ -85,9 +85,9 @@ function withTemporaries(run) {
 function invokeError(call, own) {
   const raw = own(call.takeExcepInfo())
   const info = raw == null ? null : own(DynCom.takeExcepInfo(raw))
-  const hr = `0x${(call.hresult >>> 0).toString(16).padStart(8, '0').toUpperCase()}`
-  const error = new Error(`IDispatch::Invoke failed with HRESULT ${hr}${info?.description ? `: ${info.description}` : ''}`)
-  error.hresult = call.hresult
+  const { code: dynwinrtCode, ...fields } = inspectError(call.hresult, undefined, 'com')
+  const error = new Error(`IDispatch::Invoke failed with HRESULT ${fields.hresultHex}${info?.description ? `: ${info.description}` : ''}`)
+  Object.assign(error, fields, { dynwinrtCode })
   if (info) {
     const { code, source, description, helpFile, helpContext, scode } = info
     error.excepInfo = { code, source, description, helpFile, helpContext, scode }

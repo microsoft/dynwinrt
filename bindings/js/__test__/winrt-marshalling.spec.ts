@@ -18,6 +18,7 @@ import {
   WinGuid,
   WinRtPropertyValue,
   dateToWinrtDateTime,
+  inspectError,
   isTypedPropertyValue,
   msToWinrtTimeSpan,
   objectValueView,
@@ -552,7 +553,9 @@ test('IMemoryBuffer and IMemoryBufferReference withByteView share storage and en
     view[0] = 0xde
     view[15] = 0xad
     // IClosable::Close() on the MemoryBuffer must fail closed while leased.
-    t.throws(() => closableClose.invoke(mbClosable, []), { message: /active|in use|memory buffer/i })
+    const error = t.throws(() => closableClose.invoke(mbClosable, []), { message: /active|in use|memory buffer/i })
+    t.is(inspectError(error).code, 'ERR_WINRT_MEMORY_BUFFER_IN_USE')
+    t.is(inspectError(error).surface, 'winrt')
     return view[0] + view[15]
   })
   t.is(total, 0xde + 0xad)

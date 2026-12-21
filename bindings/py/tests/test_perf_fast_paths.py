@@ -76,6 +76,7 @@ def test_import_dynwinrt_and_sync_calls_do_not_load_asyncio():
         import dynwinrt as dw
 
         assert "asyncio" not in sys.modules, "import dynwinrt eagerly imported asyncio"
+        assert dw.inspect_error(ValueError()).code == "ERR_UNKNOWN"
 
         iid_fac = dw.WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
         iid_uri = dw.WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")

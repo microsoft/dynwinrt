@@ -430,14 +430,14 @@ fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result
 
 fn throw_raw_windows_error(env: Option<Env>, error: windows::core::Error) -> napi::Error {
   match env {
-    Some(env) => crate::winrt_error::throw_windows_with_message(env, &error, error.to_string()),
+    Some(env) => crate::winrt_error::throw_com_windows(env, &error, error.to_string()),
     None => napi::Error::from_reason(error.to_string()),
   }
 }
 
 fn throw_raw_dynwinrt_error(env: Option<Env>, error: dynwinrt::Error) -> napi::Error {
   match env {
-    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    Some(env) => crate::winrt_error::throw_com(env, error),
     None => napi::Error::from_reason(error.message()),
   }
 }

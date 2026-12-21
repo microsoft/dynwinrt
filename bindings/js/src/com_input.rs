@@ -68,7 +68,7 @@ impl StoredError {
     match (env, self.hresult) {
       (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
         env,
-        crate::winrt_error::WinRtErrorPayload::from_hresult(hr, self.message.clone()),
+        crate::winrt_error::WinRtErrorPayload::from_hresult(hr, self.message.clone()).com(),
       ),
       _ => napi::Error::from_reason(self.message.clone()),
     }

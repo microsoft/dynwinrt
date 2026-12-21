@@ -243,7 +243,7 @@ fn rebase_runtime_import(import_name: String, parent_depth: usize) -> String {
     }
 }
 
-pub(crate) fn com_unsafe_runtime_import_name() -> String {
+pub fn com_unsafe_runtime_import_name() -> String {
     let import_name = crate::codegen::project::get_import_name();
     match import_name.as_str() {
         "@microsoft/dynwinrt"

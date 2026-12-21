@@ -77,7 +77,7 @@ class DynWin32MessageWindow {
     return new Promise((resolve, reject) => {
       native.win32WindowTrackPopupMenu(windows.get(this).window, menu, x, y, flags, (result) => {
         if (typeof result === 'number') resolve(result)
-        else reject(new Error(result))
+        else reject(result)
       })
     })
   }

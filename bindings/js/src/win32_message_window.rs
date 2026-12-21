@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{check_integer, map_win32_error, DynWin32Resource};
+use super::{check_integer, win32_error, DynWin32Resource};
 use crate::managed_tsfn::ManagedTsfn;
+use crate::winrt_error::{create_error_value, WinRtErrorPayload};
 use dynwinrt::win32::message_window::{Win32MessageWindow, WindowMessage, QUEUE_CAPACITY};
 use napi::{
   bindgen_prelude::{BigInt, Function, ToNapiValue},
@@ -22,7 +23,9 @@ super::boundary::carrier!(WindowCarrier, 9, "WindowCarrier");
 
 impl Drop for WindowCarrier {
   fn drop(&mut self) {
-    let _ = win32_window_close(self);
+    if self.window.close().is_ok() {
+      let _ = join_relay(self);
+    }
   }
 }
 
@@ -43,7 +46,7 @@ pub fn win32_window_create(env: Env, callback: Function) -> napi::Result<WindowC
     },
     None,
   )?;
-  let (window, receiver) = Win32MessageWindow::new().map_err(map_win32_error)?;
+  let (window, receiver) = Win32MessageWindow::new().map_err(win32_error(env))?;
   let relay = thread::Builder::new()
     .name("dynwinrt-window-js".into())
     .spawn(move || {
@@ -66,8 +69,12 @@ pub fn win32_window_create(env: Env, callback: Function) -> napi::Result<WindowC
 }
 
 #[napi]
-pub fn win32_window_close(value: &WindowCarrier) -> napi::Result<()> {
-  value.window.close().map_err(map_win32_error)?;
+pub fn win32_window_close(env: Env, value: &WindowCarrier) -> napi::Result<()> {
+  value.window.close().map_err(win32_error(env))?;
+  join_relay(value)
+}
+
+fn join_relay(value: &WindowCarrier) -> napi::Result<()> {
   if let Some(relay) = value.relay.lock().unwrap_or_else(|e| e.into_inner()).take() {
     relay
       .join()
@@ -83,6 +90,7 @@ pub fn win32_window_closed(value: &WindowCarrier) -> bool {
 
 #[napi]
 pub fn win32_window_register_hot_key(
+  env: Env,
   value: &WindowCarrier,
   id: f64,
   modifiers: f64,
@@ -94,16 +102,20 @@ pub fn win32_window_register_hot_key(
   value
     .window
     .register_hot_key(id as i32, modifiers as u32, vk as u32)
-    .map_err(map_win32_error)
+    .map_err(win32_error(env))
 }
 
 #[napi]
-pub fn win32_window_unregister_hot_key(value: &WindowCarrier, id: f64) -> napi::Result<()> {
+pub fn win32_window_unregister_hot_key(
+  env: Env,
+  value: &WindowCarrier,
+  id: f64,
+) -> napi::Result<()> {
   check_integer(id, 0.0, 0xbfff as f64, "unregisterHotKey id")?;
   value
     .window
     .unregister_hot_key(id as i32)
-    .map_err(map_win32_error)
+    .map_err(win32_error(env))
 }
 
 #[napi]
@@ -124,7 +136,7 @@ pub fn win32_window_track_popup_menu(
     value
       .window
       .track_popup_menu(&menu.0, x as i32, y as i32, flags as u32)
-      .map_err(map_win32_error)?,
+      .map_err(win32_error(env))?,
   );
   let closing = request.clone();
   let waiter = Arc::new(Mutex::new(None::<thread::JoinHandle<()>>));
@@ -134,10 +146,10 @@ pub fn win32_window_track_popup_menu(
     callback.raw(),
     1,
     false,
-    |result: Result<u32, String>, env| unsafe {
+    |result: Result<u32, WinRtErrorPayload>, env| unsafe {
       Ok(vec![match result {
         Ok(command) => u32::to_napi_value(env, command)?,
-        Err(message) => String::to_napi_value(env, message)?,
+        Err(payload) => create_error_value(env, &payload)?,
       }])
     },
     Some(Box::new(move |_| {
@@ -155,7 +167,11 @@ pub fn win32_window_track_popup_menu(
   let handle = thread::Builder::new()
     .name("dynwinrt-popup-js".into())
     .spawn(move || {
-      notify.call(pending.wait().map_err(|error| error.message()));
+      notify.call(pending.wait().map_err(|error| {
+        let mut payload = WinRtErrorPayload::win32(&error, error.message());
+        payload.code = None;
+        payload
+      }));
     })
     .map_err(|error| {
       let _ = request.cancel();
@@ -166,14 +182,15 @@ pub fn win32_window_track_popup_menu(
 }
 
 #[napi]
-pub fn win32_window_hwnd(value: &WindowCarrier) -> napi::Result<BigInt> {
+pub fn win32_window_hwnd(env: Env, value: &WindowCarrier) -> napi::Result<BigInt> {
   Ok(BigInt::from(
-    value.window.hwnd().map_err(map_win32_error)? as u64
+    value.window.hwnd().map_err(win32_error(env))? as u64
   ))
 }
 
 #[napi]
 pub fn win32_window_subscription(
+  env: Env,
   value: &WindowCarrier,
   message: u32,
   enabled: bool,
@@ -183,19 +200,20 @@ pub fn win32_window_subscription(
   } else {
     value.window.unsubscribe(message)
   }
-  .map_err(map_win32_error)
+  .map_err(win32_error(env))
 }
 
 #[napi]
-pub fn win32_window_register(value: &WindowCarrier, name: String) -> napi::Result<u32> {
+pub fn win32_window_register(env: Env, value: &WindowCarrier, name: String) -> napi::Result<u32> {
   value
     .window
     .register_window_message(&name)
-    .map_err(map_win32_error)
+    .map_err(win32_error(env))
 }
 
 #[napi]
 pub fn win32_window_post(
+  env: Env,
   value: &WindowCarrier,
   message: u32,
   w: BigInt,
@@ -212,5 +230,5 @@ pub fn win32_window_post(
   value
     .window
     .post_message(message, w as usize, l as isize)
-    .map_err(map_win32_error)
+    .map_err(win32_error(env))
 }
