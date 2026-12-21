@@ -235,6 +235,13 @@ No-argument calls use the environment when set, otherwise the generated resource
 for `process.arch`; invalid overrides fail rather than falling back. Existing
 `initWinappsdk(major, minor)` calls do not consult registered packages.
 
+For an opt-in filesystem search, call `findWinappsdkBootstrapDll({ major: 1,
+minor: 8, arch: 'x64', searchRoots: ['.'] })` from `@microsoft/dynwinrt`.
+All options are optional. It returns an absolute path or `null`, without loading
+the DLL or changing `initWinappsdk` / `enterWinappsdk`. Version filters skip
+unversioned paths. Verify the candidate before passing it as `bootstrapDllPath`.
+See [search order and HRESULT hints](../../docs/guides/troubleshooting.md#find-a-restored-bootstrap-dll-without-loading-it).
+
 The native cache checks matching `major`, `minor`, `versionTag`, `minVersion`,
 `options`, and recorded DLL payload digest; `shutdownWinappsdk()` calls
 `MddBootstrapShutdown()` and clears the cached state so the runtime can be
