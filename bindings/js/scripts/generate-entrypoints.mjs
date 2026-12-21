@@ -1069,7 +1069,7 @@ const carrierMembers = [
   [
     'static bind(spec: DynWin32FunctionSpec): DynWin32Function',
     'readonly dll: string', 'readonly entryPoint: string',
-    'invoke(args: DynWin32Value[]): DynWin32CallResult',
+    'invoke(args: readonly (DynWin32Value | number | bigint | boolean | Uint8Array | null | undefined)[]): DynWin32CallResult',
     'invokeU32(args: DynWin32Value[]): number',
     'invokeI32(args: DynWin32Value[]): number',
     'invokeBool32(args: DynWin32Value[]): boolean',

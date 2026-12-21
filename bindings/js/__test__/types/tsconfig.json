@@ -6,6 +6,7 @@
     "noEmit": true
   },
   "include": [
+    "invoke-inputs.ts",
     "raw-constructibility.ts",
     "desktop-interop.ts",
     "com-hardening.ts",

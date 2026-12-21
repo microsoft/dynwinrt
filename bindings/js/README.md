@@ -471,6 +471,28 @@ const { getWindowsDirectory } = require('@microsoft/dynwinrt')
 parentPort.postMessage(getWindowsDirectory())
 ```
 
+### Plain arguments to low-level calls
+
+`DynWinRtMethodHandle.invoke` and `invokeAll` accept plain inputs alongside
+`DynWinRtValue` wrappers. For example, a method taking `(HString, Int32)` can
+use `method.invoke(obj, ['hello', 42])`. The declared type selects the native
+value directly, without creating a JS wrapper for each primitive. Strings keep
+their UTF-16 code units. Use `null` for object references and explicit wrappers
+for GUIDs, structs, arrays and FillArray buffers.
+
+`DynWin32Function.invoke` (including functions from `DynWin32Unsafe.bind`)
+also accepts mixed inputs, e.g. `mulDiv.invoke([6, DynWin32.i32(7), 2])`.
+Use booleans for `bool32` and non-negative pointer-width integers for handles.
+Like `DynWin32.handle(0n)`, `0` and `0n` pass zero bits even for non-nullable
+handles, whereas `null` and `undefined` require `nullable: true`. Generic data pointers
+accept `Buffer` or `Uint8Array` storage, or `null` when nullable. Supply enough
+storage for the native call. Numeric addresses require `DynWin32Unsafe.pointer`;
+use `DynWin32.wideString` for UTF-16 strings rather than guessing an encoding.
+Resource and aggregate contracts still require explicit wrappers.
+
+Both APIs require numbers within the declared integer range, with no rounding
+or string coercion. For 64-bit integers use `bigint` or a safe integer `number`.
+
 ### Standalone WinRT interface implementations
 
 Metadata-generated standalone WinRT interfaces expose `implementation(handlers)`

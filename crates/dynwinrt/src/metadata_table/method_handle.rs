@@ -87,6 +87,15 @@ impl MethodHandle {
         self.method.index
     }
 
+    /// Caller-supplied slots in argument order, including FillArray buffers.
+    pub fn in_param_types(&self) -> impl Iterator<Item = super::TypeHandle> + '_ {
+        self.method
+            .parameters
+            .iter()
+            .filter(|p| p.input_index.is_some())
+            .map(|p| self.table.make(p.typ))
+    }
+
     /// Number of declared WinRT output parameters on this method.
     pub fn out_count(&self) -> usize {
         self.method.out_count
