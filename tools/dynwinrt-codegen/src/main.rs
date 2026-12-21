@@ -1467,7 +1467,12 @@ fn run() -> Result<(), String> {
             let has_com_selection =
                 !com_interfaces.is_empty() || !com_coclasses.is_empty() || native_audio_completion;
             if let Some(r) = &mut receipt {
-                r.select(&winrt_namespaces, &class_requests, has_winrt_selection);
+                r.select(
+                    &winrt_namespaces,
+                    &class_requests,
+                    has_winrt_selection,
+                    &import_name,
+                );
                 if lang == "js"
                     && let Some(bundle) = &bootstrap
                 {

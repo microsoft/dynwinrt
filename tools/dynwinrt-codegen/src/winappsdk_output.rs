@@ -692,7 +692,7 @@ fn inspect_owned_path(output: &OutputView<'_>, relative: &str) -> Result<(), Str
     Ok(())
 }
 
-fn is_npm_package_name(name: &str) -> bool {
+pub(super) fn is_npm_package_name(name: &str) -> bool {
     fn component(name: &str) -> bool {
         !name.is_empty()
             && !name.starts_with(['.', '_'])

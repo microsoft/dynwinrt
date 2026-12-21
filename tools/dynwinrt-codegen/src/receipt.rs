@@ -26,7 +26,7 @@ pub(crate) struct Receipt {
     verbose: bool,
     preview: bool,
     python_package: Option<String>,
-    runtime: String,
+    runtime_package: String,
     format: javascript::JavaScriptModuleFormat,
     classes: javascript::JavaScriptRuntimeClassesMode,
     requested: BTreeSet<String>,
@@ -35,6 +35,16 @@ pub(crate) struct Receipt {
     subpaths: BTreeSet<String>,
     exports: BTreeSet<Export>,
     warnings: BTreeSet<String>,
+}
+
+fn runtime_package(import_name: &str) -> &str {
+    let separator = usize::from(import_name.starts_with('@'));
+    if let Some((end, _)) = import_name.match_indices('/').nth(separator)
+        && winappsdk_output::is_npm_package_name(&import_name[..end])
+    {
+        return &import_name[..end];
+    }
+    import_name
 }
 
 impl Receipt {
@@ -70,10 +80,10 @@ impl Receipt {
             verbose,
             preview,
             python_package,
-            runtime: if lang == "py" {
+            runtime_package: if lang == "py" {
                 "dynwinrt".into()
             } else {
-                runtime.into()
+                runtime_package(runtime).into()
             },
             format,
             classes,
@@ -86,20 +96,27 @@ impl Receipt {
         })
     }
 
-    pub fn select(&mut self, namespaces: &[String], requests: &[(String, String)], winrt: bool) {
+    pub fn select(
+        &mut self,
+        namespaces: &[String],
+        requests: &[(String, String)],
+        winrt: bool,
+        import_name: &str,
+    ) {
         self.namespaces.extend(namespaces.iter().cloned());
         self.requested
             .extend(requests.iter().map(|(ns, name)| format!("{ns}.{name}")));
         self.has_winrt = winrt;
-        if winrt {
+        if winrt && self.python_package.is_none() {
+            self.runtime_import(import_name);
             self.subpaths
-                .extend(javascript::lifetime::support_subpath(&self.runtime));
+                .extend(javascript::lifetime::support_subpath(import_name));
         }
     }
 
     pub fn runtime_import(&mut self, import: &str) {
         if let Some(path) = import
-            .strip_prefix(&self.runtime)
+            .strip_prefix(&self.runtime_package)
             .and_then(|s| s.strip_prefix('/'))
         {
             self.subpaths.insert(path.to_owned());
@@ -376,11 +393,11 @@ impl Receipt {
         let types = format!("{base}{}", if py { "__init__.pyi" } else { "index.d.ts" });
         let contract = match &self.python_package {
             Some(_) => {
-                json!({"package":self.runtime,"abiVersion":package::PYTHON_RUNTIME_ABI_VERSION,
+                json!({"package":self.runtime_package,"abiVersion":package::PYTHON_RUNTIME_ABI_VERSION,
                 "requiredSubpaths":self.subpaths})
             }
             None => {
-                json!({"package":self.runtime,"supportVersion":javascript::lifetime::WINRT_SUPPORT_VERSION,
+                json!({"package":self.runtime_package,"supportVersion":javascript::lifetime::WINRT_SUPPORT_VERSION,
                 "requiredSubpaths":self.subpaths})
             }
         };

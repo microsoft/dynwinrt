@@ -376,31 +376,71 @@ fn custom_runtime_subpaths_match_emitted_imports() {
         return;
     };
     let tmp = support::TempDir::new("receipt-runtime");
-    for (metadata, target, expected) in [
-        (&winmd, "Windows.Foundation:Uri", vec![]),
-        (&native, "Windows.Win32.UI.Shell:ITaskbarList", vec![]),
-        (&native, "Windows.Win32.Data.Xml.XmlLite:IXmlReader", vec![]),
+    let custom = "custom-runtime";
+    let official = "@microsoft/dynwinrt";
+    let uri = "Windows.Foundation:Uri";
+    let taskbar = "Windows.Win32.UI.Shell:ITaskbarList";
+    let system = "Windows.Win32.System.SystemInformation:Apis";
+    let com = vec!["com", "com-support/v1", "com/abi"];
+    for (i, (metadata, target, import, package, expected)) in [
+        (&winmd, uri, custom, custom, vec![]),
+        (&native, taskbar, custom, custom, vec![]),
         (
             &native,
-            "Windows.Win32.System.SystemInformation:Apis",
-            vec!["abi"],
+            "Windows.Win32.Data.Xml.XmlLite:IXmlReader",
+            custom,
+            custom,
+            vec![],
         ),
-    ] {
-        let dir = tmp.path().join(target.split_once(':').unwrap().1);
+        (&native, system, custom, custom, vec!["abi"]),
+        (&winmd, uri, "custom-runtime/sub", custom, vec!["sub"]),
+        (
+            &winmd,
+            uri,
+            "@microsoft/dynwinrt/sub",
+            official,
+            vec!["sub"],
+        ),
+        (
+            &native,
+            taskbar,
+            "@microsoft/dynwinrt/com",
+            official,
+            com.clone(),
+        ),
+        (
+            &native,
+            taskbar,
+            "@microsoft/dynwinrt/com/abi",
+            official,
+            com,
+        ),
+        (
+            &native,
+            system,
+            "@microsoft/dynwinrt/win32",
+            official,
+            vec!["win32", "win32/abi"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tmp.path().join(format!("case{i}"));
         let receipt = json(
             &generate(metadata, &dir)
                 .args([
                     "--json",
                     "--json-verbose",
                     "--import-name",
-                    "custom-runtime",
+                    import,
                     "--target",
                     target,
                 ])
                 .output()
                 .unwrap(),
         );
-        assert_eq!(receipt["runtimeContract"]["package"], "custom-runtime");
+        assert_eq!(receipt["runtimeContract"]["package"], package, "{import}");
         assert_eq!(
             receipt["runtimeContract"]["requiredSubpaths"],
             serde_json::json!(expected)
@@ -412,16 +452,17 @@ fn custom_runtime_subpaths_match_emitted_imports() {
                 continue;
             }
             let source = fs::read_to_string(dir.join(path)).unwrap();
-            for specifier in source
-                .split(['\'', '"'])
-                .filter(|s| s.starts_with("custom-runtime"))
-            {
+            for specifier in source.split(['\'', '"']).filter(|s| {
+                *s == package
+                    || s.strip_prefix(package)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }) {
                 imports.insert(specifier.to_owned());
             }
         }
-        let mut required = std::collections::BTreeSet::from(["custom-runtime".to_owned()]);
-        required.extend(expected.iter().map(|s| format!("custom-runtime/{s}")));
-        assert_eq!(imports, required, "{target}");
+        let mut required = std::collections::BTreeSet::from([import.to_owned()]);
+        required.extend(expected.iter().map(|s| format!("{package}/{s}")));
+        assert_eq!(imports, required, "{target} using {import}");
     }
 }
 

@@ -97,6 +97,8 @@ Each `entrypoints.namespaces[namespace]` maps the emitted `winrt`, `com`,
 appear, so safe and unsafe siblings can share a namespace without hiding
 each other. `runtimeContract.requiredSubpaths` lists imports relative to
 the runtime package (including declaration imports), excluding the root.
+For example, `--import-name @microsoft/dynwinrt/com` reports the package
+`@microsoft/dynwinrt` and lists `com` alongside any sibling imports.
 File paths are relative to the output directory with `/` separators. Run JS
 examples from that directory; Python examples use the installed package name.
 
