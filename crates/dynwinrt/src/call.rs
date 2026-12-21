@@ -7,7 +7,7 @@ use windows_core::{HRESULT, Interface};
 
 use crate::{
     abi::{AbiType, AbiValue},
-    native_call::{MethodReturn, NativeCallValue, Parameter},
+    native_call::{MethodReturn, NativeCallValue, Parameter, output_error},
     value::WinRTValue,
 };
 
@@ -2306,12 +2306,7 @@ where
                     };
                     typ.from_out_value(&value)
                         .map(|value| (Some(NativeCallValue::WinRt(value)), None))
-                        .map_err(|error| {
-                            windows_core::Error::new(
-                                windows_core::HRESULT(0x80070057u32 as i32),
-                                &error.message(),
-                            )
-                        })
+                        .map_err(output_error)
                 }
             }
         }
@@ -2457,12 +2452,7 @@ where
                 } else {
                     &*abi
                 };
-                let mut out_value = p.typ.from_out_value(value).map_err(|error| match error {
-                    crate::Error::WindowsError(error) => error,
-                    other => {
-                        windows_core::Error::new(HRESULT(0x80070057u32 as i32), other.message())
-                    }
-                })?;
+                let mut out_value = p.typ.from_out_value(value).map_err(output_error)?;
                 // Safety: null IUnknown crashes on clone/drop. Replace with Null variant.
                 out_value.sanitize_null_object();
                 push_result(NativeCallValue::WinRt(out_value));
