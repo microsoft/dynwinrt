@@ -12,6 +12,27 @@ separate from WinRT activation and Classic COM vtables.
 > codegen versions, regenerate Win32 bindings when upgrading, and validate the
 > APIs you rely on in your target environment.
 
+## Unsafe reverse callbacks
+
+Each `Win32Callback` owns a distinct libffi closure using the system ABI
+(stdcall on x86), with no implicit receiver. Signatures accept zero to eight
+`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool32`,
+`handle` or `pointer` arguments. Results also allow `void`. `bool32` is a
+signed 32-bit integer. Pointer and handle bits are borrowed, never dereferenced
+or adopted. This manual API does not promote callbacks into safe generation.
+
+Only the creating thread enters the host. Foreign calls and closed dispatches
+use the typed fallback (default zero or void); exceptions, invalid results and
+panics also save an error for `take_error`. Release disconnects the handler,
+but active calls retain their own reference. For reentrant release, the last
+dispatch retires the code and CIF until the next callback creation on that
+thread or thread exit, after the libffi epilogue.
+
+**Keep the wrapper alive, unregister the pointer and drain other native calls
+before release, garbage collection or runtime shutdown.** Release inside the
+last call is valid only if no further calls can occur. A saved address is not
+a tombstone: using it after release can crash or invoke unrelated code.
+
 ## Windows data protection (DPAPI)
 
 `protect_data` and `unprotect_data` use a cached System32 `crypt32.dll`

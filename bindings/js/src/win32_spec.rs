@@ -183,7 +183,11 @@ fn optional_bool(
   Ok(Some(boolean))
 }
 
-fn closed_object(env: sys::napi_env, object: sys::napi_value, keys: &[&str]) -> napi::Result<()> {
+pub(super) fn closed_object(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  keys: &[&str],
+) -> napi::Result<()> {
   let mut kind = sys::ValueType::napi_undefined;
   napi::check_status!(unsafe { sys::napi_typeof(env, object, &mut kind) })?;
   if kind != sys::ValueType::napi_object {

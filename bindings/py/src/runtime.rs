@@ -310,6 +310,33 @@ fn with_python_gate<R>(
     enter_callback_guard: bool,
     callback: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> Option<R> {
+    with_callback_permit(enter_callback_guard, || Python::try_attach(callback))
+}
+
+pub(crate) fn with_win32_callback<R>(
+    callback: impl for<'py> FnOnce(Python<'py>) -> R,
+) -> Option<R> {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        return None;
+    }
+    with_callback_permit(true, || {
+        // ctypes can detach CPython without decrementing PyO3's attachment
+        // count. Restore the actual thread state before PyO3 takes its fast path.
+        struct Attachment(pyo3::ffi::PyGILState_STATE);
+        impl Drop for Attachment {
+            fn drop(&mut self) {
+                unsafe { pyo3::ffi::PyGILState_Release(self.0) };
+            }
+        }
+        let _attachment = Attachment(unsafe { pyo3::ffi::PyGILState_Ensure() });
+        Python::try_attach(callback)
+    })
+}
+
+fn with_callback_permit<R>(
+    enter_callback_guard: bool,
+    attach: impl FnOnce() -> Option<R>,
+) -> Option<R> {
     if !python_callback_available() {
         log_unavailable_python_callback();
         return None;
@@ -338,7 +365,7 @@ fn with_python_gate<R>(
         CALLBACK_ATTACH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     }
     let callback_guard = enter_callback_guard.then(NativeCallbackGuard::enter);
-    let result = Python::try_attach(callback);
+    let result = attach();
     drop(callback_guard);
     drop(permit);
     match result {
@@ -363,6 +390,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let self_callback_depth = NATIVE_CALLBACK_DEPTH.try_with(Cell::get).unwrap_or(0);
     let min_self_active = self_permits.max(self_callback_depth);
     let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
+    crate::win32_callback::shutdown(py);
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
     crate::com_completion::drain_current_thread_completions_for_atexit(py);
     clear_deferred_terminal_notifications();
@@ -409,6 +437,7 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
     close_native_callback_gate()?;
+    crate::win32_callback::shutdown(py);
     crate::win32_io::_shutdown_io_relay(py);
     crate::async_runtime::deactivate_all_async_gates();
     crate::com_completion::shutdown_live_completions(py);

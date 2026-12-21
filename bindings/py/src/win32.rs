@@ -5255,6 +5255,7 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
 
     m.add_class::<DynWin32>()?;
     m.add_class::<DynWin32Unsafe>()?;
+    crate::win32_callback::register(&m)?;
     m.add_class::<DynWin32Resource>()?;
     m.add_class::<DynWin32SelectedBitmap>()?;
     m.add_class::<DynWin32BitmapBgra>()?;

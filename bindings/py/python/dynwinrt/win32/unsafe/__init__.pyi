@@ -2,8 +2,8 @@
 # Licensed under the MIT License.
 
 import sys
-from collections.abc import Mapping
-from typing import Any, SupportsIndex, TypeAlias, final
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal, SupportsIndex, TypeAlias, final
 
 from dynwinrt.win32.abi import (
     DynWin32 as DynWin32,
@@ -33,6 +33,8 @@ _DescriptorLike: TypeAlias = str | Mapping[str, Any]
 _FunctionSpecLike: TypeAlias = Mapping[str, Any]
 
 __all__ = [
+    "DynWin32Callback",
+    "create_callback",
     "DynWin32Unsafe",
     "Win32Subsystem",
     "DynWin32",
@@ -52,6 +54,27 @@ __all__ = [
     "host_architecture",
 ]
 
+
+_Scalar: TypeAlias = Literal["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool32", "pointer", "handle"]
+
+@final
+class DynWin32Callback:
+    @property
+    def address(self) -> int: ...
+    @property
+    def is_closed(self) -> bool: ...
+    def release(self) -> None: ...
+    def take_error(self) -> str | None: ...
+    def __enter__(self) -> DynWin32Callback: ...
+    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None: ...
+
+def create_callback(
+    parameters: Sequence[_Scalar],
+    return_type: _Scalar | Literal["void"],
+    callback: Callable[..., int | float | None],
+    *,
+    fallback: int | float = 0,
+) -> DynWin32Callback: ...
 
 @final
 class DynWin32Unsafe:
