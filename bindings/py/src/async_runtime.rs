@@ -1121,7 +1121,7 @@ fn has_running_event_loop(py: Python<'_>) -> PyResult<bool> {
     }
 }
 
-fn is_asyncio_cancelled_error(py: Python<'_>, typ: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn is_asyncio_cancelled_error(py: Python<'_>, typ: &Bound<'_, PyAny>) -> PyResult<bool> {
     let Some(asyncio) = loaded_asyncio(py)? else {
         return Ok(false);
     };

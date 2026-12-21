@@ -491,6 +491,7 @@ def test_activate_audio_interface_async_validation_and_live_mmdevapi() -> None:
     # -> OSError(CO_E_NOTINITIALIZED, stage="apartment").
     uninit_code = r"""
 import asyncio
+import dynwinrt
 import dynwinrt.com as com
 
 async def run():
@@ -500,6 +501,8 @@ async def run():
         )
     except OSError as exc:
         assert exc.winerror == -2147221008, exc.winerror
+        info = dynwinrt.inspect_error(exc)
+        assert (info.code, info.surface, info.stage) == ("ERR_COM_NOT_INITIALIZED", "com", "apartment")
         assert getattr(exc, "stage", None) == "apartment", getattr(exc, "stage", None)
         return
     raise AssertionError("expected OSError(CO_E_NOTINITIALIZED)")

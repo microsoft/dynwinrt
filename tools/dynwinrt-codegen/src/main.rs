@@ -1,12 +1,23 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+macro_rules! progress {
+    ($($arg:tt)*) => {
+        if crate::receipt::JSON_STDOUT.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+        }
+    };
+}
+
 mod com_output_js;
 mod com_output_py;
 mod native_dll_output;
 mod output_tx;
 mod python_output_paths;
 mod python_wheel;
+mod receipt;
 mod win32_census;
 mod win32_output;
 mod win32_output_py;
@@ -146,7 +157,11 @@ impl CliRuntimeClassesMode {
 #[derive(Subcommand)]
 enum Commands {
     /// Print supported machine-readable capabilities, one per line.
-    Capabilities,
+    Capabilities {
+        /// Emit one JSON object including runtime ABI requirements.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Find metadata names by case-insensitive substring.
     Search {
@@ -305,6 +320,18 @@ enum Commands {
         /// Validate metadata and resolve dependencies without writing files
         #[arg(long)]
         dry_run: bool,
+
+        /// Print one JSON generation receipt to stdout; send progress to stderr.
+        #[arg(long)]
+        json: bool,
+
+        /// Include the generated file list in --json or --manifest.
+        #[arg(long)]
+        json_verbose: bool,
+
+        /// Atomically write the JSON receipt outside the managed output directory.
+        #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+        manifest: Option<PathBuf>,
 
         /// Emit Python type stubs (the default for --lang py; retained for compatibility).
         #[arg(long, conflicts_with = "no_pyi")]
@@ -697,8 +724,8 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Capabilities => {
-            print_capabilities();
+        Commands::Capabilities { json } => {
+            print_capabilities(json);
         }
         Commands::Search {
             query,
@@ -770,6 +797,9 @@ fn run() -> Result<(), String> {
             output,
             import_name,
             dry_run,
+            json,
+            json_verbose,
+            manifest,
             pyi,
             no_pyi,
             emit_wheel,
@@ -780,6 +810,19 @@ fn run() -> Result<(), String> {
             module_format,
             runtime_classes,
         } => {
+            if json_verbose && !json && manifest.is_none() {
+                return Err("--json-verbose requires --json or --manifest".into());
+            }
+            receipt::JSON_STDOUT.store(json, std::sync::atomic::Ordering::Relaxed);
+            let preview = json && dry_run;
+            if preview {
+                eprintln!(
+                    "[dry-run] Rendering a disposable preview; no bindings or wheel will be published."
+                );
+            }
+            // A JSON preview renders into a disposable overlay, so file counts
+            // include all packaging, indexes, and optional artifacts.
+            let dry_run = dry_run && !preview;
             let defaults = match &spec {
                 Some(path) => read_batch_spec_file(path)?,
                 None => parse_targets(&target)?,
@@ -982,6 +1025,21 @@ fn run() -> Result<(), String> {
                 return Err("JavaScript/Python output directory cannot be empty.".into());
             }
             let final_output_dir = Path::new(&output);
+            let mut receipt = if json || manifest.is_some() {
+                Some(receipt::Receipt::new(
+                    final_output_dir,
+                    manifest,
+                    json_verbose,
+                    preview,
+                    &lang,
+                    &import_name,
+                    effective_module_format,
+                    effective_runtime_classes,
+                    raw_object_returns,
+                )?)
+            } else {
+                None
+            };
             let output_contains_cwd = output_contains_current_directory(final_output_dir)?;
             if matches!(lang.as_str(), "js" | "py") && !dry_run && output_contains_cwd {
                 return Err(format!(
@@ -993,7 +1051,9 @@ fn run() -> Result<(), String> {
             }
             let mut output_transaction =
                 if matches!(lang.as_str(), "js" | "py") && !dry_run && !output_contains_cwd {
-                    Some(if lang == "py" {
+                    Some(if preview {
+                        OutputTransaction::preview(&receipt.as_ref().unwrap().output_dir)?
+                    } else if lang == "py" {
                         OutputTransaction::begin_with_preflight(
                             final_output_dir,
                             validate_python_generator_version,
@@ -1004,7 +1064,12 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
-            if lang == "py" && dry_run {
+            if receipt.is_some()
+                && let Some(tx) = output_transaction.as_mut()
+            {
+                tx.generated_files = Some(Default::default());
+            }
+            if lang == "py" && (dry_run || preview) {
                 validate_python_generator_version(final_output_dir)?;
             }
             let output_view = output_transaction
@@ -1401,6 +1466,9 @@ fn run() -> Result<(), String> {
                 || !requested_winrt_structs.is_empty();
             let has_com_selection =
                 !com_interfaces.is_empty() || !com_coclasses.is_empty() || native_audio_completion;
+            if let Some(r) = &mut receipt {
+                r.select(&winrt_namespaces, &class_requests, has_winrt_selection);
+            }
 
             if !win32_namespaces.is_empty() && !matches!(lang.as_str(), "js" | "py") {
                 return Err(format!(
@@ -1509,6 +1577,7 @@ fn run() -> Result<(), String> {
                     &import_name,
                     dry_run,
                     bootstrap.is_some(),
+                    receipt.as_mut(),
                 )?;
                 if !has_winrt_selection && !has_com_selection {
                     if !dry_run {
@@ -1520,10 +1589,7 @@ fn run() -> Result<(), String> {
                         }
                     }
                     drop(output_view);
-                    if let Some(transaction) = output_transaction.take() {
-                        transaction.commit()?;
-                    }
-                    return Ok(());
+                    return receipt::finish(receipt, output_transaction, None);
                 }
             }
 
@@ -1534,6 +1600,7 @@ fn run() -> Result<(), String> {
                     &win32_namespaces,
                     pyi,
                     dry_run,
+                    receipt.as_mut(),
                 )?;
                 if !dry_run {
                     python_output_paths::warn(final_output_dir, &win32_warn_paths)?;
@@ -1559,11 +1626,9 @@ fn run() -> Result<(), String> {
                         )?;
                     }
                     drop(output_view);
-                    if let Some(transaction) = output_transaction.take() {
-                        transaction.commit()?;
-                    }
-                    if let Some(wheel_path) = emitted_wheel {
-                        println!("Emitted wheel {}", wheel_path.display());
+                    receipt::finish(receipt, output_transaction, emitted_wheel.as_deref())?;
+                    if !preview && let Some(wheel_path) = emitted_wheel {
+                        progress!("Emitted wheel {}", wheel_path.display());
                     }
                     return Ok(());
                 }
@@ -1764,6 +1829,16 @@ fn run() -> Result<(), String> {
                     .into_iter()
                     .collect::<Result<Vec<_>, String>>()?;
 
+                if let Some(r) = &mut receipt {
+                    for item in &generated {
+                        r.com(
+                            &item.root,
+                            &item.name,
+                            &item.files,
+                            item.unsafe_support.as_ref(),
+                        );
+                    }
+                }
                 let (mut planned_files, mut root_files) =
                     com_output_py::collect_planned_py_com_files(&generated, pyi)?;
 
@@ -1856,29 +1931,29 @@ fn run() -> Result<(), String> {
                                     .flat_map(|support| &support.methods)
                                     .flat_map(|method| method.reasons.iter().cloned())
                                     .collect::<BTreeSet<_>>();
-                                println!(
+                                progress!(
                                     "[dry-run] Report-only {}Unsafe {{\"metadataComplete\":{metadata_complete},\"manual\":{manual},\"blocked\":{blocked},\"reasons\":{}}}",
                                     output.name,
                                     serde_json::to_string(&reasons)
                                         .expect("serializing string reasons cannot fail")
                                 );
                             } else {
-                                println!(
+                                progress!(
                                     "[dry-run] Would generate {}Unsafe (metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}, Python COM)",
                                     output.name
                                 );
                             }
                         } else {
-                            println!("[dry-run] Would generate {} (Python COM)", output.name);
+                            progress!("[dry-run] Would generate {} (Python COM)", output.name);
                         }
                     } else if let Some((metadata_complete, manual, blocked)) = output.summary {
                         if output.no_callable_error.is_some() {
-                            println!(
+                            progress!(
                                 "Generated {}Unsafe support report (raw metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}; no callable class, Python COM)",
                                 output.name
                             );
                         } else {
-                            println!(
+                            progress!(
                                 "Generated {}Unsafe (raw metadata-complete: {metadata_complete}, manual executable: {manual}, blocked omitted: {blocked}, Python COM)",
                                 output.name
                             );
@@ -1890,7 +1965,7 @@ fn run() -> Result<(), String> {
                             .iter()
                             .filter(|(f, _)| pyi || !f.ends_with(".pyi"))
                             .count();
-                        println!(
+                        progress!(
                             "Generated {} ({} primary + {} extras, Python COM)",
                             output.name,
                             main_count,
@@ -1916,7 +1991,10 @@ fn run() -> Result<(), String> {
                     if !no_callable_errors.is_empty() {
                         drop(com_view);
                         drop(output_view);
-                        if !dry_run && let Some(transaction) = output_transaction.take() {
+                        if !dry_run
+                            && !preview
+                            && let Some(transaction) = output_transaction.take()
+                        {
                             transaction.commit()?;
                         }
                         return Err(no_callable_errors.join("\n"));
@@ -1942,11 +2020,9 @@ fn run() -> Result<(), String> {
                     }
                     drop(com_view);
                     drop(output_view);
-                    if let Some(transaction) = output_transaction.take() {
-                        transaction.commit()?;
-                    }
-                    if let Some(wheel_path) = emitted_wheel {
-                        println!("Emitted wheel {}", wheel_path.display());
+                    receipt::finish(receipt, output_transaction, emitted_wheel.as_deref())?;
+                    if !preview && let Some(wheel_path) = emitted_wheel {
+                        progress!("Emitted wheel {}", wheel_path.display());
                     }
                     return Ok(());
                 }
@@ -2159,6 +2235,16 @@ fn run() -> Result<(), String> {
                     .into_iter()
                     .collect::<Result<Vec<_>, String>>()?;
 
+                if let Some(r) = &mut receipt {
+                    for item in &generated {
+                        r.com(
+                            &item.root,
+                            &item.name,
+                            &item.files,
+                            item.unsafe_support.as_ref(),
+                        );
+                    }
+                }
                 let (mut planned_files, mut root_files) = collect_planned_com_files(&generated)?;
 
                 if !dry_run {
@@ -2211,36 +2297,36 @@ fn run() -> Result<(), String> {
                                     .flat_map(|support| &support.methods)
                                     .flat_map(|method| method.reasons.iter().cloned())
                                     .collect::<BTreeSet<_>>();
-                                println!(
+                                progress!(
                                     "[dry-run] Report-only {}Unsafe {{\"metadataComplete\":{metadata_complete},\"manual\":{manual},\"blocked\":{blocked},\"reasons\":{}}}",
                                     output.name,
                                     serde_json::to_string(&reasons)
                                         .expect("serializing string reasons cannot fail")
                                 );
                             } else {
-                                println!(
+                                progress!(
                                     "[dry-run] Would generate {}Unsafe (metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked})",
                                     output.name
                                 );
                             }
                         } else {
-                            println!("[dry-run] Would generate {}", output.name);
+                            progress!("[dry-run] Would generate {}", output.name);
                         }
                     } else {
                         if let Some((metadata_complete, manual, blocked)) = output.summary {
                             if output.no_callable_error.is_some() {
-                                println!(
+                                progress!(
                                     "Generated {}Unsafe support report (raw metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}; no callable class)",
                                     output.name
                                 );
                             } else {
-                                println!(
+                                progress!(
                                     "Generated {}Unsafe (raw metadata-complete: {metadata_complete}, manual executable: {manual}, blocked omitted: {blocked})",
                                     output.name
                                 );
                             }
                         } else {
-                            println!(
+                            progress!(
                                 "Generated {} ({} .js/.d.ts + {} extras)",
                                 output.name,
                                 2,
@@ -2272,7 +2358,7 @@ fn run() -> Result<(), String> {
                     if !no_callable_errors.is_empty() {
                         drop(com_view);
                         drop(output_view);
-                        if let Some(transaction) = output_transaction.take() {
+                        if !preview && let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
                         }
                         return Err(no_callable_errors.join("\n"));
@@ -2287,10 +2373,7 @@ fn run() -> Result<(), String> {
                     }
                     drop(com_view);
                     drop(output_view);
-                    if let Some(transaction) = output_transaction.take() {
-                        transaction.commit()?;
-                    }
-                    return Ok(());
+                    return receipt::finish(receipt, output_transaction, None);
                 }
             }
 
@@ -2350,6 +2433,7 @@ fn run() -> Result<(), String> {
                 effective_runtime_classes,
                 &doc_table,
                 &existing_python_identities,
+                receipt.as_mut(),
             )?;
             let total_classes = summary.total_classes;
             let total_interfaces = summary.total_interfaces;
@@ -2388,21 +2472,26 @@ fn run() -> Result<(), String> {
             if is_namespace_mode {
                 if dry_run {
                     if total_structs > 0 {
-                        println!(
+                        progress!(
                             "Done. {} class(es) + {} interface(s) + {} enum(s) + {} struct(s) validated (dry run)",
-                            total_classes, total_interfaces, total_enums, total_structs,
+                            total_classes,
+                            total_interfaces,
+                            total_enums,
+                            total_structs,
                         );
                     } else {
-                        println!(
+                        progress!(
                             "Done. {} class(es) + {} interface(s) + {} enum(s) validated (dry run)",
-                            total_classes, total_interfaces, total_enums,
+                            total_classes,
+                            total_interfaces,
+                            total_enums,
                         );
                     }
                 } else if lang == "py" {
                     python_namespace_summary =
                         Some((total_classes, total_interfaces, total_enums, total_structs));
                 } else if total_structs > 0 {
-                    println!(
+                    progress!(
                         "Done. {} class(es) + {} interface(s) + {} enum(s) + {} struct(s) generated in {}",
                         total_classes,
                         total_interfaces,
@@ -2411,7 +2500,7 @@ fn run() -> Result<(), String> {
                         final_output_dir.display()
                     );
                 } else {
-                    println!(
+                    progress!(
                         "Done. {} class(es) + {} interface(s) + {} enum(s) generated in {}",
                         total_classes,
                         total_interfaces,
@@ -2443,20 +2532,18 @@ fn run() -> Result<(), String> {
                 )?;
             }
             drop(output_view);
-            if let Some(transaction) = output_transaction.take() {
-                transaction.commit()?;
-            }
-            if let Some(wheel_path) = emitted_wheel {
-                println!("Emitted wheel {}", wheel_path.display());
+            receipt::finish(receipt, output_transaction, emitted_wheel.as_deref())?;
+            if !preview && let Some(wheel_path) = emitted_wheel {
+                progress!("Emitted wheel {}", wheel_path.display());
             }
             if let Some((classes, interfaces, enums, structs)) = python_namespace_summary {
                 if structs > 0 {
-                    println!(
+                    progress!(
                         "Done. {classes} class(es) + {interfaces} interface(s) + {enums} enum(s) + {structs} struct(s) generated in {}",
                         final_output_dir.display()
                     );
                 } else {
-                    println!(
+                    progress!(
                         "Done. {classes} class(es) + {interfaces} interface(s) + {enums} enum(s) generated in {}",
                         final_output_dir.display()
                     );
@@ -2518,6 +2605,7 @@ fn generate_for_types(
         javascript::JavaScriptRuntimeClassesMode::Eager,
         doc_table,
         existing_python_identities,
+        None,
     )?;
     Ok((
         summary.total_classes,
@@ -2546,6 +2634,7 @@ fn generate_for_types_with_structs_session_view(
     runtime_classes_mode: javascript::JavaScriptRuntimeClassesMode,
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
+    receipt: Option<&mut receipt::Receipt>,
 ) -> Result<GeneratedTypesSummary, String> {
     let has_inputs =
         !classes.is_empty() || !interfaces.is_empty() || !enums.is_empty() || !structs.is_empty();
@@ -2973,6 +3062,17 @@ fn generate_for_types_with_structs_session_view(
             } else {
                 None
             };
+            if let Some(r) = receipt {
+                r.python(
+                    python_context.as_ref().unwrap(),
+                    &python_type_identities_with_structs(
+                        &all_classes,
+                        &emittable_interfaces,
+                        &all_enums,
+                        &resolved_python_structs,
+                    ),
+                );
+            }
             generate_py_files_with_precomputed_structs_view(
                 python_context
                     .as_ref()
@@ -3056,6 +3156,9 @@ fn generate_for_types_with_structs_session_view(
                 context.runtime_import_name(),
             )?;
             write_runtime_classes_module_view(output, context, &emitted_records)?;
+            if let Some(r) = receipt {
+                r.javascript(context, &plan);
+            }
             write_js_barrel_and_manifest_with_runtime_view(
                 output,
                 &mut plan,
@@ -4831,7 +4934,7 @@ fn write_generation_plan_modules_view(
             lines.push_str("Generated ");
             lines.push_str(&output.stage_path(js_rel).display().to_string());
         }
-        println!("{lines}");
+        progress!("{lines}");
     }
     Ok(())
 }
@@ -5911,7 +6014,7 @@ fn write_js_barrel_and_manifest_with_runtime_view(
 
     write_bindings_manifest_with_plan_view(output, Some(plan), module_format)?;
 
-    println!("Generated {}", output.stage_path("index.js").display());
+    progress!("Generated {}", output.stage_path("index.js").display());
     Ok(())
 }
 
@@ -6650,7 +6753,7 @@ fn generate_py_files_with_precomputed_structs_view(
             lines.push_str("Generated ");
             lines.push_str(&filepath.display().to_string());
         }
-        println!("{lines}");
+        progress!("{lines}");
     }
     if pyi {
         write_python_implementation_pair_types_view(&pkg_view, &types)?;
@@ -8244,6 +8347,10 @@ fn output_contains_current_directory(output_dir: &Path) -> Result<bool, String> 
     let current = std::env::current_dir()
         .and_then(fs::canonicalize)
         .map_err(|error| format!("Failed to resolve current directory: {error}"))?;
+    Ok(current.starts_with(resolved_output_dir(output_dir, &current)?))
+}
+
+fn resolved_output_dir(output_dir: &Path, current: &Path) -> Result<PathBuf, String> {
     let absolute = if output_dir.is_absolute() {
         output_dir.to_path_buf()
     } else {
@@ -8277,7 +8384,7 @@ fn output_contains_current_directory(output_dir: &Path) -> Result<bool, String> 
         }
         resolved
     };
-    Ok(current.starts_with(output))
+    Ok(output)
 }
 
 fn write_python_pyinstaller_hooks_view(
@@ -9484,8 +9591,8 @@ fn normalize_python_package_name(name: &str) -> String {
     normalized
 }
 
-fn print_capabilities() {
-    for capability in [
+fn print_capabilities(json: bool) {
+    let capabilities = [
         "generate",
         "lang.js",
         "lang.py",
@@ -9508,8 +9615,28 @@ fn print_capabilities() {
         "input.spec.winmds",
         "search",
         "inspect",
-    ] {
-        println!("{}", capability);
+        "capabilities.json",
+        "generate.json",
+    ];
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "codegenVersion": env!("CARGO_PKG_VERSION"),
+                "capabilities": capabilities,
+                "runtimeAbi": {
+                    "jsWinrtSupportVersion": javascript::lifetime::WINRT_SUPPORT_VERSION,
+                    "pyRuntimeAbiVersion": package::PYTHON_RUNTIME_ABI_VERSION,
+                    "win32JsManifestVersion": win32_output::WIN32_MANIFEST_VERSION,
+                    "win32PyManifestVersion": win32_output_py::WIN32_PY_MANIFEST_VERSION,
+                },
+            })
+        );
+    } else {
+        for capability in capabilities {
+            println!("{}", capability);
+        }
     }
 }
 

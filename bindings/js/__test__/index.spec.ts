@@ -362,6 +362,12 @@ test('package facades exactly partition native exports', (t) => {
   const rawComKeys = moduleKeys(rawComRuntime)
 
   t.deepEqual(winrtKeys, expectedWinrt)
+  t.is(typeof winrtRuntime.inspectError, 'function')
+  for (const facade of [
+    comCjsRuntime, comAbiCjsRuntime, unsafeComRuntime, rawComRuntime, win32Runtime, win32AbiRuntime, unsafeWin32Runtime,
+  ]) {
+    t.false('inspectError' in facade)
+  }
   t.false(winrtKeys.some((name) => name.startsWith('DynCom') || comTopLevelFunctions.has(name)))
   t.deepEqual(
     comKeys,
@@ -3213,11 +3219,49 @@ test('strict numeric validation, float toNumber(), setI64 number support, and ca
   t.is(record.getGuid(1).toString(), expectedLower)
 })
 
+test('inspectError classifies numbers and projected codes without reading messages', (t) => {
+  const { inspectError } = winrtRuntime
+  const denied = inspectError({
+    hresult: 0x80070005,
+    get message() {
+      throw new Error('localized')
+    },
+  })
+  t.is(denied.surface, 'unknown')
+  t.is(denied.code, 'ERR_ACCESS_DENIED')
+  t.is(denied.hresult, 0x80070005 | 0)
+  t.is(denied.hresultHex, '0x80070005')
+  t.is(denied.win32Error, 5)
+  t.deepEqual(denied, inspectError(Object.assign(new Error('\u62d2\u7edd\u8bbf\u95ee'), { win32Error: 5 })))
+  t.is(inspectError({ win32Error: 170 }).retryable, true)
+  t.is(inspectError({ win32Error: 12345 }).code, 'ERR_WIN32_LAST_ERROR')
+  for (const code of ['ERR_WINRT_CANCELED', 'ERR_WINRT_MEMORY_BUFFER_IN_USE', 'ERR_SCOPE_DISPOSED']) {
+    const info = inspectError({ code })
+    t.is(info.code, code)
+    t.is(info.surface, 'winrt')
+    t.is(info.retryable, false)
+    t.truthy(info.remediation)
+  }
+  const revoked = Proxy.revocable({}, {})
+  revoked.revoke()
+  for (const value of [
+    undefined, null, 'failure', new Error('0x80070005'), { hresult: NaN }, { win32Error: -1 }, revoked.proxy,
+  ]) {
+    t.deepEqual(inspectError(value), { code: 'ERR_UNKNOWN', surface: 'unknown', retryable: false })
+  }
+})
+
 test('synchronous WinRT failures attach signed 32-bit .hresult and preserve .code and .message', (t) => {
   roInitialize(1)
   const missing = t.throws(() => DynWinRtValue.activationFactory('DynWinRT.Tests.NonExistentClass')) as winrtRuntime.DynWinRtError
   t.is(missing.hresult, 0x80040154 | 0) // REGDB_E_CLASSNOTREG
   t.is(missing.code, 'GenericFailure')
+  t.is(missing.surface, 'winrt')
+  t.is(missing.dynwinrtCode, 'ERR_CLASS_NOT_REGISTERED')
+  t.is(missing.hresultHex, '0x80040154')
+  t.is(missing.retryable, false)
+  t.regex(missing.remediation!, /addComponentDllDirectory/)
+  t.is(winrtRuntime.inspectError(missing).code, 'ERR_CLASS_NOT_REGISTERED')
   t.regex(missing.message, /ActivationFactory 'DynWinRT\.Tests\.NonExistentClass'/)
 
   const factoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
@@ -3240,6 +3284,8 @@ test('synchronous WinRT failures attach signed 32-bit .hresult and preserve .cod
     uriFactoryType.method(6).invoke(uriFactory, [DynWinRtValue.hstring('not a valid uri')]),
   ) as winrtRuntime.DynWinRtError
   t.is(invokeErr.hresult, 0x80070057 | 0) // E_INVALIDARG
+  t.is(invokeErr.win32Error, 87)
+  t.is(winrtRuntime.inspectError(invokeErr).code, 'ERR_INVALID_ARGUMENT')
   t.is(invokeErr.code, 'GenericFailure')
   t.regex(invokeErr.message, /0x80070057/i)
 })

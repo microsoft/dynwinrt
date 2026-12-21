@@ -20,7 +20,9 @@ use dynwinrt::com::borrowed::{
     BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, ContextIdleStatus, Identity, contracts,
 };
 use dynwinrt::win32::subsystem::SubsystemRetention;
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+#[cfg(test)]
+use pyo3::exceptions::PyOSError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
@@ -406,15 +408,16 @@ pub(crate) fn ensure_slots_idle_off_gil(slots: &[OwnedContextSlot]) -> dynwinrt:
 /// `windows_core::Error` or invokes `RoOriginateErrorW` / `GetErrorInfo`.
 /// Callers must invoke this AFTER dropping any internal holder `MutexGuard`.
 pub(crate) fn ensure_slots_idle_py(slots: &[OwnedContextSlot]) -> PyResult<()> {
+    use crate::errors::os_error;
+    use dynwinrt::error_catalog::ErrorSurface::Com;
     let mut needs_live_check = false;
     for slot in slots {
         if slot.owner != ComOwner::current() {
-            return Err(PyOSError::new_err((
-                0,
+            return Err(os_error(
+                Com,
                 "Borrowed-copy context used from a different COM apartment or thread",
-                Option::<String>::None,
                 E_INVALIDARG.0,
-            )));
+            ));
         }
         if !slot.slot_raw.is_null()
             && let Some(existing) = unsafe { &*slot.slot_raw }.borrow().clone()
@@ -422,28 +425,25 @@ pub(crate) fn ensure_slots_idle_py(slots: &[OwnedContextSlot]) -> PyResult<()> {
             match existing.idle_status() {
                 ContextIdleStatus::Idle => continue,
                 ContextIdleStatus::WrongThread => {
-                    return Err(PyOSError::new_err((
-                        0,
+                    return Err(os_error(
+                        Com,
                         "Borrowed-copy context used from a different apartment thread",
-                        Option::<String>::None,
                         E_INVALIDARG.0,
-                    )));
+                    ));
                 }
                 ContextIdleStatus::Poisoned => {
-                    return Err(PyOSError::new_err((
-                        0,
+                    return Err(os_error(
+                        Com,
                         "Borrowed-copy context is poisoned",
-                        Option::<String>::None,
                         E_INVALIDARG.0,
-                    )));
+                    ));
                 }
                 ContextIdleStatus::Busy => {
-                    return Err(PyOSError::new_err((
-                        0,
+                    return Err(os_error(
+                        Com,
                         "Borrowed-copy context is busy (reentrant operation rejected)",
-                        Option::<String>::None,
                         E_INVALIDARG.0,
-                    )));
+                    ));
                 }
             }
         }
@@ -458,20 +458,14 @@ pub(crate) fn ensure_slots_idle_py(slots: &[OwnedContextSlot]) -> PyResult<()> {
             for slot in slots {
                 if let Some((hr, message)) = &slot.identity_error {
                     let code = hr.unwrap_or(E_INVALIDARG.0);
-                    return Err(PyOSError::new_err((
-                        0,
-                        message.clone(),
-                        Option::<String>::None,
-                        code,
-                    )));
+                    return Err(os_error(Com, message.clone(), code));
                 }
                 if slot.slot_raw.is_null() {
-                    return Err(PyOSError::new_err((
-                        0,
+                    return Err(os_error(
+                        Com,
                         "COM borrowed-copy context slot is uninitialized",
-                        Option::<String>::None,
                         E_INVALIDARG.0,
-                    )));
+                    ));
                 }
             }
         }

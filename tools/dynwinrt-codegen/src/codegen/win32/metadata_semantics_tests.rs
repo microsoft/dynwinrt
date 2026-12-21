@@ -360,10 +360,12 @@ fn overlapped_read_write_require_exact_native_roles_and_emit_the_correct_async_h
         projected.projected.async_functions,
         vec![
             ProjectedAsyncFunction {
+                metadata_name: "ReadFile".into(),
                 js_name: "readFileAsync".into(),
                 kind: AsyncIoKind::Read
             },
             ProjectedAsyncFunction {
+                metadata_name: "WriteFile".into(),
                 js_name: "writeFileAsync".into(),
                 kind: AsyncIoKind::Write
             },

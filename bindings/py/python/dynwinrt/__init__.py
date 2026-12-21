@@ -34,10 +34,30 @@ else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+class DynErrorInfo(_typing.NamedTuple):
+    """Immutable, language-independent diagnostics for a failed operation."""
+
+    code: str
+    surface: _typing.Literal["winrt", "com", "win32", "unknown"]
+    hresult: int | None
+    hresult_hex: str | None
+    win32_error: int | None
+    stage: str | None
+    remediation: str | None
+    retryable: bool
+
+
+def inspect_error(exc: BaseException) -> DynErrorInfo:
+    """Classify a native or Python exception without interpreting its message."""
+    return DynErrorInfo(*dynwinrt._inspect_error(exc))
+
+
 __doc__ = dynwinrt.__doc__
 __all__ = [
     *dynwinrt.__all__,
     "AsyncEventScope",
+    "DynErrorInfo",
+    "inspect_error",
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
     "WinAppSDKInitializeOptions",

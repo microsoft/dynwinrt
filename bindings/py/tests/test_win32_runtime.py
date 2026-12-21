@@ -1608,6 +1608,11 @@ def test_call_error_cleanup_failures_and_retry_cleanup():
     assert isinstance(caught, OSError)
     assert caught.winerror is not None
     assert len(caught.cleanup_failures) == 1
+    info = dynwinrt.inspect_error(caught)
+    assert info.code == caught.dynwinrt_code == "ERR_WIN32_CLEANUP_FAILED"
+    assert info.retryable is caught.dynwinrt_retryable is True
+    assert info.surface == "win32" and info.hresult == caught.winerror
+    assert info.remediation
     failure = caught.cleanup_failures[0]
     assert isinstance(failure, DynWin32CleanupFailure)
     assert failure.target_kind == "return"
@@ -1837,8 +1842,11 @@ def test_fail_closed_negative_validations():
             "success_rule": "returnNonZero",
         }
     )
-    with pytest.raises(DynWin32CallError, match="cleanup kind does not match"):
+    with pytest.raises(DynWin32CallError, match="cleanup kind does not match") as err:
         untyped_set_event.invoke([DynWin32.handle(ev)])
+    info = dynwinrt.inspect_error(err.value)
+    assert info.surface == "win32" and not info.retryable
+    assert not err.value.cleanup_failures and info.code == "ERR_INVALID_ARGUMENT"
     ev.close()
     with pytest.raises(ValueError, match="closed"):
         DynWin32.handle(ev)

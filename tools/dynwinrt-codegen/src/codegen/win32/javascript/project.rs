@@ -39,6 +39,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
         .async_functions
         .into_iter()
         .map(|f| ProjectedAsyncFunction {
+            metadata_name: f.metadata_name.clone(),
             js_name: format!("{}Async", camel_case(&f.metadata_name)),
             kind: f.kind,
         })

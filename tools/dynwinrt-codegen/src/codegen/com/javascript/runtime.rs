@@ -8,7 +8,10 @@ pub(super) const COM_RUNTIME_FILE: &str = "_com_runtime.js";
 
 pub(super) fn render_com_runtime_js(runtime_import: &str) -> String {
     let factory = if runtime_import == "@microsoft/dynwinrt/com/abi" {
-        "const { createComSupport } = require('@microsoft/dynwinrt/com-support/v1');\n".to_owned()
+        format!(
+            "const {{ createComSupport }} = require('@microsoft/dynwinrt/{}');\n",
+            crate::codegen::com::COM_SUPPORT_SUBPATH
+        )
     } else {
         // Custom imports may not have a sibling support subpath.
         include_str!("../../../../../../bindings/js/runtime/com-support-v1.js")

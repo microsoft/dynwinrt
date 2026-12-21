@@ -526,6 +526,10 @@ def test_error_info_roundtrip_and_rich_oserror_propagation():
                 with pytest.raises(OSError) as exc_info:
                     co_create_instance(bogus_clsid, IID_IUNKNOWN)
                 assert exc_info.value.winerror == REGDB_E_CLASSNOTREG
+                info = dynwinrt.inspect_error(exc_info.value)
+                assert info.surface == "com" and info.code == "ERR_CLASS_NOT_REGISTERED"
+                assert info.hresult == REGDB_E_CLASSNOTREG and info.hresult_hex == "0x80040154"
+                assert "init_winappsdk" in info.remediation
                 assert "DynWinRT.TestSource" in str(exc_info.value)
                 assert "Rich COM error description" in str(exc_info.value)
 

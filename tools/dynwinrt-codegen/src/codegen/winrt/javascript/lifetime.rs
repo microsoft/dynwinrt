@@ -2220,6 +2220,8 @@ pub fn lifetime_module_js(format: JavaScriptModuleFormat) -> &'static str {
 #[derive(Default)]
 pub struct SupportCapabilities(std::collections::BTreeSet<&'static str>);
 
+pub const WINRT_SUPPORT_VERSION: u32 = 1;
+
 impl SupportCapabilities {
     // Inspect emitted call sites, not runtime imports (which include unused types)
     // or the original metadata (which may contain unsupported signatures). Retained
@@ -2272,19 +2274,19 @@ impl SupportCapabilities {
         }
         let capabilities = serde_json::to_string(&required).unwrap();
         let mut js = match format {
-            JavaScriptModuleFormat::Cjs => String::from(
+            JavaScriptModuleFormat::Cjs => format!(
                 "'use strict';\n\
                      const runtime = require('@microsoft/dynwinrt');\n\
-                     const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');\n",
+                     const {{ createWinrtSupport }} = require('@microsoft/dynwinrt/winrt-support/v{WINRT_SUPPORT_VERSION}');\n",
             ),
-            JavaScriptModuleFormat::Esm => String::from(
+            JavaScriptModuleFormat::Esm => format!(
                 "import * as runtime from '@microsoft/dynwinrt';\n\
-                     import { createWinrtSupport } from '@microsoft/dynwinrt/winrt-support/v1';\n",
+                     import {{ createWinrtSupport }} from '@microsoft/dynwinrt/winrt-support/v{WINRT_SUPPORT_VERSION}';\n",
             ),
         };
         writeln!(
             js,
-            "const support = createWinrtSupport(runtime, 1, {capabilities});"
+            "const support = createWinrtSupport(runtime, {WINRT_SUPPORT_VERSION}, {capabilities});"
         )
         .unwrap();
         match format {

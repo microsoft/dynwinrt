@@ -131,6 +131,7 @@ pub(crate) struct OutputTransaction {
     pub(crate) retained_links: Vec<RetainedLink>,
     base_index: BaseIndex,
     tombstones: RwLock<TombstoneState>,
+    pub(crate) generated_files: Option<RwLock<BTreeSet<String>>>,
     lock_file: Option<fs::File>,
     committed: bool,
 }
@@ -984,6 +985,9 @@ impl<'a> OutputView<'a> {
             }
             OutputViewInner::Transaction(tx) => {
                 let (display, key) = relative_windows_key(&full_rel)?;
+                if let Some(files) = &tx.generated_files {
+                    files.write().unwrap().insert(display.clone());
+                }
                 if tx.base_index.links.contains_key(&key) {
                     return Err(format!(
                         "Refusing to write through linked file '{}'",
@@ -1435,6 +1439,9 @@ impl<'a> OutputView<'a> {
                 let mut outcomes = Vec::with_capacity(prepared.len());
 
                 for (entry, classification) in prepared.iter().zip(classifications.into_iter()) {
+                    if let Some(files) = &tx.generated_files {
+                        files.write().unwrap().insert(entry.display.clone());
+                    }
                     match classification {
                         BatchClassification::Unchanged => {
                             outcomes.push(WriteOutcome::Unchanged);
@@ -3621,6 +3628,27 @@ impl OutputTransaction {
 
         recover_interrupted_output_transaction(parent, leaf, &final_dir, preflight)?;
         ensure_no_orphaned_transaction_artifacts(parent, leaf)?;
+        Self::stage(&final_dir, parent, leaf, Some(lock_file))
+    }
+
+    /// Render a receipt against the same base, without locking, recovering, or
+    /// creating any of the requested output directories.
+    pub(crate) fn preview(final_dir: &Path) -> Result<Self, String> {
+        let parent = final_dir
+            .ancestors()
+            .skip(1)
+            .find(|p| p.is_dir())
+            .ok_or("Cannot find a directory for the dry-run preview")?;
+        Self::stage(final_dir, parent, "preview", None)
+    }
+
+    fn stage(
+        final_dir: &Path,
+        parent: &Path,
+        leaf: &str,
+        lock_file: Option<fs::File>,
+    ) -> Result<Self, String> {
+        let final_dir = final_dir.to_path_buf();
         let nonce = transaction_nonce(&final_dir);
         let stage_dir = parent.join(format!(".{leaf}.dynwinrt-stage-{nonce}"));
         let backup_dir = parent.join(format!(".{leaf}.dynwinrt-backup-{nonce}"));
@@ -3669,7 +3697,8 @@ impl OutputTransaction {
             retained_links,
             base_index,
             tombstones: RwLock::new(TombstoneState::default()),
-            lock_file: Some(lock_file),
+            generated_files: None,
+            lock_file,
             committed: false,
         })
     }
@@ -3688,6 +3717,9 @@ impl OutputTransaction {
     }
 
     pub(crate) fn commit(mut self) -> Result<(), String> {
+        if self.lock_file.is_none() {
+            return Err("Cannot commit an unlocked dry-run preview".into());
+        }
         validate_transaction_owner(&self.stage_dir, &self.nonce)?;
         let stage_scan = scan_stage_directory(&self.stage_dir)?;
         let tombstones_snapshot = self.tombstones.read().unwrap().clone();

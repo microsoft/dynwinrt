@@ -12,6 +12,20 @@ Flat Win32 workflows in JavaScript/TypeScript and Python. Each entry follows
 
 ---
 
+## Inspect errors without parsing messages
+
+Use `inspectError(error)` from `@microsoft/dynwinrt` or
+`dynwinrt.inspect_error(exc)` in Python. Branch on the returned `code`, not
+the localized description or the original JavaScript `error.code`. For
+example, HRESULT `0x80070005` and Win32 error `5` both identify
+`ERR_ACCESS_DENIED`. The `surface` identifies the API that raised the error;
+it can be `unknown` when only a Windows number is available.
+
+Check `remediation` before retrying. For `ERR_WIN32_CLEANUP_FAILED`,
+`retryable` applies to **cleanup only**: use the retained exception to
+[retry cleanup](#dynwin32callerror-with-retained-cleanup-failures), not to
+repeat a native call that may already have taken effect.
+
 ## 1. Metadata discovery and pinned Win32Metadata
 
 ### `Could not auto-detect Windows.winmd` or wrong SDK version selected

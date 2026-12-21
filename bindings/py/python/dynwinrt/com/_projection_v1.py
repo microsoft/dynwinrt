@@ -459,12 +459,22 @@ def activate_winrt_interop(class_name: str, iid: WinGUID, interface_cls: type[_T
 
 
 def raise_dispatch_invoke_error(call: Any) -> NoReturn:
+    import dynwinrt
+
     excep_info = call.take_excep_info()
     hresult = int(call.hresult)
     hr_hex = f"0x{(hresult & 0xFFFFFFFF):08X}"
     description = getattr(excep_info, "description", None)
     suffix = f": {description}" if description else ""
     err = OSError(0, f"IDispatch::Invoke failed with HRESULT {hr_hex}{suffix}", None, hresult)
+    setattr(err, "dynwinrt_surface", "com")
+    # The v1 projection also runs with older runtime roots without inspect_error.
+    inspect_error = getattr(dynwinrt, "inspect_error", None)
+    if inspect_error is not None:
+        diagnostics = inspect_error(err)
+        setattr(err, "dynwinrt_code", diagnostics.code)
+        setattr(err, "dynwinrt_remediation", diagnostics.remediation)
+        setattr(err, "dynwinrt_retryable", diagnostics.retryable)
     setattr(err, "hresult", hresult)
     if excep_info is not None:
         setattr(err, "excep_info", excep_info)

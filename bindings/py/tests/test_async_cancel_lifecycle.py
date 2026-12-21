@@ -471,8 +471,10 @@ def test_op_cancel_inside_progress_callback_waits_for_terminal():
                 assert probe.completed_invocations == 1
                 assert ctx.active_ops == 0
                 # Direct re-await observes cached CancelledError.
-                with pytest.raises(asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError) as cancelled:
                     await op
+                info = dynwinrt.inspect_error(cancelled.value)
+                assert info.surface == "winrt" and info.code == "ERR_WINRT_CANCELED"
             assert not ctx.closed_while_active
             assert probe.wait_worker_exit(5000)
 
@@ -521,6 +523,12 @@ def test_race_complete_on_cancel_and_error_modes():
                 with pytest.raises(OSError) as exc_info:
                     await op2
                 assert exc_info.value.winerror == -2147024891
+                info = dynwinrt.inspect_error(exc_info.value)
+                assert info.surface == "winrt" and info.code == "ERR_ACCESS_DENIED"
+                with pytest.raises(OSError) as replay:
+                    await op2
+                assert replay.value is not exc_info.value
+                assert dynwinrt.inspect_error(replay.value) == info
                 assert probe2.completed_invocations == 1
             assert not ctx2.closed_while_active
             assert probe2.wait_worker_exit(5000)

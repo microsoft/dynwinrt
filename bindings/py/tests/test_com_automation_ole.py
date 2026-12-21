@@ -839,6 +839,7 @@ def test_dynamic_dispatch_owns_only_temporaries(monkeypatch):
             with pytest.raises(OSError) as failure:
                 doc.call("createElement", "123 invalid xml tag")
             assert failure.value.hresult < 0
+            assert dynwinrt.inspect_error(failure.value).surface == "com"
             assert failure.value.excep_info["description"]
             assert boxed.pop().is_released
             with pytest.raises(OSError) as mismatch:

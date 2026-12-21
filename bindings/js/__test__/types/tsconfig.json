@@ -6,6 +6,7 @@
     "noEmit": true
   },
   "include": [
+    "inspect-error.ts",
     "invoke-inputs.ts",
     "raw-constructibility.ts",
     "desktop-interop.ts",

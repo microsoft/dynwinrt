@@ -274,6 +274,7 @@ pub(super) fn generate(
     import_name: &str,
     dry_run: bool,
     winappsdk: bool,
+    mut receipt: Option<&mut crate::receipt::Receipt>,
 ) -> Result<(), String> {
     let existing = read_manifest(output)?;
     if existing.is_none() && output.exists("win32") && !output.read_dir("win32")?.is_empty() {
@@ -313,6 +314,15 @@ pub(super) fn generate(
             .collect::<BTreeSet<_>>();
         if exports.len() != generated_namespace.exports.len() {
             return Err(format!("Duplicate Win32 exports in `{namespace}`"));
+        }
+        if let Some(r) = &mut receipt {
+            r.win32(
+                namespace,
+                &directory,
+                &exports,
+                &generated_namespace.functions,
+                &generated_namespace.omissions,
+            );
         }
         for omitted in &generated_namespace.omissions {
             eprintln!(
@@ -368,7 +378,7 @@ pub(super) fn generate(
     validate(&manifest)?;
     if dry_run {
         for (_, generated) in generated {
-            println!(
+            progress!(
                 "Would generate flat Win32 {}.Apis ({} exports, {} omitted)",
                 generated.namespace,
                 generated.exports.len(),
@@ -384,7 +394,7 @@ pub(super) fn generate(
         for (file, content) in generated.extra_files {
             write_javascript(output, &relative.join(file), &content)?;
         }
-        println!(
+        progress!(
             "Generated flat Win32 {}.Apis ({} exports, {} omitted)",
             generated.namespace,
             generated.exports.len(),

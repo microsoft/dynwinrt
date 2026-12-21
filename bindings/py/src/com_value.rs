@@ -57,7 +57,7 @@ use crate::com_structs::{
     NativeStructArrayLease, NativeStructInner, NativeStructLease, NativeUnionInner,
     NativeUnionLease, parse_native_struct_descriptor,
 };
-use crate::errors::map_windows_error;
+use crate::errors::map_com_hresult as map_windows_error;
 use crate::runtime::{
     ApartmentCategory, DetachedValue, DynWinRTValue, SameThreadNative, WinGUID,
     current_apartment_category, current_managed_sta_epoch, detach_native,

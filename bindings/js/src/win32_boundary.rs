@@ -259,15 +259,18 @@ pub fn win32_resource_active(value: &DynWin32Resource) -> bool {
 }
 
 #[napi]
-pub fn win32_resource_close(value: &DynWin32Resource) -> napi::Result<()> {
-  value.close()
+pub fn win32_resource_close(env: Env, value: &DynWin32Resource) -> napi::Result<()> {
+  value
+    .close()
+    .map_err(|error| super::throw_win32_windows(env, error))
 }
 
 #[napi]
 pub fn win32_bind(
+  env: Env,
   #[napi(ts_arg_type = "DynWin32FunctionSpec")] spec: Unknown,
 ) -> napi::Result<DynWin32Function> {
-  DynWin32Function::bind(super::specification::function_spec(spec)?)
+  super::bind_function(env, super::specification::function_spec(spec)?)
 }
 
 #[napi]
@@ -377,8 +380,8 @@ pub fn win32_subsystem_closed(value: &DynWin32SubsystemContext) -> bool {
 }
 
 #[napi]
-pub fn win32_subsystem_close(value: &DynWin32SubsystemContext) -> napi::Result<()> {
-  value.close()
+pub fn win32_subsystem_close(env: Env, value: &DynWin32SubsystemContext) -> napi::Result<()> {
+  value.close().map_err(super::win32_error(env))
 }
 
 #[napi]

@@ -15,7 +15,7 @@ use std::{
   },
 };
 
-use dynwinrt::win32::io::{IoCancellation, IoCompletion, IoKind, IocpRuntime, PreparedIo};
+use dynwinrt::win32::io::{IoCancellation, IoCompletion, IoError, IoKind, IocpRuntime, PreparedIo};
 use napi::{
   bindgen_prelude::{Function, ToNapiValue, Unknown},
   sys, JsValue,
@@ -24,6 +24,7 @@ use napi::{
 use super::{boundary, storage, DynWin32Resource};
 use crate::js_storage::RetainedBuffer;
 use crate::managed_tsfn::ManagedTsfn;
+use crate::winrt_error::{create_error_value, throw_payload, WinRtErrorPayload};
 
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
 static COMPLETIONS: LazyLock<Result<CompletionRelay, String>> = LazyLock::new(CompletionRelay::new);
@@ -225,9 +226,18 @@ impl DynWin32OverlappedOperation {
     if let Err(error) = result {
       drop(relay.unregister(id));
       drop(take_pending(id));
-      return Err(napi::Error::from_reason(error.to_string()));
+      return Err(io_error(env)(error));
     }
     Ok(())
+  }
+}
+
+fn io_error(env: sys::napi_env) -> impl FnOnce(IoError) -> napi::Error {
+  move |error| {
+    throw_payload(
+      napi::Env::from_raw(env),
+      WinRtErrorPayload::win32_io(error.code(), error.to_string()),
+    )
   }
 }
 
@@ -244,8 +254,7 @@ pub(super) fn prepare(
     .map(storage::unsigned64)
     .transpose()?
     .unwrap_or(0);
-  let runtime =
-    IocpRuntime::shared().map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  let runtime = IocpRuntime::shared().map_err(io_error(env))?;
   let native = match kind {
     IoKind::Read => runtime.prepare_read(&file.0, buffer.len(), offset),
     IoKind::Write => runtime.prepare_write(&file.0, &buffer, offset),
@@ -258,7 +267,7 @@ pub(super) fn prepare(
       ));
     }
   }
-  .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  .map_err(io_error(env))?;
   Ok(operation(
     native,
     JsPendingIo::Buffered(RetainedBuffer::new(buffer, env)),
@@ -271,7 +280,7 @@ pub(super) fn prepare_connect_named_pipe(
 ) -> napi::Result<DynWin32OverlappedOperation> {
   let native = IocpRuntime::shared()
     .and_then(|runtime| runtime.prepare_connect_named_pipe(&pipe.0))
-    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    .map_err(io_error(env.raw()))?;
   Ok(operation(native, JsPendingIo::ConnectNamedPipe(env.raw())))
 }
 
@@ -292,7 +301,7 @@ pub(super) fn prepare_read_directory_changes(
         notify_filter,
       )
     })
-    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    .map_err(io_error(env))?;
   Ok(operation(
     native,
     JsPendingIo::Buffered(RetainedBuffer::new(buffer, env)),
@@ -411,24 +420,10 @@ fn completion_arguments(
     }
 
     Err(error) => {
-      let mut message = std::ptr::null_mut();
-      napi::check_status!(
-        unsafe {
-          sys::napi_create_string_utf8(
-            env,
-            error.reason.as_ptr().cast(),
-            error.reason.len() as isize,
-            &mut message,
-          )
-        },
-        "Failed to create OVERLAPPED completion error message"
-      )?;
-      let mut error = std::ptr::null_mut();
-      napi::check_status!(
-        unsafe { sys::napi_create_error(env, std::ptr::null_mut(), message, &mut error) },
-        "Failed to create OVERLAPPED completion error"
-      )?;
-      Ok(vec![error])
+      let code = native.result().err().and_then(IoError::code);
+      let mut payload = WinRtErrorPayload::win32_io(code, error.reason);
+      payload.code = None;
+      Ok(vec![create_error_value(env, &payload)?])
     }
   }
 }

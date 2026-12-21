@@ -197,6 +197,7 @@ pub struct ProjectedPodStruct {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedAsyncFunction {
+    pub metadata_name: String,
     pub js_name: String,
     pub kind: AsyncIoKind,
 }

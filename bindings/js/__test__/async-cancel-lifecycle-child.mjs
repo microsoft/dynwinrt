@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 const require = createRequire(import.meta.url)
 const runtimeDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const native = require(join(runtimeDir, 'index.js'))
+const { inspectError } = require(join(runtimeDir, 'winrt.js'))
 
 native.roInitialize(1)
 
@@ -56,6 +57,9 @@ native.roInitialize(1)
   await assert.rejects(promise, (error) => {
     assert.match(error.message, /Async operation was canceled/)
     assert.equal(error.code, 'ERR_WINRT_CANCELED')
+    assert.equal(error.dynwinrtCode, error.code)
+    assert.equal(error.surface, 'winrt')
+    assert.equal(inspectError(error).code, error.code)
     assert.equal(error.hresult, undefined)
     return true
   })
@@ -117,6 +121,13 @@ native.roInitialize(1)
   await assert.rejects(op.toPromise(), (error) => {
     assert.match(error.message, /Async operation failed/)
     assert.equal(error.hresult, -2147024891)
+    assert.equal(error.dynwinrtCode, 'ERR_ACCESS_DENIED')
+    assert.equal(error.surface, 'winrt')
+    assert.equal(error.win32Error, 5)
+    assert.equal(error.hresultHex, '0x80070005')
+    assert.equal(error.retryable, false)
+    assert.equal(typeof error.remediation, 'string')
+    assert.equal(inspectError(error).code, error.dynwinrtCode)
     assert.equal(error.code, undefined)
     return true
   })

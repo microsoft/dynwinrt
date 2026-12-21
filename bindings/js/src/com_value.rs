@@ -496,7 +496,7 @@ fn throw_optional_hresult(
   match (env, hresult) {
     (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
       env,
-      crate::winrt_error::WinRtErrorPayload::from_hresult(hr, message),
+      crate::winrt_error::WinRtErrorPayload::from_hresult(hr, message).com(),
     ),
     _ => napi::Error::from_reason(message),
   }
@@ -506,7 +506,7 @@ fn throw_dynwinrt_opt(env: Option<napi::Env>, error: dynwinrt::Error) -> napi::E
   #[cfg(test)]
   run_test_error_projection_hook();
   match env {
-    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    Some(env) => crate::winrt_error::throw_com(env, error),
     None => napi::Error::from_reason(error.message()),
   }
 }

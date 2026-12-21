@@ -42,6 +42,11 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::errors::_inspect_error, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            super::errors::_dynwinrt_mark_cancelled,
+            m
+        )?)?;
         // Register Rust weakref tracking classes before defining ProjectedLifetimeScope.
         m.add_class::<super::tracking::NativeWeakRegistry>()?;
         m.add_class::<super::tracking::ApartmentRegistryView>()?;
@@ -1607,6 +1612,16 @@ def _dynwinrt_settle_terminal_future(future, status):
 
 def _dynwinrt_cache_exception(exc):
     cls = type(exc)
+    # Retain only native scalar diagnostics, not the exception and its traceback.
+    if cls.__module__ == 'builtins' and getattr(exc, 'dynwinrt_surface', None) == 'winrt':
+        fields = {name: vars(exc)[name] for name in (
+            'dynwinrt_code', 'dynwinrt_surface', 'dynwinrt_remediation',
+            'dynwinrt_retryable', 'dynwinrt_hresult',
+        ) if name in vars(exc)}
+        args = exc.args
+        if isinstance(exc, OSError) and exc.winerror is not None:
+            args = (0, exc.strerror, None, exc.winerror)
+        return ['native_error', (cls, args, fields)]
     if isinstance(exc, OSError) and cls.__module__ == 'builtins':
         winerror = getattr(exc, 'winerror', None)
         if (
@@ -1633,7 +1648,14 @@ def _dynwinrt_replay_result(result_box):
     if kind == 'ok':
         return payload
     if kind == 'cancelled':
-        raise _get_asyncio().CancelledError()
+        exc = _get_asyncio().CancelledError()
+        _dynwinrt_mark_cancelled(exc)
+        raise exc
+    if kind == 'native_error':
+        cls, args, fields = payload
+        exc = cls(*args)
+        vars(exc).update(fields)
+        raise exc
     if kind == 'os_error':
         cls, errno, strerror, filename, winerror, filename2 = payload
         if winerror is not None:

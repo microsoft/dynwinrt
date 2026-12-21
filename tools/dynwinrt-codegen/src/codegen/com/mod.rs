@@ -22,6 +22,7 @@ pub use completion::{
 };
 pub use javascript::layout::{canonical_module_file_path, canonical_module_path};
 pub use javascript::render::ComGeneratedOutput;
+pub const COM_SUPPORT_SUBPATH: &str = "com-support/v1";
 pub use python::{PyComGeneratedOutput, canonical_py_module_file_path, canonical_py_module_path};
 pub use unsafe_ir::{
     PY_UNSAFE_RUNTIME_PUBLIC_EXPORTS, PyUnsafeGeneratedOutput, Stage2Coverage,

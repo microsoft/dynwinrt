@@ -112,19 +112,19 @@ fn forget_com_sink(env_key: usize, id: u64) {
 }
 
 fn com_error_in(env: Env, error: dynwinrt::Error) -> napi::Error {
-  crate::winrt_error::throw_dynwinrt(env, error)
+  crate::winrt_error::throw_com(env, error)
 }
 
 fn com_error_opt(env: Option<Env>, error: dynwinrt::Error) -> napi::Error {
   match env {
-    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    Some(env) => com_error_in(env, error),
     None => napi::Error::from_reason(error.message()),
   }
 }
 
 fn com_windows_error_opt(env: Option<Env>, error: windows::core::Error) -> napi::Error {
   match env {
-    Some(env) => crate::winrt_error::throw_windows_with_message(env, &error, error.to_string()),
+    Some(env) => crate::winrt_error::throw_com_windows(env, &error, error.to_string()),
     None => napi::Error::from_reason(error.to_string()),
   }
 }
@@ -294,7 +294,10 @@ fn callback_com_value(
         dynwinrt::com::Value::Buffer(buffer) => {
           let count = buffer.count();
           dynwinrt::com::Value::Buffer(dynwinrt::com::ComBufferValue::from_owned_bytes(
-            buffer.copy_bytes().map_err(com_error)?,
+            // Sink output failures are returned as HRESULTs, not thrown into JS.
+            buffer
+              .copy_bytes()
+              .map_err(|error| com_error_opt(None, error))?,
             count,
           ))
         }
@@ -839,11 +842,7 @@ fn create_test_hwnd(env: Env) -> napi::Result<BigInt> {
       )
     }
     .map_err(|error| {
-      crate::winrt_error::throw_windows_with_message(
-        env,
-        &error,
-        format!("CreateWindowExW: {error}"),
-      )
+      crate::winrt_error::throw_com_windows(env, &error, format!("CreateWindowExW: {error}"))
     })?;
     let bits = hwnd.0 as usize as u64;
     *slot = Some(ThreadTestHwnd(hwnd));
@@ -1727,6 +1726,7 @@ fn semantic_native_union_layout(
   })
 }
 
+#[cfg(test)]
 fn com_error(error: dynwinrt::Error) -> napi::Error {
   napi::Error::from_reason(error.message())
 }
@@ -3195,7 +3195,8 @@ fn pod_stage_single_field(
               nested.layout.name()
             )));
           }
-          nested.snapshot_bytes_validated()
+          // The enclosing host field check projects its own validation message.
+          nested.snapshot_bytes_validated(None)
         })
       }
       .map_err(|err| {
@@ -3478,11 +3479,11 @@ impl DynComNativeStruct {
       .snapshot_slice(self.base_offset, self.layout.size(), self.layout.name())
   }
 
-  fn snapshot_bytes_validated(&self) -> napi::Result<Vec<u8>> {
+  fn snapshot_bytes_validated(&self, env: Option<Env>) -> napi::Result<Vec<u8>> {
     let bytes = self.snapshot_bytes()?;
     if !self.layout.size_field_offsets().is_empty() {
       dynwinrt::com::NativeStructValue::new(Arc::clone(&self.layout), bytes.clone())
-        .map_err(com_error)?;
+        .map_err(|error| com_error_opt(env, error))?;
     }
     Ok(bytes)
   }
@@ -3642,7 +3643,7 @@ impl DynComNativeStructArray {
   }
 
   #[napi]
-  pub fn set(&self, index: f64, value: &DynComNativeStruct) -> napi::Result<()> {
+  pub fn set(&self, env: Env, index: f64, value: &DynComNativeStruct) -> napi::Result<()> {
     self.buffer.ensure_owner_thread("set()")?;
     let idx = crate::js_numbers::unsigned_size_number(
       index,
@@ -3663,7 +3664,7 @@ impl DynComNativeStructArray {
       )));
     }
     // Snapshot source outside destination lock so self/overlapping writes never deadlock.
-    let src = value.snapshot_bytes_validated()?;
+    let src = value.snapshot_bytes_validated(Some(env))?;
     let elem_size = self.layout.size();
     let start = idx
       .checked_mul(elem_size)
@@ -3780,7 +3781,7 @@ impl DynComNativeUnion {
     Ok(state.bytes.clone())
   }
 
-  fn to_core_value(&self) -> napi::Result<dynwinrt::com::NativeUnionValue> {
+  fn to_core_value(&self, env: Env) -> napi::Result<dynwinrt::com::NativeUnionValue> {
     self.ensure_owner_thread("invoke")?;
     let guard = self
       .state
@@ -3804,7 +3805,7 @@ impl DynComNativeUnion {
         state.bytes.clone(),
       ),
     }
-    .map_err(com_error)
+    .map_err(|error| com_error_in(env, error))
   }
 }
 
@@ -7397,8 +7398,8 @@ impl DynComNativeStruct {
   }
 
   #[napi]
-  pub fn clone(&self) -> napi::Result<DynComNativeStruct> {
-    let bytes = self.snapshot_bytes_validated()?;
+  pub fn clone(&self, env: Env) -> napi::Result<DynComNativeStruct> {
+    let bytes = self.snapshot_bytes_validated(Some(env))?;
     Ok(DynComNativeStruct::from_owned(
       Arc::clone(&self.layout),
       self.descriptor.clone(),
@@ -8788,6 +8789,7 @@ impl DynCom {
 
   #[napi]
   pub fn native_union(
+    env: Env,
     descriptor: String,
     value: &DynComNativeUnion,
   ) -> napi::Result<DynWinRTValue> {
@@ -8799,7 +8801,7 @@ impl DynCom {
         value.layout.name()
       )));
     }
-    let core_value = value.to_core_value()?;
+    let core_value = value.to_core_value(env)?;
     Ok(DynWinRTValue::from_com_value(
       dynwinrt::com::Value::NativeUnion(core_value),
       dynwinrt::com::PointerOutputKind::None,

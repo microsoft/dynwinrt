@@ -1,47 +1,155 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
-use pyo3::exceptions::{PyBufferError, PyIndexError, PyOSError, PyRuntimeError};
-use pyo3::prelude::*;
-use windows::Win32::Foundation::{
-    CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, RPC_E_WRONG_THREAD,
+use dynwinrt::error_catalog::{
+    ErrorClassification, ErrorLanguage, ErrorSurface, classify_code, classify_dynwinrt_error,
+    classify_hresult, classify_win32_error, desktop_hint, extract_win32_error, format_hresult_hex,
+    hresult_from_win32,
 };
+use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
+use pyo3::exceptions::{PyBaseException, PyBufferError, PyIndexError, PyOSError, PyRuntimeError};
+use pyo3::prelude::*;
 use windows::core::HRESULT;
 
 #[cfg(test)]
 pub(crate) static UNRAISABLE_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Guidance appended to the Windows description of specific HRESULTs.
-const HRESULT_HINTS: &[(HRESULT, &str)] = &[
-    (
-        CO_E_NOTINITIALIZED,
-        "COM/WinRT is not initialized on this thread; ordinary WinRT APIs initialize \
-     an implicit MTA automatically, or use `with dynwinrt.RoApartment():` \
-     (`RO_INIT_SINGLETHREADED` for STA/UI threads) when explicit apartment control is needed.",
-    ),
-    (
-        RPC_E_CHANGED_MODE,
-        "Do not mix STA and MTA on one thread; use a dedicated worker thread for a different apartment model.",
-    ),
-    (
-        RPC_E_WRONG_THREAD,
-        "Dispatch the call back to the object's owning UI/STA thread.",
-    ),
-    (
-        HRESULT(0x80073D54u32 as i32),
-        "Provide package identity with MSIX or sparse package registration, or use an unpackaged alternative such as GetForWindow where supported.",
-    ),
-    (
-        REGDB_E_CLASSNOTREG,
-        "For an unregistered class, initialize the Windows App SDK with init_winappsdk() or register the component directory with add_component_dll_directory().",
-    ),
-];
+const LANG: ErrorLanguage = ErrorLanguage::Python;
 
 fn hresult_hint(code: HRESULT) -> Option<&'static str> {
-    HRESULT_HINTS
-        .iter()
-        .find_map(|&(hinted, hint)| (hinted == code).then_some(hint))
+    desktop_hint(code.0, LANG)
+}
+
+fn set_diagnostics(
+    exc: &Bound<'_, PyBaseException>,
+    surface: ErrorSurface,
+    class: ErrorClassification,
+) {
+    // Diagnostic enrichment must never replace the original exception.
+    let _ = exc.setattr("dynwinrt_code", class.code);
+    let _ = exc.setattr("dynwinrt_surface", surface.as_str());
+    let _ = exc.setattr("dynwinrt_remediation", class.remediation);
+    let _ = exc.setattr("dynwinrt_retryable", class.retryable);
+}
+
+pub(crate) fn annotate(
+    err: PyErr,
+    surface: ErrorSurface,
+    class: ErrorClassification,
+    hresult: Option<i32>,
+) -> PyErr {
+    // Keep PyErr construction lazy on detached native threads and during teardown.
+    if crate::runtime::python_gil_usable() {
+        Python::attach(|py| {
+            let value = err.value(py);
+            set_diagnostics(value, surface, class);
+            if let Some(hr) = hresult {
+                let _ = value.setattr("dynwinrt_hresult", hr);
+            }
+        });
+    }
+    err
+}
+
+pub(crate) fn os_error(surface: ErrorSurface, message: impl Into<String>, hr: i32) -> PyErr {
+    let err = PyOSError::new_err((0, message.into(), Option::<String>::None, hr));
+    annotate(err, surface, classify_hresult(hr, LANG), Some(hr))
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_mark_cancelled(exc: &Bound<'_, PyBaseException>) {
+    set_diagnostics(
+        exc,
+        ErrorSurface::WinRt,
+        classify_code("ERR_WINRT_CANCELED", LANG),
+    );
+}
+
+pub(crate) fn buffer_in_use(message: String) -> PyErr {
+    annotate(
+        PyBufferError::new_err(message),
+        ErrorSurface::WinRt,
+        classify_code("ERR_WINRT_MEMORY_BUFFER_IN_USE", LANG),
+        None,
+    )
+}
+
+type ErrorFields = (
+    &'static str,
+    &'static str,
+    Option<i32>,
+    Option<String>,
+    Option<u32>,
+    Option<String>,
+    Option<&'static str>,
+    bool,
+);
+
+#[pyfunction]
+pub(crate) fn _inspect_error(exc: &Bound<'_, PyBaseException>) -> ErrorFields {
+    let text = |key| exc.getattr(key).ok()?.extract::<String>().ok();
+    let surface = match text("dynwinrt_surface").as_deref() {
+        Some("winrt") => ErrorSurface::WinRt,
+        Some("com") => ErrorSurface::Com,
+        Some("win32") => ErrorSurface::Win32,
+        _ if crate::win32_error::is_call_error(exc) => ErrorSurface::Win32,
+        _ => ErrorSurface::Unknown,
+    };
+    let marked = !matches!(surface, ErrorSurface::Unknown);
+    let native_hr = marked
+        .then(|| exc.getattr("dynwinrt_hresult").ok()?.extract::<i32>().ok())
+        .flatten();
+    let winerror = if exc.is_instance_of::<PyOSError>() {
+        exc.getattr("winerror")
+            .ok()
+            .and_then(|value| {
+                value
+                    .cast::<pyo3::types::PyInt>()
+                    .ok()?
+                    .extract::<i64>()
+                    .ok()
+            })
+            .filter(|n| (i32::MIN as i64..=u32::MAX as i64).contains(n))
+    } else {
+        None
+    };
+    let (hr, win32, class) =
+        if let Some(hr) = native_hr.or_else(|| winerror.filter(|&n| n < 0).map(|n| n as i32)) {
+            (
+                Some(hr),
+                extract_win32_error(hr),
+                classify_hresult(hr, LANG),
+            )
+        } else if let Some(code) = winerror {
+            let code = code as u32;
+            (
+                Some(hresult_from_win32(code)),
+                Some(code),
+                classify_win32_error(code, LANG),
+            )
+        } else if crate::async_runtime::is_asyncio_cancelled_error(exc.py(), exc).unwrap_or(false) {
+            (None, None, classify_code("ERR_WINRT_CANCELED", LANG))
+        } else {
+            (None, None, classify_code("ERR_UNKNOWN", LANG))
+        };
+    // The primary Windows error remains available even when cleanup takes priority.
+    let class = match text("dynwinrt_code") {
+        Some(code) if marked && (hr.is_none() || code == "ERR_WIN32_CLEANUP_FAILED") => {
+            classify_code(&code, LANG)
+        }
+        _ => class,
+    };
+    let stage = if marked { text("stage") } else { None };
+    (
+        class.code,
+        surface.as_str(),
+        hr,
+        hr.map(format_hresult_hex),
+        win32,
+        stage,
+        class.remediation,
+        class.retryable,
+    )
 }
 
 const RELEASED_REASON: &str = "has been released (its projected_lifetime_scope() or managed COM \
@@ -97,24 +205,32 @@ pub(crate) fn non_object_receiver_error(operation: &str, kind: &str) -> PyErr {
 }
 
 pub(crate) fn map_windows_error(error: windows::core::Error) -> PyErr {
-    windows_error(error, None)
+    windows_error(error, None, ErrorSurface::WinRt)
+}
+
+pub(crate) fn map_com_hresult(error: windows::core::Error) -> PyErr {
+    windows_error(error, None, ErrorSurface::Com)
 }
 
 pub(crate) fn map_windows_error_with_context(error: windows::core::Error, context: &str) -> PyErr {
-    windows_error(error, Some(context))
+    windows_error(error, Some(context), ErrorSurface::WinRt)
 }
 
-fn windows_error(error: windows::core::Error, context: Option<&str>) -> PyErr {
+fn windows_error(
+    error: windows::core::Error,
+    context: Option<&str>,
+    surface: ErrorSurface,
+) -> PyErr {
     let description = match context {
         Some(context) => format!("{context}: {}", error.message()),
         None => error.message(),
     };
     let message = with_hint(error.code(), description);
     // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
-    PyOSError::new_err((0, message, Option::<String>::None, error.code().0))
+    os_error(surface, message, error.code().0)
 }
 
-fn with_hint(code: HRESULT, description: String) -> String {
+pub(crate) fn with_hint(code: HRESULT, description: String) -> String {
     match hresult_hint(code) {
         Some(hint) if !description.contains(hint) => match description.trim_end() {
             "" => hint.to_owned(),
@@ -125,36 +241,41 @@ fn with_hint(code: HRESULT, description: String) -> String {
 }
 
 pub(crate) fn map_dynwinrt_error(error: dynwinrt::Error) -> PyErr {
-    match error {
-        dynwinrt::Error::WindowsError(error) => map_windows_error(error),
-        dynwinrt::Error::Canceled => {
-            PyCancelledError::new_err("WinRT async operation was canceled")
-        }
-        dynwinrt::Error::IndexOutOfBounds { index, len } => {
-            PyIndexError::new_err(format!("Index {index} out of bounds (len {len})"))
-        }
-        dynwinrt::Error::MemoryBufferInUse { .. } => PyBufferError::new_err(error.message()),
-        other => PyRuntimeError::new_err(other.message()),
-    }
+    map_error(error, None, ErrorSurface::WinRt)
+}
+
+pub(crate) fn map_com_dynwinrt_error(error: dynwinrt::Error) -> PyErr {
+    map_error(error, None, ErrorSurface::Com)
 }
 
 pub(crate) fn map_dynwinrt_error_with_context(error: dynwinrt::Error, context: &str) -> PyErr {
-    match error {
-        dynwinrt::Error::WindowsError(error) => map_windows_error_with_context(error, context),
+    map_error(error, Some(context), ErrorSurface::WinRt)
+}
+
+fn map_error(error: dynwinrt::Error, context: Option<&str>, surface: ErrorSurface) -> PyErr {
+    let class = classify_dynwinrt_error(&error, LANG);
+    let message = || match context {
+        Some(context) => format!("{context}: {}", error.message()),
+        None => error.message(),
+    };
+    let err = match error {
+        dynwinrt::Error::WindowsError(error) => return windows_error(error, context, surface),
         dynwinrt::Error::Canceled => {
             PyCancelledError::new_err("WinRT async operation was canceled")
         }
-        dynwinrt::Error::MemoryBufferInUse { .. } => {
-            PyBufferError::new_err(format!("{context}: {}", error.message()))
+        dynwinrt::Error::IndexOutOfBounds { index, len } if context.is_none() => {
+            PyIndexError::new_err(format!("Index {index} out of bounds (len {len})"))
         }
-        other => PyRuntimeError::new_err(format!("{context}: {}", other.message())),
-    }
+        dynwinrt::Error::MemoryBufferInUse { .. } => PyBufferError::new_err(message()),
+        _ => PyRuntimeError::new_err(message()),
+    };
+    annotate(err, surface, class, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::E_POINTER;
+    use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER};
 
     fn os_error_fields(py: Python<'_>, error: PyErr) -> (i32, i32, String) {
         let value = error.value(py);
