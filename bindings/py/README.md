@@ -1808,6 +1808,22 @@ isolated layers:
 | `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
+### Unsafe reverse callbacks
+
+```python
+from dynwinrt.win32.unsafe import create_callback
+
+with create_callback(["handle", "pointer"], "bool32", lambda hwnd, data: 0) as cb:
+    # Pass DynWin32Unsafe.raw_pointer(cb.address) to a bound EnumWindows call.
+    error = cb.take_error()  # Returns and clears the last error, or None.
+```
+
+Keep the wrapper alive and unregister and drain native callers **before**
+`release()` or context exit. Never reuse a saved address. Only the owner
+thread runs Python; foreign calls and errors return `fallback` (default zero).
+Use integers for pointer and handle bits, and `None` for a void result.
+See [callback limits](../../docs/architecture/flat-win32-contracts.md#unsafe-reverse-callbacks).
+
 ### Bitmap capture and PNG export
 
 Use `with dynwinrt.win32.select_bitmap(dc, bitmap):` around `bit_blt` with a

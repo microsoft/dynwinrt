@@ -816,6 +816,26 @@ subpaths:
   utility initialization. Never imported by Tier 1 or safe generated Win32
   modules.
 
+For a synchronous `WNDENUMPROC` (return `0` to stop):
+
+```js
+const { DynWin32Unsafe: unsafe } = require('@microsoft/dynwinrt/win32/unsafe')
+const cb = unsafe.createCallback({ parameters: ['handle', 'pointer'], returnType: 'bool32' },
+  (hwnd, data) => 0)
+try {
+  // Pass unsafe.pointer(cb.address) to a bound EnumWindows call.
+  // cb.takeError() returns and clears the last handler error, or returns null.
+} finally {
+  cb.dispose()
+}
+```
+
+Keep `cb` alive and unregister and drain native callers **before** `release()`,
+`dispose()` or `using` scope exit. Never reuse a saved address. Only the owner
+thread runs JS; other threads and handler errors return `fallback` (default
+zero). Use `bigint` for handles, pointers and 64-bit integers, and `number`
+for other scalars. See [callback limits](../../docs/architecture/flat-win32-contracts.md#unsafe-reverse-callbacks).
+
 For synchronous, non-interactive Windows DPAPI protection:
 
 ```js

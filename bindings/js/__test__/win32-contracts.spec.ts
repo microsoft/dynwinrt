@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import test from 'ava'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -16,6 +17,7 @@ import { DynCom, DynComMethodSig, DynWinRtValue, initializeCom } from '../dist/c
 import { DynWinRtType, WinGuid } from '../dist/winrt.js'
 import {
   DynWin32,
+  DynWin32Callback,
   DynWin32CallError,
   DynWin32Function,
   DynWin32NativeStruct,
@@ -30,6 +32,61 @@ import * as abi from '../dist/win32-abi.js'
 import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
+
+test('unsafe Win32 callbacks stop EnumWindows, retain async context and release reentrantly', (t) => {
+  for (const facade of [safe, abi, require('../dist/winrt.js')]) {
+    t.false('DynWin32Callback' in facade)
+  }
+  const enumerate = DynWin32Unsafe.bind({
+    dll: 'user32.dll',
+    entryPoint: 'EnumWindows',
+    parameters: [{ type: 'pointer', direction: 'in' }, { type: 'pointer', direction: 'in' }],
+    returnType: 'bool32',
+  })
+  const spec = { parameters: ['handle', 'pointer'], returnType: 'bool32' } as const
+  const invoke = (cb: DynWin32Callback) =>
+    enumerate.invokeBool32([DynWin32Unsafe.pointer(cb.address), DynWin32Unsafe.pointer(42n)])
+  const storage = new AsyncLocalStorage<string>()
+  let calls = 0
+  const cb: DynWin32Callback = storage.run('owner', () => DynWin32Unsafe.createCallback(spec, (hwnd, data) => {
+    calls++
+    t.is(storage.getStore(), 'owner')
+    t.true(typeof hwnd === 'bigint' && hwnd !== 0n)
+    t.is(data, 42n)
+    cb.release()
+    return 0
+  }))
+  t.true(cb instanceof DynWin32Callback)
+  t.is(cb.pointer, cb.address)
+  t.false(invoke(cb))
+  t.is(calls, 1)
+  t.is(cb.takeError(), null)
+  t.true(cb.isClosed)
+  t.is(cb.address, 0n)
+  cb.dispose()
+  const failed = DynWin32Unsafe.createCallback(spec, () => { throw new Error('enumeration failed') })
+  t.false(invoke(failed))
+  t.regex(failed.takeError() ?? '', /enumeration failed/)
+  t.is(failed.takeError(), null)
+  failed[Symbol.dispose]()
+  t.true(failed.isClosed)
+  const create = (handler: Function) => Reflect.apply(DynWin32Unsafe.createCallback, DynWin32Unsafe, [spec, handler])
+  t.throws(() => create(async () => 0), { message: /synchronous/ })
+  t.throws(() => create(function* () { yield 0 }), { message: /synchronous/ })
+  t.throws(() => DynWin32Unsafe.createCallback({ ...spec, parameters: new Array(1000000) }, () => 0), { message: /8/ })
+  t.throws(() => DynWin32Unsafe.createCallback({ ...spec, fallback: 0.5 }, () => 0))
+})
+
+test('Worker exits naturally with a live unsafe Win32 callback', async (t) => {
+  const worker = new Worker(`
+    const { workerData } = require('node:worker_threads')
+    const { DynWin32Unsafe } = require(workerData)
+    globalThis.live = DynWin32Unsafe.createCallback({ parameters: [], returnType: 'void' }, () => {})
+    if (!globalThis.live.address) throw new Error('missing callback')
+  `, { eval: true, workerData: require.resolve('../dist/win32-unsafe.js') })
+  const [code] = await once(worker, 'exit')
+  t.is(code, 0)
+})
 
 test('Win32 DPAPI rejects inherited options without evaluating getters', (t) => {
   const data = Buffer.from('example')

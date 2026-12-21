@@ -89,6 +89,7 @@ const comTypeExports = [
   'DynComSafeArrayBound',
 ]
 const disposableComClasses = [
+  'DynWin32Callback',
   'DynComApartment',
   'DynComAllocation',
   'DynComDispatchInvokeResult',
@@ -770,7 +771,7 @@ const win32NativeExports = [
   'win32ReadClipboardText', 'win32WriteClipboardText', 'win32ClearClipboard',
   'win32ProtectData', 'win32UnprotectData',
   'win32RestoreBitmap', 'win32BitmapRestored',
-  'DynWin32', 'DynWin32Unsafe', 'win32CarrierKind',
+  'DynWin32', 'DynWin32Unsafe', 'DynWin32Callback', 'win32CarrierKind',
   'win32NativeStructBytes', 'win32NativeStructLength',
   'win32NativeStructAlignment', 'win32NativeStructFieldNames',
   'win32NativeStructGetField', 'win32NativeStructSetField',
@@ -840,7 +841,7 @@ const abiWin32Names = [
   ...safeWin32Names, 'DynWin32CallResult', 'DynWin32Function',
 ]
 const unsafeWin32Names = [
-  ...abiWin32Names, 'DynWin32Unsafe',
+  ...abiWin32Names, 'DynWin32Unsafe', 'DynWin32Callback',
 ]
 const win32HandleTypeExports = [
   'DynWin32Handle',
@@ -1034,6 +1035,7 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   `module.exports.abiDynWin32 = statics(native.DynWin32, ${JSON.stringify(unsafeOnlyWin32Methods)})`,
   'module.exports.DynWin32 = statics(native.DynWin32)',
   'module.exports.DynWin32Unsafe = statics(native.DynWin32Unsafe)',
+  'module.exports.DynWin32Callback = native.DynWin32Callback',
   'module.exports.DynWinRtValue = native.DynWinRtValue',
   'module.exports.asWin32Handle = function asWin32Handle(value) { return native.win32HandleBits(value, false) }',
   'module.exports.asWin32Hwnd = function asWin32Hwnd(value) { return native.win32HandleBits(value, true) }',
@@ -1139,6 +1141,7 @@ let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
   )
 nativeDeclaration = `${disposableComBaseSnippet}\n${nativeDeclaration}`
 const nonConstructibleComClasses = new Set([
+  'DynWin32Callback',
   'DynComApartment',
   'DynComDispatchInvokeResult',
   'DynComNativeStruct',

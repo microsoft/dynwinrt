@@ -28,6 +28,7 @@ mod signature;
 pub mod system_helpers;
 mod value;
 pub mod win32;
+pub mod win32_callback;
 mod winapp;
 mod winrt_implementation;
 mod winui_module;

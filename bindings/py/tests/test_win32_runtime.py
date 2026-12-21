@@ -51,6 +51,60 @@ import dynwinrt.win32.unsafe as win32_unsafe
 from dynwinrt.win32.unsafe import DynWin32Unsafe
 
 
+def test_unsafe_callback_enum_windows():
+    for facade in (dynwinrt, win32, win32_abi):
+        assert not hasattr(facade, "DynWin32Callback")
+        assert not hasattr(facade, "create_callback")
+    enumerate_windows = DynWin32Unsafe.bind_unsafe({
+        "dll": "user32.dll",
+        "entry_point": "EnumWindows",
+        "parameters": [{"type": "pointer", "direction": "in"}] * 2,
+        "return_type": "bool32",
+    })
+
+    def invoke(cb):
+        return enumerate_windows.invoke_bool32([
+            DynWin32Unsafe.raw_pointer(cb.address), DynWin32Unsafe.raw_pointer(42)
+        ])
+
+    calls = []
+
+    def stop(hwnd, data):
+        calls.append((hwnd, data))
+        cb.release()
+        return 0
+
+    params = ["handle", "pointer"]
+    with win32_unsafe.create_callback(params, "bool32", stop) as cb:
+        assert isinstance(cb, win32_unsafe.DynWin32Callback)
+        assert not invoke(cb)
+        assert len(calls) == 1 and calls[0][0] and calls[0][1] == 42
+        assert cb.is_closed and cb.address == 0 and cb.take_error() is None
+
+    def fail(*args):
+        raise ValueError("enumeration failed")
+
+    with win32_unsafe.create_callback(params, "bool32", fail) as failed:
+        assert not invoke(failed)
+        assert "enumeration failed" in failed.take_error()
+        assert failed.take_error() is None
+    assert failed.is_closed
+    with win32_unsafe.create_callback(params, "bool32", lambda *_: asyncio.sleep(0)) as invalid:
+        assert not invoke(invalid)
+        assert "awaitable" in invalid.take_error()
+    with pytest.raises(OverflowError):
+        win32_unsafe.create_callback([], "u8", lambda: 0, fallback=-1)
+
+
+def test_callback_foreign_thread_fallback():
+    with win32_unsafe.create_callback([], "i32", lambda: 3, fallback=-9) as cb:
+        invoke = ctypes.WINFUNCTYPE(ctypes.c_int32)(cb.address)
+        assert invoke() == 3
+        with concurrent.futures.ThreadPoolExecutor(1) as executor:
+            assert executor.submit(invoke).result(timeout=5) == -9
+        assert cb.take_error() is None
+
+
 # ======================================================================
 # Shared stock-Windows descriptors & function bindings
 # ======================================================================
@@ -2184,6 +2238,10 @@ import dynwinrt.win32 as win32
 import dynwinrt.win32.abi as win32_abi
 import dynwinrt.win32.unsafe as win32_unsafe
 
+with win32_unsafe.create_callback(["handle", "pointer"], "bool32", lambda: 0) as callback:
+    address: int = callback.address
+    error: str | None = callback.take_error()
+
 def check_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> bytes:
     with win32.select_bitmap(dc, bitmap) as guard:
         _restored: bool = guard.restored
@@ -2302,6 +2360,9 @@ async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # type: ignore[arg-type]
 win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
+win32.create_callback  # type: ignore[attr-defined]
+import dynwinrt.win32.unsafe as unsafe_callbacks
+unsafe_callbacks.create_callback([], "struct", lambda: 0)  # type: ignore[arg-type]
 win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
 win32.DynWin32.writable_data_pointer(b"ro")  # type: ignore[arg-type]
 def invalid_io(handle: win32.DynWin32Resource) -> None:
@@ -2343,6 +2404,9 @@ async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # pyright: ignore[reportArgumentType]
 win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+win32.create_callback  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+import dynwinrt.win32.unsafe as unsafe_callbacks
+unsafe_callbacks.create_callback([], "struct", lambda: 0)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.writable_data_pointer(b"ro")  # pyright: ignore[reportArgumentType]
 def invalid_io(handle: win32.DynWin32Resource) -> None:

@@ -363,6 +363,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let self_callback_depth = NATIVE_CALLBACK_DEPTH.try_with(Cell::get).unwrap_or(0);
     let min_self_active = self_permits.max(self_callback_depth);
     let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
+    crate::win32_callback::shutdown();
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
     crate::com_completion::drain_current_thread_completions_for_atexit(py);
     clear_deferred_terminal_notifications();
@@ -409,6 +410,7 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
     close_native_callback_gate()?;
+    crate::win32_callback::shutdown();
     crate::win32_io::_shutdown_io_relay(py);
     crate::async_runtime::deactivate_all_async_gates();
     crate::com_completion::shutdown_live_completions(py);
