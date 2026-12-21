@@ -430,6 +430,57 @@ test('events, async operations and composition clean up independently', async ()
   assert.deepEqual(log.slice(7), ['close', 'owner', 'instance'])
 })
 
+test('Node SEA loads the external addon in the embedded entry and a bundled Worker', (t) => {
+  if (!execFileSync(process.execPath, ['--help'], { encoding: 'utf8' }).includes('--build-sea')) {
+    return t.skip('Node lacks --build-sea; executable layout tests still run in asar-bundler.e2e.cjs')
+  }
+  const cwd = mkdtempSync(join(tmpdir(), 'dynwinrt-sea-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const exe = join(cwd, 'MyApp.exe')
+  const file = `dynwinrt.win32-${process.arch}-msvc.node`
+  const bundle = (name, contents) =>
+    buildSync({
+      stdin: { contents, resolveDir: root },
+      // A normal sibling lookup must not be enough for the embedded entry.
+      define: name === 'main.cjs' ? { __dirname: JSON.stringify(join(cwd, 'virtual')) } : {},
+      platform: 'node',
+      format: 'cjs',
+      bundle: true,
+      outfile: join(cwd, name),
+    })
+  bundle(
+    'main.cjs',
+    `const assert = require('node:assert/strict')
+     const { dirname, join } = require('node:path')
+     const { Worker } = require('node:worker_threads')
+     assert.equal(require('node:sea').isSea(), true)
+     const runtime = require('@microsoft/dynwinrt')
+     const factory = runtime.DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+     factory.release()
+     assert.equal(runtime.RustStaticBench.uriGetHost('https://example.org/'), 'example.org')
+     const worker = new Worker(join(dirname(process.execPath), 'worker.cjs'))
+     let result
+     worker.once('message', value => { result = value })
+     worker.once('exit', code => {
+       assert.equal(code, 0)
+       assert.equal(result, runtime.getWindowsDirectory())
+       console.log('sea-worker-ok')
+     })`,
+  )
+  bundle(
+    'worker.cjs',
+    `const { parentPort } = require('node:worker_threads')
+     const runtime = require('@microsoft/dynwinrt')
+     parentPort.postMessage(runtime.getWindowsDirectory())`,
+  )
+  writeFileSync(join(cwd, 'sea.json'), JSON.stringify({ main: 'main.cjs', output: 'MyApp.exe' }))
+  execFileSync(process.execPath, ['--build-sea', 'sea.json'], { cwd, timeout: 60000 })
+  unlinkSync(join(cwd, 'main.cjs'))
+  unlinkSync(join(cwd, 'sea.json'))
+  copyFileSync(join(root, 'dist', file), join(cwd, file))
+  assert.match(execFileSync(exe, [], { cwd: tmpdir(), encoding: 'utf8', timeout: 30000 }), /sea-worker-ok/)
+})
+
 test('packed consumer resolves types, named ESM, bundled ESM and SEA-style CommonJS', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'dynwinrt-support-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
