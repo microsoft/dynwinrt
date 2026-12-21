@@ -390,6 +390,10 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
   files from inside an `.asar` archive, and bundlers can rewrite native
   requires or drop `_native/` directories.
 - **Fix:**
+  - **Node SEA:** Place `dynwinrt.win32-<arch>-msvc.node` beside the `.exe`,
+    not in the working directory or embedded assets. Match `process.arch` and
+    bundle the runtime JavaScript into each Worker (see
+    [Node Single Executable Applications](../../bindings/js/README.md#node-single-executable-applications-sea)).
   - **Electron / JS bundlers:** Unpack native binaries via
     `asarUnpack: ["**/*.node", "**/_native/**/*.dll"]` and externalize
     `/^@microsoft\/dynwinrt(?:\/.*)?$/` (see
