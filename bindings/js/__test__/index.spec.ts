@@ -216,6 +216,7 @@ test('package facades exactly partition native exports', (t) => {
     'win32WindowRegisterHotKey', 'win32WindowUnregisterHotKey',
     'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
     'win32ReadClipboardText', 'win32WriteClipboardText', 'win32ClearClipboard',
+    'win32ProtectData', 'win32UnprotectData',
     'win32RestoreBitmap', 'win32BitmapRestored',
     'DynWin32',
     'DynWin32Unsafe',
@@ -439,6 +440,7 @@ test('package facades exactly partition native exports', (t) => {
   const windowHelpers = [
     'DynWin32MessageWindow', 'loword', 'hiword', 'signedLoword', 'signedHiword', 'loadIconFromFile',
     'readClipboardText', 'writeClipboardText', 'clearClipboard',
+    'DpapiScope', 'protectData', 'unprotectData',
     'DynWin32SelectedBitmap', 'selectBitmap', 'readBitmapBgra',
   ]
   t.deepEqual(win32Keys, [...safeWin32Names, ...windowHelpers].sort())

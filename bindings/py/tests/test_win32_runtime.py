@@ -480,8 +480,31 @@ def test_bitmap_selection_leases_cleanup_and_readback():
             win32.read_bitmap_bgra(dc, bitmap)
 
 
+def test_dpapi_buffer_snapshots_and_options():
+    data = bytearray(b"x\0\xff")
+    entropy = bytearray(b"salt")
+    blob = win32.protect_data(memoryview(data)[1:], entropy=entropy, description="key")
+    assert isinstance(blob, bytes)
+    assert win32.unprotect_data(blob, entropy=memoryview(entropy)) == (b"\0\xff", "key")
+    assert data == b"x\0\xff" and entropy == b"salt"
+    with pytest.raises(OSError) as exc:
+        win32.unprotect_data(blob, entropy=b"wrong")
+    assert exc.value.winerror
+    with pytest.raises(ValueError, match="NUL"):
+        win32.protect_data(data, description="bad\0text")
+    with pytest.raises(TypeError):
+        win32.protect_data(data, scope=4)
+    with pytest.raises(TypeError):
+        win32.protect_data(data, entropy="salt")
+    with pytest.raises(TypeError):
+        win32.protect_data(data, entropy)
+
+
 def test_three_layer_export_partition_and_zero_leakage():
     window_exports = {
+        "DpapiScope",
+        "protect_data",
+        "unprotect_data",
         "DynWin32MessageWindow",
         "DynWin32WindowMessage",
         "loword",
@@ -2178,6 +2201,8 @@ async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Re
         _hwnd: win32.HWND = window.hwnd
         _text: str | None = win32.read_clipboard_text(window.hwnd)
         win32.write_clipboard_text("text", owner_hwnd=None)
+        blob: bytes = win32.protect_data(bytearray(), scope=win32.DpapiScope.CURRENT_USER)
+        _result: tuple[bytes, str | None] = win32.unprotect_data(blob, entropy=memoryview(b""))
         win32.clear_clipboard()
         window.register_hot_key(hotkey_id=1, modifiers=0x4007, vk=0x87)
         window.unregister_hot_key(hotkey_id=1)
@@ -2263,6 +2288,8 @@ win32.DynWin32MessageWindow().unregister_hot_key("bad")  # type: ignore[arg-type
 win32.loword("bad")  # type: ignore[arg-type]
 win32.load_icon_from_file(b"bad")  # type: ignore[arg-type]
 win32.write_clipboard_text(b"bad")  # type: ignore[arg-type]
+win32.protect_data(b"", scope=4)  # type: ignore[arg-type]
+win32.unprotect_data(b"", entropy="bad")  # type: ignore[arg-type]
 win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # type: ignore[arg-type]
 win32.clear_clipboard(win32.HMENU(1))  # type: ignore[arg-type]
 def invalid_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> None:
@@ -2302,6 +2329,8 @@ win32.DynWin32MessageWindow().unregister_hot_key("bad")  # pyright: ignore[repor
 win32.loword("bad")  # pyright: ignore[reportArgumentType]
 win32.load_icon_from_file(b"bad")  # pyright: ignore[reportArgumentType]
 win32.write_clipboard_text(b"bad")  # pyright: ignore[reportArgumentType]
+win32.protect_data(b"", scope=4)  # pyright: ignore[reportArgumentType]
+win32.unprotect_data(b"", entropy="bad")  # pyright: ignore[reportArgumentType]
 win32.read_clipboard_text(win32.load_icon_from_file("bad.ico"))  # pyright: ignore[reportArgumentType]
 win32.clear_clipboard(win32.HMENU(1))  # pyright: ignore[reportArgumentType]
 def invalid_bitmap(dc: win32.DynWin32Resource[win32.HDC], bitmap: win32.DynWin32Resource[win32.HBITMAP]) -> None:

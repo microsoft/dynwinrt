@@ -1185,6 +1185,69 @@ fn with_clipboard_owner<T>(
 }
 
 #[napi]
+pub fn win32_protect_data(
+  data: Unknown,
+  machine: bool,
+  entropy: Option<Unknown>,
+  description: Option<Unknown>,
+) -> napi::Result<Buffer> {
+  use dynwinrt::win32::DpapiScope;
+  let scope = if machine {
+    DpapiScope::LocalMachine
+  } else {
+    DpapiScope::CurrentUser
+  };
+  let description = description
+    .map(|s| {
+      String::from_utf16(&storage::utf16(s.value().env, s.raw())?)
+        .map_err(|_| napi::Error::from_reason("Invalid UTF-16 DPAPI description"))
+    })
+    .transpose()?;
+  with_dpapi_inputs(data, entropy, |bytes, salt| {
+    dynwinrt::win32::protect_data(bytes, salt, description.as_deref(), scope)
+  })
+  .map(Buffer::from)
+}
+
+fn with_dpapi_inputs<T>(
+  data: Unknown,
+  entropy: Option<Unknown>,
+  call: impl FnOnce(&[u8], Option<&[u8]>) -> dynwinrt::Result<T>,
+) -> napi::Result<T> {
+  // A protected blob can exceed the staging limit even when its plaintext does not.
+  let view = |v: &Unknown| {
+    storage::checked_byte_view(
+      v.value().env,
+      v.raw(),
+      (u32::MAX as usize).min(isize::MAX as usize),
+      "Invalid DPAPI byte length",
+    )
+  };
+  let entropy = entropy.as_ref().map(view).transpose()?;
+  let data = view(&data)?;
+  // Both non-shared views are rooted arguments; no JS runs during the synchronous call.
+  unsafe { call(data.bytes(), entropy.as_ref().map(|v| v.bytes())) }.map_err(map_win32_error)
+}
+
+#[napi(object)]
+pub struct DynWin32DpapiResult {
+  pub data: Buffer,
+  pub description: Option<String>,
+}
+
+#[napi]
+pub fn win32_unprotect_data(
+  data: Unknown,
+  entropy: Option<Unknown>,
+) -> napi::Result<DynWin32DpapiResult> {
+  let result = with_dpapi_inputs(data, entropy, dynwinrt::win32::unprotect_data)?;
+  Ok(DynWin32DpapiResult {
+    data: result.data.into(),
+    description: result.description,
+  })
+}
+
+#[napi]
 pub fn win32_read_clipboard_text(owner: Option<Unknown>) -> napi::Result<Option<String>> {
   with_clipboard_owner(owner, dynwinrt::win32::read_clipboard_text)?
     .map(|units| {

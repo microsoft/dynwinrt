@@ -148,7 +148,7 @@ export function readPeImports(bytes, { includeDelayImports = false } = {}) {
   return imports
 }
 
-const optionalSubsystemDlls = new Set(['mapi32.dll', 'gdiplus.dll', 'ws2_32.dll', 'mfplat.dll'])
+const optionalSubsystemDlls = new Set(['mapi32.dll', 'gdiplus.dll', 'ws2_32.dll', 'mfplat.dll', 'crypt32.dll'])
 
 /**
  * Production forbids these DLL descriptors entirely. The test-hooks-only

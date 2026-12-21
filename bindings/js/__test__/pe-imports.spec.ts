@@ -433,7 +433,7 @@ test('Win32 test-hooks import policy permits only the exact existing COM media f
       { message: /must load lazily/ },
     )
   }
-  for (const dll of ['ws2_32.dll', 'gdiplus.dll', 'mapi32.dll']) {
+  for (const dll of ['ws2_32.dll', 'gdiplus.dll', 'mapi32.dll', 'crypt32.dll']) {
     t.throws(() => assertNoEagerWin32Imports([{ dll, symbols: ['MFCreateSample'] }], { testHooks: true }))
   }
   t.throws(() => assertNoEagerWin32Imports([{ dll: 'mfplat.dll', symbols: [] }], { testHooks: true }))
