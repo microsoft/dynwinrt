@@ -83,7 +83,7 @@ fn standalone_inspectable_has_canonical_identity_public_iids_and_weak_references
     let table = MetadataTable::new();
     let closes = Arc::new(AtomicUsize::new(0));
     let callback_closes = closes.clone();
-    let mut owner = create(
+    let owner = create(
         vec![
             stringable_definition(&table),
             definition(
@@ -149,7 +149,7 @@ fn standalone_inspectable_has_canonical_identity_public_iids_and_weak_references
 #[test]
 fn release_and_dispose_have_distinct_native_retention_semantics() {
     let table = MetadataTable::new();
-    let mut owner = create(vec![stringable_definition(&table)], |_, _, _| {
+    let owner = create(vec![stringable_definition(&table)], |_, _, _| {
         Ok(vec![WinRTValue::HString("retained".into())])
     });
     assert!(owner.has_unique_native_reference());
@@ -248,7 +248,7 @@ fn final_reentrant_release_keeps_static_and_dynamic_dispatch_alive() {
         } else {
             MethodSignature::new(&table).add_out(table.hstring())
         };
-        let mut owner = create(
+        let owner = create(
             vec![definition(
                 &table,
                 "Test.IReentrant",
@@ -285,6 +285,45 @@ fn final_reentrant_release_keeps_static_and_dynamic_dispatch_alive() {
 }
 
 #[test]
+fn callback_drop_can_reenter_owner_during_dispose_and_last_release() {
+    struct Reenter {
+        owner: std::sync::Weak<WinRtImplementation>,
+        completed: Arc<AtomicBool>,
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            let owner = self.owner.upgrade().unwrap();
+            assert!(owner.is_closed());
+            owner.dispose().unwrap();
+            owner.release();
+            assert!(owner.to_value().is_err());
+            self.completed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let table = MetadataTable::new();
+    for dispose in [true, false] {
+        let completed = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new_cyclic(|weak| {
+            let guard = Reenter {
+                owner: weak.clone(),
+                completed: completed.clone(),
+            };
+            create(vec![stringable_definition(&table)], move |_, _, _| {
+                let _keep_alive = &guard;
+                unreachable!()
+            })
+        });
+        if dispose {
+            owner.dispose().unwrap();
+        } else {
+            owner.release();
+        }
+        assert!(completed.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
 fn reentrant_disconnection_allows_current_callback_to_finish() {
     let table = MetadataTable::new();
     let control = Arc::new(Mutex::new(None::<std::sync::Weak<Control>>));
@@ -311,7 +350,7 @@ fn multi_output_conversion_is_atomic_and_releases_prepared_references() {
     let table = MetadataTable::new();
     let destroyed = Arc::new(AtomicUsize::new(0));
     let counter = DropCounter(destroyed.clone());
-    let mut returned = create(vec![stringable_definition(&table)], move |_, _, _| {
+    let returned = create(vec![stringable_definition(&table)], move |_, _, _| {
         let _ = &counter;
         Ok(vec![WinRTValue::HString("child".into())])
     });
@@ -1265,7 +1304,6 @@ fn failed_weak_resolve_racing_final_release_destroys_the_host() {
     });
     let destroyed_for_worker = destroyed.clone();
     let releaser = thread::spawn(move || {
-        let mut owner = owner;
         upgraded.wait();
         owner.release();
         assert_eq!(destroyed_for_worker.load(Ordering::SeqCst), 0);

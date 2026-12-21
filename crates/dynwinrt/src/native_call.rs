@@ -4525,25 +4525,33 @@ mod tests {
     #[repr(C)]
     struct TrackedUnknown {
         vtable: *const *mut std::ffi::c_void,
+        refs: AtomicU32,
     }
 
-    static TRACKED_RELEASES: AtomicU32 = AtomicU32::new(0);
-
     unsafe extern "system" fn tracked_query_interface(
-        _this: *mut std::ffi::c_void,
-        _iid: *const windows_core::GUID,
-        _object: *mut *mut std::ffi::c_void,
+        this: *mut std::ffi::c_void,
+        iid: *const windows_core::GUID,
+        object: *mut *mut std::ffi::c_void,
     ) -> windows_core::HRESULT {
+        if unsafe { *iid } == windows_core::IUnknown::IID {
+            unsafe {
+                *object = this;
+                tracked_add_ref(this);
+            }
+            return windows_core::HRESULT(0);
+        }
+        unsafe { *object = std::ptr::null_mut() };
         windows_core::HRESULT(0x80004002u32 as i32)
     }
 
-    unsafe extern "system" fn tracked_add_ref(_this: *mut std::ffi::c_void) -> u32 {
-        2
+    unsafe extern "system" fn tracked_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        let object = unsafe { &*this.cast::<TrackedUnknown>() };
+        object.refs.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    unsafe extern "system" fn tracked_release(_this: *mut std::ffi::c_void) -> u32 {
-        TRACKED_RELEASES.fetch_add(1, Ordering::SeqCst);
-        0
+    unsafe extern "system" fn tracked_release(this: *mut std::ffi::c_void) -> u32 {
+        let object = unsafe { &*this.cast::<TrackedUnknown>() };
+        object.refs.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1)
     }
 
     unsafe extern "system" fn fail_after_writing_object(
@@ -4757,7 +4765,6 @@ mod tests {
 
     #[test]
     fn object_fast_getter_releases_failure_written_output() {
-        TRACKED_RELEASES.store(0, Ordering::SeqCst);
         let output_vtable = Box::new([
             tracked_query_interface as *mut std::ffi::c_void,
             tracked_add_ref as *mut std::ffi::c_void,
@@ -4765,6 +4772,7 @@ mod tests {
         ]);
         let mut output = TrackedUnknown {
             vtable: output_vtable.as_ptr(),
+            refs: AtomicU32::new(1),
         };
         let getter_vtable = Box::new([fail_after_writing_object as *mut std::ffi::c_void]);
         let mut getter = FailureGetterObject {
@@ -4781,7 +4789,103 @@ mod tests {
             .expect_err("failure HRESULT must not produce an object");
 
         assert_eq!(error.code().0, 0x80004005u32 as i32);
-        assert_eq!(TRACKED_RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(output.refs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn winrt_async_extraction_releases_adopted_and_pending_outputs_once() {
+        use std::ffi::c_void;
+        unsafe extern "system" fn write_outputs(
+            this: *mut c_void,
+            first: *mut *mut c_void,
+            second: *mut *mut c_void,
+        ) -> windows_core::HRESULT {
+            let host = unsafe { &*this.cast::<FailureGetterObject>() };
+            unsafe {
+                *first = host.output;
+                *second = host.output.cast::<TrackedUnknown>().add(1).cast();
+            }
+            windows_core::HRESULT(0)
+        }
+
+        let table = MetadataTable::new();
+        let generic = table.generic(crate::metadata_table::IASYNC_OPERATION, 1);
+        let invalid = table.parameterized(&generic, &[table.array(&table.i32_type())]);
+        assert!(invalid.iid().is_none());
+        let vtable = [
+            tracked_query_interface as *mut c_void,
+            tracked_add_ref as *mut c_void,
+            tracked_release as *mut c_void,
+        ];
+        let methods = [write_outputs as *mut c_void];
+        for (typ, expected) in [(table.async_action(), 0x80004002u32), (invalid, 0x80070057)] {
+            let mut outputs = [(); 2].map(|_| TrackedUnknown {
+                vtable: vtable.as_ptr(),
+                refs: AtomicU32::new(1),
+            });
+            let mut host = FailureGetterObject {
+                vtable: methods.as_ptr(),
+                output: outputs.as_mut_ptr().cast(),
+            };
+            let method = AbiMethodSignature::new(&table)
+                .add_out_type(ParameterType::winrt(typ))
+                .add_out_type(ParameterType::winrt(table.object()))
+                .build(0);
+            let error = method
+                .call_dynamic(std::ptr::from_mut(&mut host).cast(), &[])
+                .unwrap_err();
+            assert_eq!(error.code().0 as u32, expected);
+            assert_eq!(outputs.map(|output| output.refs.into_inner()), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn winrt_failure_preserves_restricted_error_before_release() {
+        use std::ffi::c_void;
+        use windows_core::{Error, HRESULT};
+        unsafe extern "system" fn fail(
+            this: *mut c_void,
+            out: *mut *mut c_void,
+            count: *mut u32,
+        ) -> HRESULT {
+            unsafe {
+                *out = (*this.cast::<FailureGetterObject>()).output;
+                *count = 0;
+            }
+            Error::new(HRESULT(0x80004005u32 as i32), "original WinRT failure").into()
+        }
+        unsafe extern "system" fn clear(this: *mut c_void) -> u32 {
+            let _ = crate::com::set_error_info(None);
+            unsafe { tracked_release(this) }
+        }
+        crate::test_apartment::initialize_mta();
+        let vtable = [
+            tracked_query_interface as *mut c_void,
+            tracked_add_ref as *mut c_void,
+            clear as *mut c_void,
+        ];
+        let mut output = TrackedUnknown {
+            vtable: vtable.as_ptr(),
+            refs: AtomicU32::new(1),
+        };
+        let methods = [fail as *mut c_void];
+        let mut host = FailureGetterObject {
+            vtable: methods.as_ptr(),
+            output: std::ptr::from_mut(&mut output).cast(),
+        };
+        let table = MetadataTable::new();
+        let method = AbiMethodSignature::new(&table)
+            .add_out_type(ParameterType::winrt(table.object()))
+            .add_out_type(ParameterType::winrt(table.u32_type()))
+            .build(0);
+        let error = method
+            .call_dynamic(std::ptr::from_mut(&mut host).cast(), &[])
+            .unwrap_err();
+        assert_eq!(output.refs.into_inner(), 0);
+        assert!(
+            error.message().contains("original WinRT failure"),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -5887,6 +5991,7 @@ mod tests {
         ]);
         let mut clearing_out = TrackedUnknown {
             vtable: clearing_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
         };
         let host_vtbl = Box::new([semantic_fail_with_error_info as *mut c_void]);
         let mut host = FailureGetterObject {

@@ -2411,11 +2411,13 @@ where
             cleanup_failed_outputs(parameters, slots);
             return Err(error);
         }
-        cleanup_failed_outputs(parameters, slots);
-        return Err(excep_info_error.unwrap_or_else(|| {
+        // Release during cleanup can overwrite the thread's restricted error info.
+        let error = excep_info_error.unwrap_or_else(|| {
             hr.ok()
                 .expect_err("a failing HRESULT must produce a windows-core error")
-        }));
+        });
+        cleanup_failed_outputs(parameters, slots);
+        return Err(error);
     }
     if let Some(error) = excep_info_error {
         cleanup_failed_outputs(parameters, slots);
@@ -2444,13 +2446,25 @@ where
             }
             let slot_ref = &mut slots[p.value_index];
             if let OutSlot::Scalar(abi) = slot_ref {
-                let mut out_value = p.typ.from_out_value(abi).unwrap();
+                // WinRT adopts the pointer even if async QueryInterface fails.
+                // Raw native pointers must remain available for rollback.
+                let transferred;
+                let value = if let AbiValue::Pointer(ptr) = abi
+                    && p.typ.as_winrt().is_some()
+                {
+                    transferred = AbiValue::Pointer(std::mem::take(ptr));
+                    &transferred
+                } else {
+                    &*abi
+                };
+                let mut out_value = p.typ.from_out_value(value).map_err(|error| match error {
+                    crate::Error::WindowsError(error) => error,
+                    other => {
+                        windows_core::Error::new(HRESULT(0x80070057u32 as i32), other.message())
+                    }
+                })?;
                 // Safety: null IUnknown crashes on clone/drop. Replace with Null variant.
                 out_value.sanitize_null_object();
-                let conversion_owns_native_value = !matches!(out_value, WinRTValue::RawPtr(_));
-                if conversion_owns_native_value && let AbiValue::Pointer(ptr) = abi {
-                    *ptr = std::ptr::null_mut();
-                }
                 push_result(NativeCallValue::WinRt(out_value));
                 continue;
             }

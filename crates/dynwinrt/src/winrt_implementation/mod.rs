@@ -123,7 +123,7 @@ impl Control {
 /// `dispose` deliberately disconnects the whole object and breaks callback
 /// cycles; an already-dispatched callback retains its resources until return.
 pub struct WinRtImplementation {
-    identity: Option<IUnknown>,
+    identity: Mutex<Option<IUnknown>>,
     control: Arc<Control>,
 }
 
@@ -157,7 +157,7 @@ impl WinRtImplementation {
             HSTRING::from(runtime_class_name.unwrap_or("")),
         )?;
         Ok(Self {
-            identity: Some(identity),
+            identity: Mutex::new(Some(identity)),
             control,
         })
     }
@@ -169,21 +169,31 @@ impl WinRtImplementation {
                 "WinRT implementation owner belongs to another thread",
             ));
         }
-        self.identity
-            .as_ref()
-            .map(|identity| WinRTValue::object(identity.clone()))
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        identity
+            .map(WinRTValue::object)
             .ok_or_else(|| error(RO_E_CLOSED, "WinRT implementation owner has been released"))
     }
 
-    pub fn release(&mut self) {
-        self.identity = None;
+    pub fn release(&self) {
+        // The last Release can destroy Host and re-enter this controller.
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(identity);
     }
 
     pub fn disconnect(&self) -> windows_core::Result<()> {
         self.control.disconnect()
     }
 
-    pub fn dispose(&mut self) -> windows_core::Result<()> {
+    pub fn dispose(&self) -> windows_core::Result<()> {
         self.disconnect()?;
         self.release();
         Ok(())
@@ -203,11 +213,15 @@ impl WinRtImplementation {
     /// Conservative GC hint: false when any other native owner may exist.
     /// Native weak-reference machinery may also make this return false.
     pub fn has_unique_native_reference(&self) -> bool {
-        self.identity.as_ref().is_some_and(|identity| {
-            // This controller always owns the canonical Host identity.
-            let host = unsafe { identity::borrowed::<Host>(identity.as_raw()) };
-            !host.weak_requested.load(Ordering::Acquire) && Arc::strong_count(&host) == 1
-        })
+        self.identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|identity| {
+                // This controller always owns the canonical Host identity.
+                let host = unsafe { identity::borrowed::<Host>(identity.as_raw()) };
+                !host.weak_requested.load(Ordering::Acquire) && Arc::strong_count(&host) == 1
+            })
     }
 }
 

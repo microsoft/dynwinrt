@@ -314,7 +314,7 @@ fn enum_callback_scalar_struct_and_array_plans_preserve_high_bits() {
     }];
     let plan =
         WinRtImplementationPlan::new(definitions, WinRtThreadingPolicy::OwnerThread).unwrap();
-    let mut owner =
+    let owner =
         WinRtImplementation::new(plan, Arc::new(|_, _, inputs| Ok(inputs.to_vec())), None).unwrap();
     let object = owner
         .to_value()
@@ -418,7 +418,7 @@ fn enum_fast_setter_uses_the_declared_unsigned_abi() {
     )
     .unwrap();
     let stored = AtomicU32::new(0);
-    let mut owner = WinRtImplementation::new(
+    let owner = WinRtImplementation::new(
         plan,
         Arc::new(move |_, slot, inputs| {
             if slot == 6 {

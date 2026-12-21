@@ -148,7 +148,7 @@ of a dynamic projection.
 - [x] Offer `dynwinrt.values.object_value_view(map)`, an opt-in live view that
       converts the values of maps that QueryInterface confirms as
       `IMap`/`IMapView<String or Guid, Object>`; `view.raw` stays native.
-      JavaScript parity is still open.
+      JavaScript exposes the equivalent `objectValueView(map)`.
 - [x] Declare non-suppressing runtime and generated context managers as
       `Literal[False]`.
 - [x] Replace deprecated PyO3 automatic `FromPyObject` behavior explicitly.
