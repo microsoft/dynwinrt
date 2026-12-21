@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import {
   DynComAudioFormat,
   DynComClsCtx,
+  DynComDispatch,
   DynComDispatchInvokeResult,
   DynComDispatchParams,
   DynComError,
@@ -41,6 +42,85 @@ const CLSID_SHELL_LINK = '00021401-0000-0000-c000-000000000046'
 const IID_IUNKNOWN = WinGuid.parse('00000000-0000-0000-c000-000000000046')
 const IID_ISHELL_LINK_W = WinGuid.parse('000214f9-0000-0000-c000-000000000046')
 const IID_BOGUS = WinGuid.parse('bbbbbbbb-cccc-dddd-eeee-ffffffffffff')
+
+test.serial('dynamic dispatch borrows inputs and releases temporary variants even on failure', t => {
+  const raw = DynComUnsafe.coCreateInstance(
+    '88d96a05-f192-11d4-a65f-0040963251e5', WinGuid.parse('00020400-0000-0000-c000-000000000046'),
+  )
+  const released: number[] = []
+  const release = DynComVariant.prototype.release
+  try {
+    using doc = new DynComDispatch(raw)
+    using missing = DynComVariant.missing()
+    DynComVariant.prototype.release = function () {
+      released.push(this.vt)
+      release.call(this)
+    }
+    using loaded = doc.call('loadXML', '<root/>')
+    t.true(loaded?.toBool())
+    t.deepEqual(released.splice(0), [8])
+    const error = t.throws<Error & { hresult: number; excepInfo: { description: string } }>(
+      () => doc.call('createElement', '123 invalid xml tag'),
+    )
+    t.true(error.hresult < 0)
+    t.truthy(error.excepInfo.description)
+    t.deepEqual(released.splice(0), [8])
+    using array = DynComSafeArray.i32([1])
+    const mismatch = t.throws<Error & { hresult: number; argErr: number }>(() => doc.put('async', array))
+    t.is(mismatch.hresult, 0x80020005 | 0) // DISP_E_TYPEMISMATCH
+    t.is(mismatch.argErr, 0)
+    t.deepEqual(released.splice(0), [0x2003])
+    // @ts-expect-error Host arrays must be rejected even after earlier arguments were boxed.
+    t.throws(() => doc.call('loadXML', 'extra', missing, null, undefined, 1, 2.5, raw, array, []), { instanceOf: TypeError })
+    t.deepEqual(array.toNumbers(), [1])
+    t.is(missing.toError(), -2147352572)
+    t.deepEqual(released, [0x2003, 13, 5, 3, 0, 0, 8])
+    doc.close()
+    t.throws(() => doc.get('xml'))
+  } finally {
+    DynComVariant.prototype.release = release
+    raw.release()
+  }
+})
+
+test.serial('dispatch cleanup preserves Invoke errors and releases unpublished results', t => {
+  const iid = WinGuid.parse('00020400-0000-0000-c000-000000000046')
+  const activate = (clsid: string) => {
+    const raw = DynCom.coCreateInstance(clsid, iid)
+    try {
+      return new DynComDispatch(raw)
+    } finally {
+      raw.release()
+    }
+  }
+  using doc = activate('88d96a05-f192-11d4-a65f-0040963251e5')
+  using dict = activate('ee09b103-97e0-11cf-978f-00a02463e06f')
+  dict.putRef('Item', doc, 'key')
+
+  const failure = new Error('injected release failure')
+  const released: DynComVariant[] = []
+  const release = DynComVariant.prototype.release
+  try {
+    DynComVariant.prototype.release = function () {
+      released.push(this)
+      release.call(this)
+      throw failure
+    }
+    const primary = t.throws<Error & { hresult: number; excepInfo: { description: string }; cleanupErrors: Error[] }>(
+      () => doc.call('createElement', '123 invalid xml tag'),
+    )
+    t.is(primary.hresult, 0x80020009 | 0)
+    t.truthy(primary.excepInfo.description)
+    t.deepEqual(primary.cleanupErrors, [failure])
+    released.length = 0
+    const cleanup = t.throws<AggregateError>(() => dict.get('Item', 'key'), { instanceOf: AggregateError })
+    t.deepEqual(cleanup.errors, [failure, failure])
+    t.is(released.length, 2)
+    t.throws(() => released[1].toInterface(), { message: /released/i })
+  } finally {
+    DynComVariant.prototype.release = release
+  }
+})
 
 const POD_DESCRIPTOR = JSON.stringify({
   name: 'Test.HardeningPod',

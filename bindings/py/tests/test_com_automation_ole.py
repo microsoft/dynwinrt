@@ -238,6 +238,7 @@ def test_phase13_exports_and_winrt_root_isolation():
         "DynComSafeArrayBound",
         "DynComSafeArray",
         "DynComPropVariant",
+        "DynComDispatch",
         "DynComDispatchParams",
         "DynComExcepInfo",
         "DynComDispatchInvokeResult",
@@ -809,6 +810,81 @@ def test_live_windows_istream_stat_and_docfile_named_statstg():
 # ======================================================================
 # 6. Live Windows IDispatch + IEnumVARIANT (MSXML2.DOMDocument.6.0)
 # ======================================================================
+
+
+def test_dynamic_dispatch_owns_only_temporaries(monkeypatch):
+    from dynwinrt.com import _dispatch
+
+    boxed = []
+    box = _dispatch._box
+
+    def capture(stack, arg):
+        variant = box(stack, arg)
+        boxed.append(variant)
+        return variant
+
+    monkeypatch.setattr(_dispatch, "_box", capture)
+
+    def worker():
+        with (
+            ComApartment(COINIT_APARTMENTTHREADED),
+            co_create_instance(CLSID_DOM_DOCUMENT_60, IID_IDISPATCH) as raw,
+            com.DynComDispatch(raw) as doc,
+            DynComVariant.missing() as missing,
+            DynComSafeArray.from_i32([1]) as array,
+        ):
+            with doc.call("loadXML", "<root/>") as loaded:
+                assert loaded.to_py() is True
+            assert boxed.pop().is_released
+            with pytest.raises(OSError) as failure:
+                doc.call("createElement", "123 invalid xml tag")
+            assert failure.value.hresult < 0
+            assert failure.value.excep_info["description"]
+            assert boxed.pop().is_released
+            with pytest.raises(OSError) as mismatch:
+                doc.put("async", array)
+            assert mismatch.value.hresult == DISP_E_TYPEMISMATCH
+            assert mismatch.value.arg_err == 0
+            assert boxed.pop().is_released
+            with pytest.raises(TypeError):
+                doc.call("loadXML", missing, None, 1, 2.5, array, raw, [])
+            assert boxed[0] is missing and missing.to_error() == -2147352572
+            assert len(boxed) == 6 and all(v.is_released for v in boxed[1:])
+            assert not array.is_released and not raw.is_released()
+            doc.close()
+            with pytest.raises(RuntimeError):
+                doc.get("xml")
+
+    _run_in_thread(worker)
+
+
+def test_dispatch_releases_unpublished_result_on_cleanup_failure(monkeypatch):
+    pending = []
+    take = DynComDispatchInvokeResult.take_result
+    close = DynComDispatchInvokeResult.__exit__
+
+    def capture(result):
+        pending.append(take(result))
+        return pending[-1]
+
+    def fail_cleanup(result, *args):
+        close(result, *args)
+        raise RuntimeError("injected cleanup failure")
+
+    monkeypatch.setattr(DynComDispatchInvokeResult, "take_result", capture)
+    monkeypatch.setattr(DynComDispatchInvokeResult, "__exit__", fail_cleanup)
+
+    def worker():
+        with (
+            ComApartment(COINIT_APARTMENTTHREADED),
+            co_create_instance(CLSID_DOM_DOCUMENT_60, IID_IDISPATCH) as raw,
+            com.DynComDispatch(raw) as doc,
+        ):
+            with pytest.raises(RuntimeError, match="injected cleanup failure"):
+                doc.call("createElement", "root")
+            assert len(pending) == 1 and pending[0].is_released
+
+    _run_in_thread(worker)
 
 
 def test_live_windows_msxml_idispatch_and_ienumvariant():

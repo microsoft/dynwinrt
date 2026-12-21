@@ -11,6 +11,7 @@ from uuid import UUID
 
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com.abi import DynComValue
+from ._dispatch import DynComDispatch as DynComDispatch
 
 if sys.version_info >= (3, 13):
     from types import CapsuleType as _CapsuleType
@@ -118,6 +119,7 @@ __all__ = [
     "DynComSafeArrayBound",
     "DynComSafeArray",
     "DynComPropVariant",
+    "DynComDispatch",
     "DynComDispatchParams",
     "DynComExcepInfo",
     "DynComDispatchInvokeResult",

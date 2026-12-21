@@ -696,6 +696,12 @@ const { initializeCom, projectAs } = require('@microsoft/dynwinrt/com');
 initializeCom(1); // MTA
 ```
 
+For late-bound Automation, `new DynComDispatch(value)` from `/com` owns an
+independent `IDispatch` view. Use `call`, `get`, `put` or `putRef` by name,
+for example `dict.put("Item", "value", "key")`. Release the helper and each
+non-null `call`/`get` result with `using` or `release()`. Explicit variants
+and SAFEARRAY inputs remain yours. See [Automation examples](../../docs/guides/windows/classic-com-usage.md#9-automation-values).
+
 `DynComVariant.vt` (alias of `vartype`) exposes the numeric Automation tag.
 Use the matching accessor; these values do not coerce to ordinary numeric tags:
 
