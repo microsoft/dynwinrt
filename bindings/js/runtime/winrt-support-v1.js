@@ -3019,6 +3019,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     consumeOwnedArrayValue,
     projectOwnedOutputs,
     projectAs,
+    unwrapNativeValue: runtime.unwrapNativeValue,
     releaseProjected,
     ProjectedLifetimeErrorCode,
     createProjectedLifetimeScope,

@@ -506,6 +506,21 @@ impl DynWinRTValue {
     Ok(dynwinrt::copy_from_ibuffer(&checked))
   }
 
+  pub(crate) fn clone_owned(&self) -> napi::Result<Self> {
+    let value = self.borrow_checked_winrt_value()?;
+    if matches!(
+      &*value,
+      dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(..)
+    ) {
+      return Err(napi::Error::from_reason(
+        "Cannot unwrap native pointer storage as a WinRT value",
+      ));
+    }
+    let result = self.wrap_cast(value.clone());
+    result.state.borrow_mut().async_state = self.async_state_clone();
+    Ok(result)
+  }
+
   fn wrap_cast(&self, value: dynwinrt::WinRTValue) -> Self {
     let result = if matches!(self.0, crate::apartment_owners::Storage::Inline(_))
       && self.com_binding().is_some()

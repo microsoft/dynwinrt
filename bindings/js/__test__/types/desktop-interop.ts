@@ -16,6 +16,11 @@ import {
   WinRtObjectInput,
   WinRtUnboxedObject,
   WinRtWindowId,
+  WinGuid,
+  getForWindow,
+  getWindowNativeHandle,
+  createGraphicsCaptureItemForMonitor,
+  unwrapNativeValue,
   enterWinappsdk,
   getDisplayIdFromMonitor,
   getIconFromIconId,
@@ -30,6 +35,22 @@ import {
 } from '../../dist/winrt.js'
 
 function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: Buffer): void {
+  const interop = WinGuid.parse('3a3dcd6c-3eab-43dc-bcde-45671ce800c8')
+  const target = WinGuid.parse('a5caee9b-8708-49d1-8d36-67d25a8da00c')
+  const raw: DynWinRtValue = getForWindow(
+    'Windows.ApplicationModel.DataTransfer.DataTransferManager',
+    interop,
+    getWindowNativeHandle(wrapper),
+    target,
+    3,
+  )
+  unwrapNativeValue(raw).release()
+  unwrapNativeValue(wrapper).release()
+  createGraphicsCaptureItemForMonitor(hwndBuf).release()
+  // @ts-expect-error string handles are not native handles
+  createGraphicsCaptureItemForMonitor('1')
+  // @ts-expect-error a numeric handle is not a WinRT object
+  unwrapNativeValue(1n)
   initializeWithWindow(value, 0x10000)
   initializeWithWindow(value, 0x10000n)
   initializeWithWindow(wrapper, hwndBuf)

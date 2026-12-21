@@ -3,6 +3,9 @@
 
 import type { DynWinRtValue, WinRtObject } from '@microsoft/dynwinrt'
 
+/** Clone a live value. The caller owns and releases the returned handle. */
+export declare function unwrapNativeValue(value: DynWinRtValue | WinRtObject): DynWinRtValue
+
 export declare const WINRT_SUPPORT_VERSION: 1
 export type WinrtSupportCapability =
   | 'arrays'
@@ -78,6 +81,7 @@ export interface WinrtSupport {
   ): Array<T | null>
   /** Borrows the input. The returned view owns an independent reference. */
   projectAs<T extends WinRtObject>(value: DynWinRtValue | WinRtObject, type: ProjectedType<T>): T
+  unwrapNativeValue(value: DynWinRtValue | WinRtObject): DynWinRtValue
   releaseProjected(...values: Array<WinRtObject | DynWinRtValue | null | undefined>): void
   createProjectedLifetimeScope(): ProjectedLifetimeScope
   withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => PromiseLike<T>): Promise<T>

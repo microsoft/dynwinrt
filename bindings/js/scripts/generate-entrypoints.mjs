@@ -10,12 +10,14 @@ const distDir = join(packageDir, 'dist')
 // Native import and require share function identity. Bundlers supporting the
 // module condition get static Node imports and can drop the unused factory.
 const support = readFileSync(join(packageDir, 'runtime', 'winrt-support-v1.js'), 'utf8')
-const supportExports = 'WINRT_SUPPORT_VERSION, requireWinrtSupport, createWinrtSupport'
+const supportExports = 'WINRT_SUPPORT_VERSION, requireWinrtSupport, createWinrtSupport, unwrapNativeValue'
 writeFileSync(join(distDir, 'winrt-support-v1.mjs'), `import support from './winrt-support-v1.cjs'
 export const { ${supportExports} } = support
 `)
 writeFileSync(join(distDir, 'winrt-support-v1.esm.mjs'), `import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
 import { types as utilTypes } from 'node:util'
+import { createRequire } from 'node:module'
+function unwrapNativeValue(value) { return createRequire(import.meta.url)('@microsoft/dynwinrt').unwrapNativeValue(value) }
 ${support}
 export { ${supportExports} }
 `)
@@ -23,6 +25,7 @@ writeFileSync(join(distDir, 'winrt-support-v1.cjs'), `'use strict'
 let AsyncLocalStorage, AsyncResource, utilTypes
 try { ({ AsyncLocalStorage, AsyncResource } = require('node:async_hooks')) } catch {}
 try { utilTypes = require('node:util').types } catch {}
+function unwrapNativeValue(value) { return require('./winrt.js').unwrapNativeValue(value) }
 ${support}
 module.exports = { ${supportExports} }
 `)

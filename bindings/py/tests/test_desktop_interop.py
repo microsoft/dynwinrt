@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import sys
 
@@ -62,6 +63,80 @@ def _create_uri() -> DynWinRTValue:
 def _create_file_open_picker() -> DynWinRTValue:
     factory = DynWinRTValue.activation_factory("Windows.Storage.Pickers.FileOpenPicker")
     return factory.activate()
+
+
+def test_project_as_round_trip_without_private_members(storage_sdk):
+    uri = storage_sdk.Uri("https://example.com")
+    native = dynwinrt.unwrap_native_value(uri)
+    projected = dynwinrt.project_as(native, storage_sdk.Uri)
+    native.release()
+    assert projected.host == uri.host == "example.com"
+    dynwinrt.release_projected(projected)
+    with pytest.raises(RuntimeError, match="released"):
+        dynwinrt.unwrap_native_value(projected)
+    dynwinrt.release_projected(uri)
+
+
+@pytest.mark.skipif(not os.getenv("DYNWINRT_DESKTOP_PY"), reason="needs a generated desktop SDK")
+def test_project_desktop_factory_results(monkeypatch):
+    monkeypatch.syspath_prepend(os.environ["DYNWINRT_DESKTOP_PY"])
+    from desktop_py import DataTransferManager, GraphicsCaptureItem, SystemMediaTransportControls
+    from dynwinrt.win32 import DynWin32MessageWindow
+
+    def check(raw, cls):
+        item = dynwinrt.project_as(raw, cls)
+        raw.release()
+        copy = dynwinrt.unwrap_native_value(item)
+        dynwinrt.release_projected(item)
+        assert copy.identity_raw()
+        copy.release()
+
+    with DynWin32MessageWindow() as window:
+        check(dynwinrt.get_data_transfer_manager_for_window(window.hwnd), DataTransferManager)
+        check(dynwinrt.get_system_media_transport_controls_for_window(window.hwnd), SystemMediaTransportControls)
+        if monitor := os.getenv("DYNWINRT_HMONITOR"):
+            check(dynwinrt.create_graphics_capture_item_for_monitor(int(monitor)), GraphicsCaptureItem)
+
+
+def test_unwrap_native_value_owns_an_independent_reference():
+    assert dynwinrt.unwrap_native_value(DynWinRTValue.from_i32(42)).to_number() == 42
+    uri = _create_uri()
+    wrapper = _ProjectedWrapper(uri)
+    copy = dynwinrt.unwrap_native_value(wrapper)
+    assert copy is not uri
+    identity = uri.identity_raw()
+    dynwinrt.unwrap_native_value(copy).release()
+    with pytest.raises(OSError) as caught:
+        dynwinrt.get_window_native_handle(wrapper)
+    assert caught.value.winerror == E_NOINTERFACE
+    uri.release()
+    with pytest.raises(RuntimeError, match="released"):
+        dynwinrt.unwrap_native_value(wrapper)
+    assert copy.identity_raw() == identity
+    copy.release()
+    with pytest.raises(TypeError):
+        dynwinrt.unwrap_native_value(_ProjectedWrapper(1))
+
+
+def test_desktop_factory_validation():
+    for fn in (
+        dynwinrt.create_graphics_capture_item_for_window,
+        dynwinrt.create_graphics_capture_item_for_monitor,
+        dynwinrt.get_data_transfer_manager_for_window,
+        dynwinrt.get_system_media_transport_controls_for_window,
+        dynwinrt.show_share_ui_for_window,
+    ):
+        with pytest.raises(OSError) as caught:
+            fn(_IndexHandle(0))
+        assert caught.value.winerror == -2147024809  # E_INVALIDARG
+        with pytest.raises(TypeError):
+            fn(True)
+        with pytest.raises(OverflowError):
+            fn(POINTER_MAX + 1)
+    iid = WinGUID.parse("ddb0472d-c911-4a1f-86d9-dc3d71a95f5a")
+    with pytest.raises(OSError) as caught:
+        dynwinrt.get_for_window("Windows.Media.SystemMediaTransportControls", iid, 1, iid, 3)
+    assert caught.value.winerror == -2147024809
 
 
 def test_initialize_with_window_on_stock_file_open_picker_raw_and_wrapper():
@@ -184,6 +259,9 @@ class FakeWindowId:
 
 def ok(obj: object, hwnd: int, wid: FakeWindowId) -> None:
     dynwinrt.initialize_with_window(obj, hwnd)
+    raw: dynwinrt.DynWinRTValue = dynwinrt.get_data_transfer_manager_for_window(hwnd)
+    copied: dynwinrt.DynWinRTValue = dynwinrt.unwrap_native_value(raw)
+    native: int = dynwinrt.get_window_native_handle(copied)
     w_id: int = dynwinrt.get_window_id_from_window(hwnd)
     h1: int = dynwinrt.get_window_from_window_id(w_id)
     h2: int = dynwinrt.get_window_from_window_id(wid)
@@ -218,6 +296,7 @@ import dynwinrt
 
 def bad(obj: object) -> None:
     dynwinrt.initialize_with_window(obj, "not-an-int")  # type: ignore[arg-type]
+    dynwinrt.unwrap_native_value(1)  # type: ignore[arg-type]
     dynwinrt.get_window_id_from_window("bad")  # type: ignore[arg-type]
     dynwinrt.get_window_from_window_id("bad")  # type: ignore[arg-type]
     dynwinrt.init_winappsdk(1, 8, min_version=(1, 2, 3))  # type: ignore[arg-type]
@@ -290,6 +369,7 @@ import dynwinrt
 
 def bad(obj: object) -> None:
     dynwinrt.initialize_with_window(obj, "not-an-int")
+    dynwinrt.unwrap_native_value(1)
     dynwinrt.get_window_id_from_window("bad")
     dynwinrt.get_window_from_window_id("bad")
     dynwinrt.init_winappsdk(1, 8, min_version=(1, 2, 3))
@@ -306,4 +386,4 @@ def bad(obj: object) -> None:
         assert pyright_neg.returncode != 0, (
             f"pyright negative unexpectedly passed:\n{pyright_neg.stdout}"
         )
-        assert "5 errors" in pyright_neg.stdout, pyright_neg.stdout
+        assert "6 errors" in pyright_neg.stdout, pyright_neg.stdout
