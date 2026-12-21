@@ -12,12 +12,33 @@ use pyo3::{
 };
 use std::sync::{Arc, Mutex, Weak};
 
-static LIVE: Mutex<Vec<Weak<Win32Callback>>> = Mutex::new(Vec::new());
+struct Roots {
+    callback: Py<PyAny>,
+    inspect: Py<PyModule>,
+}
 
-pub(crate) fn shutdown() {
+// Only the Python wrapper and attached shutdown code own registrations.
+// The native closure must never own a Python reference after dispatch detaches.
+struct Registration {
+    native: Win32Callback,
+    roots: Mutex<Option<Arc<Roots>>>,
+}
+
+impl Registration {
+    fn release(&self, _py: Python<'_>) {
+        self.native.release();
+        let roots = self.roots.lock().unwrap().take();
+        // A finalizer can reenter release().
+        drop(roots);
+    }
+}
+
+static LIVE: Mutex<Vec<Weak<Registration>>> = Mutex::new(Vec::new());
+
+pub(crate) fn shutdown(py: Python<'_>) {
     let entries = std::mem::take(&mut *LIVE.lock().unwrap());
     for callback in entries.into_iter().filter_map(|w| w.upgrade()) {
-        callback.release();
+        callback.release(py);
     }
 }
 
@@ -69,24 +90,24 @@ fn from_python(kind: T, value: &Bound<'_, PyAny>) -> PyResult<V> {
 
 #[pyclass(frozen, module = "dynwinrt.win32.unsafe")]
 struct DynWin32Callback {
-    inner: Arc<Win32Callback>,
+    inner: Arc<Registration>,
 }
 
 #[pymethods]
 impl DynWin32Callback {
     #[getter]
     fn address(&self) -> usize {
-        self.inner.code_pointer()
+        self.inner.native.code_pointer()
     }
     #[getter]
     fn is_closed(&self) -> bool {
-        self.inner.is_closed()
+        self.inner.native.is_closed()
     }
     fn take_error(&self) -> Option<String> {
-        self.inner.take_error()
+        self.inner.native.take_error()
     }
-    fn release(&self) {
-        self.inner.release();
+    fn release(&self, py: Python<'_>) {
+        self.inner.release(py);
     }
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
         if slf.is_closed() {
@@ -96,11 +117,12 @@ impl DynWin32Callback {
     }
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: &Bound<'_, PyAny>,
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) {
-        self.release();
+        self.release(py);
     }
 }
 
@@ -141,39 +163,50 @@ fn create_callback(
             return Err(PyTypeError::new_err("Win32 callbacks must be synchronous"));
         }
     }
-    let inspect = inspect.unbind();
-    let inner = Arc::new(
-        Win32Callback::new(types, result, Some(fallback), move |args| {
-            crate::runtime::with_win32_callback(|py| {
-                let invoke = || -> PyResult<V> {
-                    let args = args
-                        .iter()
-                        .map(|v| to_python(py, *v))
-                        .collect::<PyResult<Vec<_>>>()?;
-                    let value = callback.bind(py).call1(PyTuple::new(py, args)?)?;
-                    let inspect = inspect.bind(py);
+    let roots = Arc::new(Roots {
+        callback,
+        inspect: inspect.unbind(),
+    });
+    let weak = Arc::downgrade(&roots);
+    let native = Win32Callback::new(types, result, Some(fallback), move |args| {
+        crate::runtime::with_win32_callback(|py| {
+            // This invocation's strong reference drops before the attachment
+            // and shutdown permit, including on error or panic.
+            let roots = weak
+                .upgrade()
+                .ok_or_else(|| "Win32 callback is closed".to_string())?;
+            let invoke = || -> PyResult<V> {
+                let args = args
+                    .iter()
+                    .map(|v| to_python(py, *v))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let value = roots.callback.bind(py).call1(PyTuple::new(py, args)?)?;
+                let inspect = roots.inspect.bind(py);
+                if inspect
+                    .call_method1("isawaitable", (&value,))?
+                    .is_truthy()?
+                {
                     if inspect
-                        .call_method1("isawaitable", (&value,))?
+                        .call_method1("iscoroutine", (&value,))?
                         .is_truthy()?
                     {
-                        if inspect
-                            .call_method1("iscoroutine", (&value,))?
-                            .is_truthy()?
-                        {
-                            value.call_method0("close")?;
-                        }
-                        return Err(PyTypeError::new_err(
-                            "Win32 callbacks must return synchronously, not an awaitable",
-                        ));
+                        value.call_method0("close")?;
                     }
-                    from_python(result, &value)
-                };
-                invoke().map_err(|e| e.to_string())
-            })
-            .ok_or_else(|| "Python callbacks are unavailable".to_string())?
+                    return Err(PyTypeError::new_err(
+                        "Win32 callbacks must return synchronously, not an awaitable",
+                    ));
+                }
+                from_python(result, &value)
+            };
+            invoke().map_err(|e| e.to_string())
         })
-        .map_err(PyValueError::new_err)?,
-    );
+        .ok_or_else(|| "Python callbacks are unavailable".to_string())?
+    })
+    .map_err(PyValueError::new_err)?;
+    let inner = Arc::new(Registration {
+        native,
+        roots: Mutex::new(Some(roots)),
+    });
     let mut live = LIVE.lock().unwrap();
     crate::runtime::ensure_python_callbacks_open()?;
     live.retain(|w| w.strong_count() != 0);

@@ -115,6 +115,42 @@ with create_callback([], 'i32', lambda: 42) as inner:
     assert result.stdout.strip() == "42, None"
 
 
+def test_nested_win32_callback_finalizes_after_reentrant_release():
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import ctypes as c
+import gc
+from dynwinrt.win32.unsafe import create_callback
+
+F = c.WINFUNCTYPE(c.c_int32)
+class Handler:
+    def __call__(self):
+        inner.release()
+        if fail:
+            raise ValueError("after release")
+        return 42
+    def __del__(self):
+        inner.release()
+        print("finalized", flush=True)
+
+for fail in (False, True):
+    with create_callback([], "i32", Handler(), fallback=-7) as inner:
+        g = F(inner.address)
+        with create_callback([], "i32", lambda: g()) as outer:
+            value = F(outer.address)()
+            error = inner.take_error()
+            assert ("after release" in error) if fail else error is None
+            gc.collect()
+            print(value, outer.take_error(), inner.is_closed, flush=True)
+"""],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["finalized", "42 None True", "finalized", "-7 None True"]
+
+
 def test_callback_foreign_thread_fallback():
     with win32_unsafe.create_callback([], "i32", lambda: 3, fallback=-9) as cb:
         invoke = ctypes.WINFUNCTYPE(ctypes.c_int32)(cb.address)
