@@ -1319,6 +1319,40 @@ or a 4-tuple of `u16` components), and `options` (`WinAppSDKInitializeOptions`
 
 ### Desktop & WinUI interop helpers
 
+Use `project_as` for a generated class even if it has no public constructor:
+
+```python
+import dynwinrt as dw
+from generated import GraphicsCaptureItem
+
+# winui_window is a live WinUI Window. Its HWND is borrowed, not owned.
+hwnd = dw.get_window_native_handle(winui_window)
+raw = dw.create_graphics_capture_item_for_window(hwnd)
+try:
+    item = dw.project_as(raw, GraphicsCaptureItem)
+    try:
+        copy = dw.unwrap_native_value(item)
+        copy.release()  # independent of both item and raw
+        print(item.display_name)
+    finally:
+        dw.release_projected(item)
+finally:
+    raw.release()
+```
+
+`unwrap_native_value` clones a live projected wrapper's native value or a raw
+`DynWinRTValue`. Release the returned copy yourself. Released values, single-shot
+async operations and native pointer storage cannot be unwrapped.
+`create_graphics_capture_item_for_monitor(hmonitor)`, `get_data_transfer_manager_for_window(hwnd)`
+and `get_system_media_transport_controls_for_window(hwnd)` also return owned values.
+`show_share_ui_for_window(hwnd)` opens the share UI. Use a nonzero borrowed
+pointer-width integer on the window's UI thread. `get_window_native_handle`
+returns an integer HWND, not a `WindowId`.
+`get_for_window(class_name, interop_iid, hwnd, target_iid, vtable_slot)` takes two
+`WinGUID`s and allows only `IGraphicsCaptureItemInterop` or
+`IDataTransferManagerInterop` slot 3, or `ISystemMediaTransportControlsInterop`
+slot 6. Use the named helpers for the default interfaces.
+
 - `initialize_with_window(obj, hwnd)` queries `IInitializeWithWindow`
   (`3E68D4BD-7135-4D10-8018-9FB6D9F33FA1`) on a generated wrapper (`_obj`) or
   raw `DynWinRTValue` and invokes `Initialize(hwnd)` (accepting any non-bool

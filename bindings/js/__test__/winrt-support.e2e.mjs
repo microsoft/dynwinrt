@@ -32,6 +32,8 @@ test('support is not part of the runtime root', () => {
     getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow isTypedPropertyValue msToWinrtTimeSpan
     objectValueView rawGetI32 rawGetString registerWinuiDispatcherQueue roInitialize roUninitialize sameWinrtObject
     shutdownWinappsdk toWinrtObject toWinrtObjectWithOwnership typedPropertyValue unboxObject unregisterWinuiDispatcherQueue
+    createGraphicsCaptureItemForWindow createGraphicsCaptureItemForMonitor getDataTransferManagerForWindow
+    getForWindow getSystemMediaTransportControlsForWindow getWindowNativeHandle showShareUiForWindow unwrapNativeValue
     winrtDateTimeToDate winrtDateTimeToEpochMs winrtTimeSpanToMs withByteView`
   assert.deepEqual(Object.keys(runtime).sort(), baseline.trim().split(/\s+/).sort())
 })
@@ -39,7 +41,16 @@ test('support is not part of the runtime root', () => {
 test('both entries check the actual addon against the generated contract', () => {
   assert.deepEqual({ ...esm }, cjs)
   for (const api of [cjs, esm]) {
-    assert.deepEqual(Object.keys(api).sort(), ['WINRT_SUPPORT_VERSION', 'createWinrtSupport', 'requireWinrtSupport'])
+    assert.deepEqual(Object.keys(api).sort(), [
+      'WINRT_SUPPORT_VERSION',
+      'createWinrtSupport',
+      'requireWinrtSupport',
+      'unwrapNativeValue',
+    ])
+    const raw = runtime.DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+    api.unwrapNativeValue(raw).release()
+    raw.release()
+    assert.throws(() => api.unwrapNativeValue(raw), /released/)
     assert.equal(api.WINRT_SUPPORT_VERSION, 1)
     api.requireWinrtSupport(runtime, 1, [
       'arrays',
@@ -465,11 +476,11 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     import * as runtime from '@microsoft/dynwinrt';
     if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 43) throw Error('contract');`
   run('--input-type=module', '-e', entry)
-  const bundle = (contents) =>
+  const bundle = (contents, format = 'esm') =>
     buildSync({
       stdin: { contents, resolveDir: cwd },
       platform: 'node',
-      format: 'esm',
+      format,
       bundle: true,
       write: false,
     }).outputFiles[0].text
@@ -483,6 +494,13 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     await support.withProjectedLifetimeScope(async () => { await Promise.resolve() });`)
   writeFileSync(join(cwd, 'bundle.mjs'), bundled)
   run('bundle.mjs')
+  const unwrap = `import { unwrapNativeValue } from '@microsoft/dynwinrt/winrt-support/v1';
+    import { createRequire } from 'node:module';
+    const raw = createRequire(__filename)('@microsoft/dynwinrt').DynWinRtValue.i32(42);
+    unwrapNativeValue(raw).release();
+    if (raw.toNumber() !== 42) throw Error('lost original value');`
+  writeFileSync(join(cwd, 'unwrap.cjs'), bundle(unwrap, 'cjs'))
+  run('unwrap.cjs')
   run(
     '--input-type=module',
     '-e',

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import test from 'ava'
+import { execFileSync } from 'node:child_process'
 
 import {
   AsyncStatus,
@@ -11,6 +12,14 @@ import {
   DynWinRtValue,
   WinAppSdkInitializeOptions,
   WinGuid,
+  createGraphicsCaptureItemForMonitor,
+  createGraphicsCaptureItemForWindow,
+  getDataTransferManagerForWindow,
+  getForWindow,
+  getSystemMediaTransportControlsForWindow,
+  getWindowNativeHandle,
+  showShareUiForWindow,
+  unwrapNativeValue,
   enterWinappsdk,
   getDisplayIdFromMonitor,
   getIconFromIconId,
@@ -31,6 +40,40 @@ const E_NOINTERFACE = 0x80004002 | 0
 const HRESULT_ERROR_MOD_NOT_FOUND = 0x8007007e | 0
 const POINTER_WIDTH = process.arch === 'ia32' ? 4 : 8
 const POINTER_MAX = (1n << BigInt(POINTER_WIDTH * 8)) - 1n
+
+// Set DYNWINRT_DESKTOP_JS to the generated SDK directory on an interactive desktop.
+if (process.env.DYNWINRT_DESKTOP_JS) {
+  test('projectAs wraps desktop factory results without activating a new instance', (t) => {
+    // Run the generated CommonJS outside AVA's TypeScript module loader.
+    const script = `
+      const assert = require('node:assert/strict')
+      const runtime = require('@microsoft/dynwinrt')
+      const sdk = require(process.env.DYNWINRT_DESKTOP_JS)
+      const { DynWin32MessageWindow } = require('@microsoft/dynwinrt/win32')
+      function check(raw, type) {
+        const item = sdk.projectAs(raw, type)
+        raw.release()
+        const copy = runtime.unwrapNativeValue(item)
+        assert(runtime.sameWinrtObject(copy, item))
+        copy.release()
+        if (type === sdk.GraphicsCaptureItem) assert(item.size.width > 0)
+        sdk.releaseProjected(item)
+        assert.throws(() => runtime.unwrapNativeValue(item), /released/)
+      }
+      const window = new DynWin32MessageWindow(() => {})
+      try {
+        check(runtime.getDataTransferManagerForWindow(window.hwnd), sdk.DataTransferManager)
+        check(runtime.getSystemMediaTransportControlsForWindow(window.hwnd), sdk.SystemMediaTransportControls)
+        if (process.env.DYNWINRT_HMONITOR) {
+          check(runtime.createGraphicsCaptureItemForMonitor(BigInt(process.env.DYNWINRT_HMONITOR)), sdk.GraphicsCaptureItem)
+        }
+      } finally {
+        window.close()
+      }
+    `
+    t.notThrows(() => execFileSync(process.execPath, ['-e', script]))
+  })
+}
 
 function encodePointerLE(value: bigint): Buffer {
   const buf = Buffer.alloc(POINTER_WIDTH)
@@ -61,6 +104,45 @@ function createFileOpenPicker(): DynWinRtValue {
   iface.addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()))
   return iface.method(6).invoke(factory, [])
 }
+
+test('native copies own independent handles and validate live receivers', (t) => {
+  const uri = createUri()
+  const wrapper = { _obj: uri }
+  const copy = unwrapNativeValue(wrapper)
+  t.not(copy, uri)
+  t.true(sameWinrtObject(copy, uri))
+  unwrapNativeValue(copy).release()
+  const err = t.throws(() => getWindowNativeHandle(wrapper)) as DynWinRtError
+  t.is(err.hresult, E_NOINTERFACE)
+  uri.release()
+  t.throws(() => unwrapNativeValue(wrapper), { message: /released/ })
+  t.throws(() => unwrapNativeValue(DynCom.bstr('not WinRT')), { message: /Classic COM/ })
+  t.throws(() => unwrapNativeValue(DynCom.pointer(Buffer.alloc(8))), { message: /pointer storage/ })
+  t.is(unwrapNativeValue(DynWinRtValue.i32(42)).toNumber(), 42)
+  t.false(copy.isNull())
+  copy.release()
+})
+
+test('desktop factories validate handles and reject wrong ABI slots before dispatch', (t) => {
+  const iid = WinGuid.parse('3a3dcd6c-3eab-43dc-bcde-45671ce800c8')
+  for (const fn of [
+    createGraphicsCaptureItemForMonitor,
+    createGraphicsCaptureItemForWindow,
+    getDataTransferManagerForWindow,
+    getSystemMediaTransportControlsForWindow,
+    showShareUiForWindow,
+  ]) {
+    for (const input of [0, 0n, encodePointerLE(0n), new Uint8Array(POINTER_WIDTH)]) {
+      const err = t.throws(() => fn(input)) as DynWinRtError
+      t.is(err.hresult, 0x80070057 | 0)
+    }
+    t.throws(() => fn(POINTER_MAX + 1n))
+    t.throws(() => fn(Buffer.alloc(POINTER_WIDTH - 1)))
+  }
+  for (const slot of [4, 6, 3.5, 2 ** 32 + 3]) {
+    t.throws(() => getForWindow('Windows.ApplicationModel.DataTransfer.DataTransferManager', iid, 1, iid, slot))
+  }
+})
 
 test('initializeWithWindow succeeds on stock Windows FileOpenPicker with raw, wrapper, bigint, number, and Electron Buffer/Uint8Array HWNDs', (t) => {
   const picker = createFileOpenPicker()
@@ -283,6 +365,7 @@ test('DynWinRtValue exposes IAsyncInfo asyncId, asyncStatus, asyncErrorCode and 
   try {
     const op = outputType.method(7).invoke(output, [])
     try {
+      t.throws(() => unwrapNativeValue(op), { message: /single-shot WinRT async operation/ })
       const id = op.asyncId()
       t.is(typeof id, 'number')
       t.true(Number.isInteger(id) && id >= 0)

@@ -10,8 +10,10 @@ use pyo3::types::PyBool;
 use pyo3::{ffi, intern};
 use windows::Win32::Foundation::E_POINTER;
 
-use crate::errors::map_windows_error;
-use crate::runtime::{DynWinRTValue, detach_native, pin_com_receiver};
+use crate::errors::{map_dynwinrt_error, map_windows_error};
+use crate::runtime::{
+    DetachedValue, DynWinRTValue, WinGUID, detach_native, pin_com_receiver, tracked_detached_value,
+};
 
 fn extract_index<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
     if value.is_instance_of::<PyBool>() {
@@ -86,6 +88,99 @@ fn extract_winrt_object<'py>(
         "{operation} requires a DynWinRTValue or projected WinRT object, not {}",
         obj.get_type().name()?
     )))
+}
+
+/// Return an independently releasable copy of a raw or projected WinRT value.
+#[pyfunction]
+pub fn unwrap_native_value(value: &Bound<'_, PyAny>) -> PyResult<Py<DynWinRTValue>> {
+    extract_winrt_object(value, "unwrap_native_value()")?
+        .get()
+        .clone_owned(value.py())
+}
+
+/// Return the borrowed HWND of a WinUI Window.
+#[pyfunction]
+pub fn get_window_native_handle(window: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let raw = extract_winrt_object(window, "get_window_native_handle()")?;
+    let value = raw.get().snapshot_live_arc()?;
+    detach_native(window.py(), &*value, dynwinrt::get_window_native_handle)
+        .map_err(map_windows_error)
+}
+
+fn window_result(
+    py: Python<'_>,
+    call: impl FnOnce() -> dynwinrt::Result<dynwinrt::WinRTValue> + Send,
+) -> PyResult<Py<DynWinRTValue>> {
+    let value = detach_native(py, (), move |_| call().and_then(DetachedValue::resolve))
+        .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, value)
+}
+
+#[pyfunction]
+pub fn get_for_window(
+    py: Python<'_>,
+    class_name: String,
+    interop_iid: &WinGUID,
+    hwnd: &Bound<'_, PyAny>,
+    target_iid: &WinGUID,
+    vtable_slot: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let hwnd = parse_handle(hwnd, "hwnd")?;
+    let slot = parse_handle(vtable_slot, "vtable_slot")?;
+    let (interop, target) = (interop_iid.0, target_iid.0);
+    window_result(py, move || {
+        dynwinrt::get_for_window(&class_name, interop, hwnd, target, slot)
+    })
+}
+
+#[pyfunction]
+pub fn create_graphics_capture_item_for_window(
+    py: Python<'_>,
+    hwnd: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let hwnd = parse_handle(hwnd, "hwnd")?;
+    window_result(py, move || {
+        dynwinrt::create_graphics_capture_item_for_window(hwnd)
+    })
+}
+
+#[pyfunction]
+pub fn create_graphics_capture_item_for_monitor(
+    py: Python<'_>,
+    hmonitor: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let hmonitor = parse_handle(hmonitor, "hmonitor")?;
+    window_result(py, move || {
+        dynwinrt::create_graphics_capture_item_for_monitor(hmonitor)
+    })
+}
+
+#[pyfunction]
+pub fn get_data_transfer_manager_for_window(
+    py: Python<'_>,
+    hwnd: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let hwnd = parse_handle(hwnd, "hwnd")?;
+    window_result(py, move || {
+        dynwinrt::get_data_transfer_manager_for_window(hwnd)
+    })
+}
+
+#[pyfunction]
+pub fn show_share_ui_for_window(py: Python<'_>, hwnd: &Bound<'_, PyAny>) -> PyResult<()> {
+    let hwnd = parse_handle(hwnd, "hwnd")?;
+    detach_native(py, hwnd, dynwinrt::show_share_ui_for_window).map_err(map_dynwinrt_error)
+}
+
+#[pyfunction]
+pub fn get_system_media_transport_controls_for_window(
+    py: Python<'_>,
+    hwnd: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let hwnd = parse_handle(hwnd, "hwnd")?;
+    window_result(py, move || {
+        dynwinrt::get_system_media_transport_controls_for_window(hwnd)
+    })
 }
 
 /// Bind a WinRT desktop UI object (such as `FileOpenPicker`, `FolderPicker`, or

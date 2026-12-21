@@ -46,6 +46,7 @@ native.roInitialize(1)
     })
   })
 
+  assert.throws(() => native.unwrapNativeValue(op), /single-shot WinRT async operation/)
   const promise = op.toPromise()
   await firstToken
   const countAtCancel = tokens.length

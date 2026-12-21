@@ -73,9 +73,12 @@ pub(crate) use initialization::{
 };
 mod interop;
 pub use interop::{
-  get_display_id_from_monitor, get_icon_from_icon_id, get_icon_id_from_icon,
-  get_monitor_from_display_id, get_window_from_window_id, get_window_id_from_window,
-  initialize_with_window,
+  create_graphics_capture_item_for_monitor, create_graphics_capture_item_for_window,
+  get_data_transfer_manager_for_window, get_display_id_from_monitor, get_for_window,
+  get_icon_from_icon_id, get_icon_id_from_icon, get_monitor_from_display_id,
+  get_system_media_transport_controls_for_window, get_window_from_window_id,
+  get_window_id_from_window, get_window_native_handle, initialize_with_window,
+  show_share_ui_for_window, unwrap_native_value,
 };
 mod js_numbers;
 mod native_class_ref;

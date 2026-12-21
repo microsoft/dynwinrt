@@ -256,6 +256,45 @@ and `disposed`.
 
 ### Desktop & WinUI interop helpers
 
+Use the runtime to obtain a native value and the generated SDK's `projectAs`
+to wrap it, even for a class without a public constructor:
+
+```js
+const { createGraphicsCaptureItemForWindow, getWindowNativeHandle, unwrapNativeValue } =
+  require('@microsoft/dynwinrt')
+const { GraphicsCaptureItem, projectAs, releaseProjected } = require('./generated')
+
+// winuiWindow is a live WinUI Window. Its HWND is borrowed, not owned.
+const raw = createGraphicsCaptureItemForWindow(getWindowNativeHandle(winuiWindow))
+try {
+  const item = projectAs(raw, GraphicsCaptureItem)
+  try {
+    const copy = unwrapNativeValue(item)
+    copy.release() // independent of both item and raw
+    console.log(item.displayName)
+  } finally {
+    releaseProjected(item)
+  }
+} finally {
+  raw.release()
+}
+```
+
+`unwrapNativeValue` (also available from `@microsoft/dynwinrt/winrt-support/v1`)
+clones a live projected wrapper's native value or a raw `DynWinRtValue`.
+Release the returned copy yourself. Released values, single-shot async operations
+and native pointer storage cannot be unwrapped.
+
+`createGraphicsCaptureItemForMonitor(hmonitor)`, `getDataTransferManagerForWindow(hwnd)`
+and `getSystemMediaTransportControlsForWindow(hwnd)` also return owned values.
+`showShareUiForWindow(hwnd)` opens the share UI. Use a nonzero borrowed handle
+in the same formats as `initializeWithWindow`, on the window's UI thread.
+`getWindowNativeHandle(window)` returns a `bigint`, not a `WindowId`.
+`getForWindow(className, interopIid, hwnd, targetIid, vtableSlot)` takes two
+`WinGuid`s and allows only `IGraphicsCaptureItemInterop` or
+`IDataTransferManagerInterop` slot 3, or `ISystemMediaTransportControlsInterop`
+slot 6. Use the named helpers for the default interfaces.
+
 - `initializeWithWindow(obj, hwnd)` queries `IInitializeWithWindow`
   (`3E68D4BD-7135-4D10-8018-9FB6D9F33FA1`) on a generated wrapper (`{ _obj }`)
   or raw `DynWinRtValue` and calls `Initialize(hwnd)`. `hwnd` accepts `bigint`,

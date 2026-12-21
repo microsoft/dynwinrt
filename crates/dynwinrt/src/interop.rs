@@ -10,10 +10,14 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use crate::WinRTValue;
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Foundation::{ERROR_MOD_NOT_FOUND, FreeLibrary, HMODULE, HWND};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Shell::IInitializeWithWindow;
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+use windows::Win32::UI::Shell::{IDataTransferManagerInterop, IInitializeWithWindow};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows_core::{Error, GUID, HRESULT, IUnknown, Interface, PCSTR, Result, s, w};
 
@@ -29,6 +33,146 @@ pub const IID_IINITIALIZE_WITH_WINDOW: GUID = IInitializeWithWindow::IID;
 pub fn initialize_with_window(object: &IUnknown, hwnd: usize) -> Result<()> {
     let initializer: IInitializeWithWindow = object.cast()?;
     unsafe { initializer.Initialize(HWND(hwnd as *mut c_void)) }
+}
+
+const CAPTURE: &str = "Windows.Graphics.Capture.GraphicsCaptureItem";
+const TRANSFER: &str = "Windows.ApplicationModel.DataTransfer.DataTransferManager";
+const MEDIA: &str = "Windows.Media.SystemMediaTransportControls";
+const CAPTURE_ITEM: GUID = GUID::from_u128(0x79c3f95b_31f7_4ec2_a464_632ef5d30760);
+const TRANSFER_MANAGER: GUID = GUID::from_u128(0xa5caee9b_8708_49d1_8d36_67d25a8da00c);
+const MEDIA_CONTROLS: GUID = GUID::from_u128(0x99fa3ff4_1742_42a6_902e_087d41f965ec);
+
+fn factory<T: Interface>(class_name: &str, handle: usize) -> crate::Result<T> {
+    if handle == 0 || class_name.is_empty() || class_name.contains('\0') {
+        return Err(Error::from_hresult(E_INVALIDARG).into());
+    }
+    // ro_get_activation_factory_2 ensures the apartment before activation.
+    let value = crate::ro_get_activation_factory_2(&class_name.into())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+    Ok(object.cast()?)
+}
+
+fn receive_object(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<WinRTValue> {
+    let mut out = std::ptr::null_mut();
+    let hr = call(&mut out);
+    // Capture thread error info before releasing even a stray failure output.
+    let status = hr.ok();
+    let owned = (!out.is_null()).then(|| unsafe { IUnknown::from_raw(out) });
+    status?;
+    owned
+        .map(WinRTValue::object)
+        .ok_or_else(|| Error::from_hresult(E_POINTER))
+}
+
+/// Request an owned interface from a desktop activation factory. Only known
+/// (IID, absolute slot) pairs with the HWND/REFIID/out ABI are accepted.
+pub fn get_for_window(
+    class_name: &str,
+    interop_iid: GUID,
+    hwnd: usize,
+    target_iid: GUID,
+    vtable_slot: usize,
+) -> crate::Result<WinRTValue> {
+    let hwnd_arg = HWND(hwnd as *mut c_void);
+    // Never index a caller-selected vtable: even slot 3 can be GetIids.
+    if interop_iid == IGraphicsCaptureItemInterop::IID && vtable_slot == 3 {
+        let api = factory::<IGraphicsCaptureItemInterop>(class_name, hwnd)?;
+        Ok(receive_object(|out| unsafe {
+            (api.vtable().CreateForWindow)(api.as_raw(), hwnd_arg, &target_iid, out)
+        })?)
+    } else if interop_iid == IDataTransferManagerInterop::IID && vtable_slot == 3 {
+        let api = factory::<IDataTransferManagerInterop>(class_name, hwnd)?;
+        Ok(receive_object(|out| unsafe {
+            (api.vtable().GetForWindow)(api.as_raw(), hwnd_arg, &target_iid, out)
+        })?)
+    } else if interop_iid == ISystemMediaTransportControlsInterop::IID && vtable_slot == 6 {
+        let api = factory::<ISystemMediaTransportControlsInterop>(class_name, hwnd)?;
+        Ok(receive_object(|out| unsafe {
+            (api.vtable().GetForWindow)(api.as_raw(), hwnd_arg, &target_iid, out)
+        })?)
+    } else {
+        Err(Error::new(E_INVALIDARG, "Unsupported window interop IID and slot").into())
+    }
+}
+
+/// Create a GraphicsCaptureItem for a borrowed HWND.
+pub fn create_graphics_capture_item_for_window(hwnd: usize) -> crate::Result<WinRTValue> {
+    get_for_window(
+        CAPTURE,
+        IGraphicsCaptureItemInterop::IID,
+        hwnd,
+        CAPTURE_ITEM,
+        3,
+    )
+}
+
+/// Create a GraphicsCaptureItem for a borrowed HMONITOR.
+pub fn create_graphics_capture_item_for_monitor(hmonitor: usize) -> crate::Result<WinRTValue> {
+    let api = factory::<IGraphicsCaptureItemInterop>(CAPTURE, hmonitor)?;
+    Ok(receive_object(|out| unsafe {
+        (api.vtable().CreateForMonitor)(
+            api.as_raw(),
+            HMONITOR(hmonitor as *mut c_void),
+            &CAPTURE_ITEM,
+            out,
+        )
+    })?)
+}
+
+/// Get the DataTransferManager associated with a desktop window.
+pub fn get_data_transfer_manager_for_window(hwnd: usize) -> crate::Result<WinRTValue> {
+    get_for_window(
+        TRANSFER,
+        IDataTransferManagerInterop::IID,
+        hwnd,
+        TRANSFER_MANAGER,
+        3,
+    )
+}
+
+/// Display the share UI for a desktop window.
+pub fn show_share_ui_for_window(hwnd: usize) -> crate::Result<()> {
+    let api = factory::<IDataTransferManagerInterop>(TRANSFER, hwnd)?;
+    Ok(unsafe { api.ShowShareUIForWindow(HWND(hwnd as *mut c_void)) }?)
+}
+
+/// Get the SystemMediaTransportControls associated with a desktop window.
+pub fn get_system_media_transport_controls_for_window(hwnd: usize) -> crate::Result<WinRTValue> {
+    get_for_window(
+        MEDIA,
+        ISystemMediaTransportControlsInterop::IID,
+        hwnd,
+        MEDIA_CONTROLS,
+        6,
+    )
+}
+
+// Windows App SDK microsoft.ui.xaml.window.h: IUnknown + get_WindowHandle.
+windows_core::imp::define_interface!(
+    IWindowNative,
+    WindowNativeVtbl,
+    0xeecdbf0e_bae9_4cb6_a68e_9598e1cb57bb
+);
+#[repr(C)]
+pub struct WindowNativeVtbl {
+    base: windows_core::IUnknown_Vtbl,
+    get_window_handle: unsafe extern "system" fn(*mut c_void, *mut HWND) -> HRESULT,
+}
+
+/// Return the borrowed HWND of a WinUI Window. The window retains ownership.
+pub fn get_window_native_handle(window: &WinRTValue) -> Result<usize> {
+    let object = window
+        .as_object()
+        .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+    let native = object.cast::<IWindowNative>()?;
+    let mut hwnd = HWND::default();
+    unsafe { (native.vtable().get_window_handle)(native.as_raw(), &mut hwnd).ok()? };
+    if hwnd.0.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+    Ok(hwnd.0 as usize)
 }
 
 /// ABI layout shared by `Microsoft.UI.WindowId`, `Microsoft.UI.DisplayId`, and
@@ -367,6 +511,43 @@ mod tests {
     use windows::Win32::Foundation::{E_HANDLE, E_INVALIDARG, E_NOINTERFACE, S_OK};
     use windows::Win32::UI::Shell::IInitializeWithWindow_Vtbl;
     use windows_core::{IUnknown_Vtbl, h};
+
+    #[test]
+    fn window_interop_rejects_unverified_slots_and_invalid_inputs() {
+        for (name, iid, handle, slot) in [
+            ("", IDataTransferManagerInterop::IID, 1, 3),
+            ("bad\0class", IDataTransferManagerInterop::IID, 1, 3),
+            (TRANSFER, IDataTransferManagerInterop::IID, 0, 3),
+            (TRANSFER, IDataTransferManagerInterop::IID, 1, 4),
+            (MEDIA, ISystemMediaTransportControlsInterop::IID, 1, 3),
+            (CAPTURE, IUnknown::IID, 1, 3),
+            (CAPTURE, IGraphicsCaptureItemInterop::IID, 1, usize::MAX),
+        ] {
+            assert!(
+                matches!(get_for_window(name, iid, handle, IUnknown::IID, slot),
+                Err(crate::Error::WindowsError(e)) if e.code() == E_INVALIDARG)
+            );
+        }
+    }
+
+    #[test]
+    fn interop_adopts_outputs_once_and_rejects_null_success() {
+        let (mock, _) = create_mock_init_with_window(S_OK);
+        let refs = unsafe { &(*mock.as_raw().cast::<MockInitWithWindow>()).refs };
+        let call = |out: *mut *mut c_void| unsafe { *out = mock.clone().into_raw() };
+        let value = receive_object(|out| {
+            call(out);
+            S_OK
+        })
+        .unwrap();
+        assert_eq!(refs.load(Ordering::Relaxed), 2);
+        drop(value);
+        assert!(
+            matches!(receive_object(|out| { call(out); E_HANDLE }), Err(e) if e.code() == E_HANDLE)
+        );
+        assert_eq!(refs.load(Ordering::Relaxed), 1);
+        assert!(matches!(receive_object(|_| S_OK), Err(e) if e.code() == E_POINTER));
+    }
 
     // =========================================================================
     // F02: IInitializeWithWindow tests
