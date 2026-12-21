@@ -16,6 +16,11 @@ import {
   WinRtObjectInput,
   WinRtUnboxedObject,
   WinRtWindowId,
+  WinGuid,
+  getForWindow,
+  getWindowNativeHandle,
+  createGraphicsCaptureItemForMonitor,
+  unwrapNativeValue,
   enterWinappsdk,
   findWinappsdkBootstrapDll,
   getDisplayIdFromMonitor,
@@ -31,6 +36,23 @@ import {
 } from '../../dist/winrt.js'
 
 function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: Buffer): void {
+  const interop = WinGuid.parse('3a3dcd6c-3eab-43dc-bcde-45671ce800c8')
+  const target = WinGuid.parse('a5caee9b-8708-49d1-8d36-67d25a8da00c')
+  const raw: DynWinRtValue = getForWindow(
+    'Windows.ApplicationModel.DataTransfer.DataTransferManager',
+    interop,
+    getWindowNativeHandle(wrapper),
+    target,
+    3,
+  )
+  unwrapNativeValue(raw).release()
+  unwrapNativeValue(wrapper).release()
+  createGraphicsCaptureItemForMonitor(hwndBuf).release()
+  // @ts-expect-error string handles are not native handles
+  createGraphicsCaptureItemForMonitor('1')
+  // @ts-expect-error a numeric handle is not a WinRT object
+  unwrapNativeValue(1n)
+
   const dll: string | null = findWinappsdkBootstrapDll({ major: 2, minor: 2, arch: 'arm64', searchRoots: ['.'] })
   if (dll) initWinappsdk(2, 2, dll)
   // @ts-expect-error unsupported bootstrap architecture

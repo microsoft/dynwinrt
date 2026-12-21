@@ -94,6 +94,8 @@ def test_wait_terminal_validation_and_fast_completion(tmp_path):
         raw = statics.method(6).invoke(
             factory, [DynWinRTValue.from_hstring(str(path))]
         )
+        with pytest.raises(TypeError, match="single-shot WinRT async operation"):
+            dynwinrt.unwrap_native_value(raw)
         op = _DynWinRTAsync(raw, lambda v: v)
         for bad in (-1.0, float("nan"), float("inf"), 1e20, sys.float_info.max):
             with pytest.raises(ValueError):
@@ -290,6 +292,24 @@ def test_slow_cancel_streaming_with_immediate_resource_close_and_apartment_exit_
         print("aion-slow-cancel-lifecycle-ok", flush=True)
     """)
     assert "aion-slow-cancel-lifecycle-ok" in result.stdout
+
+
+@requires_test_hooks
+def test_unwrap_rejection_preserves_progress_and_scope_cancel_drain():
+    with RoApartment(), _TestSlowCancelResource() as ctx:
+        with projected_lifetime_scope():
+            raw, probe = ctx.start_operation(mode="slow_cancel", progress_interval_ms=2)
+            progress = threading.Event()
+            raw.on_progress(lambda _: progress.set())
+            with pytest.raises(TypeError, match="single-shot WinRT async operation"):
+                dynwinrt.unwrap_native_value(raw)
+            progress.clear()
+            assert progress.wait(5)
+            raw.cancel()
+        assert ctx.active_ops == 0
+        assert probe.completed_invocations == 1
+        assert probe.cancel_count >= 1
+    assert not ctx.closed_while_active
 
 
 @requires_test_hooks

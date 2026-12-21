@@ -4,6 +4,7 @@
 import * as runtime from '@microsoft/dynwinrt'
 import {
   createWinrtSupport,
+  unwrapNativeValue,
   requireWinrtSupport,
   WINRT_SUPPORT_VERSION,
   type ProjectedLifetimeErrorCode,
@@ -21,6 +22,9 @@ const answer: number = support.withProjectedLifetimeScope(() => 42)
 const asyncAnswer: Promise<number> = support.withProjectedLifetimeScope(async () => 42)
 declare const type: ProjectedType<runtime.WinRtObject>
 const view = support.projectAs(runtime.DynWinRtValue.nullValue(), type)
+unwrapNativeValue(view).release()
+// @ts-expect-error native window handles are not projected values
+unwrapNativeValue(123)
 const owner: ProjectedCompositionOwner | null = support.getCompositionOwner(view)
 support.releaseProjected(view)
 scope[Symbol.dispose]()

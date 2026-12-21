@@ -1815,6 +1815,32 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         m.add_function(wrap_pyfunction!(super::runtime::init_winappsdk, m)?)?;
         m.add_function(wrap_pyfunction!(super::runtime::shutdown_winappsdk, m)?)?;
         m.add_function(wrap_pyfunction!(super::interop::initialize_with_window, m)?)?;
+        m.add_function(wrap_pyfunction!(super::interop::unwrap_native_value, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_window_native_handle,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(super::interop::get_for_window, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::create_graphics_capture_item_for_window,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::create_graphics_capture_item_for_monitor,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_data_transfer_manager_for_window,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::show_share_ui_for_window,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_system_media_transport_controls_for_window,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(
             super::interop::get_window_id_from_window,
             m

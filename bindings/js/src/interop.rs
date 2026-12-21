@@ -13,7 +13,7 @@ use napi::{
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface};
 
-use crate::{js_storage, DynWinRTValue};
+use crate::{js_storage, DynWinRTValue, WinGUID};
 
 const SHARED_STORAGE_ERROR: &str = "SharedArrayBuffer is not supported for HWND input";
 
@@ -213,15 +213,16 @@ fn is_dynwinrt_value(value: &Unknown<'_>) -> bool {
     && crate::winrt_implementation::require_instance::<DynWinRTValue>(value, "").is_ok()
 }
 
-fn extract_winrt_receiver(
+fn with_native_value<T>(
   env: Env,
   value: &Unknown<'_>,
   operation: &str,
-) -> napi::Result<IUnknown> {
+  use_value: impl FnOnce(&DynWinRTValue) -> napi::Result<T>,
+) -> napi::Result<T> {
   let raw_env = env.raw();
   let native_raw = if is_dynwinrt_value(value) {
     value.raw()
-  } else if value.get_type()? == ValueType::Object {
+  } else if matches!(value.get_type()?, ValueType::Object | ValueType::Function) {
     let mut has_obj = false;
     napi::check_status!(
       unsafe { sys::napi_has_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut has_obj) },
@@ -253,42 +254,155 @@ fn extract_winrt_receiver(
     ));
   };
 
-  unsafe {
-    crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_raw, |native| {
-      let is_async = {
-        let winrt = native.checked_winrt_value()?;
-        match &*winrt {
-          dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => false,
-          dynwinrt::WinRTValue::Async(_) => true,
-          dynwinrt::WinRTValue::Null => {
-            return Err(napi::Error::new(
-              napi::Status::InvalidArg,
-              format!("{operation}: receiver is null"),
-            ));
-          }
-          other => {
-            return Err(napi::Error::new(
-              napi::Status::InvalidArg,
-              format!(
-                "{operation}: expected a WinRT object, got {:?}",
-                other.get_type_kind()
-              ),
-            ));
-          }
+  unsafe { crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_raw, use_value) }
+}
+
+fn extract_winrt_receiver(
+  env: Env,
+  value: &Unknown<'_>,
+  operation: &str,
+) -> napi::Result<IUnknown> {
+  with_native_value(env, value, operation, |native| {
+    let is_async = {
+      let winrt = native.checked_winrt_value()?;
+      match &*winrt {
+        dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => false,
+        dynwinrt::WinRTValue::Async(_) => true,
+        dynwinrt::WinRTValue::Null => {
+          return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{operation}: receiver is null"),
+          ));
         }
-      };
-      native.checked_as_object()?.ok_or_else(|| {
-        napi::Error::new(
-          napi::Status::InvalidArg,
-          if is_async {
-            format!("{operation}: async receiver has no COM object")
-          } else {
-            format!("{operation}: receiver is null")
-          },
-        )
-      })
+        other => {
+          return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+              "{operation}: expected a WinRT object, got {:?}",
+              other.get_type_kind()
+            ),
+          ));
+        }
+      }
+    };
+    native.checked_as_object()?.ok_or_else(|| {
+      napi::Error::new(
+        napi::Status::InvalidArg,
+        if is_async {
+          format!("{operation}: async receiver has no COM object")
+        } else {
+          format!("{operation}: receiver is null")
+        },
+      )
     })
+  })
+}
+
+/// Return an independently releasable copy of a raw or projected WinRT value.
+#[napi(ts_args_type = "value: DynWinRtValue | { readonly _obj: DynWinRtValue }")]
+pub fn unwrap_native_value(env: Env, value: Unknown) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  with_native_value(env, &value, "unwrapNativeValue()", |native| {
+    native.clone_owned()
+  })
+}
+
+#[napi(ts_args_type = "window: DynWinRtValue | { readonly _obj: DynWinRtValue }")]
+pub fn get_window_native_handle(env: Env, window: Unknown) -> napi::Result<BigInt> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  with_native_value(env, &window, "getWindowNativeHandle()", |native| {
+    let value = native.borrow_checked_winrt_value()?;
+    dynwinrt::get_window_native_handle(&value)
+      .map(|hwnd| BigInt::from(hwnd as u64))
+      .map_err(|error| crate::winrt_error::throw_windows(env, error))
+  })
+}
+
+fn window_result(
+  env: Env,
+  result: dynwinrt::Result<dynwinrt::WinRTValue>,
+) -> napi::Result<DynWinRTValue> {
+  result
+    .map(DynWinRTValue::new)
+    .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
+}
+
+#[napi(
+  ts_args_type = "className: string, interopIid: WinGuid, hwnd: bigint | number | Buffer | Uint8Array, targetIid: WinGuid, vtableSlot: number"
+)]
+pub fn get_for_window(
+  env: Env,
+  class_name: String,
+  interop_iid: &WinGUID,
+  hwnd: Unknown,
+  target_iid: &WinGUID,
+  vtable_slot: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let hwnd = parse_hwnd(&hwnd, "getForWindow() hwnd")?;
+  if vtable_slot.get_type()? != ValueType::Number {
+    return Err(napi::Error::from_reason("vtableSlot must be a number"));
   }
+  let slot = parse_handle_numeric_only(&vtable_slot, "vtableSlot")?;
+  let _call = crate::initialization::NativeCallGuard::enter();
+  window_result(
+    env,
+    dynwinrt::get_for_window(&class_name, interop_iid.0, hwnd, target_iid.0, slot),
+  )
+}
+
+#[napi(ts_args_type = "hwnd: bigint | number | Buffer | Uint8Array")]
+pub fn create_graphics_capture_item_for_window(
+  env: Env,
+  hwnd: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  window_result(
+    env,
+    dynwinrt::create_graphics_capture_item_for_window(parse_hwnd(&hwnd, "hwnd")?),
+  )
+}
+
+#[napi(ts_args_type = "hmonitor: bigint | number | Buffer | Uint8Array")]
+pub fn create_graphics_capture_item_for_monitor(
+  env: Env,
+  hmonitor: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  window_result(
+    env,
+    dynwinrt::create_graphics_capture_item_for_monitor(parse_hwnd(&hmonitor, "hmonitor")?),
+  )
+}
+
+#[napi(ts_args_type = "hwnd: bigint | number | Buffer | Uint8Array")]
+pub fn get_data_transfer_manager_for_window(
+  env: Env,
+  hwnd: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  window_result(
+    env,
+    dynwinrt::get_data_transfer_manager_for_window(parse_hwnd(&hwnd, "hwnd")?),
+  )
+}
+
+#[napi(ts_args_type = "hwnd: bigint | number | Buffer | Uint8Array")]
+pub fn show_share_ui_for_window(env: Env, hwnd: Unknown) -> napi::Result<()> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  dynwinrt::show_share_ui_for_window(parse_hwnd(&hwnd, "hwnd")?)
+    .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
+}
+
+#[napi(ts_args_type = "hwnd: bigint | number | Buffer | Uint8Array")]
+pub fn get_system_media_transport_controls_for_window(
+  env: Env,
+  hwnd: Unknown,
+) -> napi::Result<DynWinRTValue> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  window_result(
+    env,
+    dynwinrt::get_system_media_transport_controls_for_window(parse_hwnd(&hwnd, "hwnd")?),
+  )
 }
 
 /// Bind a WinRT desktop UI object (such as `FileOpenPicker`, `FolderPicker`, or
