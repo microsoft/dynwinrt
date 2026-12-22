@@ -19,6 +19,8 @@ and reinstallation; installed imports and the runtime ABI are unchanged. See the
 The command is available for Windows x64 and ARM64. Generated JavaScript uses
 `@microsoft/dynwinrt`; generated Python uses `dynwinrt`.
 
+See [Codegen benchmarks](../../docs/benchmarks/CODEGEN_BENCHMARKS.md) for generation time, file counts and output sizes.
+
 ## Install
 
 ### Python

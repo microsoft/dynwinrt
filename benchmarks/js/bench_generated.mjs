@@ -12,7 +12,8 @@
  *   node benchmarks/js/bench_generated.mjs [options]
  *
  * Options:
- *   --iterations <N>           Timed iterations per benchmark (default: 10000)
+ *   --iterations <N>           Timed iterations per round (default: 10000)
+ *   --rounds <N>               Timed rounds per benchmark (default: 5)
  *   --warmup <N>               Warmup iterations per benchmark (default: 500)
  *   --startup-runs <N>         Cold-startup subprocess runs (default: 3, 0 to skip)
  *   --module-format <cjs|esm>  Generated JS module format (default: cjs)
@@ -45,6 +46,7 @@ function parseCliArgs() {
   const { values } = parseArgs({
     options: {
       iterations: { type: 'string', default: '10000' },
+      rounds: { type: 'string', default: '5' },
       warmup: { type: 'string', default: '500' },
       'startup-runs': { type: 'string', default: '3' },
       'module-format': { type: 'string', default: 'cjs' },
@@ -65,7 +67,8 @@ function parseCliArgs() {
         'Usage: node benchmarks/js/bench_generated.mjs [options]',
         '',
         'Options:',
-        '  --iterations <N>           Timed iterations per benchmark (default: 10000)',
+        '  --iterations <N>           Timed iterations per round (default: 10000)',
+        '  --rounds <N>               Timed rounds per benchmark (default: 5)',
         '  --warmup <N>               Warmup iterations per benchmark (default: 500)',
         '  --startup-runs <N>         Cold-startup subprocess runs (default: 3, 0 to skip)',
         '  --module-format <cjs|esm>  Generated JS module format (default: cjs)',
@@ -81,12 +84,16 @@ function parseCliArgs() {
   }
 
   const iterations = Number.parseInt(values.iterations, 10)
+  const rounds = Number(values.rounds)
   const warmup = Number.parseInt(values.warmup, 10)
   const startupRuns = Number.parseInt(values['startup-runs'], 10)
   const moduleFormat = values['module-format']
 
   if (!Number.isInteger(iterations) || iterations < 1) {
     throw new Error(`--iterations must be a positive integer, got: ${values.iterations}`)
+  }
+  if (!Number.isSafeInteger(rounds) || rounds < 1 || !/^\d+$/.test(values.rounds)) {
+    throw new Error(`--rounds must be a positive integer, got: ${values.rounds}`)
   }
   if (!Number.isInteger(warmup) || warmup < 0) {
     throw new Error(`--warmup must be a non-negative integer, got: ${values.warmup}`)
@@ -103,6 +110,7 @@ function parseCliArgs() {
 
   return {
     iterations,
+    rounds,
     warmup,
     startupRuns,
     moduleFormat,
@@ -251,7 +259,7 @@ function runCodegen(codegen, generatedDir, moduleFormat, windowsWinmd) {
   return elapsedMs
 }
 
-function benchTight(name, category, iterations, warmup, fn) {
+function timeTight(iterations, warmup, fn) {
   let sink
   for (let i = 0; i < warmup; i++) {
     sink = fn()
@@ -264,10 +272,10 @@ function benchTight(name, category, iterations, warmup, fn) {
   if (sink === Symbol.for('unreachable')) {
     throw new Error('unreachable')
   }
-  return makeResult(name, category, iterations, elapsedNs)
+  return elapsedNs
 }
 
-function benchChunked(name, category, iterations, warmup, fn, cleanupBatch, batchSize = 500) {
+function timeChunked(iterations, warmup, fn, cleanupBatch, batchSize = 500) {
   let warmRemaining = warmup
   while (warmRemaining > 0) {
     const count = Math.min(warmRemaining, batchSize)
@@ -293,12 +301,10 @@ function benchChunked(name, category, iterations, warmup, fn, cleanupBatch, batc
     remaining -= count
   }
 
-  return makeResult(name, category, iterations, Number(totalNs))
+  return Number(totalNs)
 }
 
-function benchScopedChunked(
-  name,
-  category,
+function timeScopedChunked(
   iterations,
   warmup,
   createScope,
@@ -336,10 +342,21 @@ function benchScopedChunked(
     remaining -= count
   }
 
-  return makeResult(name, category, iterations, Number(totalNs))
+  return Number(totalNs)
 }
 
-function makeResult(name, category, iterations, totalNs) {
+function benchmark(timer, rounds) {
+  return (name, category, iterations, warmup, ...args) => {
+    const samples = []
+    for (let i = 0; i < rounds; i++) {
+      samples.push(timer(iterations, i === 0 ? warmup : 0, ...args))
+    }
+    return makeResult(name, category, iterations, samples)
+  }
+}
+
+function makeResult(name, category, iterations, samples) {
+  const { median: totalNs, min, max } = summarize(samples)
   const nsPerOp = totalNs / iterations
   const usPerOp = nsPerOp / 1000
   const opsPerSec = nsPerOp > 0 ? 1e9 / nsPerOp : 0
@@ -347,6 +364,10 @@ function makeResult(name, category, iterations, totalNs) {
     name,
     category,
     iterations,
+    rounds: samples.length,
+    median_ns_per_op: Number(nsPerOp.toFixed(2)),
+    min_ns_per_op: Number((min / iterations).toFixed(2)),
+    max_ns_per_op: Number((max / iterations).toFixed(2)),
     ns_per_op: Number(nsPerOp.toFixed(2)),
     us_per_op: Number(usPerOp.toFixed(3)),
     ops_per_sec: Math.round(opsPerSec),
@@ -354,10 +375,11 @@ function makeResult(name, category, iterations, totalNs) {
   }
 }
 
-function median(values) {
+function summarize(values) {
   const sorted = [...values].sort((a, b) => a - b)
   const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+  const median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+  return { median, min: sorted[0], max: sorted.at(-1) }
 }
 
 function measureColdStartup(name, runs, script) {
@@ -379,12 +401,13 @@ function measureColdStartup(name, runs, script) {
     }
     samplesMs.push(Number((ns / 1e6).toFixed(3)))
   }
+  const { median, min, max } = summarize(samplesMs)
   return {
     name,
     runs,
-    median_ms: Number(median(samplesMs).toFixed(3)),
-    min_ms: Math.min(...samplesMs),
-    max_ms: Math.max(...samplesMs),
+    median_ms: Number(median.toFixed(3)),
+    min_ms: min,
+    max_ms: max,
     samples_ms: samplesMs,
   }
 }
@@ -397,7 +420,7 @@ function formatDuration(ns) {
 
 function printTable(report) {
   console.log(
-    `\ndynwinrt JS Generated Benchmark (${report.config.module_format.toUpperCase()}, Node ${report.host.node_version}, ${report.config.iterations} iters, codegen ${report.codegen_ms.toFixed(1)} ms)\n`,
+    `\ndynwinrt JS Generated Benchmark (${report.config.module_format.toUpperCase()}, Node ${report.host.node_version}, median of ${report.config.rounds} rounds × ${report.config.iterations} iters, codegen ${report.codegen_ms.toFixed(1)} ms)\n`,
   )
   const nameWidth = Math.max(
     'Benchmark'.length,
@@ -590,6 +613,9 @@ async function main() {
 
       const N = opts.iterations
       const W = opts.warmup
+      const benchTight = benchmark(timeTight, opts.rounds)
+      const benchChunked = benchmark(timeChunked, opts.rounds)
+      const benchScopedChunked = benchmark(timeScopedChunked, opts.rounds)
       const benchmarks = []
 
       // --- Property getters & methods (no active scope) ---
@@ -734,6 +760,7 @@ async function main() {
         },
         config: {
           iterations: N,
+          rounds: opts.rounds,
           warmup: W,
           startup_runs: opts.startupRuns,
           module_format: opts.moduleFormat,
