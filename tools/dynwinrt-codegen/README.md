@@ -47,6 +47,35 @@ npx dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
   --output .\generated
 ```
 
+## Offline agent context
+
+The CLI embeds [SKILL.md](../../docs/agent-context/skills/dynwinrt/SKILL.md),
+its five references and [llms.txt](../../docs/agent-context/llms.txt).
+The npm package also exposes `@microsoft/dynwinrt-codegen/skill` and
+`@microsoft/dynwinrt-codegen/llms.txt` as file paths for `require.resolve`.
+
+```powershell
+dynwinrt-codegen skill print
+dynwinrt-codegen skill print --file references/errors.md --json
+dynwinrt-codegen skill install --agent all --target-dir . --include-llms --dry-run --json
+```
+
+`print --file` accepts only `SKILL.md` (default), `llms.txt` or an exact
+`references/<name>.md` from the bundle. `--json` includes the selected text
+and a manifest of byte lengths and SHA-256 digests for every file.
+
+`install` writes `SKILL.md` and `references/` under `.agents/skills/dynwinrt/`
+(`agents`, the default, or `codex`), `.github/skills/dynwinrt/` (`copilot`)
+or `.claude/skills/dynwinrt/` (`claude`). `all` selects all three once.
+Paths are relative to `--target-dir` (current directory by default).
+`--include-llms` puts `llms.txt` beside each `SKILL.md` and adjusts its
+relative links for that directory. `skill print --file llms.txt` retains
+the package-relative links and matches the bundled file's digest.
+Identical files are skipped. The workspace may be reached through a junction,
+but links and reparse points beneath `--target-dir` on installation paths are
+rejected. Differing files block the whole plan unless `--force` is given. `--dry-run` validates
+without writing; `writtenFiles` in its JSON receipt lists planned writes.
+
 ## Generate
 
 ```text

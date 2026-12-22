@@ -67,6 +67,12 @@ class ClassificationTests(unittest.TestCase):
                     self.assertTrue(documentation_diff(f"{status}\0{path}\0".encode()))
         self.assertTrue(documentation_diff(b"M\0README.md\0A\0future/new.md\0"))
 
+    def test_packaged_agent_guides_need_full_validation(self):
+        for root in ("docs/agent-context", "bindings/py/python/dynwinrt/_agent_context"):
+            path = f"{root}/skills/dynwinrt/SKILL.md"
+            self.assertFalse(documentation_diff(f"M\0{path}\0".encode()))
+            self.assertFalse(documentation_diff(f"R100\0{path}\0notes.md\0".encode()))
+
     def test_non_markdown_and_mixed_changes_need_full_validation(self):
         for path in (
             "docs/status/generated/classic-com-capability-summary.json",

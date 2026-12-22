@@ -71,7 +71,7 @@ fn check_files(receipt: &Value, dir: &Path) {
 fn capabilities_match_plain_output() {
     let plain = cli().arg("capabilities").output().unwrap();
     let lines = String::from_utf8(plain.stdout).unwrap();
-    assert!(lines.ends_with("inspect\ncapabilities.json\ngenerate.json\n"));
+    assert!(lines.ends_with("inspect\ncapabilities.json\ngenerate.json\nskill\n"));
     let value = json(&cli().args(["capabilities", "--json"]).output().unwrap());
     assert_eq!(
         value["capabilities"],

@@ -19,7 +19,17 @@ if (args[0] === "runtime-dependency") {
   process.exit(0);
 }
 
-if (args[0] === "capabilities") {
+if (args[0] === "capabilities" && args.length === 2 && args[1] === "--json") {
+  const receipt = JSON.parse(execFileSync(exe, args, { encoding: "utf8" }));
+  receipt.codegenVersion = pkg.version;
+  if (!receipt.capabilities.includes("runtime-dependency")) {
+    receipt.capabilities.push("runtime-dependency");
+  }
+  console.log(JSON.stringify(receipt));
+  process.exit(0);
+}
+
+if (args[0] === "capabilities" && args.length === 1) {
   const exeOutput = execFileSync(exe, ["capabilities"], { encoding: "utf8" });
   const capabilities = new Set(
     exeOutput

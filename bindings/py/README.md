@@ -37,6 +37,22 @@ An individual `IReference<T>` is projected as `T | None`; native values,
 `None`, and generated `IReference_*` wrappers are accepted as inputs. Ordinary
 array results keep their reference elements as `IReference_*` wrappers or `None`.
 
+### Bundled agent guides
+
+The runtime includes `llms.txt`, `SKILL.md` and five topic references. Read
+them offline with the standard library, without installing the code generator:
+
+```python
+from importlib.resources import files
+
+context = files("dynwinrt._agent_context")
+print((context / "llms.txt").read_text(encoding="utf-8"))
+print((context / "skills" / "dynwinrt" / "SKILL.md").read_text(encoding="utf-8"))
+```
+
+With `dynwinrt-codegen` installed, use `dynwinrt-codegen skill print` to read
+the skill or `dynwinrt-codegen skill install --dry-run` to preview installation.
+
 ### Nullability in type stubs
 
 WinRT metadata does not record which values can be null, and most APIs raise

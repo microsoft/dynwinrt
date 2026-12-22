@@ -13,6 +13,11 @@ writing a native extension for each API. `dynwinrt-codegen` generates typed
 bindings from `.winmd` metadata, and `dynwinrt` provides the prebuilt native
 runtime that invokes those APIs.
 
+**Coding agents:** Start with the bundled [llms.txt](docs/agent-context/llms.txt)
+or [SKILL.md](docs/agent-context/skills/dynwinrt/SKILL.md).
+`dynwinrt-codegen skill print` reads the skill offline;
+`dynwinrt-codegen skill install --dry-run` previews a project installation.
+
 Codegen reads metadata from the Windows SDK, Windows App SDK, or custom WinRT
 components ahead of time. The generated JavaScript or Python wrappers register
 interface signatures with the shared Rust runtime. The runtime marshals values
