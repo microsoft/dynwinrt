@@ -187,15 +187,18 @@ Live imports use warm `.pyc` files and five fresh processes per probe. Each time
 From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). Use the Python environment with the local wheel installed. The commands rerun the workloads, not the historical revisions.
 
 ```powershell
-$env:DYNWINRT_WIN32_WINMD = 'Q:\.tools\.nuget\packages\microsoft.windows.sdk.win32metadata\71.0.14-preview\Windows.Win32.winmd'
+$cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
+$env:DYNWINRT_WIN32_WINMD = Join-Path $cache 'microsoft.windows.sdk.win32metadata\71.0.14-preview\Windows.Win32.winmd'
 cargo bench -p dynwinrt --bench core_micro
 node benchmarks\js\bench_generated.mjs --module-format cjs --rounds 5 --startup-runs 5
 node benchmarks\js\bench_generated.mjs --module-format esm --rounds 5 --startup-runs 5
 node benchmarks\js\bench_win32.mjs
 python benchmarks\py\bench_generated.py --rounds 5 --startup-runs 5
 python benchmarks\py\bench_com.py
-python benchmarks\py\bench_vs_pywinrt.py dynwinrt --xaml
+python benchmarks\py\bench_vs_pywinrt.py dynwinrt
 ```
+
+Append `--xaml` to the dynwinrt comparison to also run the Perf Wave `FrameworkElement` import probe.
 
 For PyWinRT, run the following in **two separate clean venvs**, selecting one version pair per environment. The comparison script generates Foundation, Devices.Geolocation and Storage.Streams only for dynwinrt.
 

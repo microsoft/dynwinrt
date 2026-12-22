@@ -144,7 +144,7 @@ These are recorded PR measurements against each change’s own baseline, not cum
 Run in PowerShell 7.3+ from the repository root with the SDK installed and the packages above restored. Set `$cache` to your NuGet package directory.
 
 ```powershell
-$cache = 'Q:\.tools\.nuget\packages'
+$cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
 .\benchmarks\codegen\bench_codegen.ps1 -Targets namespaces,win32 -NuGetRoot $cache -Runs 3 -XamlRuns 1 -Warmup 1 -JsonPath "$env:TEMP\windows.json"
 .\benchmarks\codegen\bench_codegen.ps1 -Targets winappsdk -NuGetRoot $cache -Runs 1 -Warmup 1 -JsonPath "$env:TEMP\appsdk.json"
 ```

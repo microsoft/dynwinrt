@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DynWin32, DynWin32Function } from "../../bindings/js/dist/win32-unsafe.js";
+import { resolveCodegenInvocation } from "./codegen.mjs";
 
 function measure(name, call, check) {
   const samples = [];
@@ -29,7 +30,9 @@ try {
   const scope = join(dir, "node_modules", "@microsoft");
   mkdirSync(scope, { recursive: true });
   symlinkSync(resolve("bindings/js"), join(scope, "dynwinrt"), "junction");
-  execFileSync("target/release/dynwinrt-codegen.exe", [
+  const { command, prefixArgs } = resolveCodegenInvocation();
+  execFileSync(command, [
+    ...prefixArgs,
     "generate", "--winmd", winmd, "--output", output, "--class-name",
     "Windows.Win32.System.Threading.Apis,Windows.Win32.System.SystemInformation.Apis",
   ], { stdio: "pipe" });

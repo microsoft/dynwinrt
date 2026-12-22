@@ -11,6 +11,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from bench_generated import resolve_codegen
 from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, from_capsule, project_as
 from dynwinrt.com.abi import co_create_instance, co_get_malloc
 
@@ -31,8 +32,9 @@ def measure(name, call, expected=None):
 
 
 def run(output):
+    codegen, _ = resolve_codegen(None)
     subprocess.run([
-        "target/release/dynwinrt-codegen.exe", "generate", "--lang", "py",
+        *codegen, "generate", "--lang", "py",
         "--winmd", os.environ["DYNWINRT_WIN32_WINMD"], "--output", output,
         "--class-name", "Windows.Win32.System.Com.IStream,Windows.Win32.System.Com.IMalloc,"
         "Windows.Win32.UI.Shell.IShellLinkW,Windows.Win32.UI.Shell.TaskbarList,"

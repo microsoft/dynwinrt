@@ -34,6 +34,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { resolveCodegenInvocation } from './codegen.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -105,7 +106,6 @@ function parseCliArgs() {
     throw new Error(`--module-format must be "cjs" or "esm", got: ${moduleFormat}`)
   }
 
-  const hasEnvCodegen = Object.prototype.hasOwnProperty.call(process.env, 'DYNWINRT_CODEGEN')
   const hasEnvWinmd = Object.prototype.hasOwnProperty.call(process.env, 'DYNWINRT_WINDOWS_WINMD')
 
   return {
@@ -114,8 +114,7 @@ function parseCliArgs() {
     warmup,
     startupRuns,
     moduleFormat,
-    codegen: values.codegen !== undefined ? values.codegen : hasEnvCodegen ? process.env.DYNWINRT_CODEGEN : null,
-    codegenSource: values.codegen !== undefined ? '--codegen' : 'DYNWINRT_CODEGEN',
+    codegen: values.codegen,
     windowsWinmd:
       values.winmd !== undefined ? values.winmd : hasEnvWinmd ? process.env.DYNWINRT_WINDOWS_WINMD : null,
     windowsWinmdSource: values.winmd !== undefined ? '--winmd' : 'DYNWINRT_WINDOWS_WINMD',
@@ -138,44 +137,6 @@ function resolveWindowsWinmd(explicitPath, sourceLabel) {
     throw new Error(`Configured ${sourceLabel} does not exist or is not a file: ${resolved}`)
   }
   return resolved
-}
-
-function resolveCargoTargetRoot() {
-  const configured = process.env.CARGO_TARGET_DIR
-  if (configured && configured.trim() !== '') {
-    return path.isAbsolute(configured) ? configured : path.resolve(REPO_ROOT, configured)
-  }
-  return path.join(REPO_ROOT, 'target')
-}
-
-function resolveCodegenInvocation(explicitPath, sourceLabel) {
-  if (explicitPath !== null) {
-    if (typeof explicitPath !== 'string' || explicitPath.trim() === '') {
-      throw new Error(`Configured ${sourceLabel} is empty.`)
-    }
-    const resolved = path.resolve(explicitPath)
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new Error(`Configured ${sourceLabel} executable not found: ${resolved}`)
-    }
-    return { command: resolved, prefixArgs: [], label: resolved }
-  }
-
-  const targetRoot = resolveCargoTargetRoot()
-  const candidates = [
-    path.join(targetRoot, 'release', 'dynwinrt-codegen.exe'),
-    path.join(targetRoot, 'debug', 'dynwinrt-codegen.exe'),
-  ]
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return { command: candidate, prefixArgs: [], label: candidate }
-    }
-  }
-
-  return {
-    command: 'cargo',
-    prefixArgs: ['run', '-p', 'dynwinrt-codegen', '--release', '--quiet', '--'],
-    label: 'cargo run -p dynwinrt-codegen --release',
-  }
 }
 
 function resolveRuntimePath(explicitRuntime) {
@@ -466,7 +427,7 @@ function printTable(report) {
 async function main() {
   const opts = parseCliArgs()
   const windowsWinmd = resolveWindowsWinmd(opts.windowsWinmd, opts.windowsWinmdSource)
-  const codegen = resolveCodegenInvocation(opts.codegen, opts.codegenSource)
+  const codegen = resolveCodegenInvocation(opts.codegen)
   const runtimePath = resolveRuntimePath(opts.runtime)
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dynwinrt-bench-js-'))

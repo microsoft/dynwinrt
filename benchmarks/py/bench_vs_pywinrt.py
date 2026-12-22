@@ -13,10 +13,12 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from bench_generated import resolve_codegen
+
 
 def generate(codegen, namespaces, output):
     proc = subprocess.run(
-        [codegen, "generate", "--lang", "py", "--namespace", namespaces, "--output", output],
+        [*codegen, "generate", "--lang", "py", "--namespace", namespaces, "--output", output],
         capture_output=True,
     )
     if proc.returncode:
@@ -39,8 +41,9 @@ def cold_import(statement, cwd, runs):
 def compare(args, directory):
     is_dynwinrt = args.backend == "dynwinrt"
     if is_dynwinrt:
+        codegen, _ = resolve_codegen(args.codegen)
         generate(
-            args.codegen,
+            codegen,
             "Windows.Foundation,Windows.Devices.Geolocation,Windows.Storage.Streams",
             directory / "bench_pkg",
         )
@@ -132,7 +135,7 @@ def compare(args, directory):
     }
     if args.xaml:
         xaml = directory / "xaml_pkg"
-        generate(args.codegen, "Windows.UI.Xaml", xaml)
+        generate(codegen, "Windows.UI.Xaml", xaml)
         imports["FrameworkElement"] = cold_import(
             "from xaml_pkg.windows.ui.xaml import FrameworkElement", xaml / "src", args.startup_runs
         )
@@ -146,7 +149,7 @@ def compare(args, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=["dynwinrt", "pywinrt"])
-    parser.add_argument("--codegen", type=Path, default=Path("target/release/dynwinrt-codegen.exe"))
+    parser.add_argument("--codegen", help="Path to dynwinrt-codegen executable (or DYNWINRT_CODEGEN)")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=10_000)
     parser.add_argument("--warmup", type=int, default=500)
