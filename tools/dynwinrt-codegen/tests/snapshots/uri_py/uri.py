@@ -60,7 +60,7 @@ def _get_IUriRuntimeClassFactory():
         )
     return _c_IUriRuntimeClassFactory
 
-_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory)
+_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory)
 
 _c_IUriEscapeStatics = None
 _s_IUriEscapeStatics = [None] * 8
@@ -75,7 +75,7 @@ def _get_IUriEscapeStatics():
         )
     return _c_IUriEscapeStatics
 
-_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics)
+_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics, 'Windows.Foundation.Uri', IID_IUriEscapeStatics)
 
 _c_IUriRuntimeClassWithAbsoluteCanonicalUri = None
 _s_IUriRuntimeClassWithAbsoluteCanonicalUri = [None] * 8
@@ -150,35 +150,19 @@ class Uri(_RuntimeClassBase):
 
     @staticmethod
     def create_uri(uri: str) -> 'Uri':
-        _factory = Uri._get_f_IUriRuntimeClassFactory()
-        try:
-            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[6] or _m_IUriRuntimeClassFactory(6)).invoke_hstring(_factory, uri), full_name='Windows.Foundation.Uri')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[6] or _m_IUriRuntimeClassFactory(6)).invoke_hstring(uri), full_name='Windows.Foundation.Uri')
 
     @staticmethod
     def create_with_relative_uri(base_uri: str, relative_uri: str) -> 'Uri':
-        _factory = Uri._get_f_IUriRuntimeClassFactory()
-        try:
-            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[7] or _m_IUriRuntimeClassFactory(7)).invoke_2_hstring(_factory, base_uri, relative_uri), full_name='Windows.Foundation.Uri')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[7] or _m_IUriRuntimeClassFactory(7)).invoke_2_hstring(base_uri, relative_uri), full_name='Windows.Foundation.Uri')
 
     @staticmethod
     def unescape_component(to_unescape: str) -> str:
-        _factory = Uri._get_s_IUriEscapeStatics()
-        try:
-            return (_s_IUriEscapeStatics[6] or _m_IUriEscapeStatics(6)).invoke_hstring_to_str(_factory, to_unescape)
-        finally:
-            _factory.release()
+        return (_s_IUriEscapeStatics[6] or _m_IUriEscapeStatics(6)).invoke_hstring_to_str(to_unescape)
 
     @staticmethod
     def escape_component(to_escape: str) -> str:
-        _factory = Uri._get_s_IUriEscapeStatics()
-        try:
-            return (_s_IUriEscapeStatics[7] or _m_IUriEscapeStatics(7)).invoke_hstring_to_str(_factory, to_escape)
-        finally:
-            _factory.release()
+        return (_s_IUriEscapeStatics[7] or _m_IUriEscapeStatics(7)).invoke_hstring_to_str(to_escape)
 
     @_property
     def absolute_uri(self) -> str:

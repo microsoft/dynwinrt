@@ -333,7 +333,8 @@ pub fn generate_runtime_support_module_with_composable_overrides(
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = format!(
-        "{HEADER}import dynwinrt as _rt
+        "{HEADER}from __future__ import annotations
+import dynwinrt as _rt
 
 _require = getattr(_rt, '_require_runtime_contract', None)
 if not callable(_require):
@@ -377,15 +378,52 @@ _require({}, {}, ({required_caps}))
     // not the binder's local class variables or optional native fallback union.
     out.push_str(
         r#"
+from typing import Any as _Any
+from dynwinrt import _projection_v1 as _projection
+from dynwinrt._projection_v1 import _dynwinrt_make_slot_getter as _instance_slots
+
+class _LegacyFactoryMethod:
+    def __init__(self, method: _Any, class_name: str, iid: WinGUID) -> None:
+        self.method = method
+        self.class_name = class_name
+        self.iid = iid
+
+    def __getattr__(self, name: str) -> Callable[..., _Any]:
+        call = getattr(self.method, name)
+        def invoke(*args: _Any) -> _Any:
+            factory = _dynwinrt_cached_factory(self.class_name, self.iid)
+            try:
+                return call(factory, *args)
+            finally:
+                factory.release()
+        return invoke
+
+def _dynwinrt_make_slot_getter(slots: _Any, getter: Callable[[], DynWinRTType],
+                               class_name: str | None = None, iid: WinGUID | None = None) -> Callable[[int], _Any]:
+    if class_name is None or iid is None:
+        return _instance_slots(slots, getter)
+
+    make = getattr(_projection, "_dynwinrt_make_factory_slot_getter", None)
+    if make is not None and hasattr(getattr(_rt, "DynWinRTMethodHandle", None), "bind_factory"):
+        result: Callable[[int], _Any] = make(slots, getter, class_name, iid)
+        return result
+
+    def get_slot(slot: int) -> _Any:
+        handle = slots[slot] if isinstance(slots, list) else slots.get(slot)
+        if handle is None:
+            method = _dynwinrt_bind_method(getter().method(slot))
+            handle = _LegacyFactoryMethod(method, class_name, iid)
+            slots[slot] = handle
+        return handle
+    return get_slot
+
 if TYPE_CHECKING:
     from dynwinrt._projection_v1 import (
-        _SlotFactory, _SharedSlotFactory, _ProjectedBase, _RuntimeClassBase,
+        _SharedSlotFactory, _ProjectedBase, _RuntimeClassBase,
         _InterfaceBase, _UnsupportedInterfaceBase, _ImplementableInterfaceBase,
     )
-    _dynwinrt_make_slot_getter: _SlotFactory
     _dynwinrt_make_shared_slot_getter: _SharedSlotFactory
 else:
-    from dynwinrt._projection_v1 import _dynwinrt_make_slot_getter
 "#,
     );
     for (local, member) in DYNAMIC_BINDINGS {

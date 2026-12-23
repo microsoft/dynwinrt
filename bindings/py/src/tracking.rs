@@ -1040,6 +1040,22 @@ impl NativeWeakRegistry {
 // Fast Rust native-owner tracking entrypoints
 // ======================================================================
 
+/// Fused calls have no temporary factory to track before native side effects.
+#[inline]
+pub(crate) fn preflight_active_scope_owner(py: Python<'_>) -> PyResult<()> {
+    if ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    if let Some(scope) = get_active_scope(py)?
+        && let Ok(refs) = scope.getattr(intern!(py, "_native_refs"))
+        && let Ok(reg) = refs.cast::<NativeWeakRegistry>()
+        && reg.get().is_active()
+    {
+        reg.get().require_owner_thread("track values in")?;
+    }
+    Ok(())
+}
+
 /// Hot-path tracking for freshly created `DynWinRTValue` instances (zero Python frames).
 pub(crate) fn track_fresh_dynwinrt_value(
     py: Python<'_>,

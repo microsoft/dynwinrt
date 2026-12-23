@@ -1764,6 +1764,7 @@ pub(crate) fn py_generate_interface_registration(
     var_name: &str,
     symbol_name: &str,
     context: &PythonProjectionContext,
+    factory_class: Option<&str>,
 ) -> String {
     let base = py_interface_reg_base(var_name);
     let cache_var = format!("_c_{base}");
@@ -1806,8 +1807,11 @@ pub(crate) fn py_generate_interface_registration(
         out.push_str("        )\n");
     }
     out.push_str(&format!("    return {cache_var}\n\n"));
+    let binding = factory_class
+        .map(|name| format!(", '{name}', IID_{symbol_name}"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "{method_fn} = {make_slot}({slots_var}, {get_fn})\n"
+        "{method_fn} = {make_slot}({slots_var}, {get_fn}{binding})\n"
     ));
     out
 }

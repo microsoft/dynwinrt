@@ -1712,6 +1712,14 @@ same path while WinUI pumps messages, and worker threads can use
 `DynWinRTMethodHandle.invoke_detached()` remains available as a
 backward-compatible alias for `invoke()`.
 
+Generated static methods and non-composable factories use
+`method.bind_factory(class_name, iid)`. The returned `DynWinRTFactoryMethodHandle`
+takes the same arguments as the corresponding invocation or property accessor
+without the receiver. It stores only method metadata, the class name and IID.
+Each call borrows the factory from the calling thread's apartment cache while
+the GIL is released. The handle can outlive a `RoApartment` without keeping its
+factory alive. Composable constructors still use an explicit factory receiver.
+
 Use a projection lifetime scope for deterministic early cleanup inside the COM
 apartment:
 

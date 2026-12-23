@@ -469,6 +469,35 @@ bound = rt._dynwinrt_bind_method(native)
 assert bound is native, "P5 method handle must bypass fallback wrapper"
 bound2 = rt._dynwinrt_bind_method(FullP5Handle())
 assert type(bound2) is FullP5Handle
+
+# A legacy wheel has neither bind_factory nor a factory slot helper.
+def legacy_call(factory, arg):
+    assert factory.tag == "cast:base_factory:Test.Widget:IID_X"
+    if arg < 0:
+        raise ValueError("bad argument")
+    return arg
+
+native.invoke_i32 = legacy_call
+reg = types.SimpleNamespace(method=lambda slot: native)
+slots = [None] * 7
+get = rt._dynwinrt_make_slot_getter(slots, lambda: reg, "Test.Widget", "IID_X")
+releases.clear()
+assert get(6).invoke_i32(42) == 42
+try:
+    slots[6].invoke_i32(-1)
+    raise AssertionError("expected invocation failure")
+except ValueError as exc:
+    assert str(exc) == "bad argument"
+assert releases.count("cast:base_factory:Test.Widget:IID_X") == 2
+
+calls = []
+bound = object()
+stub.DynWinRTMethodHandle = FullP5Handle
+FullP5Handle.bind_factory = lambda self, cls, iid: calls.append((cls, iid)) or bound
+for slots in ([None] * 7, {{}}):
+    get = rt._dynwinrt_make_slot_getter(slots, lambda: reg, "Test.Widget", "IID_X")
+    assert get(6) is slots[6] is get(6) is bound
+assert calls == [("Test.Widget", "IID_X")] * 2
 "#,
         root = fixture.0.display(),
     );
