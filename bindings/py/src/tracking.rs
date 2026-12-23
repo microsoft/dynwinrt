@@ -1338,18 +1338,33 @@ fn current_projection_scope_token(py: Python<'_>) -> PyResult<u64> {
 }
 
 #[inline]
+fn is_direct_native_owner(obj: &Bound<'_, PyAny>) -> bool {
+    // These final pyclasses have no instance dict or projected owner slots.
+    obj.is_exact_instance_of::<DynWinRTValue>()
+        || obj.is_exact_instance_of::<DynWinRTArray>()
+        || obj.is_exact_instance_of::<DynWinRTStruct>()
+        || obj.is_exact_instance_of::<DynWinRtElementFactory>()
+}
+
+#[inline]
 fn is_releasable_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if obj.is_instance_of::<DynWinRTValue>()
-        || obj.is_instance_of::<DynWinRTArray>()
-        || obj.is_instance_of::<DynWinRTStruct>()
-        || obj.is_instance_of::<DynWinRtElementFactory>()
-    {
+    if is_direct_native_owner(obj) {
         return Ok(true);
     }
     Ok(get_optional_attr(py, obj, intern!(py, "release"))?.is_some_and(|attr| attr.is_callable()))
 }
 
 fn collect_projected_native_values<'py>(
+    py: Python<'py>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<[Option<Bound<'py, PyAny>>; 4]> {
+    if is_direct_native_owner(value) {
+        return Ok([Some(value.clone()), None, None, None]);
+    }
+    collect_wrapper_native_values(py, value)
+}
+
+fn collect_wrapper_native_values<'py>(
     py: Python<'py>,
     value: &Bound<'py, PyAny>,
 ) -> PyResult<[Option<Bound<'py, PyAny>>; 4]> {
@@ -1381,8 +1396,11 @@ fn collect_projected_native_values<'py>(
 
 #[pyfunction]
 pub(crate) fn release_projected(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if is_direct_native_owner(value) {
+        return release_apartment_owner_obj(py, value);
+    }
     // Keep the entire snapshot alive across reentrant Python release callbacks.
-    let natives = collect_projected_native_values(py, value)?;
+    let natives = collect_wrapper_native_values(py, value)?;
     if natives[0].is_none() {
         return Err(PyTypeError::new_err(
             "release_projected requires a generated projected wrapper.",

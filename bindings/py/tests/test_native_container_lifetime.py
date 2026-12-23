@@ -748,6 +748,7 @@ with RoApartment(1):
         alias = owner.to_value().cast(element_factory)
         if early:
             release_projected(SimpleNamespace(_element_factory_implementation=owner))
+            release_projected(owner)
             typ.method(7).invoke(alias, [alias])
             assert calls == ['recycled'], 'owner release disconnected an independent alias'
     else:

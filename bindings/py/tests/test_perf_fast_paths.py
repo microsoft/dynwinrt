@@ -872,19 +872,21 @@ def test_release_projected_propagates_lookup_and_release_errors():
         dw.release_projected(SimpleNamespace(_obj=None, release=False))
 
 
-def test_release_projected_native_owners_and_direct_fallback_are_idempotent():
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_release_projected_native_owners_are_idempotent(wrapped):
     value = DynWinRTValue.from_i32(42)
     array = DynWinRTArray.from_string_values(["item"])
     struct = DynWinRTStruct.create(
         DynWinRTType.struct_type("Tests.ReleaseStruct", [DynWinRTType.i32_type()])
     )
-    wrapper = SimpleNamespace(_obj=value, _collection_obj=array, _observable_obj=struct)
-    dw.release_projected(wrapper)
+    targets = (
+        [SimpleNamespace(_obj=value, _collection_obj=array, _observable_obj=struct)]
+        if wrapped else [value, array, struct]
+    )
+    for target in targets:
+        dw.release_projected(target)
+        dw.release_projected(target)
     assert value.is_released() and array.is_released() and struct.is_released()
-    dw.release_projected(wrapper)
-    direct = DynWinRTValue.from_i32(1)
-    dw.release_projected(direct)
-    assert direct.is_released()
 
 
 def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
