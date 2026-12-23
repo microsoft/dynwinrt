@@ -279,8 +279,21 @@ pub(crate) fn generate_class_with_plan<'a>(
             if seen_lazy_regs.insert(reg_var.clone()) {
                 lazy_reg_entries.push((reg_var.clone(), py_interface_get_fn(&reg_var)));
             }
+            let bind_factory = class
+                .static_interfaces
+                .iter()
+                .any(|i| std::ptr::eq(i, iface))
+                || (class
+                    .factory_interfaces
+                    .iter()
+                    .any(|i| std::ptr::eq(i, iface))
+                    && !super::super::method::is_composition_factory(class, iface));
             body.push_str(&py_generate_interface_registration(
-                iface, &reg_var, &symbol, context,
+                iface,
+                &reg_var,
+                &symbol,
+                context,
+                bind_factory.then_some(&class.full_name),
             ));
             body.push('\n');
         }
@@ -475,9 +488,7 @@ pub(crate) fn generate_class_with_plan<'a>(
         );
     }
 
-    // Resolve activation factories via the thread-local apartment-scoped cache.
-    // Returned handles are fresh owned DynWinRTValues released per call so no
-    // COM factory can outlive the thread's RoApartment or crash WinUI shutdown.
+    // Keep explicit factory access for composition and existing callers.
     let cached_factory = context.support_symbol_reference(PythonSupportSymbol::CachedFactory);
     let mut declared: HashSet<String> = HashSet::new();
     for iface in &class.factory_interfaces {

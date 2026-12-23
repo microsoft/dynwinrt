@@ -1788,6 +1788,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::StringCollectionReader>()?;
         m.add_class::<super::runtime::DynWinRTMethodSig>()?;
         m.add_class::<super::runtime::DynWinRTMethodHandle>()?;
+        m.add_class::<super::runtime::DynWinRTFactoryMethodHandle>()?;
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;
         m.add_class::<super::runtime::DynWinRTCompositionOwner>()?;
         m.add_class::<super::runtime::DynWinRTXamlRegistration>()?;

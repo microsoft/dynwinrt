@@ -45,7 +45,7 @@ def _get_IWwwFormUrlDecoderRuntimeClassFactory():
         )
     return _c_IWwwFormUrlDecoderRuntimeClassFactory
 
-_m_IWwwFormUrlDecoderRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IWwwFormUrlDecoderRuntimeClassFactory, _get_IWwwFormUrlDecoderRuntimeClassFactory)
+_m_IWwwFormUrlDecoderRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IWwwFormUrlDecoderRuntimeClassFactory, _get_IWwwFormUrlDecoderRuntimeClassFactory, 'Windows.Foundation.WwwFormUrlDecoder', IID_IWwwFormUrlDecoderRuntimeClassFactory)
 
 _c_IVectorView_IWwwFormUrlDecoderEntry = None
 _s_IVectorView_IWwwFormUrlDecoderEntry = [None] * 10
@@ -115,11 +115,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
 
     @staticmethod
     def create_www_form_url_decoder(query: str) -> 'WwwFormUrlDecoder':
-        _factory = WwwFormUrlDecoder._get_f_IWwwFormUrlDecoderRuntimeClassFactory()
-        try:
-            return WwwFormUrlDecoder._from_native_exact((_s_IWwwFormUrlDecoderRuntimeClassFactory[6] or _m_IWwwFormUrlDecoderRuntimeClassFactory(6)).invoke_hstring(_factory, query))
-        finally:
-            _factory.release()
+        return WwwFormUrlDecoder._from_native_exact((_s_IWwwFormUrlDecoderRuntimeClassFactory[6] or _m_IWwwFormUrlDecoderRuntimeClassFactory(6)).invoke_hstring(query))
 
     def get_first_value_by_name(self, name: str) -> str:
         return (_s_IWwwFormUrlDecoderRuntimeClass[6] or _m_IWwwFormUrlDecoderRuntimeClass(6)).invoke_hstring_to_str(self._obj, name)

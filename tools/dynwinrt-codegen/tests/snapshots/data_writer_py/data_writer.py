@@ -77,7 +77,7 @@ def _get_IDataWriterFactory():
         )
     return _c_IDataWriterFactory
 
-_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory)
+_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory, 'Windows.Storage.Streams.DataWriter', IID_IDataWriterFactory)
 
 _c_IClosable = None
 _s_IClosable = [None] * 7
@@ -171,11 +171,7 @@ class DataWriter(_RuntimeClassBase):
 
     @staticmethod
     def create_data_writer(output_stream: 'IOutputStream') -> 'DataWriter':
-        _factory = DataWriter._get_f_IDataWriterFactory()
-        try:
-            return _dynwinrt_exact_wrap(DataWriter, (_s_IDataWriterFactory[6] or _m_IDataWriterFactory(6)).invoke_obj(_factory, getattr(output_stream, '_obj', output_stream)), closable=True, full_name='Windows.Storage.Streams.DataWriter')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(DataWriter, (_s_IDataWriterFactory[6] or _m_IDataWriterFactory(6)).invoke_obj(getattr(output_stream, '_obj', output_stream)), closable=True, full_name='Windows.Storage.Streams.DataWriter')
 
     @_property
     def unstored_buffer_length(self) -> int:

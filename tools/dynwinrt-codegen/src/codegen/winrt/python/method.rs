@@ -422,12 +422,14 @@ struct BuiltCall {
 fn build_method_call(
     method_accessor: &SlotAccessor,
     method: &MethodMeta,
-    obj_expr: &str,
+    receiver: Option<&str>,
     args_expr: &str,
     cast_iid_expr: Option<&str>,
     context: &PythonProjectionContext,
     allow_direct_return: bool,
 ) -> BuiltCall {
+    let obj_expr = receiver.unwrap_or_default();
+    let prefix = receiver.map(|obj| format!("{obj}, ")).unwrap_or_default();
     let slot_call = method_accessor.call(method.vtable_index);
     let multi = py_method_abi_output_count(method) > 1;
     let has_only_in_params = method
@@ -442,8 +444,7 @@ fn build_method_call(
                     if let Some((getter, on_iid)) = fast_getter_methods(return_type) {
                         if let Some(iid_expr) = cast_iid_expr {
                             if let Some(on_iid_name) = on_iid {
-                                let raw =
-                                    format!("{slot_call}.{on_iid_name}({obj_expr}, {iid_expr})");
+                                let raw = format!("{slot_call}.{on_iid_name}({prefix}{iid_expr})");
                                 if getter != "get_obj" && allow_direct_return {
                                     return BuiltCall {
                                         expr: wrap_fast_getter_direct_result(
@@ -490,15 +491,13 @@ fn build_method_call(
                                 if allow_direct_return && matches!(return_type, TypeMeta::String) {
                                     return BuiltCall {
                                         expr: format!(
-                                            "{slot_call}.invoke_hstring_to_str({obj_expr}, {p0_name})"
+                                            "{slot_call}.invoke_hstring_to_str({prefix}{p0_name})"
                                         ),
                                         direct_return: true,
                                     };
                                 }
                                 return BuiltCall {
-                                    expr: format!(
-                                        "{slot_call}.invoke_hstring({obj_expr}, {p0_name})"
-                                    ),
+                                    expr: format!("{slot_call}.invoke_hstring({prefix}{p0_name})"),
                                     direct_return: false,
                                 };
                             }
@@ -509,7 +508,7 @@ fn build_method_call(
                                     p0_name
                                 };
                                 return BuiltCall {
-                                    expr: format!("{slot_call}.invoke_i32({obj_expr}, {arg})"),
+                                    expr: format!("{slot_call}.invoke_i32({prefix}{arg})"),
                                     direct_return: false,
                                 };
                             }
@@ -520,19 +519,19 @@ fn build_method_call(
                                     p0_name
                                 };
                                 return BuiltCall {
-                                    expr: format!("{slot_call}.invoke_u32({obj_expr}, {arg})"),
+                                    expr: format!("{slot_call}.invoke_u32({prefix}{arg})"),
                                     direct_return: false,
                                 };
                             }
                             TypeMeta::F64 => {
                                 return BuiltCall {
-                                    expr: format!("{slot_call}.invoke_f64({obj_expr}, {p0_name})"),
+                                    expr: format!("{slot_call}.invoke_f64({prefix}{p0_name})"),
                                     direct_return: false,
                                 };
                             }
                             TypeMeta::Bool => {
                                 return BuiltCall {
-                                    expr: format!("{slot_call}.invoke_bool({obj_expr}, {p0_name})"),
+                                    expr: format!("{slot_call}.invoke_bool({prefix}{p0_name})"),
                                     direct_return: false,
                                 };
                             }
@@ -543,13 +542,13 @@ fn build_method_call(
                         if allow_direct_return && matches!(return_type, TypeMeta::Bool) {
                             return BuiltCall {
                                 expr: format!(
-                                    "{slot_call}.invoke_obj_to_bool({obj_expr}, {args_expr})"
+                                    "{slot_call}.invoke_obj_to_bool({prefix}{args_expr})"
                                 ),
                                 direct_return: true,
                             };
                         }
                         return BuiltCall {
-                            expr: format!("{slot_call}.invoke_obj({obj_expr}, {args_expr})"),
+                            expr: format!("{slot_call}.invoke_obj({prefix}{args_expr})"),
                             direct_return: false,
                         };
                     }
@@ -563,9 +562,7 @@ fn build_method_call(
                     let p0_name = to_snake_case(&p0.name);
                     let p1_name = to_snake_case(&p1.name);
                     return BuiltCall {
-                        expr: format!(
-                            "{slot_call}.invoke_2_hstring({obj_expr}, {p0_name}, {p1_name})"
-                        ),
+                        expr: format!("{slot_call}.invoke_2_hstring({prefix}{p0_name}, {p1_name})"),
                         direct_return: false,
                     };
                 }
@@ -586,13 +583,13 @@ fn build_method_call(
                     p0_name
                 };
                 return BuiltCall {
-                    expr: format!("{slot_call}.{setter}({obj_expr}, {arg})"),
+                    expr: format!("{slot_call}.{setter}({prefix}{arg})"),
                     direct_return: false,
                 };
             }
             if is_com_object_type(&p0.typ) {
                 return BuiltCall {
-                    expr: format!("{slot_call}.set_obj({obj_expr}, {args_expr})"),
+                    expr: format!("{slot_call}.set_obj({prefix}{args_expr})"),
                     direct_return: false,
                 };
             }
@@ -602,15 +599,13 @@ fn build_method_call(
     let expr = if let Some(iid_expr) = cast_iid_expr {
         let invoke_iid = context.support_symbol_reference(PythonSupportSymbol::InvokeIid);
         if multi {
-            format!(
-                "{invoke_iid}({obj_expr}, {iid_expr}, {slot_call}, [{args_expr}], invoke_all=True)"
-            )
+            format!("{invoke_iid}({prefix}{iid_expr}, {slot_call}, [{args_expr}], invoke_all=True)")
         } else {
-            format!("{invoke_iid}({obj_expr}, {iid_expr}, {slot_call}, [{args_expr}])")
+            format!("{invoke_iid}({prefix}{iid_expr}, {slot_call}, [{args_expr}])")
         }
     } else {
         let invoke = if multi { "invoke_all" } else { "invoke" };
-        format!("{slot_call}.{invoke}({obj_expr}, [{args_expr}])")
+        format!("{slot_call}.{invoke}({prefix}[{args_expr}])")
     };
     BuiltCall {
         expr,
@@ -726,6 +721,18 @@ fn is_exact_sealed_factory(
     )
 }
 
+pub(crate) fn is_composition_factory(class: &ClassMeta, iface: &InterfaceMeta) -> bool {
+    use crate::meta::ConstructorKind;
+    class.constructors.iter().any(|ctor| {
+        matches!(
+            ctor.kind,
+            ConstructorKind::PublicComposition | ConstructorKind::ProtectedComposition
+        ) && ctor.factory_interface.as_ref().is_some_and(|factory| {
+            factory.name == iface.name && factory.namespace == iface.namespace
+        })
+    })
+}
+
 fn pick_factory_local(in_params: &[&crate::meta::ParamMeta]) -> &'static str {
     if in_params
         .iter()
@@ -815,12 +822,13 @@ fn generate_factory_method_invoke_named(
         py_build_method_args_expr(method, context, None, CollectionInputContract::General);
     let iface_symbol = context.reference_name(&iface.type_identity());
     let factory_var = pick_factory_local(&in_params);
+    let composed = is_composition_factory(class, iface);
     let factory_call = format!("{}._get_f_{iface_symbol}()", context.class_name(class));
     let method_accessor = SlotAccessor::for_local(iface, &context.registration_symbol(iface));
     let call = build_method_call(
         &method_accessor,
         method,
-        factory_var,
+        composed.then_some(factory_var),
         &args_expr,
         None,
         context,
@@ -847,9 +855,14 @@ fn generate_factory_method_invoke_named(
     };
     let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
     emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
-        out.push_str(&format!("{indent}{factory_var} = {factory_call}\n"));
-        out.push_str(&format!("{indent}try:\n"));
-        let inner_indent = format!("{indent}    ");
+        let inner_indent = if composed {
+            out.push_str(&format!(
+                "{indent}{factory_var} = {factory_call}\n{indent}try:\n"
+            ));
+            format!("{indent}    ")
+        } else {
+            indent.to_owned()
+        };
         let result_expr = if py_method_abi_output_count(method) > 1 {
             out.push_str(&format!("{inner_indent}_results = {}\n", call.expr));
             format!("_results[{}]", py_method_abi_output_count(method) - 1)
@@ -893,8 +906,11 @@ fn generate_factory_method_invoke_named(
                 )
             };
         out.push_str(&format!("{inner_indent}return {result_expr}\n"));
-        out.push_str(&format!("{indent}finally:\n"));
-        out.push_str(&format!("{inner_indent}{factory_var}.release()\n"));
+        if composed {
+            out.push_str(&format!(
+                "{indent}finally:\n{inner_indent}{factory_var}.release()\n"
+            ));
+        }
     });
     out
 }
@@ -916,7 +932,7 @@ pub(crate) fn generate_static_method_invoke(
 }
 
 fn generate_static_method_invoke_named(
-    class: &ClassMeta,
+    _class: &ClassMeta,
     iface: &InterfaceMeta,
     method: &MethodMeta,
     context: &PythonProjectionContext,
@@ -929,15 +945,7 @@ fn generate_static_method_invoke_named(
     let py_return = py_method_return_type(method, AnnotationSurface::Runtime, context);
 
     let mut out = String::new();
-    let iface_symbol = context.reference_name(&iface.type_identity());
-
-    let statics_call = format!(
-        "{cls}._get_s_{iface}()",
-        cls = context.class_name(class),
-        iface = iface_symbol
-    );
     let method_accessor = SlotAccessor::for_local(iface, &context.registration_symbol(iface));
-    let factory_var = pick_factory_local(&in_params);
 
     // Static property getter
     if method.is_property_getter && in_params.is_empty() {
@@ -952,20 +960,8 @@ fn generate_static_method_invoke_named(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        let call = build_method_call(
-            &method_accessor,
-            method,
-            factory_var,
-            "",
-            None,
-            context,
-            true,
-        );
-        out.push_str(&format!("        {factory_var} = {statics_call}\n"));
-        out.push_str("        try:\n");
-        emit_method_result_with_indent(&mut out, "            ", &call, method, context);
-        out.push_str("        finally:\n");
-        out.push_str(&format!("            {factory_var}.release()\n"));
+        let call = build_method_call(&method_accessor, method, None, "", None, context, true);
+        emit_method_result_with_indent(&mut out, "        ", &call, method, context);
     } else {
         out.push_str("    @staticmethod\n");
         out.push_str(&format_method_deprecation(context, method, deprecation));
@@ -988,7 +984,7 @@ fn generate_static_method_invoke_named(
         let call = build_method_call(
             &method_accessor,
             method,
-            factory_var,
+            None,
             &args_expr,
             None,
             context,
@@ -996,12 +992,7 @@ fn generate_static_method_invoke_named(
         );
         let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
         emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
-            out.push_str(&format!("{indent}{factory_var} = {statics_call}\n"));
-            out.push_str(&format!("{indent}try:\n"));
-            let inner_indent = format!("{indent}    ");
-            emit_method_result_with_indent(out, &inner_indent, &call, method, context);
-            out.push_str(&format!("{indent}finally:\n"));
-            out.push_str(&format!("{inner_indent}{factory_var}.release()\n"));
+            emit_method_result_with_indent(out, indent, &call, method, context);
         });
     }
     out
@@ -1462,7 +1453,7 @@ fn generate_method_body_with_deprecation(
         let call = build_method_call(
             method_accessor,
             method,
-            obj_expr,
+            Some(obj_expr),
             "",
             cast_iid_expr,
             context,
@@ -1562,7 +1553,7 @@ fn generate_method_body_with_deprecation(
         let call = build_method_call(
             method_accessor,
             method,
-            obj_expr,
+            Some(obj_expr),
             &args_expr,
             cast_iid_expr,
             context,

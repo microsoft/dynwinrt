@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import subprocess
@@ -399,6 +400,80 @@ def test_fast_getters_setters_typed_invokes_and_on_iid_against_real_winrt():
 
         pv_obj = pv_statics_t.method(19).invoke_obj(pv_fac, u1)
         assert pv_obj.identity_raw() == u1.identity_raw()
+
+        def bind(slot):
+            return pv_statics_t.method(slot).bind_factory(
+                "Windows.Foundation.PropertyValue", IID_IPROPERTY_VALUE_STATICS
+            )
+
+        assert bind(6).get_obj().is_null()
+        assert dw.unbox_object(bind(10).invoke_i32(-42)) == -42
+        assert dw.unbox_object(bind(11).invoke_u32(3_000_000_000)) == 3_000_000_000
+        assert dw.unbox_object(bind(15).invoke_f64(3.25)) == 3.25
+        assert dw.unbox_object(bind(17).invoke_bool(True)) is True
+        assert bind(19).invoke_obj(u1).identity_raw() == u1.identity_raw()
+        value = DynWinRTValue.from_i64(1 << 40)
+        assert dw.unbox_object(bind(12).invoke([value])) == 1 << 40
+        result, = bind(12).invoke_all([value])
+        assert dw.unbox_object(result) == 1 << 40
+        value.release()
+        with pytest.raises(RuntimeError, match="released"):
+            bind(12).invoke([value])
+
+        create = uri_fac_t.method(6).bind_factory("Windows.Foundation.Uri", IID_IURI_FACTORY)
+        relative = uri_fac_t.method(7).bind_factory("Windows.Foundation.Uri", IID_IURI_FACTORY)
+        one = create.invoke_hstring("https://example.com/a/b").cast(IID_IURI)
+        two = relative.invoke_2_hstring("https://example.com/a/", "b").cast(IID_IURI)
+        assert uri_t.method(21).invoke_obj_to_bool(one, two)
+        with pytest.raises(RuntimeError, match="does not match"):
+            uri_fac_t.method(6).bind_factory("Windows.Foundation.Uri", IID_IURI_ESCAPE_STATICS)
+
+
+def test_bound_factory_validates_accessor_signatures_before_dispatch():
+    iid = WinGUID.parse("9f1d091b-d586-4913-9b6a-a9bd2dc12874")
+    currency = DynWinRTType.register_interface("ICurrencyIdentifiersStatics", iid).add_method(
+        "get_AED", DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+    ).method(6).bind_factory("Windows.Globalization.CurrencyIdentifiers", iid)
+    with RoApartment():
+        assert currency.get_string() == "AED"
+        for suffix in ("i32", "u32", "i64", "u64", "f32", "f64", "bool", "obj"):
+            with pytest.raises(OSError):
+                getattr(currency, "get_" + suffix)()
+            value = DynWinRTValue.from_i32(1) if suffix == "obj" else True
+            with pytest.raises(OSError):
+                getattr(currency, "set_" + suffix)(value)
+        with pytest.raises(OSError):
+            currency.set_hstring("bad")
+        with pytest.raises(OSError):
+            currency.set_string("bad")
+        assert currency.get_string() == "AED"
+
+
+def test_bound_factory_reuses_metadata_across_apartments_and_retries_failures():
+    method = DynWinRTType.register_interface(
+        "IP5UriEscapeStatics", IID_IURI_ESCAPE_STATICS
+    ).add_method(
+        "UnescapeComponent",
+        DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()),
+    ).method(6)
+    unescape = method.bind_factory("Windows.Foundation.Uri", IID_IURI_ESCAPE_STATICS)
+    missing = method.bind_factory("Tests.MissingClass", IID_IURI_ESCAPE_STATICS)
+    barrier = threading.Barrier(4, timeout=30)
+
+    def worker(index):
+        for mode in (RO_INIT_SINGLETHREADED, dw.RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED):
+            with RoApartment(mode):
+                barrier.wait()
+                for _ in range(20):
+                    assert unescape.invoke_hstring_to_str(f"a%20{index}") == f"a {index}"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(worker, range(4)))
+    with RoApartment():
+        for _ in range(2):
+            with pytest.raises(OSError):
+                missing.invoke_hstring_to_str("test")
+        assert unescape.invoke_hstring_to_str("a%20b") == "a b"
 
 
 def test_all_fast_setters_and_released_arg_rejection():
@@ -993,6 +1068,9 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
                 _v7: DynWinRTValue = m.invoke_obj(obj, obj)
                 _b3: bool = m.invoke_obj_to_bool(obj, obj)
                 _fac: DynWinRTValue = DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", iid)
+                bound = m.bind_factory("Windows.Foundation.Uri", iid)
+                _raw: DynWinRTValue = bound.invoke_hstring("https://example.com")
+                _text: str = bound.invoke_hstring_to_str("a b")
             """
         ),
         encoding="utf-8",
@@ -1007,6 +1085,7 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
                 m.set_hstring(obj, 123)
                 m.get_string_on_iid(obj, "not-a-guid")
                 m.invoke_2_hstring(obj, "only-one")
+                m.bind_factory("Windows.Foundation.Uri", iid).get_obj(obj)
                 DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", "not-a-guid")
             """
         ),
@@ -1046,7 +1125,7 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
         timeout=60,
     )
     assert neg_mypy.returncode == 1, neg_mypy.stdout + neg_mypy.stderr
-    assert neg_mypy.stdout.count("error:") == 4, neg_mypy.stdout
+    assert neg_mypy.stdout.count("error:") == 5, neg_mypy.stdout
 
     pyright_bin = Path(sys.executable).with_name("pyright.exe")
     pyright_cmd = str(pyright_bin) if pyright_bin.is_file() else shutil.which("pyright")
@@ -1066,4 +1145,4 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
             timeout=60,
         )
         assert neg_pyright.returncode == 1, neg_pyright.stdout + neg_pyright.stderr
-        assert "4 errors" in neg_pyright.stdout, neg_pyright.stdout
+        assert "5 errors" in neg_pyright.stdout, neg_pyright.stdout

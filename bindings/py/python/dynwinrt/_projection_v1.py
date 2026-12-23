@@ -64,6 +64,8 @@ _property = property
 _weakref_ref = ref
 
 if TYPE_CHECKING:
+    from dynwinrt import DynWinRTFactoryMethodHandle
+
     if sys.version_info >= (3, 13):
         from warnings import deprecated
     else:
@@ -520,6 +522,22 @@ def _dynwinrt_bind_method(method: DynWinRTMethodHandle) -> _Handle:
         _FULL_METHOD_HANDLE_TYPE = mt
         return method
     return _DynWinRTMethodHandleFallback(method)
+
+
+def _dynwinrt_make_factory_slot_getter(
+    slots: list[DynWinRTFactoryMethodHandle | None] | dict[int, DynWinRTFactoryMethodHandle],
+    getter: Callable[[], DynWinRTType],
+    class_name: str,
+    iid: WinGUID,
+) -> Callable[[int], DynWinRTFactoryMethodHandle]:
+    def get_slot(slot: int) -> DynWinRTFactoryMethodHandle:
+        handle = slots[slot] if isinstance(slots, list) else slots.get(slot)
+        if handle is None:
+            handle = getter().method(slot).bind_factory(class_name, iid)
+            slots[slot] = handle
+        return handle
+
+    return get_slot
 
 
 def _dynwinrt_make_slot_getter(
