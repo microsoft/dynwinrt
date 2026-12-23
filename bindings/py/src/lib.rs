@@ -50,6 +50,7 @@ mod dynwinrt {
         // Register Rust weakref tracking classes before defining ProjectedLifetimeScope.
         m.add_class::<super::tracking::NativeWeakRegistry>()?;
         m.add_class::<super::tracking::ApartmentRegistryView>()?;
+        m.add_function(wrap_pyfunction!(super::tracking::release_projected, m)?)?;
         m.add_function(wrap_pyfunction!(
             super::tracking::_dynwinrt_apartment_registry,
             m
@@ -422,13 +423,6 @@ def project_as(value, wrapper_type):
         borrowed.release()
         raise TypeError('The generated type returned an invalid projection.')
     return projected
-
-def release_projected(value):
-    native_values = _dynwinrt_projected_native_values(value)
-    if not native_values:
-        raise TypeError('release_projected requires a generated projected wrapper.')
-    for native in reversed(native_values):
-        _dynwinrt_release_owned_native(native)
 
 def _dynwinrt_guid(value):
     if isinstance(value, WinGUID):

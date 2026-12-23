@@ -11,7 +11,7 @@
 //! or borrows held across `Py_DECREF`, Python callbacks, or COM `Release`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,7 +26,8 @@ use pyo3::{ffi, intern, prelude::*};
 
 use crate::runtime::{
     _dynwinrt_next_scope_serial, ACTIVE_PROJECTED_SCOPES, DynWinRTArray, DynWinRTStruct,
-    DynWinRTValue, interpreter_shutting_down, total_managed_apartment_depth,
+    DynWinRTValue, DynWinRtElementFactory, interpreter_shutting_down,
+    total_managed_apartment_depth,
 };
 
 const INITIAL_COMPACT_THRESHOLD: usize = 64;
@@ -591,6 +592,9 @@ fn release_apartment_owner_obj(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResu
     }
     if let Ok(st) = obj.cast::<DynWinRTStruct>() {
         return st.get().release_fast();
+    }
+    if let Ok(factory) = obj.cast::<DynWinRtElementFactory>() {
+        return factory.get()._release_apartment_owner();
     }
     if let Some(release_owner) =
         get_optional_attr(py, obj, intern!(py, "_release_apartment_owner"))?
@@ -1338,6 +1342,7 @@ fn is_releasable_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool
     if obj.is_instance_of::<DynWinRTValue>()
         || obj.is_instance_of::<DynWinRTArray>()
         || obj.is_instance_of::<DynWinRTStruct>()
+        || obj.is_instance_of::<DynWinRtElementFactory>()
     {
         return Ok(true);
     }
@@ -1347,9 +1352,9 @@ fn is_releasable_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool
 fn collect_projected_native_values<'py>(
     py: Python<'py>,
     value: &Bound<'py, PyAny>,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut natives: Vec<Bound<'py, PyAny>> = Vec::with_capacity(1);
-    let mut seen: Option<HashSet<usize>> = None;
+) -> PyResult<[Option<Bound<'py, PyAny>>; 4]> {
+    let mut natives: [Option<Bound<'py, PyAny>>; 4] = [const { None }; 4];
+    let mut count = 0;
     let attr_names = [
         intern!(py, "_obj"),
         intern!(py, "_collection_obj"),
@@ -1360,41 +1365,41 @@ fn collect_projected_native_values<'py>(
         let Some(native) = get_optional_attr(py, value, attr)? else {
             continue;
         };
-        if native.is_none() {
+        if native.is_none() || natives[..count].iter().flatten().any(|n| n.is(&native)) {
             continue;
-        }
-        let native_id = native.as_ptr() as usize;
-        if natives.len() == 1 && natives[0].as_ptr() as usize == native_id {
-            continue;
-        }
-        if let Some(ref mut set) = seen {
-            if !set.insert(native_id) {
-                continue;
-            }
-        } else if natives.len() == 1 {
-            let mut set = HashSet::with_capacity(4);
-            set.insert(natives[0].as_ptr() as usize);
-            if !set.insert(native_id) {
-                continue;
-            }
-            seen = Some(set);
         }
         if is_releasable_native(py, &native)? {
-            natives.push(native);
+            natives[count] = Some(native);
+            count += 1;
         }
     }
-    if natives.is_empty() && is_releasable_native(py, value)? {
-        natives.push(value.clone());
+    if count == 0 && is_releasable_native(py, value)? {
+        natives[0] = Some(value.clone());
     }
     Ok(natives)
 }
 
+#[pyfunction]
+pub(crate) fn release_projected(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    // Keep the entire snapshot alive across reentrant Python release callbacks.
+    let natives = collect_projected_native_values(py, value)?;
+    if natives[0].is_none() {
+        return Err(PyTypeError::new_err(
+            "release_projected requires a generated projected wrapper.",
+        ));
+    }
+    for native in natives.iter().rev().flatten() {
+        release_apartment_owner_obj(py, native)?;
+    }
+    Ok(())
+}
+
 fn projected_wrapper_is_live(py: Python<'_>, wrapper: &Bound<'_, PyAny>) -> PyResult<bool> {
     let natives = collect_projected_native_values(py, wrapper)?;
-    if natives.is_empty() {
+    if natives[0].is_none() {
         return Ok(false);
     }
-    for native in &natives {
+    for native in natives.iter().flatten() {
         if let Ok(val) = native.cast::<DynWinRTValue>() {
             if val.get().is_null_fast() {
                 return Ok(false);
@@ -1418,7 +1423,10 @@ fn release_redundant_native(
         return Ok(());
     }
     let native_ptr = native.as_ptr();
-    for existing in collect_projected_native_values(py, wrapper)? {
+    for existing in collect_projected_native_values(py, wrapper)?
+        .into_iter()
+        .flatten()
+    {
         if existing.as_ptr() == native_ptr {
             return Ok(());
         }
@@ -1523,14 +1531,14 @@ pub(crate) fn _dynwinrt_track_projected<'py>(
         }
         reg_ref.require_owner_thread("track values in")?;
         let natives = collect_projected_native_values(py, &value)?;
-        if !natives.is_empty() {
+        if natives[0].is_some() {
             let registry_any = scope.getattr(intern!(py, "_registry"))?;
             let registry = registry_any.cast::<PyDict>()?;
             let tn = match type_name {
                 Some(t) => t,
                 None => py.None().into_bound(py),
             };
-            for native in natives {
+            for native in natives.into_iter().flatten() {
                 let native_id = native.as_ptr() as usize;
                 reg_ref.remove_key_silent(native_id);
                 if !registry.contains(native_id)? {
@@ -1570,7 +1578,10 @@ pub(crate) fn _dynwinrt_cache_projected<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let wrapper_type_ptr = value.get_type_ptr() as usize;
     let scope_token = current_projection_scope_token(py)?;
-    for native in collect_projected_native_values(py, &value)? {
+    for native in collect_projected_native_values(py, &value)?
+        .into_iter()
+        .flatten()
+    {
         if let Some(identity) = try_native_identity(py, &native)? {
             wrapper_cache_insert(py, (scope_token, wrapper_type_ptr, identity), &value)?;
         }
