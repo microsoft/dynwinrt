@@ -448,6 +448,51 @@ def test_bound_factory_validates_accessor_signatures_before_dispatch():
             currency.set_string("bad")
         assert currency.get_string() == "AED"
 
+    async def check_preflight():
+        released = DynWinRTValue.from_i32(1)
+        released.release()
+        with projected_lifetime_scope():
+            for call, arg in (
+                (currency.invoke, [released]),
+                (currency.invoke_all, [released]),
+                (currency.invoke_obj, released),
+                (currency.invoke_obj_to_bool, released),
+                (currency.set_obj, released),
+            ):
+                # The scope error must precede even an invalid input pin.
+                with pytest.raises(RuntimeError, match="different thread"):
+                    await asyncio.to_thread(call, arg)
+
+    asyncio.run(check_preflight())
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_bound_factory_rejects_foreign_scope_before_write(storage_sdk, tmp_path, warm):
+    path = tmp_path / "scope.txt"
+    path.write_text("original", encoding="utf-8")
+    write = storage_sdk.PathIO.write_text_async
+
+    async def write_local(text):
+        with projected_lifetime_scope():
+            await write(str(path), text)
+
+    async def exercise():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        if warm:
+            await asyncio.to_thread(lambda: asyncio.run(write_local("original")))
+        with projected_lifetime_scope():
+            with pytest.raises(RuntimeError, match="different thread"):
+                await asyncio.to_thread(write, str(path), "changed")
+        # A mistakenly dispatched async write can finish after the caller raises.
+        await asyncio.sleep(0.1)
+        assert path.read_text(encoding="utf-8-sig") == "original"
+        with projected_lifetime_scope(), pytest.raises(RuntimeError, match="different thread"):
+            await asyncio.to_thread(storage_sdk.Uri.escape_component, "a b")
+        await write_local("owner")
+        assert path.read_text(encoding="utf-8-sig") == "owner"
+
+    asyncio.run(exercise())
+
 
 def test_bound_factory_reuses_metadata_across_apartments_and_retries_failures():
     method = DynWinRTType.register_interface(

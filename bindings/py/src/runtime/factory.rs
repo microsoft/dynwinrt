@@ -15,10 +15,12 @@ impl DynWinRTFactoryMethodHandle {
     fn call<I: SameThreadNative, O: SameThreadNative>(
         &self,
         py: Python<'_>,
-        input: I,
+        prepare: impl FnOnce() -> PyResult<I>,
         invoke: impl FnOnce(&dynwinrt::MethodHandle, *mut std::ffi::c_void, I) -> dynwinrt::Result<O>
         + Send,
     ) -> PyResult<O> {
+        crate::tracking::preflight_active_scope_owner(py)?;
+        let input = prepare()?;
         detach_native(py, input, move |input| {
             // Keep the Arc pinned across reentrant cache clears. Both it and the
             // input pins drop here, including on activation or invocation failure.
@@ -34,9 +36,11 @@ impl DynWinRTFactoryMethodHandle {
         arg: dynwinrt::WinRTValue,
         operation: &'static str,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.call(py, arg, |method, raw, arg| {
-            resolve_result(invoke_handle_single_or_first(method, raw, &[arg])?)
-        })?;
+        let value = self.call(
+            py,
+            || Ok(arg),
+            |method, raw, arg| resolve_result(invoke_handle_single_or_first(method, raw, &[arg])?),
+        )?;
         track_result(py, value, operation)
     }
 }
@@ -75,82 +79,103 @@ fn with_args<O>(
 #[pymethods]
 impl DynWinRTFactoryMethodHandle {
     fn get_i32(&self, py: Python<'_>) -> PyResult<i32> {
-        self.call(py, (), |method, raw, ()| method.call_getter_i32(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_i32(raw))
     }
 
     fn set_i32(&self, py: Python<'_>, value: i32) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_i32(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_i32(raw, value),
+        )
     }
 
     fn get_u32(&self, py: Python<'_>) -> PyResult<u32> {
-        self.call(py, (), |method, raw, ()| method.call_getter_u32(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_u32(raw))
     }
 
     fn set_u32(&self, py: Python<'_>, value: u32) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_u32(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_u32(raw, value),
+        )
     }
 
     fn get_i64(&self, py: Python<'_>) -> PyResult<i64> {
-        self.call(py, (), |method, raw, ()| method.call_getter_i64(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_i64(raw))
     }
 
     fn set_i64(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_i64(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_i64(raw, value),
+        )
     }
 
     fn get_u64(&self, py: Python<'_>) -> PyResult<u64> {
-        self.call(py, (), |method, raw, ()| method.call_getter_u64(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_u64(raw))
     }
 
     fn set_u64(&self, py: Python<'_>, value: u64) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_u64(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_u64(raw, value),
+        )
     }
 
     fn get_f32(&self, py: Python<'_>) -> PyResult<f32> {
-        self.call(py, (), |method, raw, ()| method.call_getter_f32(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_f32(raw))
     }
 
     fn set_f32(&self, py: Python<'_>, value: f32) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_f32(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_f32(raw, value),
+        )
     }
 
     fn get_f64(&self, py: Python<'_>) -> PyResult<f64> {
-        self.call(py, (), |method, raw, ()| method.call_getter_f64(raw))
+        self.call(py, || Ok(()), |method, raw, ()| method.call_getter_f64(raw))
     }
 
     fn set_f64(&self, py: Python<'_>, value: f64) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_f64(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_f64(raw, value),
+        )
     }
 
     fn get_bool(&self, py: Python<'_>) -> PyResult<bool> {
-        self.call(py, (), |method, raw, ()| method.call_getter_bool(raw))
+        self.call(
+            py,
+            || Ok(()),
+            |method, raw, ()| method.call_getter_bool(raw),
+        )
     }
 
     fn set_bool(&self, py: Python<'_>, value: bool) -> PyResult<()> {
-        self.call(py, value, |method, raw, value| {
-            method.call_setter_bool(raw, value)
-        })
+        self.call(
+            py,
+            || Ok(value),
+            |method, raw, value| method.call_setter_bool(raw, value),
+        )
     }
 
     fn invoke(&self, py: Python<'_>, args: Vec<Py<DynWinRTValue>>) -> PyResult<Py<DynWinRTValue>> {
-        let pins = DynWinRTMethodHandle::pin_input_arcs(py, "invoke()", &args)?;
-        let value = self.call(py, pins, |method, raw, pins| {
-            with_args(pins, |args| {
-                resolve_result(invoke_handle_single_or_first(method, raw, args)?)
-            })
-        })?;
+        let value = self.call(
+            py,
+            || DynWinRTMethodHandle::pin_input_arcs(py, "invoke()", &args),
+            |method, raw, pins| {
+                with_args(pins, |args| {
+                    resolve_result(invoke_handle_single_or_first(method, raw, args)?)
+                })
+            },
+        )?;
         tracked_detached_value(
             py,
             value.unwrap_or_else(|| DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
@@ -162,16 +187,19 @@ impl DynWinRTFactoryMethodHandle {
         py: Python<'_>,
         args: Vec<Py<DynWinRTValue>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
-        let pins = DynWinRTMethodHandle::pin_input_arcs(py, "invoke_all()", &args)?;
-        let values: Vec<DetachedValue> = self.call(py, pins, |method, raw, pins| {
-            with_args(pins, |args| {
-                method
-                    .invoke(raw, args)?
-                    .into_iter()
-                    .map(DetachedValue::resolve)
-                    .collect()
-            })
-        })?;
+        let values: Vec<DetachedValue> = self.call(
+            py,
+            || DynWinRTMethodHandle::pin_input_arcs(py, "invoke_all()", &args),
+            |method, raw, pins| {
+                with_args(pins, |args| {
+                    method
+                        .invoke(raw, args)?
+                        .into_iter()
+                        .map(DetachedValue::resolve)
+                        .collect()
+                })
+            },
+        )?;
         values
             .into_iter()
             .map(|v| tracked_detached_value(py, v))
@@ -179,21 +207,29 @@ impl DynWinRTFactoryMethodHandle {
     }
 
     fn get_string<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        let hs = self.call(py, (), |method, raw, ()| method.call_getter_hstring(raw))?;
+        let hs = self.call(
+            py,
+            || Ok(()),
+            |method, raw, ()| method.call_getter_hstring(raw),
+        )?;
         wide_to_py_str_preserving_surrogates(py, &hs)
     }
 
     fn get_obj(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.call(py, (), |method, raw, ()| {
-            DetachedValue::resolve(method.call_getter_object(raw)?)
-        })?;
+        let value = self.call(
+            py,
+            || Ok(()),
+            |method, raw, ()| DetachedValue::resolve(method.call_getter_object(raw)?),
+        )?;
         tracked_detached_value(py, value)
     }
 
     fn set_hstring(&self, py: Python<'_>, value: &Bound<'_, PyString>) -> PyResult<()> {
-        self.call(py, py_str_to_hstring(value)?, |method, raw, hs| {
-            method.call_setter_hstring(raw, &hs)
-        })
+        self.call(
+            py,
+            || py_str_to_hstring(value),
+            |method, raw, hs| method.call_setter_hstring(raw, &hs),
+        )
     }
 
     fn set_string(&self, py: Python<'_>, value: &Bound<'_, PyString>) -> PyResult<()> {
@@ -201,9 +237,11 @@ impl DynWinRTFactoryMethodHandle {
     }
 
     fn set_obj(&self, py: Python<'_>, value: &Bound<'_, DynWinRTValue>) -> PyResult<()> {
-        self.call(py, pin(value, "set_obj()")?, |method, raw, arg| {
-            method.call_setter_object(raw, &arg.0)
-        })
+        self.call(
+            py,
+            || pin(value, "set_obj()"),
+            |method, raw, arg| method.call_setter_object(raw, &arg.0),
+        )
     }
 
     fn invoke_i32(&self, py: Python<'_>, arg: i32) -> PyResult<Py<DynWinRTValue>> {
@@ -236,16 +274,19 @@ impl DynWinRTFactoryMethodHandle {
         arg1: &Bound<'_, PyString>,
         arg2: &Bound<'_, PyString>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let args = (py_str_to_hstring(arg1)?, py_str_to_hstring(arg2)?);
-        let value = self.call(py, args, |method, raw, (a, b)| {
-            resolve_result(method.invoke_single(
-                raw,
-                &[
-                    dynwinrt::WinRTValue::HString(a),
-                    dynwinrt::WinRTValue::HString(b),
-                ],
-            )?)
-        })?;
+        let value = self.call(
+            py,
+            || Ok((py_str_to_hstring(arg1)?, py_str_to_hstring(arg2)?)),
+            |method, raw, (a, b)| {
+                resolve_result(method.invoke_single(
+                    raw,
+                    &[
+                        dynwinrt::WinRTValue::HString(a),
+                        dynwinrt::WinRTValue::HString(b),
+                    ],
+                )?)
+            },
+        )?;
         track_result(py, value, "invoke_2_hstring")
     }
 
@@ -254,13 +295,17 @@ impl DynWinRTFactoryMethodHandle {
         py: Python<'_>,
         arg: &Bound<'_, DynWinRTValue>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.call(py, pin(arg, "invoke_obj()")?, |method, raw, arg| {
-            resolve_result(invoke_handle_single_or_first(
-                method,
-                raw,
-                std::slice::from_ref(&*arg.0),
-            )?)
-        })?;
+        let value = self.call(
+            py,
+            || pin(arg, "invoke_obj()"),
+            |method, raw, arg| {
+                resolve_result(invoke_handle_single_or_first(
+                    method,
+                    raw,
+                    std::slice::from_ref(&*arg.0),
+                )?)
+            },
+        )?;
         track_result(py, value, "invoke_obj")
     }
 
@@ -269,16 +314,20 @@ impl DynWinRTFactoryMethodHandle {
         py: Python<'py>,
         arg: &Bound<'_, PyString>,
     ) -> PyResult<Bound<'py, PyString>> {
-        let out = self.call(py, py_str_to_hstring(arg)?, |method, raw, hs| {
-            method.invoke_single(raw, &[dynwinrt::WinRTValue::HString(hs)])
-        })?;
+        let out = self.call(
+            py,
+            || py_str_to_hstring(arg),
+            |method, raw, hs| method.invoke_single(raw, &[dynwinrt::WinRTValue::HString(hs)]),
+        )?;
         string_result(py, out)
     }
 
     fn invoke_obj_to_bool(&self, py: Python<'_>, arg: &Bound<'_, DynWinRTValue>) -> PyResult<bool> {
-        let out = self.call(py, pin(arg, "invoke_obj_to_bool()")?, |method, raw, arg| {
-            method.invoke_single(raw, std::slice::from_ref(&*arg.0))
-        })?;
+        let out = self.call(
+            py,
+            || pin(arg, "invoke_obj_to_bool()"),
+            |method, raw, arg| method.invoke_single(raw, std::slice::from_ref(&*arg.0)),
+        )?;
         bool_result(py, out)
     }
 }
