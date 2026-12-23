@@ -715,10 +715,11 @@ else:
 
 _SPECIAL_UNSCOPED_OWNER = r"""
 import sys
+from types import SimpleNamespace
 from dynwinrt import (
     DynWinRTImplementation, DynWinRTImplementationMethod, DynWinRTInterfacePlan,
     DynWinRTMethodSig, DynWinRTType, DynWinRTValue, DynWinRtDelegate,
-    DynWinRtElementFactory, RoApartment, WinGUID,
+    DynWinRtElementFactory, RoApartment, WinGUID, release_projected,
 )
 
 mode = sys.argv[1]
@@ -746,7 +747,8 @@ with RoApartment(1):
         )
         alias = owner.to_value().cast(element_factory)
         if early:
-            owner._release_apartment_owner()
+            release_projected(SimpleNamespace(_element_factory_implementation=owner))
+            release_projected(owner)
             typ.method(7).invoke(alias, [alias])
             assert calls == ['recycled'], 'owner release disconnected an independent alias'
     else:
