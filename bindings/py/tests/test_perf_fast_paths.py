@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from types import SimpleNamespace
 import weakref
 
 import pytest
@@ -820,6 +821,74 @@ def test_weak_registry_failed_retry_reentrant_insert_and_linear_5000_drain():
     assert apt_order == list(reversed(range(count)))
 
 
+def test_release_projected_snapshots_distinct_owners_before_reverse_release():
+    calls = []
+    first = SimpleNamespace(release=lambda: calls.append("first"))
+    second = SimpleNamespace(release=lambda: calls.append("second"))
+
+    def release_owner():
+        wrapper._obj = wrapper._collection_obj = None
+        calls.append("owner")
+
+    wrapper = SimpleNamespace(
+        _obj=first,
+        _collection_obj=second,
+        _observable_obj=first,
+        _element_factory_implementation=SimpleNamespace(
+            release=lambda: pytest.fail("must prefer owner release"),
+            _release_apartment_owner=release_owner,
+        ),
+        release=lambda: pytest.fail("must not release the wrapper too"),
+    )
+    dw.release_projected(value=wrapper)
+    assert calls == ["owner", "second", "first"]
+
+
+def test_release_projected_propagates_lookup_and_release_errors():
+    calls = []
+
+    class Wrapper:
+        _obj = SimpleNamespace(release=lambda: calls.append("released"))
+
+        @property
+        def _observable_obj(self):
+            raise ValueError("lookup")
+
+    with pytest.raises(ValueError, match="lookup"):
+        dw.release_projected(Wrapper())
+
+    def fail():
+        raise RuntimeError("release failed")
+
+    wrapper = SimpleNamespace(
+        _obj=Wrapper._obj, _observable_obj=SimpleNamespace(release=fail)
+    )
+    with pytest.raises(RuntimeError, match="release failed"):
+        dw.release_projected(wrapper)
+    assert not calls
+    with pytest.raises(
+        TypeError, match=r"^release_projected requires a generated projected wrapper\.$"
+    ):
+        dw.release_projected(SimpleNamespace(_obj=None, release=False))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_release_projected_native_owners_are_idempotent(wrapped):
+    value = DynWinRTValue.from_i32(42)
+    array = DynWinRTArray.from_string_values(["item"])
+    struct = DynWinRTStruct.create(
+        DynWinRTType.struct_type("Tests.ReleaseStruct", [DynWinRTType.i32_type()])
+    )
+    targets = (
+        [SimpleNamespace(_obj=value, _collection_obj=array, _observable_obj=struct)]
+        if wrapped else [value, array, struct]
+    )
+    for target in targets:
+        dw.release_projected(target)
+        dw.release_projected(target)
+    assert value.is_released() and array.is_released() and struct.is_released()
+
+
 def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
     uri_fac_t = DynWinRTType.register_interface(
         "IP5ExactUriFactory", IID_IURI_FACTORY
@@ -852,6 +921,15 @@ def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
         w2 = _dynwinrt_projected_from_native_exact(_ExactUri, raw2)
         assert w2 is w1
         assert raw2.is_released()
+        assert not raw1.is_released()
+
+        cached = weakref.ref(w1)
+        del w1, w2
+        gc.collect()
+        assert cached() is None
+        replacement = _dynwinrt_projected_from_native_exact(_ExactUri, raw1)
+        assert replacement._obj is raw1
+        assert _dynwinrt_projected_from_native_exact(_ExactUri, raw1) is replacement
         assert not raw1.is_released()
 
         # Fail closed on null, scalar, and released values.

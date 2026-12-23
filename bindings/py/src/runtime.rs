@@ -5575,7 +5575,9 @@ impl DynWinRTValue {
     }
 
     pub(crate) fn is_null_fast(&self) -> bool {
-        self.snapshot_value_arc_infallible()
+        self.lock_state_infallible()
+            .value
+            .as_ref()
             .is_none_or(|value| value.is_null_object())
     }
 
@@ -7984,8 +7986,7 @@ impl DynWinRTValue {
     }
 
     fn is_null(&self) -> bool {
-        self.snapshot_value_arc_infallible()
-            .is_none_or(|value| value.is_null_object())
+        self.is_null_fast()
     }
 
     /// Query `IInspectable::GetRuntimeClassName()` on a live COM object.
@@ -10350,7 +10351,7 @@ impl DynWinRtElementFactory {
         Ok(())
     }
 
-    fn _release_apartment_owner(&self) -> PyResult<()> {
+    pub(crate) fn _release_apartment_owner(&self) -> PyResult<()> {
         ensure_native_owner_thread(
             self.ownership.thread_owner(),
             true,
