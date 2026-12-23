@@ -197,6 +197,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         &registration_symbol,
         &iface.name,
         context,
+        None,
     ));
     body.push('\n');
     for req in &inline_required_ifaces {
@@ -204,7 +205,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         let reg_var = context.registration_symbol(req);
         lazy_reg_entries.push((reg_var.clone(), py_interface_get_fn(&reg_var)));
         body.push_str(&py_generate_interface_registration(
-            req, &reg_var, &symbol, context,
+            req, &reg_var, &symbol, context, None,
         ));
         body.push('\n');
     }

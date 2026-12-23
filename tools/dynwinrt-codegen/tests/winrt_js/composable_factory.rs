@@ -694,10 +694,8 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     assert!(py.contains("def create_with_metadata_provider("));
     assert!(py.contains("def create(on_launched: Callable[[], object] | None = None)"));
     assert!(
-        py.contains("_factory = Application._get_s_IApplicationStatics()")
-            && py.contains(
-                "(_s_IApplicationStatics[6] or _m_IApplicationStatics(6)).set_obj(_factory,"
-            ),
+        !py.contains("_factory = Application._get_s_IApplicationStatics()")
+            && py.contains("(_s_IApplicationStatics[6] or _m_IApplicationStatics(6)).set_obj("),
         "Python Application.Start should use unified GIL-releasing fast setter:\n{py}"
     );
     assert!(

@@ -1052,6 +1052,7 @@ pub(crate) fn must_quarantine_ownership(
 
 const ACTIVATION_FACTORY_CACHE_CAP: usize = 256;
 
+#[derive(Clone)]
 struct CachedFactoryEntry {
     iid: GUID,
     factory: Arc<dynwinrt::ComObject>,
@@ -1155,8 +1156,95 @@ thread_local! {
         RefCell::new(ApartmentFactoryCache::new());
 }
 
+// Called only while detached on the invoking OS thread. No TLS borrow
+// survives activation, release, or the subsequent native call.
+fn cached_factory(class_str: &str, target_iid: GUID) -> dynwinrt::Result<CachedFactoryEntry> {
+    let current_owner = NativeOwner::current();
+
+    let (stale, hit) = APARTMENT_FACTORY_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.owner.is_some() && cache.owner != Some(current_owner) {
+                return (Some(cache.take_all()), None);
+            }
+            if cache.owner == Some(current_owner)
+                && let Some(list) = cache.by_class.get(class_str)
+                && let Some(entry) = list.iter().find(|e| e.iid == target_iid)
+            {
+                return (None, Some(entry.clone()));
+            }
+            (None, None)
+        })
+        .unwrap_or((None, None));
+
+    if let Some((old_owner, entries)) = stale {
+        dispose_factory_entries(FactoryRelease::Detached, old_owner, entries);
+    }
+
+    if let Some(entry) = hit {
+        return Ok(entry);
+    }
+
+    let hs = HSTRING::from(class_str);
+    let raw_factory = WINUI_MODULES.activation_factory(&hs)?;
+    let base = raw_factory.as_object().ok_or_else(|| {
+        dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+    })?;
+    let queried = dynwinrt::ComObject::query_interface(&base, &target_iid)?;
+    let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
+    let identity_raw = queried
+        .cast::<IUnknown>()
+        .ok()
+        .map(|unk| unk.as_raw() as usize)
+        .filter(|&addr| addr != 0);
+    let entry = CachedFactoryEntry {
+        iid: target_iid,
+        factory: Arc::new(queried),
+        is_agile,
+        identity_raw,
+    };
+
+    // Probe `NativeOwner::current()` AFTER `activation_factory` so an
+    // initially uninitialized thread records its active implicit MTA.
+    let post_owner = NativeOwner::current();
+    if !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
+        && !INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
+        && !python_is_finalizing()
+    {
+        let (stale_after, evicted) = APARTMENT_FACTORY_CACHE
+            .try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let stale_after = if cache.owner.is_some() && cache.owner != Some(post_owner) {
+                    Some(cache.take_all())
+                } else {
+                    None
+                };
+                cache.owner = Some(post_owner);
+                let evicted = cache.insert_bounded(class_str.to_owned(), entry.clone());
+                (stale_after, evicted)
+            })
+            .unwrap_or((None, None));
+        if let Some((old_owner, entries)) = stale_after {
+            dispose_factory_entries(FactoryRelease::Detached, old_owner, entries);
+        }
+        if let Some(evicted_entry) = evicted {
+            dispose_factory_entries(
+                FactoryRelease::Detached,
+                Some(post_owner),
+                vec![evicted_entry],
+            );
+        }
+    }
+    Ok(entry)
+}
+
+enum FactoryRelease<'py> {
+    Detached,
+    Drain(Option<Python<'py>>),
+}
+
 fn dispose_factory_entries(
-    py: Option<Python<'_>>,
+    release: FactoryRelease<'_>,
     owner: Option<NativeOwner>,
     entries: Vec<(Arc<dynwinrt::ComObject>, bool)>,
 ) {
@@ -1165,7 +1253,15 @@ fn dispose_factory_entries(
     }
     let mut to_release = Vec::with_capacity(entries.len());
     for (factory, is_agile) in entries {
-        if must_quarantine_owner(owner, is_agile) {
+        // An intentional detach is not a failed attempt to attach at teardown:
+        // PyGILState_Check would quarantine every eviction during a native call.
+        let quarantine = match release {
+            FactoryRelease::Detached => {
+                interpreter_shutting_down() || (!is_agile && owner != Some(NativeOwner::current()))
+            }
+            FactoryRelease::Drain(_) => must_quarantine_owner(owner, is_agile),
+        };
+        if quarantine {
             std::mem::forget(factory);
             log_unsafe_native_owner_drop();
         } else {
@@ -1173,7 +1269,7 @@ fn dispose_factory_entries(
         }
     }
     if !to_release.is_empty() {
-        if let Some(py) = py {
+        if let FactoryRelease::Drain(Some(py)) = release {
             detach_native(py, to_release, drop);
         } else {
             drop(to_release);
@@ -1193,7 +1289,7 @@ pub(crate) fn clear_activation_factory_cache_detached(py: Option<Python<'_>>) {
         })
         .unwrap_or(None);
     if let Some((owner, entries)) = taken {
-        dispose_factory_entries(py, owner, entries);
+        dispose_factory_entries(FactoryRelease::Drain(py), owner, entries);
     }
 }
 
@@ -2902,6 +2998,9 @@ impl DetachedValue {
 #[pyclass(frozen)]
 pub struct DynWinRTMethodHandle(dynwinrt::MethodHandle);
 
+mod factory;
+pub use factory::DynWinRTFactoryMethodHandle;
+
 #[pyclass(frozen, module = "dynwinrt")]
 pub struct DynWinRTOverrideInterface {
     definition: dynwinrt::WinRtInterfaceDefinition,
@@ -3237,6 +3336,43 @@ fn attach_memory_buffer_parent(
         }
     };
     Ok(detached.with_weak_parent(weak_parent, parent_agile))
+}
+
+fn string_result<'py>(
+    py: Python<'py>,
+    out: Option<dynwinrt::WinRTValue>,
+) -> PyResult<Bound<'py, PyString>> {
+    let out = out.ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
+    match out {
+        dynwinrt::WinRTValue::HString(res_hs) => wide_to_py_str_preserving_surrogates(py, &res_hs),
+        other => {
+            let kind = other.get_type_kind();
+            if other.contains_com_references() {
+                detach_native(py, other, drop);
+            }
+            Err(PyRuntimeError::new_err(format!(
+                "invoke_hstring_to_str: expected HString result, got {:?}",
+                kind
+            )))
+        }
+    }
+}
+
+fn bool_result(py: Python<'_>, out: Option<dynwinrt::WinRTValue>) -> PyResult<bool> {
+    let out = out.ok_or_else(|| PyRuntimeError::new_err("invoke_obj_to_bool: no result"))?;
+    match out {
+        dynwinrt::WinRTValue::Bool(flag) => Ok(flag),
+        other => {
+            let kind = other.get_type_kind();
+            if other.contains_com_references() {
+                detach_native(py, other, drop);
+            }
+            Err(PyRuntimeError::new_err(format!(
+                "invoke_obj_to_bool: expected Bool result, got {:?}",
+                kind
+            )))
+        }
+    }
 }
 
 #[inline]
@@ -3672,6 +3808,23 @@ impl DynWinRTMethodHandle {
 
 #[pymethods]
 impl DynWinRTMethodHandle {
+    fn bind_factory(
+        &self,
+        class_name: &str,
+        iid: &WinGUID,
+    ) -> PyResult<DynWinRTFactoryMethodHandle> {
+        if iid.0 == GUID::zeroed() || self.0.interface_iid() != iid.0 {
+            return Err(PyRuntimeError::new_err(
+                "bind_factory(): iid does not match the method handle's registered interface IID",
+            ));
+        }
+        Ok(DynWinRTFactoryMethodHandle {
+            method: self.0.clone(),
+            class_name: Arc::from(class_name),
+            iid: iid.0,
+        })
+    }
+
     /// Invoke this method on a COM object, releasing the Python GIL on the
     /// caller's native thread so other Python threads and cross-thread native
     /// callbacks can run without blocking or deadlocking.
@@ -4356,23 +4509,8 @@ impl DynWinRTMethodHandle {
         let out = match result {
             Some(res) => res.map_err(map_dynwinrt_error)?,
             None => return Err(unbound_async_receiver_error("invoke_hstring_to_str()")),
-        }
-        .ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
-        match out {
-            dynwinrt::WinRTValue::HString(res_hs) => {
-                wide_to_py_str_preserving_surrogates(py, &res_hs)
-            }
-            other => {
-                let kind = other.get_type_kind();
-                if other.contains_com_references() {
-                    detach_native(py, other, drop);
-                }
-                Err(PyRuntimeError::new_err(format!(
-                    "invoke_hstring_to_str: expected HString result, got {:?}",
-                    kind
-                )))
-            }
-        }
+        };
+        string_result(py, out)
     }
 
     /// 1-arg invoke with i32 input → DynWinRTValue result
@@ -4530,21 +4668,8 @@ impl DynWinRTMethodHandle {
         let out = match result {
             Some(res) => res.map_err(map_dynwinrt_error)?,
             None => return Err(unbound_async_receiver_error("invoke_obj_to_bool()")),
-        }
-        .ok_or_else(|| PyRuntimeError::new_err("invoke_obj_to_bool: no result"))?;
-        match out {
-            dynwinrt::WinRTValue::Bool(flag) => Ok(flag),
-            other => {
-                let kind = other.get_type_kind();
-                if other.contains_com_references() {
-                    detach_native(py, other, drop);
-                }
-                Err(PyRuntimeError::new_err(format!(
-                    "invoke_obj_to_bool: expected Bool result, got {:?}",
-                    kind
-                )))
-            }
-        }
+        };
+        bool_result(py, out)
     }
 }
 
@@ -7317,119 +7442,16 @@ impl DynWinRTValue {
     ) -> PyResult<Py<DynWinRTValue>> {
         let class_str = class_name.to_str()?;
         let target_iid = iid.0;
-        let current_owner = NativeOwner::current();
-
-        let (stale, hit) = APARTMENT_FACTORY_CACHE
-            .try_with(|cell| {
-                let mut cache = cell.borrow_mut();
-                if cache.owner.is_some() && cache.owner != Some(current_owner) {
-                    let stale = cache.take_all();
-                    return (Some(stale), None);
-                }
-                if cache.owner == Some(current_owner)
-                    && let Some(list) = cache.by_class.get(class_str)
-                    && let Some(entry) = list.iter().find(|e| e.iid == target_iid)
-                {
-                    return (
-                        None,
-                        Some((
-                            Arc::clone(&entry.factory),
-                            entry.is_agile,
-                            entry.identity_raw,
-                        )),
-                    );
-                }
-                (None, None)
-            })
-            .unwrap_or((None, None));
-
-        if let Some((old_owner, entries)) = stale {
-            dispose_factory_entries(Some(py), old_owner, entries);
-        }
-
-        if let Some((factory_arc, is_agile, identity_raw)) = hit {
-            let cloned = detach_native(py, factory_arc, |arc| dynwinrt::ComObject::clone(&arc));
-            let detached =
-                DetachedValue::with_known_agility(dynwinrt::WinRTValue::Object(cloned), is_agile)
-                    .with_identity_and_iid(identity_raw, Some(target_iid));
-            return tracked_detached_value_impl(py, detached, None, Some(current_owner));
-        }
-
-        let hs = py_str_to_hstring(class_name)?;
-        let (cached_arc, returned_factory, is_agile, identity_raw) =
-            detach_native(py, hs, move |hs| {
-                let raw_factory = WINUI_MODULES.activation_factory(&hs)?;
-                let base = raw_factory.as_object().ok_or_else(|| {
-                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
-                })?;
-                let queried = dynwinrt::ComObject::query_interface(&base, &target_iid)?;
-                let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
-                let identity_raw = queried
-                    .cast::<IUnknown>()
-                    .ok()
-                    .map(|unk| unk.as_raw() as usize)
-                    .filter(|&addr| addr != 0);
-                // Acquire the returned caller reference inside the same detached
-                // block so no COM `AddRef` runs with the Python GIL held.
-                let returned_clone = queried.clone();
-                Ok::<
-                    (
-                        Arc<dynwinrt::ComObject>,
-                        dynwinrt::ComObject,
-                        bool,
-                        Option<usize>,
-                    ),
-                    dynwinrt::Error,
-                >((Arc::new(queried), returned_clone, is_agile, identity_raw))
-            })
-            .map_err(map_dynwinrt_error)?;
-
-        // Probe `NativeOwner::current()` AFTER `activation_factory` so an
-        // initially uninitialized thread records its active implicit MTA.
+        let (returned_factory, is_agile, identity_raw) = detach_native(py, (), move |_| {
+            let entry = cached_factory(class_str, target_iid)?;
+            Ok::<_, dynwinrt::Error>((
+                dynwinrt::ComObject::clone(&entry.factory),
+                entry.is_agile,
+                entry.identity_raw,
+            ))
+        })
+        .map_err(map_dynwinrt_error)?;
         let post_owner = NativeOwner::current();
-        if !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
-            && !INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
-            && !python_is_finalizing()
-        {
-            let cached_entry = CachedFactoryEntry {
-                iid: target_iid,
-                factory: cached_arc,
-                is_agile,
-                identity_raw,
-            };
-            let class_owned = class_str.to_owned();
-            let mut unused_entry = Some(cached_entry);
-            let (stale_after, evicted) = APARTMENT_FACTORY_CACHE
-                .try_with(|cell| {
-                    let entry = unused_entry.take().expect("cached entry present");
-                    let mut cache = cell.borrow_mut();
-                    let stale_after = if cache.owner.is_some() && cache.owner != Some(post_owner) {
-                        Some(cache.take_all())
-                    } else {
-                        None
-                    };
-                    cache.owner = Some(post_owner);
-                    let evicted = cache.insert_bounded(class_owned, entry);
-                    (stale_after, evicted)
-                })
-                .unwrap_or((None, None));
-            if let Some(leftover) = unused_entry {
-                dispose_factory_entries(
-                    Some(py),
-                    Some(post_owner),
-                    vec![(leftover.factory, leftover.is_agile)],
-                );
-            }
-            if let Some((old_owner, entries)) = stale_after {
-                dispose_factory_entries(Some(py), old_owner, entries);
-            }
-            if let Some(evicted_entry) = evicted {
-                dispose_factory_entries(Some(py), Some(post_owner), vec![evicted_entry]);
-            }
-        } else {
-            dispose_factory_entries(Some(py), Some(post_owner), vec![(cached_arc, is_agile)]);
-        }
-
         let detached = DetachedValue::with_known_agility(
             dynwinrt::WinRTValue::Object(returned_factory),
             is_agile,
@@ -14651,6 +14673,48 @@ state = {
             agile.release().unwrap();
             non_agile.release().unwrap();
         });
+    }
+
+    #[test]
+    fn detached_factory_pin_survives_reentrant_drain_without_com_refcount_churn() {
+        Python::initialize();
+        thread::spawn(|| {
+            Python::attach(|py| {
+                let (probe, counts) = QueryProbe::new();
+                let iid = QueryProbe::SUPPORTED;
+                let name = "Tests.ReentrantFactory";
+                APARTMENT_FACTORY_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.owner = Some(NativeOwner::current());
+                    cache.insert_bounded(
+                        name.into(),
+                        CachedFactoryEntry {
+                            iid,
+                            factory: Arc::new(dynwinrt::ComObject::new(probe)),
+                            is_agile: false,
+                            identity_raw: None,
+                        },
+                    );
+                });
+                detach_native(py, (), |_| {
+                    let pin = cached_factory(name, iid).unwrap();
+                    assert_eq!(Arc::strong_count(&pin.factory), 2);
+                    let (owner, entries) =
+                        APARTMENT_FACTORY_CACHE.with(|cell| cell.borrow_mut().take_all());
+                    assert!(!interpreter_shutting_down());
+                    assert_eq!(owner, Some(NativeOwner::current()));
+                    dispose_factory_entries(FactoryRelease::Detached, owner, entries);
+                    assert_eq!(Arc::strong_count(&pin.factory), 1);
+                    assert_eq!(counts.addrefs.load(Ordering::SeqCst), 0);
+                    assert_eq!(counts.releases.load(Ordering::SeqCst), 0);
+                    drop(pin);
+                    assert_eq!(counts.releases.load(Ordering::SeqCst), 1);
+                    assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
+                });
+            });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
