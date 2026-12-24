@@ -54,7 +54,18 @@ if (nativeExports.length === 0) {
   throw new Error('No N-API exports found in dist/index.js')
 }
 
+const comOnlyExports = new Set([
+  'COM_APARTMENT_STA',
+  'COM_APARTMENT_MTA',
+  'coGetObject',
+  'coUninitialize',
+  'enterComApartment',
+  'getErrorInfo',
+  'getRunningObjectTable',
+  'initializeCom',
+])
 const comExports = new Set([
+  ...comOnlyExports,
   'DynComApartment',
   'DynComDispatchInvokeResult',
   'DynComDispatchParams',
@@ -74,12 +85,6 @@ const comExports = new Set([
   'DynComVariant',
   'DynWinRtValue',
   'WinGuid',
-  'coGetObject',
-  'coUninitialize',
-  'enterComApartment',
-  'getErrorInfo',
-  'getRunningObjectTable',
-  'initializeCom',
 ])
 const comTypeAliases = ['DynWinRTValue', 'WinGUID', 'DynComDecimal']
 const opaqueComTypes = new Set(['DynComAllocation'])
@@ -351,17 +356,9 @@ const rawComDeclarations = [
   '}',
 ]
 
-const comTopLevelFunctions = new Set([
-  'coGetObject',
-  'getRunningObjectTable',
-  'initializeCom',
-  'coUninitialize',
-  'enterComApartment',
-  'getErrorInfo',
-])
 const winrtExports = nativeExports.filter(
   (name) => !name.startsWith('DynCom') && !name.startsWith('DynWin32') &&
-    !name.startsWith('win32') && !comTopLevelFunctions.has(name),
+    !name.startsWith('win32') && !comOnlyExports.has(name),
 )
 const winrtValueHelpers = [
   'AsyncStatus',
@@ -401,6 +398,7 @@ const customWinrtTypeExports = new Set([
   'enterRoApartment',
   'DynWinRtCompositionOwner',
   'sameWinrtObject',
+  'withByteView',
 ])
 writeFacade('winrt', winrtExports, [
   ...winrtExports.filter((name) => !customWinrtTypeExports.has(name)),
@@ -641,6 +639,8 @@ writeFacade('winrt', winrtExports, [
   "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | WinRtObject, hwnd: WinRtHwndInput): void",
   '/** Compare two `IUnknown`-backed `DynWinRtValue` objects (WinRT objects, WinRT delegates, or COM interface wrappers) by canonical COM `IUnknown` identity (`QueryInterface(IID_IUnknown)`), rejecting non-object values and COM sidecar payloads. */',
   "export declare function sameWinrtObject(a: import('./index.js').DynWinRtValue | WinRtObject | null | undefined, b: import('./index.js').DynWinRtValue | WinRtObject | null | undefined): boolean",
+  '/** Borrow a raw or projected WinRT buffer as a zero-copy byte view for a synchronous callback only. */',
+  "export declare function withByteView<T>(value: import('./index.js').DynWinRtValue | WinRtObject, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T",
   '/** Convert a Win32 `HWND` to a `Microsoft.UI.WindowId`. */',
   'export declare function getWindowIdFromWindow(hwnd: WinRtHwndInput): WinRtWindowId',
   '/** Convert a `Microsoft.UI.WindowId` (or raw integer) to a Win32 `HWND`. */',
@@ -691,6 +691,11 @@ writeFacade('winrt', winrtExports, [
   '  readonly disposed: boolean',
   '  dispose(): void',
   '}',
+  '/**',
+  ' * Enter WinRT: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).',
+  ' * Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Prefer this lease over',
+  ' * `roInitialize()` and use `using` or `.dispose()` before thread or Worker exit.',
+  ' */',
   'export declare function enterRoApartment(apartmentType?: number | undefined | null): DynWinRtApartment',
   'export declare class DynWinRtCompositionOwner extends _DisposableWinRtResourceBase {',
   '  private constructor()',
@@ -1144,6 +1149,8 @@ const disposableComBaseSnippet = [
 
 let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
   .split(carrierMarker)[0]
+  // napi-rs can leave Rust raw literal delimiters on class docs, often without the closing quote.
+  .replace(/^([ \t]*(?:\/\*\*|\*)) r(#*)"([^\r\n]*?)(?:"\2)?(?= \*\/$|$)/gm, '$1$3')
   .replace(
     /export declare class WinGuid \{\n(?:  private constructor\(\)\n)?(?:  private readonly __WinGuidBrand: never\n)?  static parse\(guidStr: string\): WinGuid\n  toString\(\): string\n\}/,
     'export declare class WinGuid {\n  private readonly __WinGuidBrand: never\n  static parse(guidStr: string): WinGuid\n  toString(): string\n}',

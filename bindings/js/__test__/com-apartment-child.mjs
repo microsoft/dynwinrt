@@ -9,6 +9,13 @@ import { fileURLToPath } from 'node:url'
 const require = createRequire(import.meta.url)
 const distDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const com = require(join(distDir, 'com.js'))
+const abi = require(join(distDir, 'com-abi.js'))
+const unsafe = require(join(distDir, 'com-unsafe.js'))
+
+for (const facade of [com, abi, unsafe]) {
+  assert.equal(facade.COM_APARTMENT_STA, 0)
+  assert.equal(facade.COM_APARTMENT_MTA, 1)
+}
 
 const RPC_E_CHANGED_MODE = 0x80010106 | 0
 
@@ -22,8 +29,8 @@ for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, 0.5, -1, 2, 2 ** 32
 assert.throws(() => com.coUninitialize(), /requires a matching successful/)
 
 // STA -> same-mode re-entry succeeds; incompatible MTA fails with RPC_E_CHANGED_MODE and .hresult.
-com.initializeCom(0)
-com.initializeCom(0)
+com.initializeCom(com.COM_APARTMENT_STA)
+abi.DynCom.initialize(abi.COM_APARTMENT_STA)
 assert.throws(
   () => com.initializeCom(1),
   (error) => {
@@ -39,7 +46,7 @@ com.coUninitialize()
 assert.throws(() => com.coUninitialize(), /requires a matching successful/)
 
 // enterComApartment() returns an explicitly disposable lease supporting [Symbol.dispose]().
-const mta = com.enterComApartment(1)
+const mta = com.enterComApartment(com.COM_APARTMENT_MTA)
 assert.equal(mta.apartmentType, 1)
 assert.equal(mta.disposed, false)
 assert.throws(
@@ -59,7 +66,7 @@ assert.equal(mta.disposed, true)
 mta.dispose()
 
 // After leaving MTA, entering STA via enterComApartment() succeeds cleanly.
-const sta = com.enterComApartment(0)
+const sta = com.enterComApartment(com.COM_APARTMENT_STA)
 assert.equal(sta.apartmentType, 0)
 assert.equal(sta.disposed, false)
 sta.dispose()
