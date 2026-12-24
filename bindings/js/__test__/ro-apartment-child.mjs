@@ -67,6 +67,20 @@ sta.dispose()
 assert.equal(sta.disposed, true)
 
 {
+  const apt = runtime.enterRoApartment(runtime.RO_INIT_MULTITHREADED)
+  const raw = runtime.DynWinRtValue.fromBuffer(Buffer.from([7]))
+  const projected = {
+    get _obj() {
+      assert.throws(() => apt.dispose(), /active native call/)
+      return raw
+    },
+  }
+  assert.equal(runtime.withByteView(projected, (view) => view[0]), 7)
+  raw.release()
+  apt.dispose()
+}
+
+{
   const apt = runtime.enterRoApartment(1)
   const iid = runtime.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3')
   const signature = new runtime.DynWinRtMethodSig().addOut(runtime.DynWinRtType.hstring())

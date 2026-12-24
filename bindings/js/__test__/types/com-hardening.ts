@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import {
+  COM_APARTMENT_MTA,
+  COM_APARTMENT_STA,
   DynComAllocation,
   DynComApartment,
   DynComAudioFormat,
@@ -77,6 +79,12 @@ function positiveUsage(
   err: DynComError,
 ): void {
   initializeCom()
+  coUninitialize()
+  initializeCom(COM_APARTMENT_STA)
+  coUninitialize()
+  DynCom.initialize(COM_APARTMENT_MTA)
+  coUninitialize()
+  enterComApartment(COM_APARTMENT_MTA).dispose()
   initializeCom(0)
   coUninitialize()
   const errInfo = getErrorInfo()

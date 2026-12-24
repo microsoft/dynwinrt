@@ -93,6 +93,11 @@ apartment model throws an error with `error.hresult === (0x80010106 | 0)`
 (returns an explicitly disposable `DynWinRtApartment` supporting `dispose()`
 and `[Symbol.dispose]()` for `using`; disposal is explicit rather than GC-driven).
 
+**Apartment modes:** Both WinRT and Classic COM use `0` for STA and `1` for
+MTA (the default), unlike Win32's `COINIT_MULTITHREADED = 0`. Prefer
+`enterRoApartment(RO_INIT_MULTITHREADED)` or `enterComApartment(COM_APARTMENT_MTA)`
+with `using` or explicit `.dispose()` on the creating thread before Worker exit.
+
 Leaving the **last** explicit WinRT lease on a thread (`dispose()` or
 `roUninitialize()`) disconnects remaining WinRT implementations, composition
 overrides and element factory callbacks, then releases WinRT handles created in that apartment
@@ -806,9 +811,12 @@ values; call `release()` when finished. Use only trusted display names because
 binding can launch a server.
 
 ```js
-const { initializeCom, projectAs } = require('@microsoft/dynwinrt/com');
-initializeCom(1); // MTA
+const { COM_APARTMENT_MTA, enterComApartment } = require('@microsoft/dynwinrt/com');
+using apartment = enterComApartment(COM_APARTMENT_MTA);
 ```
+
+Use `COM_APARTMENT_STA` for STA. If using `initializeCom` or `DynCom.initialize`
+instead, balance each success with `coUninitialize()` on the same thread.
 
 For late-bound Automation, `new DynComDispatch(value)` from `/com` owns an
 independent `IDispatch` view. Use `call`, `get`, `put` or `putRef` by name,
@@ -1130,6 +1138,8 @@ mem.withByteView((view) => {
 mem.close() // allowed once withByteView exits
 ```
 
+The root `withByteView(value, callback)` accepts either a raw `DynWinRtValue`
+or a projected wrapper with a native `_obj` and uses the same scoped lease.
 `fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
 generator functions, returned Promises/thenables (both at compile time in `.d.ts`
 and at runtime), and callbacks that detach or transfer the scoped `ArrayBuffer`,

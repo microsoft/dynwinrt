@@ -649,7 +649,9 @@ pub(crate) fn check_cancelled_operations(operation: &str) -> napi::Result<()> {
   Ok(())
 }
 
-/// Initialize the Windows Runtime on the calling thread (`0` = STA, `1` = MTA, default `1`).
+/// Initialize WinRT: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
+/// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Prefer `enterRoApartment()`
+/// with `using` or `.dispose()` before thread or Worker exit.
 ///
 /// Re-entering the same apartment model (`S_FALSE`) succeeds and balances with
 /// `roUninitialize()`. Requesting an incompatible apartment model fails with
@@ -782,8 +784,9 @@ pub(crate) fn attach_symbol_dispose(env: Env, instance: sys::napi_value) -> napi
   Ok(())
 }
 
-/// Enter a WinRT apartment (`0` = STA, `1` = MTA, default `1`) and return an
-/// explicitly disposable lease supporting `dispose()` and `[Symbol.dispose]()`.
+/// Enter WinRT: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
+/// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Prefer this lease over
+/// `roInitialize()` and use `using` or `.dispose()` before thread or Worker exit.
 ///
 /// Disposal is explicit (not GC-driven): call `dispose()` or use `using` on the
 /// creating thread so `RoUninitialize()` runs deterministically after native

@@ -129,18 +129,27 @@ fn com_windows_error_opt(env: Option<Env>, error: windows::core::Error) -> napi:
   }
 }
 
+/// Single-threaded apartment for Classic COM initialization.
+#[napi]
+pub const COM_APARTMENT_STA: i32 = 0;
+
+/// Multi-threaded apartment (the default for Classic COM initialization).
+#[napi]
+pub const COM_APARTMENT_MTA: i32 = 1;
+
 fn parse_apartment_type(
   apartment_type: Option<f64>,
 ) -> napi::Result<(dynwinrt::com::ApartmentType, i32)> {
-  match apartment_type {
-    None => Ok((dynwinrt::com::ApartmentType::MultiThreaded, 1)),
-    Some(value) => match crate::js_numbers::js_i32(value, "apartmentType")? {
-      0 => Ok((dynwinrt::com::ApartmentType::SingleThreaded, 0)),
-      1 => Ok((dynwinrt::com::ApartmentType::MultiThreaded, 1)),
-      other => Err(napi::Error::from_reason(format!(
-        "apartmentType must be 0 (STA) or 1 (MTA), received {other}",
-      ))),
-    },
+  let mode = match apartment_type {
+    None => COM_APARTMENT_MTA,
+    Some(value) => crate::js_numbers::js_i32(value, "apartmentType")?,
+  };
+  match mode {
+    COM_APARTMENT_STA => Ok((dynwinrt::com::ApartmentType::SingleThreaded, mode)),
+    COM_APARTMENT_MTA => Ok((dynwinrt::com::ApartmentType::MultiThreaded, mode)),
+    other => Err(napi::Error::from_reason(format!(
+      "apartmentType must be 0 (STA) or 1 (MTA), received {other}",
+    ))),
   }
 }
 
@@ -6951,6 +6960,9 @@ fn propvariant_kind(typ: dynwinrt::com::PropVariantType) -> &'static str {
   }
 }
 
+/// Initialize COM: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
+/// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Balance each success with `coUninitialize()`.
+/// Prefer `enterComApartment(COM_APARTMENT_MTA)` with `using` or `.dispose()` before thread or Worker exit.
 #[napi]
 pub fn initialize_com(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
   let (apartment_type, _) = parse_apartment_type(apartment_type)?;
@@ -7020,6 +7032,9 @@ impl DynComApartment {
   }
 }
 
+/// Enter COM: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
+/// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Prefer this lease over manual
+/// initialization and use `using` or `.dispose()` on the creating thread before thread or Worker exit.
 #[napi]
 pub fn enter_com_apartment<'env>(
   env: &'env Env,
@@ -7442,6 +7457,9 @@ impl DynCom {
     co_get_object(env, display_name, iid)
   }
 
+  /// Initialize COM: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
+  /// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Balance each success with `coUninitialize()`.
+  /// Prefer `enterComApartment(COM_APARTMENT_MTA)` with `using` or `.dispose()` before thread or Worker exit.
   #[napi]
   pub fn initialize(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
     initialize_com(env, apartment_type)

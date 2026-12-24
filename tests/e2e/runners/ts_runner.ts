@@ -417,6 +417,11 @@ async function runCheck(
         assert.equal(readBack, 99);
         assert.equal((leakedRef!.buffer as ArrayBuffer).detached, true);
         assert.equal(imb.withByteView((v: Uint8Array) => v[4]), 99);
+        runtime.withByteView(ref, (view: Uint8Array) => {
+          view[4] += 1;
+          assert.throws(() => mb.close(), /active|in use|memory buffer/i);
+        });
+        assert.equal(runtime.withByteView(mb, (view: Uint8Array) => view[4]), 100);
 
         ref[Symbol.dispose]();
         mb[Symbol.dispose]();
