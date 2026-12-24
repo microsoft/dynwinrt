@@ -30,6 +30,7 @@ import {
   toWinrtObjectWithOwnership,
   typedPropertyValue,
   unboxObject,
+  withByteView,
   winrtDateTimeToDate,
   winrtDateTimeToEpochMs,
   winrtTimeSpanToMs,
@@ -410,6 +411,32 @@ test('all 10 scalar TypedArray constructors and single-memcpy exports round-trip
   t.throws(() => DynWinRtArray.fromInt32Array(shared), { message: /SharedArrayBuffer/ })
 })
 
+test('withByteView shares a scoped lease across raw and projected IBuffer inputs', (t) => {
+  const raw = own(t, DynWinRtValue.fromBuffer(Buffer.from([7])))
+  const projected = { _obj: raw }
+  const escaped = withByteView(projected, (view) => {
+    view[0] += 1
+    return view
+  })
+  t.is(escaped.byteLength, 0)
+  t.is(withByteView(raw, (view) => view[0]), 8)
+  // @ts-expect-error Exercise JavaScript callers passing async functions.
+  t.throws(() => withByteView(projected, async () => 1), { message: /synchronous function/ })
+  // @ts-expect-error A synchronous function must not return a Promise either.
+  t.throws(() => withByteView(projected, () => Promise.resolve(1)), { message: /Promise\/thenable/ })
+})
+
+test('withByteView rejects invalid or released projections before invoking the callback', (t) => {
+  const callback = () => t.fail('unexpected byte view')
+  for (const invalid of [null, {}, { _obj: null }, { _obj: 42 }]) {
+    // @ts-expect-error Exercise malformed JavaScript inputs.
+    t.throws(() => withByteView(invalid, callback), { message: /DynWinRtValue/ })
+  }
+  const raw = DynWinRtValue.fromBuffer(Buffer.from([1]))
+  raw.release()
+  t.throws(() => withByteView({ _obj: raw }, callback), { message: /released/ })
+})
+
 test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and handles transfer/exceptions safely', (t) => {
   const buf = own(t, DynWinRtValue.fromBuffer(Buffer.from([1, 2, 3, 4])))
   let leaked: Uint8Array | undefined
@@ -563,7 +590,7 @@ test('IMemoryBuffer and IMemoryBufferReference withByteView share storage and en
 
   // IMemoryBufferReference.withByteView() sees the written bytes and blocks Close() on BOTH ref and parent mb!
   let leakedRef: Uint8Array | undefined
-  const observed = ref.withByteView((view) => {
+  const observed = withByteView({ _obj: ref }, (view) => {
     leakedRef = view
     t.is(view.byteLength, 16)
     t.is(view[0], 0xde)
