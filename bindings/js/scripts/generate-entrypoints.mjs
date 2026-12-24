@@ -28,7 +28,7 @@ writeFileSync(join(distDir, 'winrt-support-v1.cjs'), `'use strict'
 let AsyncLocalStorage, AsyncResource, utilTypes
 try { ({ AsyncLocalStorage, AsyncResource } = require('node:async_hooks')) } catch {}
 try { utilTypes = require('node:util').types } catch {}
-function unwrapNativeValue(value) { return require('./winrt.js').unwrapNativeValue(value) }
+function unwrapNativeValue(value) { return require('@microsoft/dynwinrt').unwrapNativeValue(value) }
 ${support}
 module.exports = { ${supportExports} }
 `)

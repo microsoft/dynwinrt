@@ -1525,6 +1525,39 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         format!(r#"{{"version":"{version}"}}"#),
     )
     .unwrap();
+    let capabilities = |args: &[&str]| {
+        Command::new(&node)
+            .arg(wrapper.join("cli.js"))
+            .arg("capabilities")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let plain = capabilities(&[]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    let names: Vec<_> = text.lines().collect();
+    for name in ["runtime-dependency", "capabilities.json", "generate.json"] {
+        assert_eq!(
+            names.iter().filter(|&&item| item == name).count(),
+            1,
+            "{name}"
+        );
+    }
+    let json = capabilities(&["--json"]);
+    assert!(json.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(receipt["codegenVersion"], version);
+    assert_eq!(receipt["capabilities"], serde_json::json!(names));
+    for flag in ["--help", "--unknown", "--source-map"] {
+        let native = Command::new(binary.join("dynwinrt-codegen.exe"))
+            .args(["capabilities", flag])
+            .output()
+            .unwrap();
+        assert_eq!(native.status.success(), flag == "--help");
+        assert_eq!(capabilities(&[flag]), native, "{flag}");
+    }
+
     for configured in [true, false] {
         let args = fixture.command("js", configured);
         succeeded(

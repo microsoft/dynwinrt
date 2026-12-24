@@ -90,6 +90,8 @@ dynwinrt-codegen generate --target Windows.Foundation:Uri --output .\generated `
 
 `capabilities` lists one feature per line by default. Its version 1 JSON object
 includes `codegenVersion`, the same `capabilities` list, and `runtimeAbi` versions.
+The npm CLI reports its published package version in `codegenVersion` and lists
+`runtime-dependency` in both plain text and JSON.
 The version 1 `generate` receipt includes the resolved options and output directory,
 `runtimeContract`, `entrypoints`, requested `exports` (not transitive dependencies),
 `importExamples`, `generatedFileCount`, `wheelPath`, and `warnings`. Check each
