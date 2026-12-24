@@ -19,8 +19,19 @@ if (args[0] === "runtime-dependency") {
   process.exit(0);
 }
 
-if (args[0] === "capabilities") {
-  const exeOutput = execFileSync(exe, ["capabilities"], { encoding: "utf8" });
+const isCapabilities = args[0] === "capabilities";
+if (isCapabilities && args.length === 2 && args[1] === "--json") {
+  const receipt = JSON.parse(execFileSync(exe, args, { encoding: "utf8" }));
+  receipt.codegenVersion = pkg.version;
+  if (!receipt.capabilities.includes("runtime-dependency")) {
+    receipt.capabilities.push("runtime-dependency");
+  }
+  console.log(JSON.stringify(receipt));
+  process.exit(0);
+}
+
+if (isCapabilities && args.length === 1) {
+  const exeOutput = execFileSync(exe, args, { encoding: "utf8" });
   const capabilities = new Set(
     exeOutput
       .split(/\r?\n/)
@@ -41,7 +52,9 @@ const isHelp = args.includes("--help") || args.includes("-h");
 const isDryRun = args.includes("--dry-run");
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
-  if (a === "--source-map" || a === "--declaration" || a === "--no-declaration") {
+  if (isCapabilities) {
+    exeArgs.push(a);
+  } else if (a === "--source-map" || a === "--declaration" || a === "--no-declaration") {
     // no-op (Rust emit is final)
     continue;
   } else if (a === "--output" || a === "-o") {
