@@ -3,13 +3,13 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildSync } from 'esbuild'
+import { build, buildSync } from 'esbuild'
 import * as esm from '../dist/winrt-support-v1.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -489,7 +489,7 @@ test('Node SEA loads the external addon in the embedded entry and a bundled Work
   assert.match(execFileSync(exe, [], { cwd: tmpdir(), encoding: 'utf8', timeout: 30000 }), /sea-worker-ok/)
 })
 
-test('packed consumer resolves types, named ESM, bundled ESM and SEA-style CommonJS', (t) => {
+test('packed consumer resolves types, named ESM, bundled ESM and SEA-style CommonJS', async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'dynwinrt-support-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const pkg = join(cwd, 'node_modules', '@microsoft', 'dynwinrt')
@@ -560,6 +560,42 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     if (raw.toNumber() !== 42) throw Error('lost original value');`
   writeFileSync(join(cwd, 'unwrap.cjs'), bundle(unwrap, 'cjs'))
   run('unwrap.cjs')
+  const check = `const raw = runtime.DynWinRtValue.i32(42);
+    support.unwrapNativeValue(raw).release();
+    if (raw.toNumber() !== 42) throw Error('lost original value');`
+  run(
+    '--input-type=module',
+    '-e',
+    `import * as support from '@microsoft/dynwinrt/winrt-support/v1';
+    import * as runtime from '@microsoft/dynwinrt'; ${check}`,
+  )
+  const consumer = `const support = require('@microsoft/dynwinrt/winrt-support/v1');
+    const runtime = require('@microsoft/dynwinrt'); ${check}`
+  run('-e', consumer)
+  assert.doesNotMatch(
+    readFileSync(join(pkg, 'dist', 'winrt-support-v1.cjs'), 'utf8'),
+    /require\(['"]\.\/(?:winrt|index)\.js['"]\)/,
+  )
+  const { metafile } = await build({
+    stdin: { contents: consumer, resolveDir: cwd },
+    platform: 'node',
+    bundle: true,
+    metafile: true,
+    outfile: join(cwd, 'external.cjs'),
+    // esbuild's external array also excludes subpaths, which would skip the shim.
+    plugins: [
+      {
+        name: 'external-runtime-only',
+        setup(build) {
+          build.onResolve({ filter: /^@microsoft\/dynwinrt$/ }, ({ path }) => ({ path, external: true }))
+        },
+      },
+    ],
+  })
+  const inputs = Object.keys(metafile.inputs).join('\n')
+  assert.match(inputs, /dist\/winrt-support-v1\.cjs/)
+  assert.doesNotMatch(inputs, /dist\/(?:winrt\.js|native-loader\.cjs)|\.node$/m)
+  run('external.cjs')
   run(
     '--input-type=module',
     '-e',
