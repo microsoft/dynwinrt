@@ -10,7 +10,7 @@ use crate::{
 };
 use napi::{
   bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Function, PromiseRaw, Unknown},
-  Env, ValueType,
+  Env, JsValue, ValueType,
 };
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, GUID};
@@ -225,6 +225,7 @@ fn read_inputs<'a>(
   env: Env,
   method: &dynwinrt::MethodHandle,
   args: Array<'a>,
+  pins: &mut Vec<crate::com_input::InputBindings>,
 ) -> napi::Result<Vec<Input<'a>>> {
   let mut types = method.in_param_types();
   let mut inputs = Vec::new();
@@ -234,35 +235,53 @@ fn read_inputs<'a>(
       .ok_or_else(|| napi::Error::from_reason("Missing WinRT value"))?;
     let typ = types.next();
     let kind = item.get_type()?;
-    let input = if kind == ValueType::Object {
-      // The array element's local handle roots this checked native reference for the call.
-      Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!(
-            "argument {index}: expected DynWinRtValue for {:?}: {}",
-            typ.map(|t| t.kind()),
-            e.reason
-          ),
-        )
-      })?)
-    } else {
-      let typ = typ.ok_or_else(|| {
-        crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
-      })?;
-      Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
-        )
-      })?)
+    let input = match (kind, typ.as_ref()) {
+      (ValueType::Object, Some(typ))
+        if matches!(typ.kind(), dynwinrt::TypeKind::Struct(_))
+          && (item.is_array()?
+            || crate::winrt_implementation::require_instance::<DynWinRTValue>(&item, "")
+              .is_err()) =>
+      {
+        let packed = crate::winrt_struct::read_struct(env, typ, item, 0).map_err(|mut e| {
+          e.reason = format!("argument {index}: {}", e.reason);
+          e
+        })?;
+        if let Some(inputs) = packed.inputs {
+          pins.push(inputs);
+        }
+        Input::Plain(dynwinrt::WinRTValue::Struct(packed.data))
+      }
+      (ValueType::Object, _) => {
+        // The array element's local handle roots this checked native reference for the call.
+        Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!(
+              "argument {index}: expected DynWinRtValue for {:?}: {}",
+              typ.as_ref().map(|t| t.kind()),
+              e.reason
+            ),
+          )
+        })?)
+      }
+      _ => {
+        let typ = typ.ok_or_else(|| {
+          crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
+        })?;
+        Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
+          )
+        })?)
+      }
     };
     inputs.push(input);
   }
   Ok(inputs)
 }
 
-fn plain_value(
+pub(crate) fn plain_value(
   typ: &dynwinrt::TypeHandle,
   item: Unknown,
   kind: ValueType,
@@ -390,11 +409,14 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -458,11 +480,14 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -1509,6 +1534,7 @@ mod tests {
       destroyed: Arc<AtomicUsize>,
       reentered: AtomicUsize,
       owner_value: Cell<*const DynWinRTValue>,
+      owner_struct: Cell<*const crate::DynWinRTStruct>,
       release_on_addref: bool,
       release_on_qi: bool,
     }
@@ -1542,6 +1568,15 @@ mod tests {
     unsafe extern "system" fn re_add_ref(this: *mut c_void) -> u32 {
       let obj = unsafe { &*this.cast::<ReentrantComObject>() };
       if obj.release_on_addref {
+        let structure = obj.owner_struct.replace(std::ptr::null());
+        if !structure.is_null() {
+          obj.reentered.fetch_add(1, Ordering::SeqCst);
+          let structure = unsafe { &*structure };
+          assert!(structure.set_i32(1.0, 0.0).is_err());
+          structure.release().unwrap();
+          assert!(structure.is_released());
+          assert!(structure.to_value().is_err());
+        }
         let owner = obj.owner_value.get();
         if !owner.is_null() {
           obj.reentered.fetch_add(1, Ordering::SeqCst);
@@ -1584,11 +1619,59 @@ mod tests {
         destroyed: Arc::clone(&destroyed),
         reentered: AtomicUsize::new(0),
         owner_value: Cell::new(std::ptr::null()),
+        owner_struct: Cell::new(std::ptr::null()),
         release_on_addref,
         release_on_qi,
       }));
       (raw, destroyed)
     };
+
+    // Snapshot both carriers while AddRef releases each source. Bookkeeping
+    // must follow the copied object even after logical release.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let object = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      object
+        .copy_input_bindings()
+        .unwrap()
+        .bind_current_apartment()
+        .unwrap();
+      let table = dynwinrt::MetadataTable::new();
+      let typ = crate::DynWinRTType(table.struct_type(
+        "Tests.ReentrantFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      let structure = crate::DynWinRTStruct::create(&typ).unwrap();
+      structure.set_object(0.0, &object).unwrap();
+      structure.set_i32(1.0, 42.0).unwrap();
+      object.release().unwrap();
+      unsafe { &*raw }.owner_struct.set(&structure);
+      let snapshot = structure.to_value().unwrap();
+      assert!(structure.is_released());
+      assert!(snapshot.has_apartment_bound_inputs());
+      unsafe { &*raw }.owner_value.set(&snapshot);
+      let other = crate::DynWinRTType(table.struct_type(
+        "Tests.OtherFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      assert!(snapshot
+        .checked_struct_data_with_bindings(Some(&other))
+        .is_err());
+      assert!(!snapshot.is_released(), "schema mismatch must not AddRef");
+      let restored = snapshot.as_struct().unwrap();
+      unsafe { &*raw }.owner_value.set(std::ptr::null());
+      assert!(snapshot.is_released());
+      assert_eq!(unsafe { &*raw }.reentered.load(Ordering::SeqCst), 2);
+      assert_eq!(restored.get_i32(1.0).unwrap(), 42);
+      let field = restored.get_object(0.0).unwrap();
+      assert!(field.has_apartment_bound_inputs());
+      restored.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      field.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
 
     // 1. Reentrant `value.release()` inside AddRef during `clone_checked_winrt_value`.
     {

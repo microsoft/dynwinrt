@@ -2168,6 +2168,33 @@ fn incremental_runtime_import_must_match_before_publishing() {
 }
 
 #[test]
+fn custom_imports_keep_struct_conversion_without_native_capability_negotiation() {
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("custom-struct");
+    let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(sdk)
+        .args([
+            "--class-name",
+            "Windows.Devices.Geolocation.Geopoint",
+            "--import-name",
+            "custom-runtime",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let js =
+        fs::read_to_string(tmp.path().join("windows/devices/geolocation/Geopoint.js")).unwrap();
+    assert!(js.contains("packBasicGeoposition(position)"), "{js}");
+    assert!(js.contains("v.asStruct()"), "{js}");
+    assert!(!js.contains(".fromFields(") && !js.contains(".toStructFields("));
+}
+
+#[test]
 fn standard_shims_isolate_packages_and_check_native_capabilities() {
     let Some(sdk) = support::resolve_windows_winmd() else {
         return;
@@ -2177,6 +2204,9 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
     for (dir, format, classes) in [
         ("a", "cjs", "Windows.Foundation.Uri"),
         ("b", "esm", "Windows.Foundation.Uri"),
+        ("rect", "cjs", "Windows.Foundation.Rect"),
+        ("point", "cjs", "Windows.Foundation.Point"),
+        ("rect-esm", "esm", "Windows.Foundation.Rect"),
         ("property", "cjs", "Windows.Foundation.IPropertyValue"),
         ("property-esm", "esm", "Windows.Foundation.IPropertyValue"),
         ("async", "cjs", "Windows.Storage.StorageFile"),
@@ -2200,8 +2230,13 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
         assert!(js.len() < 4096 && !js.contains("WINRT_SUPPORT_VERSION"));
         assert_eq!(js.matches("createWinrtSupport(runtime, 1, ").count(), 1);
         let expected = match dir {
-            "async" => r#"["arrays","async","delegates","implementations","progress","structs"]"#,
-            "property" | "property-esm" => r#"["arrays","implementations","structs"]"#,
+            "rect" | "point" | "rect-esm" => r#"["struct-fields","structs"]"#,
+            "async" => {
+                r#"["arrays","async","delegates","implementations","progress","struct-fields","structs"]"#
+            }
+            "property" | "property-esm" => {
+                r#"["arrays","implementations","struct-fields","structs"]"#
+            }
             _ => r#"["arrays","implementations"]"#,
         };
         assert!(
@@ -2232,10 +2267,36 @@ fs.copyFileSync(src + '/package.json', pkg + '/package.json');
 fs.cpSync(src + '/dist', pkg + '/dist', {recursive:true, filter: path => !path.endsWith('.mjs')});
 const runtime = require('@microsoft/dynwinrt');
 const entry = require.cache[require.resolve('@microsoft/dynwinrt')];
+class LegacyStruct extends runtime.DynWinRtStruct {}
+Object.defineProperty(LegacyStruct, 'fromFields', {value: undefined});
+entry.exports = {...runtime, DynWinRtStruct: LegacyStruct};
+const rect = require('./rect/index.js');
+assert.throws(() => rect.packRect, /DynWinRtStruct\.fromFields/);
+assert.throws(() => rect.unpackRect, /DynWinRtStruct\.fromFields/);
+entry.exports = runtime;
+const apt = runtime.enterRoApartment(1);
+try {
+  const expected = {x: 1, y: 2, width: 3, height: 4};
+  const point = require('./point/index.js').packPoint({x: 1, y: 2});
+  const buffer = runtime.DynWinRtValue.fromBuffer(Buffer.from([7]));
+  const T = runtime.DynWinRtType;
+  const holder = runtime.DynWinRtStruct.fromFields(T.structType('Tests.Holder', [T.object()]), [buffer]);
+  buffer.release();
+  for (const s of [point, holder, rect.packRect(expected)]) {
+    const v = s.toValue();
+    s.release();
+    try {
+      if (s === point || s === holder) assert.throws(() => rect.unpackRect(v), /Expected struct/);
+      else assert.deepEqual(rect.unpackRect(v), expected);
+    } finally { v.release(); }
+  }
+} finally { apt.dispose(); }
 for (const [pkg, name, method, instance] of [
   ['a', 'DynWinRtType', 'arrayType', false],
   ['a', 'DynWinRtMethodSig', 'addOutFill', true],
   ['property', 'DynWinRtStruct', 'release', true],
+  ['property', 'DynWinRtStruct', 'fromFields', false],
+  ['property', 'DynWinRtValue', 'toStructFields', true],
   ['property', 'DynWinRtValue', 'asStruct', true],
   ['property', 'DynWinRtInterfacePlan', 'create', false],
   ['property', 'DynWinRtImplementation', 'create', false],
@@ -2253,6 +2314,7 @@ assert.equal(require('./a/lifetime.js'), a);
 require('./property/lifetime.js');
 require('./async/lifetime.js');
 fs.copyFileSync(src + '/dist/winrt-support-v1.mjs', pkg + '/dist/winrt-support-v1.mjs');
+assert.match(fs.readFileSync('./rect-esm/windows/foundation/Rect.js', 'utf8'), /from '\.\.\/\.\.\/lifetime\.js'/);
 import('./b/lifetime.js').then(b => {
   assert.deepEqual(Object.keys(b).sort(), Object.keys(a).sort());
   let released = 0;

@@ -55,6 +55,7 @@ test('both entries check the actual addon against the generated contract', () =>
     api.requireWinrtSupport(runtime, 1, [
       'arrays',
       'structs',
+      'struct-fields',
       'implementations',
       'array-release',
       'uncounted-fill',
@@ -206,6 +207,12 @@ test('capability checks name each missing dependency and leave unrelated feature
     'DynWinRtArray.prototype.toF32Vec',
     'DynWinRtArray.prototype.toValue',
     'DynWinRtArray.prototype.toValues',
+  )
+  rejects(
+    'struct-fields',
+    'DynWinRtStruct.fromFields',
+    'DynWinRtStruct.prototype.toFields',
+    'DynWinRtValue.prototype.toStructFields',
   )
   rejects(
     'structs',

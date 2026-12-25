@@ -143,7 +143,10 @@ const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-str
 before creating an isolated scope and composition domain. Request only the
 native capabilities the package needs. The base check covers registration,
 scalar conversion, activation and dispatch. `arrays` and `structs` cover
-forward registration and conversion. `uncounted-fill` checks `withoutFillCount()`
+forward registration and conversion. `struct-fields` checks the bulk struct
+methods and is required for direct field-array inputs. Custom `--import-name`
+packages keep the per-field conversion path because they embed their helpers.
+`uncounted-fill` checks `withoutFillCount()`
 when a trailing UInt32 output is data rather than a fill count.
 `implementations` checks interface plans
 and controllers without requiring subclass composition. `delegates` checks callable
@@ -487,7 +490,21 @@ parentPort.postMessage(getWindowsDirectory())
 use `method.invoke(obj, ['hello', 42])`. The declared type selects the native
 value directly, without creating a JS wrapper for each primitive. Strings keep
 their UTF-16 code units. Use `null` for object references and explicit wrappers
-for GUIDs, structs, arrays and FillArray buffers.
+for GUIDs, WinRT arrays and FillArray buffers.
+
+For a struct parameter, pass a `DynWinRtStruct` of the declared type or a
+field array in metadata order, e.g. `create.invoke(factory, [[47, -122, 10]])`.
+`DynWinRtStruct.fromFields(type, fields)` creates a reusable struct in one
+call. Read it with `struct.toFields()` or read a returned value directly with
+`result.toStructFields()`. Pass an expected struct type to either read method
+to reject a mismatched schema before any fields are copied. Generated bulk
+unpackers pass their expected type. Nested structs accept arrays or matching structs
+and return nested arrays. Use booleans, numeric Char16 code units, `WinGuid`
+objects and lossless strings; 64-bit integers read back as `bigint`. Reference
+fields accept `null`, `DynWinRtValue` or projected objects and return owned
+`DynWinRtValue` handles (including null handles). Release those handles
+independently of the container. Generated bindings using the `struct-fields`
+capability require a matching support module and native addon.
 
 `DynWin32Function.invoke` (including functions from `DynWin32Unsafe.bind`)
 also accepts mixed inputs, e.g. `mulDiv.invoke([6, DynWin32.i32(7), 2])`.

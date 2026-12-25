@@ -2245,6 +2245,8 @@ impl SupportCapabilities {
                 "arrayType" | "addOutFill" | "asArray" => "arrays",
                 "withoutFillCount" => "uncounted-fill",
                 "structType" | "asStruct" => "structs",
+                "fromFields" if before.ends_with("DynWinRtStruct.") => "struct-fields",
+                "toStructFields" => "struct-fields",
                 "create" if before.ends_with("DynWinRtStruct.") => "structs",
                 "implement" if after.starts_with("(DynWinRtImplementationHandle,") => {
                     "implementations"
