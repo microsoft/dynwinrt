@@ -41,6 +41,7 @@ fn map_raw_cleanup_error(
 struct RawComSlot {
   owner_thread: ThreadId,
   value: std::mem::ManuallyDrop<IUnknown>,
+  live: Option<dynwinrt::diagnostics::LiveGuard>,
 }
 
 impl RawComSlot {
@@ -48,10 +49,14 @@ impl RawComSlot {
     Arc::new(Self {
       owner_thread,
       value: std::mem::ManuallyDrop::new(value),
+      live: Some(dynwinrt::diagnostics::LiveGuard::new(
+        &crate::diagnostics::COM_REFERENCES,
+      )),
     })
   }
 
-  fn into_inner(self) -> IUnknown {
+  fn into_inner(mut self) -> IUnknown {
+    self.live.take();
     let mut this = std::mem::ManuallyDrop::new(self);
     // Safety: `this` is wrapped in `ManuallyDrop` so `RawComSlot::drop` does
     // not run and `this.value` is moved out exactly once.

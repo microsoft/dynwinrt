@@ -91,9 +91,11 @@ def test_wait_terminal_validation_and_fast_completion(tmp_path):
         factory = DynWinRTValue.activation_factory(
             "Windows.Storage.StorageFile"
         ).cast(statics_iid)
+        before = dynwinrt.get_runtime_diagnostics().winrt.async_operations
         raw = statics.method(6).invoke(
             factory, [DynWinRTValue.from_hstring(str(path))]
         )
+        assert dynwinrt.get_runtime_diagnostics().winrt.async_operations == before + 1
         with pytest.raises(TypeError, match="single-shot WinRT async operation"):
             dynwinrt.unwrap_native_value(raw)
         op = _DynWinRTAsync(raw, lambda v: v)
@@ -107,8 +109,10 @@ def test_wait_terminal_validation_and_fast_completion(tmp_path):
         # Huge finite Duration that overflows Windows QPC Instant::now() + d must not panic.
         assert op.wait_terminal(1e12) is True
         assert raw.wait_terminal(1e12) is True
-        op.release()
         raw.release()
+        assert dynwinrt.get_runtime_diagnostics().winrt.async_operations == before + 1
+        op.release()
+        assert dynwinrt.get_runtime_diagnostics().winrt.async_operations == before
         factory.release()
 
 
@@ -656,7 +660,7 @@ def test_sync_cancel_and_wait_terminal_and_raw_on_progress():
         import gc
         import threading
         import weakref
-        from dynwinrt import RoApartment
+        from dynwinrt import RoApartment, get_runtime_diagnostics
         from dynwinrt.dynwinrt import _TestSlowCancelResource
 
         with RoApartment():
@@ -668,6 +672,10 @@ def test_sync_cancel_and_wait_terminal_and_raw_on_progress():
                     cancel_delay_ms=80,
                     post_cancel_progress=4,
                 )
+                assert get_runtime_diagnostics().winrt.async_operations == 1
+                assert get_runtime_diagnostics().winrt.async_pending_waits == 0
+                assert not raw.wait_terminal(0)
+                assert get_runtime_diagnostics().winrt.async_pending_waits == 1
                 got_progress = threading.Event()
                 received = []
                 cancelled = threading.Event()
@@ -689,6 +697,7 @@ def test_sync_cancel_and_wait_terminal_and_raw_on_progress():
                 assert raw.wait_terminal(5.0) is True
                 assert probe.completed_invocations == 1
                 assert probe.post_cancel_progress_invocations >= 1
+                assert get_runtime_diagnostics().winrt.async_pending_waits == 0
 
                 # Calling wait() after cancel+wait_terminal must raise CancelledError (not E_ILLEGAL_METHOD_CALL or E_ILLEGAL_DELEGATE_ASSIGNMENT).
                 try:
@@ -699,6 +708,7 @@ def test_sync_cancel_and_wait_terminal_and_raw_on_progress():
                     raise AssertionError("expected CancelledError from raw.wait()")
 
                 raw.release()
+                assert get_runtime_diagnostics().winrt.async_operations == 0
                 del observer, raw
                 gc.collect()
                 assert observer_ref() is None, "raw progress observer was leaked"

@@ -66,6 +66,7 @@ pub struct DynWinRtCancelOptions {
 }
 
 pub(crate) struct DynWinRTValueState {
+  live: Option<crate::diagnostics::ValueGuards>,
   pub(crate) winrt: dynwinrt::WinRTValue,
   pub(crate) storage: Option<js_storage::CallStorage>,
   pub(crate) com: com_value::ComValueState,
@@ -77,7 +78,14 @@ native_class! {
   pub struct DynWinRTValue(pub(crate) crate::apartment_owners::Storage<ValueOwner>);
 }
 
+#[derive(Clone, Copy)]
+enum ValueOrigin {
+  WinRt,
+  Classic,
+}
+
 pub struct ValueOwner {
+  origin: ValueOrigin,
   pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
   // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
   // marks logical release without ever calling `state.borrow_mut()`.
@@ -517,12 +525,16 @@ impl DynWinRTValue {
   }
 
   fn wrap_cast(&self, value: dynwinrt::WinRTValue) -> Self {
-    let result = if matches!(self.0, crate::apartment_owners::Storage::Inline(_))
-      && self.com_binding().is_some()
-    {
-      Self::classic(value)
-    } else {
-      Self::new(value)
+    // Apartment registration is independent of the surface that owns the alias.
+    let result = match self.origin {
+      ValueOrigin::WinRt => Self::new(value),
+      ValueOrigin::Classic
+        if matches!(self.0, crate::apartment_owners::Storage::Inline(_))
+          && self.com_binding().is_some() =>
+      {
+        Self::classic(value)
+      }
+      ValueOrigin::Classic => Self::tracked_classic(value),
     };
     result.copy_com_bookkeeping_from(self);
     result.set_memory_buffer_parent(self.memory_buffer_parent());

@@ -386,6 +386,7 @@ fn pump(
         if hwnd.0.is_null() {
             return Err(last_error());
         }
+        let _live = crate::diagnostics::LiveGuard::new(&crate::diagnostics::WIN32_MESSAGE_WINDOWS);
         let owner = Rc::new(Dispatch {
             hwnd,
             shared: shared.clone(),

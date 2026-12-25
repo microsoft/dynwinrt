@@ -533,6 +533,7 @@ impl Drop for CompletionAttachGuard<'_> {
 /// `DynWinRTValue` and any `_DynWinRTAsync` / `_DynWinRTAsyncWithProgress`
 /// constructed from it so `SetCompleted` is called at most once.
 pub(crate) struct SharedAsyncState {
+    _live: crate::diagnostics::LiveGuard,
     completion: Mutex<CompletionSlot>,
     completion_cv: Condvar,
     cancel_requested: AtomicBool,
@@ -552,6 +553,7 @@ impl SharedAsyncState {
         let progress_active = Arc::new(AtomicBool::new(true));
         register_async_gate(&progress_active);
         Self {
+            _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::ASYNC_OPERATIONS),
             completion: Mutex::new(CompletionSlot::Empty),
             completion_cv: Condvar::new(),
             cancel_requested: AtomicBool::new(false),

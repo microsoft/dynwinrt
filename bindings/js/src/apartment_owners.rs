@@ -129,6 +129,16 @@ thread_local! {
   static OWNERS: RefCell<Registry> = RefCell::default();
 }
 
+pub(crate) fn live_count() -> usize {
+  OWNERS.with_borrow(|registry| {
+    registry
+      .entries
+      .iter()
+      .filter(|owner| owner.alive())
+      .count()
+  })
+}
+
 pub(crate) fn register<T: ApartmentOwner + 'static>(owner: &Rc<T>) {
   if !crate::initialization::managed_apartment_active() {
     return;

@@ -30,6 +30,8 @@ mod com_completion;
 #[cfg(feature = "test-hooks")]
 mod com_completion_test_hooks;
 mod com_input;
+mod diagnostics;
+pub use diagnostics::get_runtime_diagnostics;
 #[cfg(feature = "test-hooks")]
 mod generated_unsafe_test_hooks;
 mod js_storage;

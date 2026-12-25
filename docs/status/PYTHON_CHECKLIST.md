@@ -234,8 +234,8 @@ of a dynamic projection.
 - [x] [Benchmark representative APIs](../../benchmarks/py/bench_vs_pywinrt.py)
       against static and dynamic PyWinRT and publish the
       [comparison](../benchmarks/BENCHMARK_ANALYSIS.md).
-- [ ] Expose diagnostics for active COM wrappers, delegates, and async
-      operations. `inspect_error()` describes a failure, not live objects.
+- [x] Expose diagnostics for active COM wrappers, delegates, and async
+      operations with `get_runtime_diagnostics()`.
 
 ## Classic COM and flat Win32
 

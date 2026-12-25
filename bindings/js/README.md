@@ -1557,6 +1557,47 @@ time and reject returned Promises/thenables safely; cross-thread `ManagedTsfn`
 callbacks preserve Node.js `AsyncLocalStorage` identically to same-thread
 callbacks.
 
+## Runtime diagnostics
+
+`getRuntimeDiagnostics()` is a root-only, synchronous snapshot. It works before
+apartment initialization and returns frozen records of numbers, not native
+objects or addresses. Reading it does not activate factories, invoke callbacks,
+drain owners, or run a garbage collection.
+
+```ts
+import { getRuntimeDiagnostics, type RuntimeDiagnostics } from '@microsoft/dynwinrt'
+
+const before: RuntimeDiagnostics = getRuntimeDiagnostics()
+// Run the operation and release its resources.
+const after = getRuntimeDiagnostics()
+console.log('Change in open resources:', after.win32.resources - before.win32.resources)
+```
+
+- `thread` reports the combined `managedApartmentDepth`, its manual
+  `manualWinrtApartmentDepth` and `manualComApartmentDepth` portions,
+  `cachedActivationFactories`, and `apartmentOwnersLive` (live weak registry
+  entries, including released wrappers still reachable before the final drain).
+  `activeProjectedScopes` includes open scopes across support factories using
+  this JS runtime, not just the current async context.
+- `winrt` counts live `values`, `structs`, `arrays`, native `delegates`, and
+  `memoryBufferPins`. `eventTokens` counts `Windows.Foundation.EventRegistrationToken`
+  value payloads, **not** event subscriptions. `asyncOperations` counts async
+  values even before `toPromise()`; `asyncPendingWaits` counts outstanding native
+  completion registrations.
+- `com` covers Classic COM `values`, owned interface `references` (including raw
+  reference slots), `variants` (VARIANT and PROPVARIANT owners), `safeArrays`,
+  `allocations` (IMalloc and owned CoTaskMem pointers), connected `sinks`, and
+  `pendingCompletions` in the calling Node environment.
+- `win32` reports open `resources` (shared handles count once), `pendingIo`,
+  `messageWindows`, and `callbacks`. `allocations` is the allocator-backed
+  **subset** of `resources`, not an additional total.
+
+Except for thread and environment state, counts span threads sharing the same
+native addon. They are independent observations and can overlap. Compare
+snapshots at quiet points after explicit cleanup; finalizers and in-flight work
+can delay a return to baseline. A count is not a leak verdict or a signal that
+it is safe to shut down.
+
 ## Inspecting errors
 
 Import `inspectError` from the package root for WinRT, Classic COM and flat
