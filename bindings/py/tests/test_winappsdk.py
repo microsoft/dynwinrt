@@ -2,12 +2,14 @@
 # Licensed under the MIT License.
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -442,8 +444,9 @@ def test_matching_bootstrap_leases_and_conflicts(live_bootstrap, tmp_path):
                 assert copied.resource_pri_path() == pri
         inner.shutdown()
         assert inner.is_shutdown
-        with pytest.raises(RuntimeError, match="shut down"):
+        with pytest.raises(OSError, match="shut down") as closed:
             inner.resource_pri_path()
+        assert closed.value.winerror == -2147467259  # E_FAIL
         for major, minor, kwargs, field in [
             (2, 8, {}, "major"),
             (1, 7, {}, "minor"),
@@ -473,8 +476,9 @@ def test_discarded_bootstrap_and_global_shutdown(live_bootstrap, monkeypatch):
     dynwinrt.shutdown_winappsdk()
     dynwinrt.shutdown_winappsdk()
     assert stale.is_shutdown
-    with pytest.raises(RuntimeError, match="shut down"):
+    with pytest.raises(OSError, match="shut down") as closed:
         stale.resource_pri_path()
+    assert closed.value.winerror == -2147467259  # E_FAIL
     with dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=live_bootstrap) as current:
         stale.shutdown()
         assert current.resource_pri_path() == pri
@@ -488,7 +492,39 @@ def test_switch_bootstrap_version_after_shutdown(live_bootstrap):
     dynwinrt.shutdown_winappsdk()
     with dynwinrt.init_winappsdk(1, 7, bootstrap_dll_path=previous) as current:
         old.shutdown()
-        assert Path(current.resource_pri_path()).is_file()
+        assert "Microsoft.WindowsAppRuntime.1.7_" in current.resource_pri_path()
+
+
+@pytest.mark.parametrize("shared_dll", [False, True])
+def test_conflicting_first_calls_publish_only_the_winning_package(
+    live_bootstrap, monkeypatch, shared_dll
+):
+    previous = os.environ.get("DYNWINRT_TEST_BOOTSTRAP_1_7")
+    if shared_dll:
+        monkeypatch.setenv(ENVIRONMENT, str(live_bootstrap))
+    elif not previous:
+        pytest.skip("Set DYNWINRT_TEST_BOOTSTRAP_1_7 to a matching Bootstrap DLL")
+    barrier = Barrier(2, timeout=10)
+
+    def initialize(minor):
+        dll = None if shared_dll else (previous if minor == 7 else live_bootstrap)
+        with dynwinrt.RoApartment():
+            barrier.wait()
+            try:
+                ctx = dynwinrt.init_winappsdk(1, minor, bootstrap_dll_path=dll)
+            except ValueError as error:
+                assert "shutdown_winappsdk" in str(error)
+                return None
+            # Joining the other worker first can hide a transient wrong package graph.
+            return minor, ctx, ctx.resource_pri_path()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for _ in range(5):
+            results = list(pool.map(initialize, (7, 8)))
+            (minor, ctx, immediate), = [result for result in results if result is not None]
+            assert f"Microsoft.WindowsAppRuntime.1.{minor}_" in immediate
+            assert ctx.resource_pri_path() == immediate
+            ctx.shutdown()
 
 
 @pytest.fixture

@@ -1369,6 +1369,11 @@ their defaults. A two-version call without a path keeps the original DLL.
 Explicit and generated DLL selections must match the original SHA-256 digest;
 an environment-only initialization has no recorded digest.
 
+Concurrent callers wait for initialization or shutdown to finish before
+checking settings. Reentering either operation on the thread already performing
+it raises `RuntimeError` instead of waiting on itself. Calling `resource_pri_path()`
+on a closed lease raises `OSError` (`E_FAIL`).
+
 `init_winappsdk` also accepts the full `MddBootstrapInitialize2` parameters as
 optional keyword arguments: `version_tag` (e.g. `"preview1"`), `min_version`
 (an unsigned 64-bit `PACKAGE_VERSION`, a `"major.minor.build.revision"` string,
