@@ -188,10 +188,9 @@ of a dynamic projection.
 - [x] Register arbitrary Python runtime-class names and compose them into the
       XAML metadata-provider chain so custom types can be instantiated by name
       from XAML markup.
-- [ ] Make repeated `init_winappsdk()` calls idempotent for matching settings
-      and reject conflicting versions or options, as JS does. Python accepts
-      `version_tag` and `min_version` but each successful call still acquires
-      a separate bootstrap lease that must be balanced.
+- [x] Make repeated `init_winappsdk()` calls share one bootstrap with independent
+      Python leases. Reject conflicting versions, tags, minimum versions,
+      options, and explicit DLL selections until shutdown.
 - [x] Support non-bundled bootstrap DLLs via `bootstrap_dll_path` or
       `WINAPPSDK_BOOTSTRAP_DLL_PATH`. After restoring the SDK, callers can
       opt into `find_winappsdk_bootstrap_dll()` to search local restores and

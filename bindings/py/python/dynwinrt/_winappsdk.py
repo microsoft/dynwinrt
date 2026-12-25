@@ -313,7 +313,9 @@ def init_winappsdk(
     runtime active even if the returned ``WinAppSDKContext`` is discarded; use
     ``with init_winappsdk(...) as ctx:`` or ``ctx.shutdown()`` /
     ``shutdown_winappsdk()`` for explicit shutdown.
-    Existing two-version-argument calls keep their native environment semantics.
+    Matching calls share Bootstrap but have independent leases. Conflicting
+    settings raise ValueError until shutdown_winappsdk() ends all leases.
+    Two-version calls without a path reuse the active DLL selection.
     """
     if not isinstance(options, int) or isinstance(options, bool):
         raise TypeError(
