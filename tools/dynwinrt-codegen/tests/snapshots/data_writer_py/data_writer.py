@@ -94,30 +94,66 @@ def _get_IClosable():
 _m_IClosable = _dynwinrt_make_slot_getter(_s_IClosable, _get_IClosable)
 
 
+def _struct_fields_date_time(v):
+    return (_dynwinrt_datetime_to_ticks(v),)
+
+def _struct_from_fields_date_time(fields):
+    return _dynwinrt_ticks_to_datetime(fields[0])
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
+
 def unpack_date_time(v: DynWinRTValue) -> datetime:
+    if _has_struct_fields:
+        return _struct_from_fields_date_time(v.to_struct_fields(DateTime_TYPE))
     return _dynwinrt_ticks_to_datetime(v.as_struct().get_i64(0))
 _unpack_date_time = unpack_date_time
 DateTime_TYPE = DynWinRTType.struct_type('Windows.Foundation.DateTime', [DynWinRTType.i64_type()])
 _DateTime_TYPE = DateTime_TYPE
 
 def pack_date_time(v: datetime) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(DateTime_TYPE, _struct_fields_date_time(v))
     s = DynWinRTStruct.create(DateTime_TYPE)
     s.set_i64(0, _dynwinrt_datetime_to_ticks(v))
     return s
 _pack_date_time = pack_date_time
 
+if _has_struct_fields:
+    _struct_arg_date_time = _struct_fields_date_time
+else:
+    def _struct_arg_date_time(v):
+        return _pack_date_time(v).to_value()
+
+
+def _struct_fields_time_span(v):
+    return (_dynwinrt_timedelta_to_ticks(v),)
+
+def _struct_from_fields_time_span(fields):
+    return _dynwinrt_ticks_to_timedelta(fields[0])
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
 
 def unpack_time_span(v: DynWinRTValue) -> timedelta:
+    if _has_struct_fields:
+        return _struct_from_fields_time_span(v.to_struct_fields(TimeSpan_TYPE))
     return _dynwinrt_ticks_to_timedelta(v.as_struct().get_i64(0))
 _unpack_time_span = unpack_time_span
 TimeSpan_TYPE = DynWinRTType.struct_type('Windows.Foundation.TimeSpan', [DynWinRTType.i64_type()])
 _TimeSpan_TYPE = TimeSpan_TYPE
 
 def pack_time_span(v: timedelta) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(TimeSpan_TYPE, _struct_fields_time_span(v))
     s = DynWinRTStruct.create(TimeSpan_TYPE)
     s.set_i64(0, _dynwinrt_timedelta_to_ticks(v))
     return s
 _pack_time_span = pack_time_span
+
+if _has_struct_fields:
+    _struct_arg_time_span = _struct_fields_time_span
+else:
+    def _struct_arg_time_span(v):
+        return _pack_time_span(v).to_value()
 
 
 class DataWriter(_RuntimeClassBase):
@@ -243,10 +279,10 @@ class DataWriter(_RuntimeClassBase):
         (_s_IDataWriter[24] or _m_IDataWriter(24)).set_f64(self._obj, value)
 
     def write_date_time(self, value: datetime) -> None:
-        (_s_IDataWriter[25] or _m_IDataWriter(25)).invoke(self._obj, [_pack_date_time(value).to_value()])
+        (_s_IDataWriter[25] or _m_IDataWriter(25)).invoke(self._obj, [_struct_arg_date_time(value)])
 
     def write_time_span(self, value: timedelta) -> None:
-        (_s_IDataWriter[26] or _m_IDataWriter(26)).invoke(self._obj, [_pack_time_span(value).to_value()])
+        (_s_IDataWriter[26] or _m_IDataWriter(26)).invoke(self._obj, [_struct_arg_time_span(value)])
 
     def write_string(self, value: str) -> int:
         return (_s_IDataWriter[27] or _m_IDataWriter(27)).invoke_hstring(self._obj, value).to_u32()

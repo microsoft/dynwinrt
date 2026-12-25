@@ -1746,6 +1746,33 @@ early. Pure scalar results do not own COM references and remain usable after
 either boundary. An object created under an external COM initialization alone
 is not automatically tied to a dynwinrt-managed apartment.
 
+`DynWinRTStruct.from_fields(typ, fields)` packs a sequence in declaration
+order in one native call. `struct.to_fields()` and `value.to_struct_fields()`
+return tuples, including nested tuples. Pass `expected_type` to either
+reader to require exact struct identity before any fields are read.
+The field sequence cannot be a string, bytes or bytearray. Recursive
+packing and unpacking traverse up to 64 nested levels below the root.
+Packing copies an already packed nested struct without traversing its
+Python fields; unpacking still counts every level.
+For example:
+
+```python
+from dynwinrt import DynWinRTStruct, DynWinRTType
+
+f32 = DynWinRTType.f32_type()
+point = DynWinRTType.struct_type("Windows.Foundation.Point", [f32, f32])
+p = DynWinRTStruct.from_fields(point, (1.5, 2.0))
+assert p.to_fields() == p.to_value().to_struct_fields(point) == (1.5, 2.0)
+```
+
+For a struct parameter, method and bound factory `invoke` / `invoke_all`
+also accept `p` or `(1.5, 2.0)` directly, without `to_value()`. Nested inputs
+can be tuples, lists or matching structs. Use integers for enums, one UTF-16
+code unit as a string for Char16, and `WinGUID` or `uuid.UUID` for GUIDs
+(read back as `WinGUID`). Reference fields accept `None`, a native object
+value or a projected wrapper and return `DynWinRTValue` as `get_object` does.
+Generated packages use the existing field accessors on older wheels.
+
 `DynWinRTArray` and `DynWinRTStruct` can independently own COM references,
 including after `DynWinRTValue.as_array()` or `.as_struct()` clones an already
 tracked value. COM-bearing containers created or extracted inside a managed

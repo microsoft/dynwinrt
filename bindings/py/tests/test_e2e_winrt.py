@@ -486,6 +486,48 @@ class TestGeopoint:
         f64 = DynWinRTType.f64_type()
         return DynWinRTType.struct_type("E2E_BasicGeoposition", [f64, f64, f64])
 
+    def test_direct_struct_arguments(self):
+        geo = self._geo_struct_type()
+        _, iid, factory_methods = _register("E2E_IGeopointFactory", self.IGEOPOINTFACTORY_IID, [
+            ("Create", [geo], [DynWinRTType.object()]),
+        ])
+        _, gp_iid, methods = _register("E2E_IGeopoint", self.IGEOPOINT_IID, [
+            ("get_Position", [], [geo]),
+        ])
+        name = "Windows.Devices.Geolocation.Geopoint"
+        create = factory_methods["Create"]
+        bound = create.bind_factory(name, iid)
+        coords = (47.643, -122.131, 100.0)
+        with projected_lifetime_scope():
+            factory = DynWinRTValue.activation_factory(name).cast(iid)
+            for arg in (coords, DynWinRTStruct.from_fields(geo, coords)):
+                for point in (create.invoke(factory, [arg]), create.invoke_all(factory, [arg])[0],
+                              bound.invoke([arg]), bound.invoke_all([arg])[0]):
+                    position = methods["get_Position"].invoke(point.cast(gp_iid), [])
+                    assert position.to_struct_fields() == pytest.approx(coords)
+            other = DynWinRTType.struct_type("Batch.Other", [DynWinRTType.f64_type()] * 3)
+            with pytest.raises(TypeError, match="argument 0"):
+                bound.invoke([DynWinRTStruct.from_fields(other, coords)])
+            with pytest.raises(ValueError, match="requires 3"):
+                create.invoke(factory, [coords[:2]])
+            with pytest.raises(TypeError, match="field 1"):
+                bound.invoke_all([(0, None, 0)])
+            with pytest.raises(TypeError):
+                bound.invoke([list(coords)])
+            released = DynWinRTStruct.from_fields(geo, coords)
+            released.release()
+            with pytest.raises(RuntimeError, match="released"):
+                create.invoke(factory, [released])
+
+            async def check_scope_owner():
+                # Scope ownership must be checked even before packing invalid input.
+                with pytest.raises(RuntimeError, match="different thread"):
+                    await asyncio.to_thread(bound.invoke, [coords[:2]])
+                with pytest.raises(RuntimeError, match="different thread"):
+                    await asyncio.to_thread(create.invoke_all, factory, [coords[:2]])
+
+            asyncio.run(check_scope_owner())
+
     def test_create_geopoint_and_read_position(self):
         """Round-trip: create Geopoint from struct, read struct back."""
         geo_type = self._geo_struct_type()

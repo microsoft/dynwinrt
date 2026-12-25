@@ -3,6 +3,7 @@
 
 """Native container owners must be disposed before their COM apartment exits."""
 
+import asyncio
 import gc
 from pathlib import Path
 import subprocess
@@ -20,6 +21,59 @@ from dynwinrt import (
     WinGUID,
     projected_lifetime_scope,
 )
+
+
+def test_struct_fields_reference_tracking_and_rollback():
+    from types import SimpleNamespace
+    from dynwinrt import DynWinRtDelegate
+
+    iid = WinGUID.parse("d2e2792d-3a95-48e7-84e9-12b46333686a")
+    typ = DynWinRTType.struct_type("Batch.Reference", [
+        DynWinRTType.delegate(iid), DynWinRTType.hstring(), DynWinRTType.u32_type(),
+    ])
+
+    def callback():
+        pass
+
+    retained = weakref.ref(callback)
+    delegate = DynWinRtDelegate.create(iid, [], callback)
+    raw = delegate.to_value()
+    delegate.release()
+    del callback
+    with pytest.raises(OverflowError, match="field 2"):
+        DynWinRTStruct.from_fields(typ, [raw, "rollback", -1])
+
+    class Interrupted:
+        def __index__(self):
+            raise failure
+
+    for failure in (KeyboardInterrupt(), asyncio.CancelledError(), SystemExit(), OSError()):
+        with pytest.raises(type(failure)) as caught:
+            DynWinRTStruct.from_fields(typ, [raw, "rollback", Interrupted()])
+        assert caught.value is failure
+
+    with projected_lifetime_scope():
+        record = DynWinRTStruct.from_fields(typ, [SimpleNamespace(_obj=raw), "owned", 1])
+        obj = record.to_fields()[0]
+        copy = record.to_value().to_struct_fields()[0]
+        outer = DynWinRTType.struct_type("Batch.NestedReference", [typ, typ])
+        pair = DynWinRTStruct.from_fields(outer, [record, (raw, "nested", 2)])
+        left, right = pair.to_fields()
+        assert left[0].identity_raw() == right[0].identity_raw() == obj.identity_raw()
+        assert right[1:] == ("nested", 2)
+        raw.release()
+        assert retained() is not None
+        assert obj.identity_raw() == copy.identity_raw()
+        assert DynWinRTStruct.from_fields(typ, [None, "", 0]).to_fields()[0].is_null()
+        boxed = DynWinRTValue.box_reference(DynWinRTValue.from_u32(42), DynWinRTType.u32_type())
+        holder = DynWinRTType.struct_type("Batch.Object", [DynWinRTType.object()])
+        payload = DynWinRTStruct.from_fields(holder, [boxed]).to_fields()[0]
+        assert payload.identity_raw() == boxed.identity_raw()
+    assert record.is_released() and obj.is_released() and copy.is_released()
+    assert pair.is_released() and left[0].is_released() and right[0].is_released()
+    assert payload.is_released()
+    gc.collect()
+    assert retained() is None
 
 
 _ESCAPING_CONTAINER = r"""

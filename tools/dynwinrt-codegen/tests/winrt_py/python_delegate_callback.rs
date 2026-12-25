@@ -895,6 +895,9 @@ source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 tree = ast.parse(source)
 payload = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Payload")
 unpack = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "unpack_payload")
+from_fields = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_struct_from_fields_payload")
+capability = next(node for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "_has_struct_fields" for t in node.targets))
 alias = next(
     node for node in tree.body
     if isinstance(node, ast.Assign)
@@ -921,16 +924,26 @@ class FakeValue:
     def as_struct(self):
         return FakeStruct()
 
-namespace = {"DynWinRTValue": object}
-helpers = ast.Module(body=[payload, unpack, alias], type_ignores=[])
+class BatchValue:
+    def to_struct_fields(self, expected_type):
+        assert expected_type is Payload_TYPE
+        return (43,)
+
+class BatchStruct:
+    from_fields = object()
+
+helpers = ast.Module(body=[payload, capability, from_fields, unpack, alias], type_ignores=[])
 ast.fix_missing_locations(helpers)
-exec(compile(helpers, sys.argv[1], "exec"), namespace)
 ast.fix_missing_locations(projection)
-project = eval(compile(ast.Expression(projection), sys.argv[1], "eval"), namespace)
-result = project(FakeValue())
-assert len(result) == 1
-assert isinstance(result[0], namespace["Payload"])
-assert result[0].value == 42
+for struct, value, expected in [(FakeStruct, FakeValue, 42), (BatchStruct, BatchValue, 43)]:
+    Payload_TYPE = object()
+    namespace = {"DynWinRTStruct": struct, "DynWinRTValue": value, "Payload_TYPE": Payload_TYPE}
+    exec(compile(helpers, sys.argv[1], "exec"), namespace)
+    project = eval(compile(ast.Expression(projection), sys.argv[1], "eval"), namespace)
+    result = project(value())
+    assert len(result) == 1
+    assert isinstance(result[0], namespace["Payload"])
+    assert result[0].value == expected
 print("delegate-struct-adapter-ok")
 "#;
     let output = Command::new("python")
