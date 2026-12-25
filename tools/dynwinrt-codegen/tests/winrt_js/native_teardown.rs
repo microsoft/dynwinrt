@@ -119,6 +119,12 @@ fn projected_handles_release_before_apartment_teardown() {
                         "array-getters",
                         "guards",
                         "mixed",
+                        "com-cache",
+                        "com-values",
+                        "com-manual",
+                        "com-async",
+                        "com-mixed",
+                        "com-guards",
                         "gc",
                     ] {
                         for host in ["main", "worker"] {

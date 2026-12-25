@@ -63,6 +63,7 @@ thread_local! {
   static WINUI_DISPATCHER_LOOP_ACTIVE: Cell<bool> = const { Cell::new(false) };
   static WINUI_DISPATCHER_LOOP_ENTERED: Cell<bool> = const { Cell::new(false) };
   static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+  // RoInitialize and CoInitializeEx share the thread's native apartment count.
   static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
   static LEAVING: Cell<bool> = const { Cell::new(false) };
   static SYNC_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -549,10 +550,10 @@ impl Drop for LeaveGuard {
   }
 }
 
-fn ensure_not_leaving() -> napi::Result<()> {
+pub(crate) fn ensure_not_leaving() -> napi::Result<()> {
   if LEAVING.get() {
     return Err(napi::Error::from_reason(
-      "WinRT apartment teardown cannot be reentered",
+      "COM/WinRT apartment teardown cannot be reentered",
     ));
   }
   Ok(())
@@ -585,16 +586,30 @@ fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Resul
       env, &error, message,
     ));
   }
+  record_managed_apartment_enter();
+  Ok(normalized)
+}
+
+pub(crate) fn record_managed_apartment_enter() {
   if !managed_apartment_active() {
     APARTMENT_GENERATION.set(APARTMENT_GENERATION.get().wrapping_add(1));
   }
   MANAGED_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
-  Ok(normalized)
 }
 
 fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   use windows::Win32::System::WinRT::RoUninitialize;
 
+  leave_managed_apartment_with(operation, || {
+    unsafe { RoUninitialize() };
+    Ok(())
+  })
+}
+
+pub(crate) fn leave_managed_apartment_with(
+  operation: &str,
+  uninit: impl FnOnce() -> napi::Result<()>,
+) -> napi::Result<()> {
   ensure_not_leaving()?;
   LEAVING.set(true);
   let _guard = LeaveGuard;
@@ -606,25 +621,24 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   let depth = MANAGED_APARTMENT_DEPTH.with(Cell::get);
   if depth == 0 {
     return Err(napi::Error::from_reason(
-      "No active dynwinrt RoInitialize lease remains on this thread",
+      "No active dynwinrt COM/WinRT apartment lease remains on this thread",
     ));
   }
   if depth == 1 {
     if SYNC_CALLBACK_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "{operation} cannot leave the WinRT apartment during a synchronous native callback"
+        "{operation} cannot leave the COM/WinRT apartment during a synchronous native callback"
       )));
     }
     if NATIVE_CALL_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "{operation} cannot leave the WinRT apartment during an active native call"
+        "{operation} cannot leave the COM/WinRT apartment during an active native call"
       )));
     }
     crate::apartment_owners::drain(operation)?;
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
-  unsafe { RoUninitialize() };
-  Ok(())
+  uninit().inspect_err(|_| MANAGED_APARTMENT_DEPTH.set(depth))
 }
 
 pub(crate) fn check_cancelled_operations(operation: &str) -> napi::Result<()> {
