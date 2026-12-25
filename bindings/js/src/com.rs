@@ -7024,7 +7024,7 @@ native_class! {
   pub struct DynComApartment {
     apartment_type: i32,
     owner_thread: ThreadId,
-    lease: dynwinrt::com::ExplicitComApartment,
+    lease: Option<dynwinrt::com::ExplicitComApartment>,
   }
 }
 
@@ -7037,7 +7037,10 @@ impl DynComApartment {
 
   #[napi(getter)]
   pub fn disposed(&self) -> bool {
-    self.lease.is_disposed()
+    self
+      .lease
+      .as_ref()
+      .is_none_or(dynwinrt::com::ExplicitComApartment::is_disposed)
   }
 
   #[napi]
@@ -7051,14 +7054,17 @@ impl DynComApartment {
     &mut self,
     map_error: impl FnOnce(dynwinrt::Error) -> napi::Error,
   ) -> napi::Result<()> {
+    let Some(lease) = &mut self.lease else {
+      return Ok(());
+    };
     if std::thread::current().id() != self.owner_thread {
-      return self.lease.dispose().map_err(map_error);
+      return lease.dispose().map_err(map_error);
     }
-    if self.lease.is_disposed() {
+    if lease.is_disposed() {
       return Ok(());
     }
     crate::initialization::leave_managed_apartment_with("DynComApartment.dispose()", || {
-      self.lease.dispose().map_err(map_error)
+      lease.dispose().map_err(map_error)
     })
   }
 }
@@ -7073,27 +7079,21 @@ pub fn enter_com_apartment<'env>(
 ) -> napi::Result<ClassInstance<'env, DynComApartment>> {
   let (kind, normalized) = parse_apartment_type(apartment_type)?;
   crate::initialization::ensure_not_leaving()?;
-  let lease = dynwinrt::com::enter_com_apartment(kind)
-    .map_err(|error| com_error_in(*env, error))?
-    .into_explicit();
   let apartment = DynComApartment {
     apartment_type: normalized,
     owner_thread: std::thread::current().id(),
-    lease,
+    lease: None,
   };
-  let mut instance = match apartment.into_instance(env) {
-    Ok(instance) => instance,
-    Err(error) => {
-      // into_instance consumed the explicit-only lease, which has no Drop cleanup.
-      unsafe { windows::Win32::System::Com::CoUninitialize() };
-      return Err(error);
-    }
-  };
+  let mut instance = apartment.into_instance(env)?;
+  crate::attach_symbol_dispose(*env, instance.as_object(env).raw())?;
+
+  // Symbol lookup can run JS. Acquire only after all fallible JS setup succeeds.
+  crate::initialization::ensure_not_leaving()?;
+  let lease = dynwinrt::com::enter_com_apartment(kind)
+    .map_err(|error| com_error_in(*env, error))?
+    .into_explicit();
+  instance.lease = Some(lease);
   crate::initialization::record_managed_apartment_enter();
-  if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
-    let _ = instance.dispose(*env);
-    return Err(error);
-  }
   Ok(instance)
 }
 
@@ -9532,7 +9532,7 @@ mod tests {
       DynComApartment {
         apartment_type: COM_APARTMENT_MTA,
         owner_thread: std::thread::current().id(),
-        lease,
+        lease: Some(lease),
       }
     }
 
