@@ -1152,6 +1152,10 @@ let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
   // napi-rs can leave Rust raw literal delimiters on class docs, often without the closing quote.
   .replace(/^([ \t]*(?:\/\*\*|\*)) r(#*)"([^\r\n]*?)(?:"\2)?(?= \*\/$|$)/gm, '$1$3')
   .replace(
+    /(export declare class DynWinRtFactoryMethodHandle \{\n)(?:  private constructor\(\)\n)?/,
+    '$1  private constructor()\n',
+  )
+  .replace(
     /export declare class WinGuid \{\n(?:  private constructor\(\)\n)?(?:  private readonly __WinGuidBrand: never\n)?  static parse\(guidStr: string\): WinGuid\n  toString\(\): string\n\}/,
     'export declare class WinGuid {\n  private readonly __WinGuidBrand: never\n  static parse(guidStr: string): WinGuid\n  toString(): string\n}',
   )

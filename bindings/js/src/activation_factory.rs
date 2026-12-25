@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::DynWinRTValue;
 use dynwinrt::WinRTValue;
 use napi::Env;
 use std::{
@@ -14,12 +15,12 @@ use windows::{
 };
 
 const CAPACITY: usize = 256;
-type Key = (String, Option<GUID>);
+pub(crate) type Key = (String, Option<GUID>);
 
 #[derive(Default)]
 struct Cache {
   apartment: Option<(i32, i32)>,
-  entries: HashMap<Key, Rc<WinRTValue>>,
+  entries: HashMap<Key, Rc<DynWinRTValue>>,
   fifo: VecDeque<Key>,
 }
 
@@ -35,6 +36,13 @@ pub(crate) fn clear() -> bool {
 }
 
 pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Result<WinRTValue> {
+  borrow_cached(env, &(class_name, iid))?.clone_checked_winrt_value()
+}
+
+// This native carrier is never exposed to JS. Pin it independently of the TLS
+// map so a reentrant shutdown can evict it while dispatch is still in flight.
+pub(crate) fn borrow_cached(env: Env, key: &Key) -> napi::Result<Rc<DynWinRTValue>> {
+  let (class_name, iid) = key;
   let env_key = env.raw() as usize;
   if !REGISTERED_ENVS.with(|envs| envs.borrow().contains(&env_key)) {
     let _hook = env.add_env_cleanup_hook(env_key, |key| {
@@ -51,7 +59,6 @@ pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Resu
   unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }
     .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
   let apartment = Some((kind.0, qualifier.0));
-  let key = (class_name, iid);
   let stale = CACHE.with(|cache| {
     let mut cache = cache.borrow_mut();
     if cache.apartment == apartment {
@@ -62,8 +69,8 @@ pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Resu
     Some(std::mem::take(&mut cache.entries))
   });
   drop(stale);
-  if let Some(hit) = CACHE.with(|cache| cache.borrow().entries.get(&key).cloned()) {
-    return Ok((*hit).clone());
+  if let Some(hit) = CACHE.with(|cache| cache.borrow().entries.get(key).cloned()) {
+    return Ok(hit);
   }
 
   let factory =
@@ -71,22 +78,22 @@ pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Resu
       crate::winrt_error::throw_dynwinrt_context(env, e, &format!("ActivationFactory '{}'", key.0))
     })?;
   let value = if let Some(iid) = iid {
-    let result = factory.cast(&iid);
+    let result = factory.cast(iid);
     drop(factory);
     result
       .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "QueryInterface failed"))?
   } else {
     factory
   };
-  let owned = Rc::new(value.clone());
+  let owned = Rc::new(DynWinRTValue::new(value));
   let evicted = CACHE.with(|cache| {
     let mut cache = cache.borrow_mut();
-    // Activation and AddRef may themselves have reentered the binding.
-    if cache.apartment != apartment || cache.entries.contains_key(&key) {
+    // Activation may itself have reentered the binding.
+    if cache.apartment != apartment || cache.entries.contains_key(key) {
       return None;
     }
     cache.fifo.push_back(key.clone());
-    cache.entries.insert(key, Rc::clone(&owned));
+    cache.entries.insert(key.clone(), Rc::clone(&owned));
     if cache.entries.len() > CAPACITY {
       let oldest = cache.fifo.pop_front()?;
       return cache.entries.remove(&oldest);
@@ -94,5 +101,5 @@ pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Resu
     None
   });
   drop(evicted);
-  Ok(value)
+  Ok(owned)
 }

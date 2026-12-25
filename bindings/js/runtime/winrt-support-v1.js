@@ -794,6 +794,25 @@ function createWinrtSupport(runtime, version, capabilities) {
             },
     }
   }
+  function bindFactoryMethodHandle(methodAt, name, iid, withFactory) {
+    const slots = []
+    return (slot) => {
+      if (slots[slot]) return slots[slot]
+      const method = methodAt(slot)
+      return (slots[slot] =
+        typeof method.bindFactory === 'function'
+          ? method.bindFactory(name, iid)
+          : new Proxy(
+              {},
+              {
+                get:
+                  (_, key) =>
+                  (...args) =>
+                    withFactory((factory) => method[key](factory, ...args)),
+              },
+            ))
+    }
+  }
   function withActivationFactory(Value, name, iid, invoke) {
     let factory
     if (typeof Value._cachedActivationFactory === 'function') {
@@ -3006,6 +3025,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     withTemporaryCast,
     installInterfaceMixin,
     bindMethodHandle,
+    bindFactoryMethodHandle,
     withOwnedInputs,
     withActivationFactory,
     boxOwnedObject,

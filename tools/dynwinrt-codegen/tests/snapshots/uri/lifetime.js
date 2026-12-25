@@ -2,6 +2,17 @@
 const runtime = require('@microsoft/dynwinrt');
 const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');
 const support = createWinrtSupport(runtime, 1, ["arrays","implementations"]);
+function bindFactoryMethodHandle(methodAt, name, iid, withFactory) {
+  const slots = [];
+  return slot => {
+    if (slots[slot]) return slots[slot];
+    const method = methodAt(slot);
+    return slots[slot] = typeof method.bindFactory === 'function'
+      ? method.bindFactory(name, iid)
+      : new Proxy({}, { get: (_, key) => (...args) => withFactory(factory => method[key](factory, ...args)) });
+  };
+}
+exports.bindFactoryMethodHandle = support.bindFactoryMethodHandle ?? bindFactoryMethodHandle;
 exports.assertSyncCallback = support.assertSyncCallback;
 exports.defineSymbolDispose = support.defineSymbolDispose;
 exports.trackProjectedValue = support.trackProjectedValue;

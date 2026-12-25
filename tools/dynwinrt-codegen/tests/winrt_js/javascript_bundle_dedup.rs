@@ -361,7 +361,7 @@ fn build_bundle_dedup_winmd(include_extra_class: bool) -> Vec<u8> {
     file.into_stream()
 }
 
-fn write_mock_runtime(out: &Path, is_esm: bool) {
+pub(super) fn write_mock_runtime(out: &Path, is_esm: bool) {
     let mock_pkg = out.join("node_modules/@microsoft/dynwinrt");
     fs::create_dir_all(&mock_pkg).unwrap();
     if is_esm {
