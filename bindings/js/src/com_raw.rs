@@ -7,7 +7,7 @@ use std::{
   thread::ThreadId,
 };
 
-use napi::bindgen_prelude::{BigInt, Buffer, Either, Unknown};
+use napi::bindgen_prelude::{Array, BigInt, Buffer, Either, Unknown};
 use napi::Env;
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface as _};
@@ -512,7 +512,8 @@ struct TransferReceipt {
   offset: usize,
   slot_phys: usize,
   address: usize,
-  consumed: bool,
+  // The disarmed owner can regain its +1 until dispatch commits or rollback finishes.
+  _pending: Option<Arc<crate::apartment_owners::PendingDelivery>>,
 }
 
 struct TransferDispatchInner {
@@ -567,9 +568,7 @@ impl DynComRawTransferDispatch {
   fn seal_entered(&self) {
     if let Ok(mut inner) = self.inner.try_borrow_mut() {
       inner.phase = TransferDispatchPhase::Entered;
-      for receipt in &mut inner.receipts {
-        receipt.consumed = true;
-      }
+      inner.receipts.clear();
     }
   }
 }
@@ -647,9 +646,6 @@ impl DynComRaw {
       .checked_add(width)
       .ok_or_else(|| napi::Error::from_reason("__transferForDispatch() slot span overflowed"))?;
     for receipt in &inner.receipts {
-      if receipt.consumed {
-        continue;
-      }
       if Arc::ptr_eq(&receipt.owner, &owner.state) {
         return Err(napi::Error::from_reason(
           "Raw COM owner already has an active transfer receipt for this dispatch",
@@ -665,6 +661,7 @@ impl DynComRaw {
         ));
       }
     }
+    let pending = crate::apartment_owners::PendingDelivery::start("a raw COM transfer");
     let address = owner.state.transfer_to_memory(&memory.allocation, offset)?;
     inner.receipts.push(TransferReceipt {
       owner: Arc::clone(&owner.state),
@@ -672,7 +669,7 @@ impl DynComRaw {
       offset,
       slot_phys,
       address,
-      consumed: false,
+      _pending: pending,
     });
     Ok(())
   }
@@ -685,7 +682,7 @@ impl DynComRaw {
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
     let offset = optional_offset(offset, "__rollbackTransfer() offset")?;
-    let expected_address = {
+    let receipt = {
       let mut inner = dispatch.borrow_inner_mut()?;
       if !matches!(
         inner.phase,
@@ -695,12 +692,11 @@ impl DynComRaw {
           "Cannot roll back transfer after native dispatch has started or entered",
         ));
       }
-      let receipt = inner
+      let index = inner
         .receipts
-        .iter_mut()
-        .find(|receipt| {
-          !receipt.consumed
-            && Arc::ptr_eq(&receipt.owner, &owner.state)
+        .iter()
+        .position(|receipt| {
+          Arc::ptr_eq(&receipt.owner, &owner.state)
             && Arc::ptr_eq(&receipt.memory, &memory.allocation)
             && receipt.offset == offset
         })
@@ -709,12 +705,11 @@ impl DynComRaw {
             "No active transfer receipt matches this dispatch state, owner, and slot",
           )
         })?;
-      receipt.consumed = true;
-      receipt.address
+      inner.receipts.swap_remove(index)
     };
     owner
       .state
-      .rollback_from_memory(&memory.allocation, offset, expected_address)
+      .rollback_from_memory(&memory.allocation, offset, receipt.address)
   }
 
   #[napi(js_name = "__invokeAllTrackedTransfer")]
@@ -722,7 +717,7 @@ impl DynComRaw {
     env: Env,
     method: &crate::com::DynComMethodHandle,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
     dispatch: &DynComRawTransferDispatch,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     {
@@ -742,9 +737,7 @@ impl DynComRaw {
       let mut inner = dispatch.borrow_inner_mut()?;
       if entered {
         inner.phase = TransferDispatchPhase::Entered;
-        for receipt in &mut inner.receipts {
-          receipt.consumed = true;
-        }
+        inner.receipts.clear();
       } else {
         inner.phase = TransferDispatchPhase::AbortedBeforeEntry;
       }
@@ -6680,6 +6673,32 @@ mod tests {
       drop(leases);
       assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
     }
+  }
+
+  #[test]
+  fn consumes_old_blocks_final_exit_until_rollback_restores_the_tracked_owner() {
+    let _lease =
+      dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded).unwrap();
+    crate::initialization::record_managed_apartment_enter();
+    let leave = || crate::initialization::leave_managed_apartment_with("test", || Ok(()));
+    let mut object = RawTrackedComObject {
+      vtable: &RAW_TRACKED_VTABLE,
+      addrefs: AtomicU32::new(0),
+      releases: AtomicU32::new(0),
+    };
+    let managed = raw_tracked_managed(&mut object);
+    let owner = DynComRawOwnedComPointer::add_ref(&managed).unwrap();
+    let slot = raw_memory(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+    let dispatch = DynComRaw::create_transfer_dispatch();
+    DynComRaw::transfer_for_dispatch(&dispatch, &owner, &slot, None).unwrap();
+    assert!(leave().unwrap_err().reason.contains("raw COM transfer"));
+    assert!(!managed.is_null());
+    DynComRaw::rollback_transfer(&dispatch, &owner, &slot, None).unwrap();
+    assert!(!owner.released().unwrap());
+    assert_eq!(slot.allocation.read_usize(0).unwrap(), 0);
+    leave().unwrap();
+    assert!(owner.released().unwrap());
+    assert_eq!(object.releases.load(AtomicOrdering::Relaxed), 2);
   }
 
   #[test]

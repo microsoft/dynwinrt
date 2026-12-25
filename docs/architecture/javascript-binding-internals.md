@@ -226,8 +226,11 @@ IMalloc allocations, Automation containers and raw COM references only during
 explicit leases. Pure COM scalars stay inline. Sink controls register independently
 of their JS views so even native-retained sinks disconnect before object release.
 Automation cleanup detaches the payload and its pins before native destruction.
-Pending COM deliveries block final exit through result collection and resolver
-capture. Inner exits and implicit MTA calls do not drain owners. The final drain
+COM argument getters and sink callback validation run under the native call
+guard. A `consumesOld` receipt blocks final exit until dispatch commits or
+rollback restores the owner. Pending COM deliveries remain guarded through
+callback scope entry (`async_hooks.before`), up to the resolver call.
+Inner exits and implicit MTA calls do not drain owners. The final drain
 precedes either `CoUninitialize()` or `RoUninitialize()`.
 
 Win32 byte/string pointers use `win32_storage::PointerStorage` directly, without

@@ -135,6 +135,7 @@ struct ResolverState {
 }
 
 struct DetachedResolverResources {
+  delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   env: sys::napi_env,
   resource_ref: sys::napi_ref,
   async_context: sys::napi_async_context,
@@ -183,6 +184,7 @@ impl ResolverState {
       }
     };
     drop(DetachedResolverResources {
+      delivery: self.delivery.take(),
       env,
       resource_ref,
       async_context,
@@ -233,18 +235,17 @@ impl Drop for CallbackScopeGuard {
 
 fn invoke_resolver_fn(
   env: sys::napi_env,
-  resource_ref: sys::napi_ref,
-  async_context: sys::napi_async_context,
+  resources: &mut DetachedResolverResources,
   fn_val: sys::napi_value,
   arg: sys::napi_value,
 ) -> napi::Result<()> {
   let mut resource = ptr::null_mut();
   status("Read async resource for native completion", unsafe {
-    sys::napi_get_reference_value(env, resource_ref, &mut resource)
+    sys::napi_get_reference_value(env, resources.resource_ref, &mut resource)
   })?;
   let mut scope = ptr::null_mut();
   status("Open callback scope for native completion", unsafe {
-    sys::napi_open_callback_scope(env, resource, async_context, &mut scope)
+    sys::napi_open_callback_scope(env, resource, resources.async_context, &mut scope)
   })?;
   let _guard = CallbackScopeGuard { env, scope };
 
@@ -253,6 +254,8 @@ fn invoke_resolver_fn(
     sys::napi_get_global(env, &mut global)
   })?;
   let mut ignored = ptr::null_mut();
+  // Scope entry runs async_hooks.before; only the resolver may leave the apartment.
+  resources.delivery.take();
   let call_status = unsafe { sys::napi_call_function(env, global, fn_val, 1, &arg, &mut ignored) };
   if call_status != sys::Status::napi_ok {
     let mut pending = false;
@@ -325,7 +328,6 @@ unsafe extern "C" fn then_capture_callback(
         ResolverPhase::WaitingForCapture {
           pending: Some(outcome),
         } => {
-          state.delivery.take();
           let state_env = std::mem::replace(&mut state.env, ptr::null_mut());
           let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
           let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
@@ -333,6 +335,7 @@ unsafe extern "C" fn then_capture_callback(
             is_resolve: outcome.is_resolve,
             value_ref: outcome.value_ref,
             resources: DetachedResolverResources {
+              delivery: state.delivery.take(),
               env: state_env,
               resource_ref,
               async_context,
@@ -375,7 +378,7 @@ unsafe extern "C" fn then_capture_callback(
     if let Action::Deliver {
       is_resolve,
       value_ref,
-      resources,
+      mut resources,
     } = action
     {
       // Remove from OwnerEnv before invoking JS so continuations can reenter OWNERS.
@@ -388,13 +391,7 @@ unsafe extern "C" fn then_capture_callback(
       if unsafe { sys::napi_get_reference_value(env, value_ref, &mut val) } == sys::Status::napi_ok
       {
         let resolver_fn = if is_resolve { argv[0] } else { argv[1] };
-        if let Err(error) = invoke_resolver_fn(
-          env,
-          resources.resource_ref,
-          resources.async_context,
-          resolver_fn,
-          val,
-        ) {
+        if let Err(error) = invoke_resolver_fn(env, &mut resources, resolver_fn, val) {
           dynwinrt::diagnostics::stderr_ln!(
             "[dynwinrt] native completion microtask settlement failed: {error}"
           );
@@ -581,7 +578,6 @@ impl OwnedPromiseResolver {
           resolve_ref,
           reject_ref,
         } => {
-          state.delivery.take();
           state.env = ptr::null_mut();
           let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
           let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
@@ -590,6 +586,7 @@ impl OwnedPromiseResolver {
             env,
             fn_ref,
             resources: DetachedResolverResources {
+              delivery: state.delivery.take(),
               env,
               resource_ref,
               async_context,
@@ -627,20 +624,14 @@ impl OwnedPromiseResolver {
       Delivery::Immediate {
         env,
         fn_ref,
-        resources,
+        mut resources,
       } => {
         self.settled = true;
         let mut fn_val = ptr::null_mut();
         status("Read native completion promise callback", unsafe {
           sys::napi_get_reference_value(env, fn_ref, &mut fn_val)
         })?;
-        invoke_resolver_fn(
-          env,
-          resources.resource_ref,
-          resources.async_context,
-          fn_val,
-          arg,
-        )
+        invoke_resolver_fn(env, &mut resources, fn_val, arg)
       }
       Delivery::QueuedForMicrotask { env } => {
         // Keep `ResolverState` alive in `OwnerEnv.delivering_microtasks` until

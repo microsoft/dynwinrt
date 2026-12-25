@@ -28,15 +28,32 @@ function classicOwners(com, leave) {
   const disp = new com.DynComDispatch(dictionary);
   const iface = DynCom.registerIUnknownInterface('Tests.ITeardownSink',
     rt.WinGuid.parse('46bbbc3e-572f-4bda-bcce-ecae1800cc41'))
-    .addMethodAt(3, 'Invoke', new DynComMethodSig());
+    .addMethodAt(3, 'Invoke', new DynComMethodSig().addIn(DynCom.i32Type()));
   let blocked;
   const sink = DynCom.createIUnknownSink(iface, () => {
     try { leave(); } catch (e) { blocked = e; }
     return dictionary.isNull() ? -1 : 0;
   });
-  const handle = DynCom.createComObjectHandle([iface], () => dictionary.isNull() ? -1 : 0);
+  const callback = () => dictionary.isNull() ? -1 : 0;
+  let validated = false;
+  Object.defineProperty(callback, 'constructor', { get() {
+    assert.throws(leave, /active native call/);
+    validated = true;
+    return Function;
+  } });
+  const handle = DynCom.createComObjectHandle([iface], callback);
+  assert.equal(validated, true);
   const view = handle.toValue();
-  iface.method(3).invoke(sink, []);
+  let reads = 0;
+  const args = [];
+  Object.defineProperty(args, 0, { get() {
+    assert.throws(leave, /active native call/);
+    ++reads;
+    return DynCom.i32(42);
+  } });
+  iface.method(3).invoke(sink, args);
+  iface.method(3).invokeAll(sink, args);
+  assert.equal(reads, 2);
   assert.match(blocked?.message, /synchronous native callback/);
   // The dictionary holds the sink and its callback captures the dictionary.
   disp.putRef('Item', sink, 'cycle');

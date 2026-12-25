@@ -14,7 +14,8 @@ use std::{
 };
 
 use napi::bindgen_prelude::{
-  BigInt, Buffer, ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue, Unknown,
+  Array, BigInt, Buffer, ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue,
+  Unknown,
 };
 use napi::{sys, Env, JsValue};
 use napi_derive::napi;
@@ -479,6 +480,7 @@ fn create_com_object_core(
   callback: Function<'static, Vec<DynWinRTValue>, ()>,
   include_iid: bool,
 ) -> napi::Result<(DynWinRTValue, Arc<dynwinrt::com::ComSinkControl>, u64)> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   if interfaces.is_empty() {
     return Err(napi::Error::from_reason(
       "COM object requires at least one interface",
@@ -2455,8 +2457,10 @@ impl DynComMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     self.invoke_impl(Some(env), obj, args)
   }
 
@@ -2465,8 +2469,10 @@ impl DynComMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     self.invoke_managed(Some(env), obj, args)
   }
 
@@ -2475,8 +2481,10 @@ impl DynComMethodHandle {
     &self,
     env: &'env Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<ClassInstance<'env, DynComDispatchInvokeResult>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     obj.ensure_com_apartment()?;
     obj.ensure_tracked_com_idle_in(*env)?;
     let retention = method_retention(obj, &args)?;
@@ -2550,9 +2558,11 @@ impl DynComRaw {
     env: Env,
     method: &DynComMethodHandle,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
     dispatch: &DynComRawDispatchState,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     Self::invoke_all_tracked_impl(Some(env), method, obj, args, dispatch)
   }
 }
