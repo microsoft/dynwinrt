@@ -750,7 +750,7 @@ impl<T> GlobalWinAppSdk<T> {
         &self,
         request: WinAppSdkRequestKey,
         initialize: impl FnOnce(&WinAppSdkRequestKey) -> PyResult<T>,
-        shutdown: impl FnOnce(&T) -> PyResult<()>,
+        mut shutdown: impl FnMut(&T) -> PyResult<()>,
     ) -> PyResult<Arc<T>> {
         if let Some(active) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             return active.acquire(&request);
@@ -762,7 +762,16 @@ impl<T> GlobalWinAppSdk<T> {
         if let Some(active) = slot.as_mut() {
             let result = active.acquire(&request);
             drop(slot);
-            shutdown(&initialized)?;
+            if let Err(error) = shutdown(&initialized) {
+                // No handle will reach the caller. The winner may have released its
+                // own lease while we were shutting down the redundant context.
+                if let Ok(context) = result
+                    && let Some(last) = self.release(Some(&context))
+                {
+                    let _ = shutdown(&last);
+                }
+                return Err(error);
+            }
             return result;
         }
         let context = Arc::new(initialized);
@@ -10780,6 +10789,42 @@ pub(crate) mod tests {
                     index + 1 == leases.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn winappsdk_failed_redundant_shutdown_rolls_back_matching_lease() {
+        for release_winner in [false, true] {
+            let sdk = GlobalWinAppSdk(Mutex::new(None));
+            let winner = OnceLock::new();
+            let mut shutdowns = Vec::new();
+            let result = sdk.acquire(
+                WinAppSdkRequestKey::default(),
+                |request| {
+                    // Publish the winner between the two slot checks.
+                    let first = sdk.acquire(request.clone(), |_| Ok(1), |_| unreachable!())?;
+                    winner.set(first).unwrap();
+                    Ok(2)
+                },
+                |&context| {
+                    shutdowns.push(context);
+                    if context == 2 {
+                        if release_winner {
+                            assert!(sdk.release(winner.get()).is_none());
+                        }
+                        return Err(PyRuntimeError::new_err("redundant shutdown failed"));
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            if release_winner {
+                assert_eq!(shutdowns, [2, 1]);
+            } else {
+                assert_eq!(shutdowns, [2]);
+                assert_eq!(sdk.release(winner.get()).as_deref(), Some(&1));
+            }
+            assert!(sdk.release(None).is_none());
         }
     }
 
