@@ -3,6 +3,7 @@
 
 import sys
 import sysconfig
+from uuid import UUID
 
 import dynwinrt
 import pytest
@@ -16,6 +17,71 @@ from dynwinrt import (
     DynWinRtDelegate,
     ro_initialize,
 )
+
+
+def test_struct_fields_round_trip():
+    t = DynWinRTType
+    flags = t.enum_type("Batch.Flags", [], [], t.u32_type())
+    inner = t.struct_type("Batch.Inner", [t.char16(), t.hstring(), t.guid_type(), flags])
+    outer = t.struct_type("Batch.Outer", [
+        t.bool_type(), t.i8_type(), t.u8_type(), t.i16_type(), t.u16_type(),
+        t.i32_type(), t.u32_type(), t.i64_type(), t.u64_type(), t.f32_type(),
+        t.f64_type(), t.enum_type("Batch.Signed"), inner,
+    ])
+    guid = UUID("01234567-89ab-cdef-0123-456789abcdef")
+    nested = ["\ud800", "left\udfff\0right", guid, 2**32 - 1]
+    scalars = (True, -128, 255, -32768, 65535, -2**31, 2**32 - 1,
+               -2**63, 2**64 - 1, 1.5, 2.25, -1)
+    for item in (nested, tuple(nested), DynWinRTStruct.from_fields(inner, nested)):
+        record = DynWinRTStruct.from_fields(outer, (*scalars, item))
+        for fields in (record.to_fields(), record.to_value().to_struct_fields()):
+            assert fields[:-1] == scalars and fields[0] is True
+            char, text, native_guid, bits = fields[-1]
+            assert (char, text, bits) == (*nested[:2], nested[-1])
+            assert isinstance(native_guid, WinGUID)
+            assert UUID(native_guid.to_string()) == guid
+            assert DynWinRTStruct.from_fields(inner, fields[-1]).get_hstring(1) == text
+    with pytest.raises(OverflowError, match="field 11"):
+        DynWinRTStruct.from_fields(outer, (*scalars[:-1], 2**31, nested))
+    with pytest.raises(OverflowError, match="field 12.*field 3"):
+        DynWinRTStruct.from_fields(outer, (*scalars, (*nested[:3], -1)))
+
+
+@pytest.mark.parametrize("kind,bad", [
+    ("i8", -129), ("u8", 256), ("i16", 32768), ("u16", -1),
+    ("i32", 2**31), ("u32", 2**32), ("i64", -2**63 - 1), ("u64", 2**64),
+])
+def test_struct_fields_range(kind, bad):
+    typ = DynWinRTType.struct_type(f"Batch.Range{kind}", [getattr(DynWinRTType, kind + "_type")()])
+    with pytest.raises(OverflowError, match="field 0"):
+        DynWinRTStruct.from_fields(typ, [bad])
+
+
+def test_struct_fields_validation_and_release():
+    t = DynWinRTType
+    typ = t.struct_type("Batch.Char", [t.char16()])
+    with pytest.raises(TypeError, match="struct"):
+        DynWinRTStruct.from_fields(t.i32_type(), [])
+    with pytest.raises(ValueError, match="requires 1"):
+        DynWinRTStruct.from_fields(typ, [])
+    with pytest.raises(ValueError, match="field 0"):
+        DynWinRTStruct.from_fields(typ, ["\U0001f600"])
+    with pytest.raises(TypeError, match="field 0"):
+        DynWinRTStruct.from_fields(typ, [None])
+    s = DynWinRTStruct.from_fields(typ, ["A"])
+    with pytest.raises((TypeError, RuntimeError), match="field 0"):
+        DynWinRTStruct.from_fields(t.struct_type("Batch.Parent", [
+            t.struct_type("Batch.OtherChar", [t.char16()])]), [s])
+    v = s.to_value()
+    s.release()
+    assert v.to_struct_fields() == ("A",)
+    v.release()
+    with pytest.raises(RuntimeError, match="released"):
+        s.to_fields()
+    with pytest.raises(RuntimeError, match="released"):
+        v.to_struct_fields()
+    with pytest.raises(RuntimeError, match="not a Struct"):
+        DynWinRTValue.from_i32(1).to_struct_fields()
 
 
 def test_ro_initialize():

@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString, PyTuple};
 use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
@@ -2659,6 +2659,7 @@ unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for &dynwinrt::ValueTypeData {}
+unsafe impl SameThreadNative for &mut dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for &dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for dynwinrt::AsyncCompletion {}
@@ -2999,6 +3000,7 @@ impl DetachedValue {
 pub struct DynWinRTMethodHandle(dynwinrt::MethodHandle);
 
 mod factory;
+mod struct_fields;
 pub use factory::DynWinRTFactoryMethodHandle;
 
 #[pyclass(frozen, module = "dynwinrt")]
@@ -3470,18 +3472,59 @@ impl DynWinRTMethodHandle {
         }
     }
 
+    fn pin_argument(
+        method: &dynwinrt::MethodHandle,
+        operation: &str,
+        index: usize,
+        arg: &Bound<'_, PyAny>,
+    ) -> PyResult<PinnedArcReceiver> {
+        if let Ok(value) = arg.cast::<DynWinRTValue>() {
+            return value
+                .get()
+                .pin_input_arc(operation, InputSlot::Argument(index))
+                .map(PinnedArcReceiver);
+        }
+        let Some(typ) = method
+            .in_param_types()
+            .nth(index)
+            .filter(|t| matches!(t.kind(), dynwinrt::TypeKind::Struct(_)))
+        else {
+            return Err(PyTypeError::new_err(format!(
+                "{operation} argument {index} requires DynWinRTValue"
+            )));
+        };
+        let data = if let Ok(s) = arg.cast::<DynWinRTStruct>() {
+            let data = s.get().snapshot_data()?;
+            if data.type_handle() != &typ {
+                return Err(PyTypeError::new_err(format!(
+                    "{operation} argument {index} expected {}, got {}",
+                    typ.display_name(),
+                    data.type_handle().display_name()
+                )));
+            }
+            if typ.contains_com_references() {
+                detach_native(arg.py(), &*data, Clone::clone)
+            } else {
+                (*data).clone()
+            }
+        } else {
+            struct_fields::pack(&typ, arg.cast::<PyTuple>()?)?
+        };
+        Ok(PinnedArcReceiver(Arc::new(dynwinrt::WinRTValue::Struct(
+            data,
+        ))))
+    }
+
     fn pin_input_arcs(
+        method: &dynwinrt::MethodHandle,
         py: Python<'_>,
         operation: &str,
-        args: &[Py<DynWinRTValue>],
+        args: &[Py<PyAny>],
     ) -> PyResult<Vec<PinnedArcReceiver>> {
         let mut pinned = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
-            match arg
-                .get()
-                .pin_input_arc(operation, InputSlot::Argument(index))
-            {
-                Ok(arc) => pinned.push(PinnedArcReceiver(arc)),
+            match Self::pin_argument(method, operation, index, arg.bind(py)) {
+                Ok(arc) => pinned.push(arc),
                 Err(err) => {
                     drop_pinned_receivers_off_gil(py, pinned);
                     return Err(err);
@@ -3554,12 +3597,13 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
         operation: &str,
         finish: impl FnOnce(&IUnknown, Vec<dynwinrt::WinRTValue>) -> dynwinrt::Result<O> + Send,
     ) -> PyResult<O> {
+        crate::tracking::preflight_active_scope_owner(py)?;
         let receiver = Self::pin_object_arc(obj, operation)?;
-        let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+        let pinned_args = match Self::pin_input_arcs(&self.0, py, operation, &args) {
             Ok(pinned) => pinned,
             Err(err) => {
                 drop_pinned_receiver_off_gil(py, receiver);
@@ -3616,9 +3660,10 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
         operation: &str,
     ) -> PyResult<Py<DynWinRTValue>> {
+        crate::tracking::preflight_active_scope_owner(py)?;
         let is_create_ref = self.0.is_memory_buffer_create_reference();
         let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
             obj.get().owner_agility()?
@@ -3642,8 +3687,8 @@ impl DynWinRTMethodHandle {
                 )
             }),
             [a0] => {
-                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg0 = match Self::pin_argument(method, operation, 0, a0.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
                         return Err(err);
@@ -3671,15 +3716,15 @@ impl DynWinRTMethodHandle {
                 })
             }
             [a0, a1] => {
-                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg0 = match Self::pin_argument(method, operation, 0, a0.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
                         return Err(err);
                     }
                 };
-                let arg1 = match a1.get().pin_input_arc(operation, InputSlot::Argument(1)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg1 = match Self::pin_argument(method, operation, 1, a1.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receivers_off_gil(py, vec![receiver, arg0]);
                         return Err(err);
@@ -3706,7 +3751,7 @@ impl DynWinRTMethodHandle {
                 })
             }
             _ => {
-                let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+                let pinned_args = match Self::pin_input_arcs(method, py, operation, &args) {
                     Ok(pinned) => pinned,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
@@ -3832,7 +3877,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Py<DynWinRTValue>> {
         self.invoke_single(py, obj, args, "invoke()")
     }
@@ -3843,7 +3888,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Py<DynWinRTValue>> {
         self.invoke_single(py, obj, args, "invoke_detached()")
     }
@@ -3854,7 +3899,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
         let is_create_ref = self.0.is_memory_buffer_create_reference();
         let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
@@ -8672,6 +8717,14 @@ impl DynWinRTValue {
             .is_some_and(|value| value.as_struct().is_some())
     }
 
+    fn to_struct_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let value = self.snapshot_live_arc()?;
+        let dynwinrt::WinRTValue::Struct(data) = &*value else {
+            return Err(PyRuntimeError::new_err("Value is not a Struct"));
+        };
+        struct_fields::unpack(py, data)
+    }
+
     fn as_struct(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTStruct>> {
         let py = slf.py();
         let value_arc = slf.get().snapshot_live_arc()?;
@@ -9532,6 +9585,15 @@ impl DynWinRTStruct {
 
 #[pymethods]
 impl DynWinRTStruct {
+    #[staticmethod]
+    fn from_fields(typ: &DynWinRTType, fields: &Bound<'_, PyAny>) -> PyResult<Py<Self>> {
+        tracked_native_struct(fields.py(), struct_fields::pack(&typ.0, fields)?)
+    }
+
+    fn to_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        self.with_data(|data| struct_fields::unpack(py, data))
+    }
+
     /// Create a zero-initialized struct of the given type.
     #[staticmethod]
     fn create(py: Python<'_>, typ: &DynWinRTType) -> PyResult<Py<DynWinRTStruct>> {
@@ -9806,14 +9868,8 @@ impl DynWinRTStruct {
     fn get_object(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let index = checked_index(index)?;
-        let value = slf.get().with_data(|data| {
-            match data.get_field_object(index).map_err(map_dynwinrt_error)? {
-                Some(object) => Ok(dynwinrt::WinRTValue::object(object)),
-                None => Ok(dynwinrt::WinRTValue::Null),
-            }
-        })?;
-        let detached = resolve_detached_value(py, value)?;
-        tracked_detached_value(py, detached)
+        slf.get()
+            .with_data(|data| struct_fields::object_field(py, data, index))
     }
 
     fn set_object(
@@ -15117,7 +15173,14 @@ state = {
             let m_two = DynWinRTMethodHandle(iface.method(8).unwrap());
             assert!(
                 m_two
-                    .invoke(py, &recv, vec![arg.clone().unbind(), arg.clone().unbind()])
+                    .invoke(
+                        py,
+                        &recv,
+                        vec![
+                            arg.clone().into_any().unbind(),
+                            arg.clone().into_any().unbind()
+                        ]
+                    )
                     .unwrap()
                     .get()
                     .to_bool()
@@ -15125,7 +15188,11 @@ state = {
             );
             assert!(
                 m_two
-                    .invoke(py, &recv, vec![arg.clone().unbind(), released])
+                    .invoke(
+                        py,
+                        &recv,
+                        vec![arg.clone().into_any().unbind(), released.into_any()]
+                    )
                     .is_err()
             );
 

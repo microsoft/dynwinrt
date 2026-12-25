@@ -1413,7 +1413,7 @@ fn build_ctor_candidates<'a>(
                         .iter()
                         .enumerate()
                         .map(|(index, param)| {
-                            crate::codegen::winrt::python::method::py_wrap_method_arg(
+                            crate::codegen::winrt::python::method::py_wrap_composed_arg(
                                 &format!("_bound[{index}]"),
                                 &param.typ,
                                 context,

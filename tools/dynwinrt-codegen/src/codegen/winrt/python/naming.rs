@@ -131,6 +131,9 @@ pub(crate) enum PythonSymbol {
     TypeConstant,
     PrivatePack,
     PrivateUnpack,
+    StructArgument,
+    StructFields,
+    StructFromFields,
     PrivateTypeConstant,
     Registration,
 }
@@ -146,6 +149,9 @@ impl PythonSymbol {
             Self::TypeConstant => format!("{name}_TYPE"),
             Self::PrivatePack => format!("_pack_{}", to_snake_case(name)),
             Self::PrivateUnpack => format!("_unpack_{}", to_snake_case(name)),
+            Self::StructArgument => format!("_struct_arg_{}", to_snake_case(name)),
+            Self::StructFields => format!("_struct_fields_{}", to_snake_case(name)),
+            Self::StructFromFields => format!("_struct_from_fields_{}", to_snake_case(name)),
             Self::PrivateTypeConstant => format!("_{name}_TYPE"),
             Self::Registration => format!("_{name}"),
         }
@@ -156,7 +162,7 @@ impl PythonSymbol {
     }
 }
 
-pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 7] = [
+pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 10] = [
     PythonSymbol::Type,
     PythonSymbol::TypeConstant,
     PythonSymbol::Pack,
@@ -164,6 +170,9 @@ pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 7] = [
     PythonSymbol::PrivateTypeConstant,
     PythonSymbol::PrivatePack,
     PythonSymbol::PrivateUnpack,
+    PythonSymbol::StructArgument,
+    PythonSymbol::StructFields,
+    PythonSymbol::StructFromFields,
 ];
 
 pub(super) fn py_struct_export_names(typ: &TypeMeta) -> Vec<String> {

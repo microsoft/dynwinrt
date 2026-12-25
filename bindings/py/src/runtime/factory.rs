@@ -166,10 +166,10 @@ impl DynWinRTFactoryMethodHandle {
         )
     }
 
-    fn invoke(&self, py: Python<'_>, args: Vec<Py<DynWinRTValue>>) -> PyResult<Py<DynWinRTValue>> {
+    fn invoke(&self, py: Python<'_>, args: Vec<Py<PyAny>>) -> PyResult<Py<DynWinRTValue>> {
         let value = self.call(
             py,
-            || DynWinRTMethodHandle::pin_input_arcs(py, "invoke()", &args),
+            || DynWinRTMethodHandle::pin_input_arcs(&self.method, py, "invoke()", &args),
             |method, raw, pins| {
                 with_args(pins, |args| {
                     resolve_result(invoke_handle_single_or_first(method, raw, args)?)
@@ -182,14 +182,10 @@ impl DynWinRTFactoryMethodHandle {
         )
     }
 
-    fn invoke_all(
-        &self,
-        py: Python<'_>,
-        args: Vec<Py<DynWinRTValue>>,
-    ) -> PyResult<Vec<Py<DynWinRTValue>>> {
+    fn invoke_all(&self, py: Python<'_>, args: Vec<Py<PyAny>>) -> PyResult<Vec<Py<DynWinRTValue>>> {
         let values: Vec<DetachedValue> = self.call(
             py,
-            || DynWinRTMethodHandle::pin_input_arcs(py, "invoke_all()", &args),
+            || DynWinRTMethodHandle::pin_input_arcs(&self.method, py, "invoke_all()", &args),
             |method, raw, pins| {
                 with_args(pins, |args| {
                     method

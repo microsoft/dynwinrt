@@ -177,7 +177,17 @@ class Color:
         return _dynwinrt_struct_replace(self, self.__match_args__, changes)
 
 
+def _struct_fields_color(v):
+    return (v.a, v.r, v.g, v.b)
+
+def _struct_from_fields_color(fields):
+    return Color(*fields)
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
+
 def unpack_color(v: DynWinRTValue) -> Color:
+    if _has_struct_fields:
+        return _struct_from_fields_color(v.to_struct_fields())
     s = v.as_struct()
     return Color(a=s.get_u8(0), r=s.get_u8(1), g=s.get_u8(2), b=s.get_u8(3))
 _unpack_color = unpack_color
@@ -185,6 +195,8 @@ Color_TYPE = DynWinRTType.struct_type('Windows.UI.Color', [DynWinRTType.u8_type(
 _Color_TYPE = Color_TYPE
 
 def pack_color(v: Color) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(Color_TYPE, _struct_fields_color(v))
     s = DynWinRTStruct.create(Color_TYPE)
     s.set_u8(0, v.a)
     s.set_u8(1, v.r)
@@ -192,6 +204,12 @@ def pack_color(v: Color) -> DynWinRTStruct:
     s.set_u8(3, v.b)
     return s
 _pack_color = pack_color
+
+if _has_struct_fields:
+    _struct_arg_color = _struct_fields_color
+else:
+    def _struct_arg_color(v):
+        return _pack_color(v).to_value()
 
 
 class CompositionColorBrush(_RuntimeClassBase):
@@ -261,7 +279,7 @@ class CompositionColorBrush(_RuntimeClassBase):
 
     @color.setter
     def color(self, value: 'Color'):
-        (_s_ICompositionColorBrush[7] or _m_ICompositionColorBrush(7)).invoke(self._obj, [_pack_color(value).to_value()])
+        (_s_ICompositionColorBrush[7] or _m_ICompositionColorBrush(7)).invoke(self._obj, [_struct_arg_color(value)])
 
     @comment.setter
     def comment(self, value: str):

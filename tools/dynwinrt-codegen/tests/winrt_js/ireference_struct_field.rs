@@ -383,6 +383,20 @@ fn nested_struct_defaults_and_enum_fields_are_python_native() {
     assert!(py.contains("s.set_u32(0, int(v.mode))"), "{py}");
     assert!(py.contains("s.set_struct(1, _pack_inner(v.inner))"), "{py}");
     assert!(
+        py.contains("return (int(v.mode), _struct_fields_inner(v.inner))"),
+        "{py}"
+    );
+    assert!(py.contains("_struct_from_fields_inner(fields[1])"), "{py}");
+    assert!(
+        py.contains("DynWinRTStruct.from_fields(Outer_TYPE, _struct_fields_outer(v))"),
+        "{py}"
+    );
+    assert!(
+        py.contains("_struct_from_fields_outer(v.to_struct_fields())"),
+        "{py}"
+    );
+    assert!(!pyi.contains("_struct_fields_"));
+    assert!(
         py.contains("return (self.mode, self.inner) == (other.mode, other.inner)"),
         "{py}"
     );
