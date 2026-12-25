@@ -78,6 +78,12 @@ Class documentation facts also have exact declaring-interface aliases for
 standalone rendering; this does not enable exclusive interfaces such as
 `IXmlDocument` or `IXmlElement` as public CLI roots.
 
+For low-level zero-argument object calls, `method.get_obj_or_none(receiver)`
+and `bound_factory_method.get_obj_or_none()` return `None` for a null pointer
+instead of allocating a null `DynWinRTValue`. Live results use the same
+apartment and lifetime tracking as `get_obj()`. Generated packages fall back
+to `get_obj()` and `is_null()` on older wheels.
+
 `DataWriter.detach_stream()` and `DataReader.detach_stream()` return
 `IOutputStream | None` and `IInputStream | None`, respectively, including their
 declaring-interface projections. An unbound `DataWriter()` or a

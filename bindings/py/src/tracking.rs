@@ -1672,13 +1672,14 @@ pub(crate) fn _dynwinrt_projected_from_native<'py>(
 /// `DynWinRTValue` allocation, `_set_native` Python frame, and 4× `getattr`
 /// tracking overhead.
 #[pyfunction]
-#[pyo3(signature = (wrapper_type, native, *, closable=false, full_name=None))]
+#[pyo3(signature = (wrapper_type, native, *, closable=false, full_name=None, collection_iid=None))]
 pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
     py: Python<'py>,
     wrapper_type: &Bound<'py, PyType>,
     native: &Bound<'py, DynWinRTValue>,
     closable: bool,
     full_name: Option<&Bound<'py, PyAny>>,
+    collection_iid: Option<&crate::runtime::WinGUID>,
 ) -> PyResult<Bound<'py, PyAny>> {
     // Fails closed if `native` is released, null, scalar, or accessed from the
     // wrong apartment thread; hits the lock-only cached `identity_raw` fast path
@@ -1692,12 +1693,7 @@ pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
         if cached.get_type_ptr() == wrapper_type.as_type_ptr()
             && projected_wrapper_is_live(py, &cached)?
         {
-            let existing_obj = get_optional_attr(py, &cached, intern!(py, "_obj"))?;
-            let is_same_native =
-                existing_obj.is_some_and(|existing| existing.as_ptr() == native.as_ptr());
-            if !is_same_native {
-                native.get().release_fast()?;
-            }
+            release_redundant_native(py, native.as_any(), &cached)?;
             return Ok(cached);
         }
         wrapper_cache_remove(key);
@@ -1705,20 +1701,41 @@ pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
 
     let wrapper = allocate_uninitialized_wrapper(py, wrapper_type)?;
     wrapper.setattr(intern!(py, "_obj"), native)?;
-    if closable {
-        wrapper.setattr(intern!(py, "_closed"), false)?;
-    }
-    wrapper.setattr(intern!(py, "_dynwinrt_native_ready"), true)?;
-    let resolved_name = match full_name {
-        Some(name) => Some(name.clone()),
-        None => get_optional_attr(
-            py,
-            wrapper_type.as_any(),
-            intern!(py, "_dynwinrt_full_name"),
-        )?,
+    // Exactness covers only the default interface, not the collection view.
+    let collection = collection_iid
+        .map(|iid| DynWinRTValue::cast(native, iid))
+        .transpose()?;
+    let initialize = || -> PyResult<()> {
+        if let Some(view) = &collection {
+            wrapper.setattr(intern!(py, "_collection_obj"), view)?;
+        }
+        if closable {
+            wrapper.setattr(intern!(py, "_closed"), false)?;
+        }
+        wrapper.setattr(intern!(py, "_dynwinrt_native_ready"), true)?;
+        if ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) > 0 {
+            let resolved_name = match full_name {
+                Some(name) => Some(name.clone()),
+                None => get_optional_attr(
+                    py,
+                    wrapper_type.as_any(),
+                    intern!(py, "_dynwinrt_full_name"),
+                )?,
+            };
+            if collection.is_some() {
+                _dynwinrt_track_projected(py, wrapper.clone(), resolved_name)?;
+            } else {
+                track_single_native_in_active_scope(py, native, resolved_name.as_ref())?;
+            }
+        }
+        wrapper_cache_insert(py, key, &wrapper)
     };
-    track_single_native_in_active_scope(py, native, resolved_name.as_ref())?;
-    wrapper_cache_insert(py, key, &wrapper)?;
+    if let Err(err) = initialize() {
+        if let Some(view) = collection {
+            view.get().release_fast()?;
+        }
+        return Err(err);
+    }
     Ok(wrapper)
 }
 

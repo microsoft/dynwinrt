@@ -909,6 +909,8 @@ with RoApartment(1), projected_lifetime_scope():
         &synth,
         r#"import sys
 from synth._runtime import _dynwinrt_project_class
+from synth import contoso__host as host_module
+from types import SimpleNamespace
 from synth.contoso__panel_base import PanelBase
 from synth.contoso__stack_child import StackChild
 from synth.contoso__other_class import OtherClass
@@ -947,7 +949,8 @@ OtherClass._from_native = make_from_native(OtherClass)
 
 # 1. Exact subclass in ancestry -> projects as StackChild and releases temp handle!
 raw1 = FakeNative("Contoso.StackChild")
-res1 = _dynwinrt_project_class(raw1, "contoso__panel_base", "PanelBase")
+host_module._s_IHost[6] = SimpleNamespace(get_obj=lambda obj: raw1)
+res1 = host_module.Host.get_panel(SimpleNamespace(_obj=object()))
 assert type(res1) is StackChild and isinstance(res1, StackChild)
 assert raw1.released is True
 

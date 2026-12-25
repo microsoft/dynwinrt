@@ -1394,6 +1394,60 @@ pub(crate) fn py_has_permissive_guard(typ: &TypeMeta, context: &PythonProjection
     !context.is_delegate_type(typ) && py_interface_cast_guard("value", typ, context).is_some()
 }
 
+pub(super) fn return_type_resolver(context: &PythonProjectionContext, typ: &TypeMeta) -> String {
+    format!(
+        "_dynwinrt_resolve_{}",
+        context.implementation_module_for_type(typ)
+    )
+}
+
+/// Dynamic Object/class projection and callable delegates handle null themselves.
+/// For other references share one wrapping rule across methods and callbacks.
+pub(super) fn nullable_projection(
+    typ: &TypeMeta,
+    context: &PythonProjectionContext,
+    value: &str,
+    wrapper: impl FnOnce() -> String,
+) -> Option<String> {
+    match typ {
+        TypeMeta::Object if !context.raw_object_returns() => None,
+        TypeMeta::RuntimeClass { .. } if context.is_known_type(typ) => {
+            if !context.raw_object_returns() && context.is_unsealed_class(typ) {
+                None
+            } else if context.can_use_exact_sealed_return(typ) {
+                Some(format!("{}._from_native_exact({value})", wrapper()))
+            } else {
+                Some(format!("{}._from_native({value})", wrapper()))
+            }
+        }
+        TypeMeta::Parameterized { .. } if ireference_inner_type(typ).is_some() => {
+            Some(format!("{}({value}).value", wrapper()))
+        }
+        TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } | TypeMeta::Parameterized { .. }
+            if context.is_callable_delegate(typ) =>
+        {
+            None
+        }
+        TypeMeta::Interface { .. } | TypeMeta::Parameterized { .. }
+            if context.is_delegate_type(typ) =>
+        {
+            Some(value.into())
+        }
+        TypeMeta::Interface { .. } if context.is_known_type(typ) => {
+            Some(format!("{}._from_native({value})", wrapper()))
+        }
+        TypeMeta::Parameterized { .. } if context.is_known_type(typ) => {
+            Some(format!("{}({value})", wrapper()))
+        }
+        TypeMeta::Object
+        | TypeMeta::RuntimeClass { .. }
+        | TypeMeta::Interface { .. }
+        | TypeMeta::Delegate { .. }
+        | TypeMeta::Parameterized { .. } => Some(value.into()),
+        _ => None,
+    }
+}
+
 /// Convert a Python return expression, given the raw `.call()` result expression.
 pub(crate) fn py_convert_return(
     expr: &str,
@@ -1408,6 +1462,13 @@ pub(crate) fn py_convert_return(
             None,
             context,
         );
+    }
+    if let Some(typ) = return_type
+        && let Some(project) = nullable_projection(typ, context, "value", || {
+            py_runtime_type_symbol(context, typ, &context.projected_name_for_type(typ))
+        })
+    {
+        return format!("(lambda value: None if value.is_null() else {project})({expr})");
     }
     match return_type {
         Some(TypeMeta::String) => format!(
@@ -1434,37 +1495,13 @@ pub(crate) fn py_convert_return(
         }
 
         Some(TypeMeta::Enum { .. }) => format!("{}.to_number()", expr),
-        Some(typ @ TypeMeta::Parameterized { .. }) if ireference_inner_type(typ).is_some() => {
-            let concrete = context.projected_name_for_type(typ);
-            let wrapper = py_runtime_type_symbol(context, typ, &concrete);
-            format!(
-                "(lambda value: None if value.is_null() else {}(value).value)({})",
-                wrapper, expr
-            )
-        }
-        Some(typ @ TypeMeta::RuntimeClass { .. }) if context.is_known_type(typ) => {
-            if !context.raw_object_returns() && context.is_unsealed_class(typ) {
-                format!(
-                    "{}({}, '{}', '{}')",
-                    context.support_symbol_reference(PythonSupportSymbol::ProjectClass),
-                    expr,
-                    context.implementation_module_for_type(typ),
-                    context.projected_name_for_type(typ)
-                )
-            } else {
-                let wrapper =
-                    py_runtime_type_symbol(context, typ, &context.projected_name_for_type(typ));
-                let from_method = if context.can_use_exact_sealed_return(typ) {
-                    "_from_native_exact"
-                } else {
-                    "_from_native"
-                };
-                format!(
-                    "(lambda value: None if value.is_null() else {}.{from_method}(value))({})",
-                    wrapper, expr
-                )
-            }
-        }
+        Some(typ @ TypeMeta::RuntimeClass { .. }) => format!(
+            "{}({}, '{}', '{}')",
+            context.support_symbol_reference(PythonSupportSymbol::ProjectClass),
+            expr,
+            context.implementation_module_for_type(typ),
+            context.projected_name_for_type(typ)
+        ),
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.to_number()", expr),
         Some(typ @ TypeMeta::Struct { .. }) => format!(
             "{}({})",
@@ -1480,52 +1517,12 @@ pub(crate) fn py_convert_return(
                 expr
             )
         }
-        Some(typ) if context.is_delegate_type(typ) => {
-            format!(
-                "(lambda value: None if value.is_null() else value)({})",
-                expr
-            )
-        }
-        Some(typ @ TypeMeta::Interface { .. }) if context.is_known_type(typ) => {
-            let projected_name = context.projected_name_for_type(typ);
-            let wrapper = py_runtime_type_symbol(context, typ, &projected_name);
-            format!(
-                "(lambda value: None if value.is_null() else {}._from_native(value))({})",
-                wrapper, expr
-            )
-        }
         Some(TypeMeta::Object) if !context.raw_object_returns() => {
             format!(
                 "{}({})",
                 context.support_symbol_reference(PythonSupportSymbol::ProjectObject),
                 expr
             )
-        }
-        Some(
-            TypeMeta::Object
-            | TypeMeta::RuntimeClass { .. }
-            | TypeMeta::Interface { .. }
-            | TypeMeta::Delegate { .. },
-        ) => {
-            format!(
-                "(lambda value: None if value.is_null() else value)({})",
-                expr
-            )
-        }
-        Some(typ @ TypeMeta::Parameterized { .. }) => {
-            let concrete = context.projected_name_for_type(typ);
-            if context.is_known_type(typ) {
-                let wrapper = py_runtime_type_symbol(context, typ, &concrete);
-                format!(
-                    "(lambda value: None if value.is_null() else {}(value))({})",
-                    wrapper, expr
-                )
-            } else {
-                format!(
-                    "(lambda value: None if value.is_null() else value)({})",
-                    expr
-                )
-            }
         }
         Some(TypeMeta::Array(inner)) => {
             let arr_expr = format!("{}.as_array()", expr);

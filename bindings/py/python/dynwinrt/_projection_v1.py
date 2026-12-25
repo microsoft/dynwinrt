@@ -221,6 +221,7 @@ class _Exact(Protocol):
         *,
         closable: bool = False,
         full_name: str | None = None,
+        collection_iid: WinGUID | None = None,
     ) -> _T: ...
 
 
@@ -1477,9 +1478,14 @@ class _Package:
             def _from_native_exact(cls, obj: DynWinRTValue) -> Self:
                 if (
                     _dynwinrt_projected_from_native_exact is not None
-                    and cls._dynwinrt_collection_iid is None
                     and cls._set_native is _ProjectedBase._set_native
                 ):
+                    if cls._dynwinrt_collection_iid is not None:
+                        return _dynwinrt_projected_from_native_exact(
+                            cls, obj, closable=cls._dynwinrt_closable,
+                            full_name=cls._dynwinrt_full_name,
+                            collection_iid=cls._dynwinrt_collection_iid,
+                        )
                     return _dynwinrt_projected_from_native_exact(
                         cls,
                         obj,

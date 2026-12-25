@@ -412,6 +412,12 @@ sys.modules["dynwinrt.dynwinrt"] = inner
 
 import fbpkg._runtime as rt
 
+for null in (True, False):
+    value = types.SimpleNamespace(is_null=lambda: null)
+    legacy = types.SimpleNamespace(get_obj=lambda *args: value)
+    assert rt._dynwinrt_get_obj(legacy, object()) is (None if null else value)
+    assert rt._dynwinrt_get_obj(legacy) is (None if null else value)
+
 # 1. Pre-P5 invoke_2_hstring must deterministically release arg 1 if arg 2 conversion throws.
 releases.clear()
 called = []
@@ -669,6 +675,7 @@ assert ns["WwwFormUrlDecoder"].__name__ == "WwwFormUrlDecoder"
             let live_script = r#"
 import dynwinrt as dw
 from uri_lazy_pkg.windows.foundation import Uri, WwwFormUrlDecoder
+from uri_lazy_pkg import _runtime
 
 with dw.RoApartment(), dw.projected_lifetime_scope():
     u1 = Uri.create_uri("https://example.com:8080/path?q=hello#frag")
@@ -692,6 +699,19 @@ with dw.RoApartment(), dw.projected_lifetime_scope():
     assert isinstance(qp, WwwFormUrlDecoder)
     assert qp.size == 1
     assert qp.get_first_value_by_name("q") == "hello"
+    # A warm return must not re-enter the package symbol resolver.
+    original = _runtime._dynwinrt_symbol
+    def unexpected_lookup(*args):
+        raise AssertionError(args)
+    _runtime._dynwinrt_symbol = unexpected_lookup
+    try:
+        again = u1.query_parsed
+        assert again.size == 1
+        dw.release_projected(again)
+        assert again._obj.is_released() and again._collection_obj.is_released()
+        assert u1.combine_uri("/more").path == "/more"
+    finally:
+        _runtime._dynwinrt_symbol = original
 
     # ProjectedLifetimeScope identity preservation (a is b) through _from_native_exact.
     dup_native = u1._obj.cast(Uri._dynwinrt_default_iid)
@@ -854,8 +874,11 @@ fn sealed_returns_use_from_native_exact_while_unsealed_and_object_keep_dynamic_p
 
     let py = python::generate_class(&ctx, &consumer, &HashSet::new());
     assert!(
-        py.contains("'SealedItem')._from_native_exact(value))((_s_IConsumer[6] or _m_IConsumer(6)).get_obj(self._obj))"),
-        "sealed return must use _from_native_exact + get_obj:\n{py}"
+        py.contains("_dynwinrt_lazy_type('contoso__sealed_item', 'SealedItem')")
+            && py.contains("_dynwinrt_get_obj((_s_IConsumer[6] or _m_IConsumer(6)), self._obj)")
+            && py.contains("_dynwinrt_resolve_contoso__sealed_item()._from_native_exact(_value)")
+            && !py.contains("lambda value:"),
+        "sealed return must use a lazy exact wrapper and a nullable getter:\n{py}"
     );
     assert!(
         py.contains("_dynwinrt_project_class((_s_IConsumer[7] or _m_IConsumer(7)).get_obj(self._obj), 'contoso__base_panel', 'BasePanel')"),

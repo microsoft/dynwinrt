@@ -3399,6 +3399,30 @@ fn unbound_async_receiver_error(operation: &str) -> PyErr {
 }
 
 impl DynWinRTMethodHandle {
+    fn object_getter(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+    ) -> PyResult<DetachedValue> {
+        let method = &self.0;
+        let is_create_ref = method.is_memory_buffer_create_reference();
+        let (has_owner, release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, operation)?;
+        self.call_method_receiver(py, receiver, operation, move |object| {
+            let detached = DetachedValue::resolve(method.call_getter_object(object.as_raw())?)?;
+            if is_create_ref {
+                attach_memory_buffer_parent(detached, object, has_owner, release_any_thread)
+            } else {
+                Ok(detached)
+            }
+        })
+    }
+
     fn pin_object_arc(
         obj: &Bound<'_, DynWinRTValue>,
         operation: &str,
@@ -4175,28 +4199,16 @@ impl DynWinRTMethodHandle {
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let is_create_ref = self.0.is_memory_buffer_create_reference();
-        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
-            obj.get().owner_agility()?
-        } else {
-            (false, false)
-        };
-        let receiver = self.pin_method_receiver(obj, "get_obj()")?;
-        let method = &self.0;
-        let value = self.call_method_receiver(py, receiver, "get_obj()", move |object| {
-            let detached = DetachedValue::resolve(method.call_getter_object(object.as_raw())?)?;
-            if is_create_ref {
-                attach_memory_buffer_parent(
-                    detached,
-                    object,
-                    receiver_has_owner,
-                    receiver_release_any_thread,
-                )
-            } else {
-                Ok(detached)
-            }
-        })?;
-        tracked_detached_value(py, value)
+        tracked_detached_value(py, self.object_getter(py, obj, "get_obj()")?)
+    }
+
+    fn get_obj_or_none(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<Option<Py<DynWinRTValue>>> {
+        crate::tracking::preflight_active_scope_owner(py)?;
+        track_nullable_object(py, self.object_getter(py, obj, "get_obj_or_none()")?)
     }
 
     // --- Fused non-default interface getters: QI + call + deterministic Release in one detach ---
@@ -5303,6 +5315,16 @@ pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<(
         return Ok(());
     }
     crate::tracking::track_native_owner_bound(py, owner.bind(py), false)
+}
+
+fn track_nullable_object(
+    py: Python<'_>,
+    value: DetachedValue,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    if value.value.is_null_object() {
+        return Ok(None);
+    }
+    tracked_detached_value(py, value).map(Some)
 }
 
 /// Keep native COM ownership on the creating thread until the active lifetime
@@ -8375,7 +8397,7 @@ impl DynWinRTValue {
     }
 
     /// COM QueryInterface — cast to a different interface.
-    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
+    pub(crate) fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();

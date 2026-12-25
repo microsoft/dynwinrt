@@ -9,15 +9,18 @@ from ._runtime import (
     _dynwinrt_bind_overload, _dynwinrt_delegate, _dynwinrt_once_event,
     _dynwinrt_subscribe_event, _dynwinrt_string, _dynwinrt_symbol,
 )
+from ._runtime import _dynwinrt_get_obj
 from dynwinrt.dynwinrt import _WinRTIterableMixin, _WinRTMutableMappingMixin
 
 if TYPE_CHECKING:
-    from .i_iterator_i_key_value_pair_string_string import IIterator_IKeyValuePair_String_String  # noqa: F401
     from .i_key_value_pair_string_string import IKeyValuePair_String_String  # noqa: F401
     from .i_map_changed_event_args_string import IMapChangedEventArgs_String  # noqa: F401
-    from .i_map_view_string_string import IMapView_String_String  # noqa: F401
     from .i_observable_map_string_string import IObservableMap_String_String  # noqa: F401
     from .map_changed_event_handler_string_string import IID_MapChangedEventHandler_String_String, MapChangedEventHandler_String_String_PARAM_TYPES  # noqa: F401
+
+from ._runtime import _dynwinrt_lazy_type
+_dynwinrt_resolve_i_iterator_i_key_value_pair_string_string = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
+_dynwinrt_resolve_i_map_view_string_string = _dynwinrt_lazy_type('i_map_view_string_string', 'IMapView_String_String')
 
 IID_IMap_String_String = DynWinRTType.parameterized(WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'), [DynWinRTType.hstring(), DynWinRTType.hstring()]).iid()
 IID_IIterable_IKeyValuePair_String_String = DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()])]).iid()
@@ -169,7 +172,7 @@ class StringMap(_WinRTMutableMappingMixin, _RuntimeClassBase):
         return (_s_IMap_String_String[8] or _m_IMap_String_String(8)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_bool()
 
     def get_view(self) -> Mapping[str, str] | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_map_view_string_string', 'IMapView_String_String')(value))((_s_IMap_String_String[9] or _m_IMap_String_String(9)).get_obj(self._obj))
+        return None if (_value := _dynwinrt_get_obj((_s_IMap_String_String[9] or _m_IMap_String_String(9)), self._obj)) is None else _dynwinrt_resolve_i_map_view_string_string()(_value)
 
     def insert(self, key: str, value: str) -> bool:
         return (_s_IMap_String_String[10] or _m_IMap_String_String(10)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key'), _dynwinrt_collection_item(value, lambda item: DynWinRTValue.from_hstring(item), False, 'map value')]).to_bool()
@@ -181,7 +184,8 @@ class StringMap(_WinRTMutableMappingMixin, _RuntimeClassBase):
         (_s_IMap_String_String[12] or _m_IMap_String_String(12)).invoke(self._obj, [])
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')(value))((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj_on_iid(self._obj, IID_IIterable_IKeyValuePair_String_String))
+        _value = (_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj_on_iid(self._obj, IID_IIterable_IKeyValuePair_String_String)
+        return None if _value.is_null() else _dynwinrt_resolve_i_iterator_i_key_value_pair_string_string()(_value)
 
     def on_map_changed(self, callback: Callable[..., object] | DynWinRTValue | DynWinRtDelegate):
         return _dynwinrt_invoke_iid(self._obj, IID_IObservableMap_String_String, (_s_IObservableMap_String_String[6] or _m_IObservableMap_String_String(6)), [_dynwinrt_delegate(callback, _dynwinrt_symbol('map_changed_event_handler_string_string', 'IID_MapChangedEventHandler_String_String'), _dynwinrt_symbol('map_changed_event_handler_string_string', 'MapChangedEventHandler_String_String_PARAM_TYPES'), lambda __p0__, __p1__: ((lambda value: None if value.is_null() else _dynwinrt_symbol('i_observable_map_string_string', 'IObservableMap_String_String')(value))(__p0__), (lambda value: None if value.is_null() else _dynwinrt_symbol('i_map_changed_event_args_string', 'IMapChangedEventArgs_String')(value))(__p1__)))])
@@ -227,7 +231,7 @@ class IIterable_IKeyValuePair_String_String(_WinRTIterableMixin, _InterfaceBase)
         return (DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()]),)
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')(value))((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj(self._obj))
+        return None if (_value := _dynwinrt_get_obj((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)), self._obj)) is None else _dynwinrt_resolve_i_iterator_i_key_value_pair_string_string()(_value)
 
 StringMapLike = StringMap
 
