@@ -1532,6 +1532,10 @@ fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &He
         }
     }
     out.push_str("}\n");
+    for binding in &class.factory_bindings {
+        out.push_str(binding);
+        out.push('\n');
+    }
 }
 
 fn render_members_with_overloads_js(

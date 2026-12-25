@@ -699,7 +699,7 @@ pub(super) fn project_factory_method(
         accessor = format!("{}.f_{}", class.name, iface.name);
         InvokeTarget::StaticFactory(&accessor)
     } else {
-        accessor = format!("{}._f_{}", class.name, iface.name);
+        accessor = factory_binding_name(class, &format!("f_{}", iface.name));
         InvokeTarget::BoundFactory(&accessor)
     };
 
@@ -900,7 +900,7 @@ pub(super) fn project_static_method(
     };
 
     let iface_var = format!("_{}", iface.name);
-    let accessor = format!("{}._s_{}", class.name, iface.name);
+    let accessor = factory_binding_name(class, &format!("s_{}", iface.name));
     let target = InvokeTarget::BoundFactory(&accessor);
     let mut doc = build_method_doc(method, &in_params);
 

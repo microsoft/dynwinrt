@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import type { DynWinRtFactoryMethodHandle, DynWinRtMethodHandle, DynWinRtValue, WinGuid } from '../../dist/winrt.js'
+import type { DynWinRtMethodHandle, DynWinRtValue, WinGuid } from '../../dist/winrt.js'
 import {
+  DynWinRtFactoryMethodHandle,
   RO_INIT_MULTITHREADED,
   RO_INIT_SINGLETHREADED,
   enterRoApartment,
@@ -31,6 +32,8 @@ const inputs = ['text', 42, 42n, false, null, receiver] as const
 method.invoke(receiver, inputs)
 method.invokeAll(receiver, inputs)
 declare const iid: WinGuid
+// @ts-expect-error Only bindFactory can create a factory method handle.
+new DynWinRtFactoryMethodHandle()
 const bound: DynWinRtFactoryMethodHandle = method.bindFactory('Windows.Foundation.Uri', iid)
 bound.invoke(inputs).release()
 bound.invokeAll([[1, 2, 3]]).forEach((value) => value.release())

@@ -807,6 +807,7 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
             ],
             required_ifaces: vec![],
             static_accessors: vec![],
+            factory_bindings: vec![],
             is_closable: false,
             composable: None,
             runtime_class_registration: None,

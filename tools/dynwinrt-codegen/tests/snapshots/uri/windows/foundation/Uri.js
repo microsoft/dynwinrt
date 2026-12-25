@@ -59,9 +59,7 @@ const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_rm_IUriRuntimeClassW
 class Uri {
     _obj;
     static f_IUriRuntimeClassFactory(fn) { return __rt.withActivationFactory(DynWinRtValue, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, fn); }
-    static _f_IUriRuntimeClassFactory = __rt.bindFactoryMethodHandle(_mIUriRuntimeClassFactory, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, Uri.f_IUriRuntimeClassFactory);
     static s_IUriEscapeStatics(fn) { return __rt.withActivationFactory(DynWinRtValue, 'Windows.Foundation.Uri', IID_IUriEscapeStatics, fn); }
-    static _s_IUriEscapeStatics = __rt.bindFactoryMethodHandle(_mIUriEscapeStatics, 'Windows.Foundation.Uri', IID_IUriEscapeStatics, Uri.s_IUriEscapeStatics);
 
     constructor(...args) {
         if (args.length === 1) {
@@ -78,16 +76,16 @@ class Uri {
     static _fromNativeExact(obj) { const _v = __rt.trackProjectedValue(obj, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static _fromNativeBorrowed(obj) { const _v = __rt.castProjectedValueBorrowed(obj, IID_IUriRuntimeClass, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static createUri(uri) {
-        return Uri._fromNativeExact(Uri._f_IUriRuntimeClassFactory(6).invokeHstring(uri));
+        return Uri._fromNativeExact(_fb$Uri$f_IUriRuntimeClassFactory(6).invokeHstring(uri));
     }
     static createWithRelativeUri(baseUri, relativeUri) {
-        return Uri._fromNativeExact(Uri._f_IUriRuntimeClassFactory(7).invoke2Hstring(baseUri, relativeUri));
+        return Uri._fromNativeExact(_fb$Uri$f_IUriRuntimeClassFactory(7).invoke2Hstring(baseUri, relativeUri));
     }
     static unescapeComponent(toUnescape) {
-        return Uri._s_IUriEscapeStatics(6).invokeHstringToString(toUnescape);
+        return _fb$Uri$s_IUriEscapeStatics(6).invokeHstringToString(toUnescape);
     }
     static escapeComponent(toEscape) {
-        return Uri._s_IUriEscapeStatics(7).invokeHstringToString(toEscape);
+        return _fb$Uri$s_IUriEscapeStatics(7).invokeHstringToString(toEscape);
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -157,5 +155,7 @@ class Uri {
         return _mIUriRuntimeClassWithAbsoluteCanonicalUri(7).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
     }
 }
+const _fb$Uri$f_IUriRuntimeClassFactory = __rt.bindFactoryMethodHandle(slot => _mIUriRuntimeClassFactory(slot), 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, Uri.f_IUriRuntimeClassFactory);
+const _fb$Uri$s_IUriEscapeStatics = __rt.bindFactoryMethodHandle(slot => _mIUriEscapeStatics(slot), 'Windows.Foundation.Uri', IID_IUriEscapeStatics, Uri.s_IUriEscapeStatics);
 exports.IID_Uri = IID_Uri;
 exports.Uri = Uri;
