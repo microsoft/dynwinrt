@@ -80,6 +80,36 @@ assert.equal(sta.disposed, true)
   apt.dispose()
 }
 
+for (const mode of [0, 1]) {
+  const apt = runtime.enterRoApartment(mode)
+  const { DynWinRtStruct: Struct, DynWinRtType: T, DynWinRtValue: V } = runtime
+  const inner = T.structType('Tests.ObjectFields', [T.object(), T.object()])
+  const outer = T.structType('Tests.NestedFields', [inner, T.hstring(), T.u8()])
+  const source = V.fromBuffer(Buffer.from([7]))
+  const projected = {
+    get _obj() {
+      assert.throws(() => apt.dispose(), /active native call/)
+      return source
+    },
+  }
+  assert.throws(() => Struct.fromFields(outer, [[projected, null], 'partial', 256]), /field 2/)
+  const unsupported = T.interface(runtime.WinGuid.parse('e451882c-72b6-4e78-8c41-f8f90797b570'))
+  const checked = T.structType('Tests.CheckedFields', [T.hstring(), T.object(), unsupported])
+  assert.throws(() => Struct.fromFields(checked, ['partial', source, source]), /field 2/)
+  const holder = Struct.fromFields(outer, [[projected, null], 'ok', 1])
+  source.release()
+  assert.throws(() => Struct.fromFields(inner, [source, null]), /field 0.*released/)
+  const value = holder.toValue()
+  const [[a, nil]] = holder.toFields()
+  const [[b]] = value.toStructFields()
+  assert.equal(nil.isNull(), true)
+  assert.equal(runtime.withByteView(a, (view) => view[0]), 7)
+  assert.equal(runtime.sameWinrtObject(a, b), true)
+  apt.dispose()
+  assert.equal(holder.isReleased(), true)
+  for (const item of [value, a, b]) assert.equal(item.isNull(), true)
+}
+
 {
   const apt = runtime.enterRoApartment(1)
   const iid = runtime.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3')

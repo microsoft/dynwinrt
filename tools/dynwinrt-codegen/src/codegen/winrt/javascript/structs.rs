@@ -9,6 +9,7 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
+use super::naming::to_camel_case;
 use super::signature::{
     contains_com_storage, normalize_unsigned_flags, ref_marker, wrap_owned_arg,
 };
@@ -31,6 +32,64 @@ pub(crate) fn struct_unpack_expr(context: &JavaScriptProjectionContext, name: &s
 
 pub(super) fn is_managed_struct(typ: &TypeMeta) -> bool {
     matches!(typ, TypeMeta::Struct { .. }) && contains_com_storage(typ)
+}
+
+// Reference-bearing projections need the existing field-by-field ownership
+// scope: a later conversion may throw after earlier objects were acquired.
+pub(super) fn field_array(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    value: &str,
+) -> Option<String> {
+    let TypeMeta::Struct { name, fields, .. } = typ else {
+        return None;
+    };
+    // Custom imports embed lifetime helpers and cannot negotiate struct-fields.
+    if name == "HResult"
+        || contains_com_storage(typ)
+        || super::lifetime::support_subpath(context.runtime_import_name()).is_none()
+    {
+        return None;
+    }
+    let items = fields
+        .iter()
+        .map(|field| {
+            let expr = format!("{value}.{}", to_camel_case(&field.name));
+            match &field.typ {
+                TypeMeta::Guid => format!("WinGuid.parse({expr})"),
+                TypeMeta::Enum { .. } => normalize_unsigned_flags(context, &expr, &field.typ),
+                TypeMeta::Struct { name, .. } if name != "HResult" => {
+                    // Evaluate a nested property getter exactly once.
+                    let inner = field_array(context, &field.typ, "_s").unwrap();
+                    format!("(_s => {inner})({expr})")
+                }
+                _ => expr,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(format!("[{}]", items.join(", ")))
+}
+
+pub(super) fn field_object(typ: &TypeMeta, value: &str) -> String {
+    let TypeMeta::Struct { fields, .. } = typ else {
+        unreachable!()
+    };
+    let items = fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let expr = format!("{value}[{i}]");
+            let read = match &field.typ {
+                TypeMeta::Guid => format!("{expr}.toString()"),
+                TypeMeta::Struct { name, .. } if name != "HResult" => {
+                    field_object(&field.typ, &expr)
+                }
+                _ => expr,
+            };
+            format!("{}: {read}", to_camel_case(&field.name))
+        })
+        .collect::<Vec<_>>();
+    format!("{{ {} }}", items.join(", "))
 }
 
 pub(super) fn managed_read(

@@ -10,7 +10,7 @@ use crate::{
 };
 use napi::{
   bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Function, PromiseRaw, Unknown},
-  Env, ValueType,
+  Env, JsValue, ValueType,
 };
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, GUID};
@@ -225,6 +225,7 @@ fn read_inputs<'a>(
   env: Env,
   method: &dynwinrt::MethodHandle,
   args: Array<'a>,
+  pins: &mut Vec<crate::com_input::InputBindings>,
 ) -> napi::Result<Vec<Input<'a>>> {
   let mut types = method.in_param_types();
   let mut inputs = Vec::new();
@@ -234,35 +235,53 @@ fn read_inputs<'a>(
       .ok_or_else(|| napi::Error::from_reason("Missing WinRT value"))?;
     let typ = types.next();
     let kind = item.get_type()?;
-    let input = if kind == ValueType::Object {
-      // The array element's local handle roots this checked native reference for the call.
-      Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!(
-            "argument {index}: expected DynWinRtValue for {:?}: {}",
-            typ.map(|t| t.kind()),
-            e.reason
-          ),
-        )
-      })?)
-    } else {
-      let typ = typ.ok_or_else(|| {
-        crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
-      })?;
-      Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
-        )
-      })?)
+    let input = match (kind, typ.as_ref()) {
+      (ValueType::Object, Some(typ))
+        if matches!(typ.kind(), dynwinrt::TypeKind::Struct(_))
+          && (item.is_array()?
+            || crate::winrt_implementation::require_instance::<DynWinRTValue>(&item, "")
+              .is_err()) =>
+      {
+        let packed = crate::winrt_struct::read_struct(env, typ, item, 0).map_err(|mut e| {
+          e.reason = format!("argument {index}: {}", e.reason);
+          e
+        })?;
+        if let Some(inputs) = packed.inputs {
+          pins.push(inputs);
+        }
+        Input::Plain(dynwinrt::WinRTValue::Struct(packed.data))
+      }
+      (ValueType::Object, _) => {
+        // The array element's local handle roots this checked native reference for the call.
+        Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!(
+              "argument {index}: expected DynWinRtValue for {:?}: {}",
+              typ.as_ref().map(|t| t.kind()),
+              e.reason
+            ),
+          )
+        })?)
+      }
+      _ => {
+        let typ = typ.ok_or_else(|| {
+          crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
+        })?;
+        Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
+          )
+        })?)
+      }
     };
     inputs.push(input);
   }
   Ok(inputs)
 }
 
-fn plain_value(
+pub(crate) fn plain_value(
   typ: &dynwinrt::TypeHandle,
   item: Unknown,
   kind: ValueType,
@@ -390,11 +409,14 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -458,11 +480,14 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();

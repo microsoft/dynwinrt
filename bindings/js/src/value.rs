@@ -1329,6 +1329,16 @@ impl DynWinRTValue {
     let inputs = self.copy_input_bindings();
     Ok(DynWinRTStruct::from_data(data, inputs.as_ref()))
   }
+
+  #[napi(ts_return_type = "unknown[]")]
+  pub fn to_struct_fields<'env>(&self, env: Env) -> napi::Result<Vec<Unknown<'env>>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let value = self.borrow_checked_winrt_value()?;
+    let dynwinrt::WinRTValue::Struct(data) = &*value else {
+      return Err(napi::Error::from_reason("Value is not a Struct"));
+    };
+    crate::winrt_struct::unpack_fields(env, data, self.copy_input_bindings().as_ref(), 0)
+  }
 }
 
 fn is_dynwinrt_value_instance(value: &Unknown<'_>) -> bool {

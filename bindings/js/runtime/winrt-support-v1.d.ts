@@ -10,6 +10,7 @@ export declare const WINRT_SUPPORT_VERSION: 1
 export type WinrtSupportCapability =
   | 'arrays'
   | 'structs'
+  | 'struct-fields'
   | 'implementations'
   | 'array-release'
   | 'uncounted-fill'

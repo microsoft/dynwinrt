@@ -3,7 +3,10 @@
 
 use crate::apartment_owners::{ApartmentOwner, Storage};
 use crate::{com_input, js_numbers::*, utf16::JsHString, DynWinRTType, DynWinRTValue, WinGUID};
-use napi::bindgen_prelude::{BigInt, Either};
+use com_input::InputBindings;
+use dynwinrt::{TypeHandle, TypeKind, ValueTypeData, WinRTValue};
+use napi::bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Unknown};
+use napi::{Env, JsValue, ValueType};
 use napi_derive::napi;
 use std::{
   cell::{Cell, Ref, RefCell, RefMut},
@@ -13,6 +16,175 @@ use std::{
 
 native_class! {
   pub struct DynWinRTStruct(Storage<StructOwner>);
+}
+
+pub(crate) struct PackedStruct {
+  pub data: ValueTypeData,
+  pub inputs: Option<InputBindings>,
+}
+
+pub(crate) fn read_struct(
+  env: Env,
+  typ: &TypeHandle,
+  item: Unknown,
+  depth: usize,
+) -> napi::Result<PackedStruct> {
+  if depth > 64 {
+    return Err(napi::Error::from_reason(
+      "WinRT struct nesting exceeds 64 levels",
+    ));
+  }
+  if !item.is_array()? {
+    let value = <&DynWinRTStruct>::from_unknown(item)?;
+    value.ensure_existing_com_apartment()?;
+    let data = value.data()?;
+    if data.type_handle() != typ {
+      return Err(napi::Error::from_reason(format!(
+        "Expected struct {}, found {}",
+        typ.signature_string(),
+        data.type_handle().signature_string()
+      )));
+    }
+    return Ok(PackedStruct {
+      data: data.clone(),
+      inputs: value.field_bindings(),
+    });
+  }
+  let array = Array::from_unknown(item)?;
+  let count = typ.field_count();
+  if array.len() as usize != count {
+    return Err(napi::Error::from_reason(format!(
+      "Struct {} requires {count} fields, received {}",
+      typ.signature_string(),
+      array.len()
+    )));
+  }
+  let mut values = Vec::with_capacity(count);
+  let mut inputs = Vec::new();
+  for index in 0..count {
+    let field = typ.field_type(index);
+    let read = || -> napi::Result<_> {
+      let item = array
+        .get::<Unknown>(index as u32)?
+        .ok_or_else(|| napi::Error::from_reason("Missing field"))?;
+      let kind = item.get_type()?;
+      match field.kind() {
+        TypeKind::Struct(_) => {
+          let nested = read_struct(env, &field, item, depth + 1)?;
+          Ok((WinRTValue::Struct(nested.data), nested.inputs))
+        }
+        TypeKind::Guid => Ok((WinRTValue::Guid(<&WinGUID>::from_unknown(item)?.0), None)),
+        k if k.is_com_pointer() && kind != ValueType::Null => {
+          crate::interop::with_native_value(env, &item, "struct field", |value| {
+            let native = value.borrow_checked_winrt_value()?;
+            let bindings = value.copy_input_bindings();
+            let object = if native.is_null_object() {
+              WinRTValue::Null
+            } else {
+              WinRTValue::object(
+                native
+                  .as_object()
+                  .ok_or_else(|| napi::Error::from_reason("Expected a WinRT object or null"))?,
+              )
+            };
+            Ok((object, bindings))
+          })
+        }
+        _ => Ok((crate::winrt_methods::plain_value(&field, item, kind)?, None)),
+      }
+    };
+    let (value, binding) = read().map_err(|mut e| {
+      e.reason = format!("Struct field {index}: {}", e.reason);
+      e
+    })?;
+    if binding.is_some() {
+      inputs.resize_with(index, || None);
+      inputs.push(binding);
+    }
+    values.push(value);
+  }
+  let data = ValueTypeData::try_from_fields(typ, &values)
+    .map_err(|error| napi::Error::from_reason(error.message()))?;
+  Ok(PackedStruct {
+    data,
+    inputs: (!inputs.is_empty()).then(|| InputBindings::fields(&inputs)),
+  })
+}
+
+pub(crate) fn unpack_fields<'env>(
+  env: Env,
+  data: &ValueTypeData,
+  inputs: Option<&InputBindings>,
+  depth: usize,
+) -> napi::Result<Vec<Unknown<'env>>> {
+  use crate::property_value::to_unknown;
+  use TypeKind::*;
+  if depth > 64 {
+    return Err(napi::Error::from_reason(
+      "WinRT struct nesting exceeds 64 levels",
+    ));
+  }
+  let typ = data.type_handle();
+  (0..typ.field_count())
+    .map(|i| {
+      let bindings = || inputs.map(|v| v.element_bookkeeping(i));
+      match typ.field_type(i).underlying_kind() {
+        Bool => to_unknown(env, data.get_field::<u8>(i) != 0),
+        I8 => to_unknown(env, i32::from(data.get_field::<i8>(i))),
+        U8 => to_unknown(env, u32::from(data.get_field::<u8>(i))),
+        I16 => to_unknown(env, i32::from(data.get_field::<i16>(i))),
+        U16 | Char16 => to_unknown(env, u32::from(data.get_field::<u16>(i))),
+        I32 | HResult => to_unknown(env, data.get_field::<i32>(i)),
+        U32 => to_unknown(env, data.get_field::<u32>(i)),
+        I64 => to_unknown(env, BigInt::from(data.get_field::<i64>(i))),
+        U64 => to_unknown(env, BigInt::from(data.get_field::<u64>(i))),
+        F32 => to_unknown(env, f64::from(data.get_field::<f32>(i))),
+        F64 => to_unknown(env, data.get_field::<f64>(i)),
+        Guid => to_unknown(env, WinGUID(data.get_field(i))),
+        HString => to_unknown(
+          env,
+          JsHString(
+            data
+              .get_field_hstring(i)
+              .map_err(|e| napi::Error::from_reason(e.message()))?,
+          ),
+        ),
+        Struct(_) => to_unknown(
+          env,
+          unpack_fields(
+            env,
+            &data.get_field_struct(i),
+            bindings().as_ref(),
+            depth + 1,
+          )?,
+        ),
+        k if k.is_com_pointer() => to_unknown(env, object_field(data, i, bindings())?),
+        k => Err(napi::Error::from_reason(format!(
+          "Unsupported struct field {i}: {k:?}"
+        ))),
+      }
+    })
+    .collect()
+}
+
+fn object_field(
+  data: &ValueTypeData,
+  index: usize,
+  inputs: Option<InputBindings>,
+) -> napi::Result<DynWinRTValue> {
+  match data
+    .get_field_object(index)
+    .map_err(|error| napi::Error::from_reason(error.message()))?
+  {
+    Some(object) => {
+      let value = DynWinRTValue::new(WinRTValue::object(object));
+      if inputs.is_some() {
+        value.set_input_bindings(inputs);
+      }
+      Ok(value)
+    }
+    None => Ok(DynWinRTValue::new(WinRTValue::Null)),
+  }
 }
 
 struct StructOwner {
@@ -41,6 +213,14 @@ impl ApartmentOwner for StructOwner {
 }
 
 impl DynWinRTStruct {
+  fn field_bindings(&self) -> Option<InputBindings> {
+    let fields = self.0.fields.borrow();
+    fields
+      .iter()
+      .any(Option::is_some)
+      .then(|| InputBindings::fields(&fields))
+  }
+
   pub(crate) fn from_data(
     data: dynwinrt::ValueTypeData,
     inputs: Option<&com_input::InputBindings>,
@@ -135,6 +315,31 @@ impl Drop for StructOwner {
 
 #[napi]
 impl DynWinRTStruct {
+  /// Pack fields in metadata order, using nested arrays for nested structs.
+  #[napi]
+  pub fn from_fields(
+    env: Env,
+    typ: &DynWinRTType,
+    #[napi(ts_arg_type = "readonly unknown[]")] fields: Unknown<'_>,
+  ) -> napi::Result<Self> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    if !matches!(typ.0.kind(), TypeKind::Struct(_)) || !fields.is_array()? {
+      return Err(napi::Error::from_reason(
+        "fromFields requires a struct type and an Array",
+      ));
+    }
+    let packed = read_struct(env, &typ.0, fields, 0)?;
+    Ok(Self::from_data(packed.data, packed.inputs.as_ref()))
+  }
+
+  #[napi(ts_return_type = "unknown[]")]
+  pub fn to_fields<'env>(&self, env: Env) -> napi::Result<Vec<Unknown<'env>>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    self.ensure_existing_com_apartment()?;
+    let data = self.data()?.clone();
+    unpack_fields(env, &data, self.field_bindings().as_ref(), 0)
+  }
+
   /// Create a zero-initialized struct of the given type.
   #[napi]
   pub fn create(typ: &DynWinRTType) -> napi::Result<DynWinRTStruct> {
@@ -413,20 +618,13 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "getObject", "WinRT object", |kind| {
       kind.is_com_pointer()
     })?;
-    match self
-      .data()?
-      .get_field_object(index)
-      .map_err(|error| napi::Error::from_reason(error.message()))?
-    {
-      Some(object) => {
-        let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
-        if let Some(inputs) = &self.0.fields.borrow()[index] {
-          value.set_input_bindings(Some(inputs.copy_bookkeeping()));
-        }
-        Ok(value)
-      }
-      None => Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Null)),
-    }
+    object_field(
+      &*self.data()?,
+      index,
+      self.0.fields.borrow()[index]
+        .as_ref()
+        .map(InputBindings::copy_bookkeeping),
+    )
   }
 
   #[napi]

@@ -495,7 +495,13 @@ impl ValueTypeData {
                         ))
                     })?;
                     data.set_field_object(index, Some(&object))
-                        .map_err(map_err)?;
+                        .map_err(|error| {
+                            let error = map_err(error);
+                            windows_core::Error::new(
+                                error.code(),
+                                &format!("Struct field {index}: {}", error.message()),
+                            )
+                        })?;
                 }
                 continue;
             }

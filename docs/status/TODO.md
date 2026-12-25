@@ -13,10 +13,10 @@ _No open items tracked here._
 
 ## P2 — Feature completeness
 
-- [ ] **WinRT struct auto-marshaling.** Generated JS and Python helpers already
-      pack and unpack known structs, but call native accessors field by field.
-      Support packing or unpacking a whole struct in one native call, including
-      low-level callers with an ad hoc struct definition.
+- [ ] **WinRT struct auto-marshaling.** Extend whole-struct conversion to Python.
+      JS supports ad hoc schemas via `fromFields`, `toFields`, `toStructFields`
+      and direct `invoke`/`invokeAll` inputs. Generated JS keeps per-field
+      lifetime scopes for structs containing object references.
 
 ## P3 — Developer experience & performance
 

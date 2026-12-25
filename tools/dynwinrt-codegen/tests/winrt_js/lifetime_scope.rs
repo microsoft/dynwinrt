@@ -2168,6 +2168,33 @@ fn incremental_runtime_import_must_match_before_publishing() {
 }
 
 #[test]
+fn custom_imports_keep_struct_conversion_without_native_capability_negotiation() {
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("custom-struct");
+    let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(sdk)
+        .args([
+            "--class-name",
+            "Windows.Devices.Geolocation.Geopoint",
+            "--import-name",
+            "custom-runtime",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let js =
+        fs::read_to_string(tmp.path().join("windows/devices/geolocation/Geopoint.js")).unwrap();
+    assert!(js.contains("packBasicGeoposition(position)"), "{js}");
+    assert!(js.contains("v.asStruct()"), "{js}");
+    assert!(!js.contains(".fromFields(") && !js.contains(".toStructFields("));
+}
+
+#[test]
 fn standard_shims_isolate_packages_and_check_native_capabilities() {
     let Some(sdk) = support::resolve_windows_winmd() else {
         return;
@@ -2200,8 +2227,12 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
         assert!(js.len() < 4096 && !js.contains("WINRT_SUPPORT_VERSION"));
         assert_eq!(js.matches("createWinrtSupport(runtime, 1, ").count(), 1);
         let expected = match dir {
-            "async" => r#"["arrays","async","delegates","implementations","progress","structs"]"#,
-            "property" | "property-esm" => r#"["arrays","implementations","structs"]"#,
+            "async" => {
+                r#"["arrays","async","delegates","implementations","progress","struct-fields","structs"]"#
+            }
+            "property" | "property-esm" => {
+                r#"["arrays","implementations","struct-fields","structs"]"#
+            }
             _ => r#"["arrays","implementations"]"#,
         };
         assert!(
@@ -2236,6 +2267,8 @@ for (const [pkg, name, method, instance] of [
   ['a', 'DynWinRtType', 'arrayType', false],
   ['a', 'DynWinRtMethodSig', 'addOutFill', true],
   ['property', 'DynWinRtStruct', 'release', true],
+  ['property', 'DynWinRtStruct', 'fromFields', false],
+  ['property', 'DynWinRtValue', 'toStructFields', true],
   ['property', 'DynWinRtValue', 'asStruct', true],
   ['property', 'DynWinRtInterfacePlan', 'create', false],
   ['property', 'DynWinRtImplementation', 'create', false],
