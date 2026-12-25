@@ -10,11 +10,11 @@
 //! compaction, zero reference cycles, strict LIFO teardown order, and zero locks
 //! or borrows held across `Py_DECREF`, Python callbacks, or COM `Release`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
 #[cfg(not(Py_3_13))]
@@ -405,6 +405,34 @@ fn upgrade_live_snapshot(
 thread_local! {
     static APARTMENT_NATIVE_REGISTRY: RefCell<WeakTableInner> =
         RefCell::new(WeakTableInner::new());
+    // One counter per participating thread, shared with its scopes so even a
+    // scope abandoned and finalized on another thread debits the right owner.
+    static THREAD_SCOPES: OnceCell<Arc<AtomicUsize>> = const { OnceCell::new() };
+}
+
+pub(crate) fn active_projected_scopes() -> usize {
+    THREAD_SCOPES
+        .try_with(|slot| slot.get().map_or(0, |count| count.load(Ordering::Relaxed)))
+        .unwrap_or(0)
+}
+
+pub(crate) fn apartment_tracked_objects(py: Python<'_>) -> PyResult<usize> {
+    // Unlike apartment_snapshot_live, observation must not prune or compact.
+    // Release the TLS borrow before upgrading or dropping any Python objects.
+    let snapshot = APARTMENT_NATIVE_REGISTRY
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map(|table| table.snapshot_raw(py))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let mut count = 0;
+    for (_, weakref) in snapshot {
+        if upgrade_weakref(py, &weakref)?.is_some() {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn apartment_compact_if_needed(py: Python<'_>, force: bool) -> PyResult<()> {
@@ -760,7 +788,7 @@ pub(crate) fn _dynwinrt_apartment_registry() -> ApartmentRegistryView {
 pub(crate) struct NativeWeakRegistry {
     inner: Mutex<WeakTableInner>,
     scope_id: u64,
-    owner_thread: Mutex<Option<ThreadId>>,
+    owner_thread: OnceLock<(ThreadId, Arc<AtomicUsize>)>,
     active: AtomicBool,
     disposed: AtomicBool,
     projection_cache_token: AtomicU64,
@@ -772,9 +800,8 @@ impl NativeWeakRegistry {
     }
 
     fn require_owner_thread(&self, operation: &str) -> PyResult<()> {
-        let owner = *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(owner) = owner
-            && thread::current().id() != owner
+        if let Some((owner, _)) = self.owner_thread.get()
+            && thread::current().id() != *owner
         {
             return Err(PyRuntimeError::new_err(format!(
                 "Cannot {operation} {SCOPE_THREAD_MISMATCH_PREFIX}"
@@ -891,6 +918,12 @@ impl NativeWeakRegistry {
     }
 }
 
+impl Drop for NativeWeakRegistry {
+    fn drop(&mut self) {
+        self._set_inactive();
+    }
+}
+
 #[pymethods]
 impl NativeWeakRegistry {
     #[new]
@@ -899,7 +932,7 @@ impl NativeWeakRegistry {
         Self {
             inner: Mutex::new(WeakTableInner::new()),
             scope_id,
-            owner_thread: Mutex::new(None),
+            owner_thread: OnceLock::new(),
             active: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
             projection_cache_token: AtomicU64::new(0),
@@ -907,16 +940,25 @@ impl NativeWeakRegistry {
     }
 
     fn _set_entered(&self) {
-        *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
-        self.active.store(true, Ordering::Release);
+        let (_, count) = self.owner_thread.get_or_init(|| {
+            let count = THREAD_SCOPES.with(|slot| Arc::clone(slot.get_or_init(Arc::default)));
+            (thread::current().id(), count)
+        });
+        if !self.active.swap(true, Ordering::AcqRel) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_inactive(&self) {
-        self.active.store(false, Ordering::Release);
+        if self.active.swap(false, Ordering::AcqRel)
+            && let Some((_, count)) = self.owner_thread.get()
+        {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_disposed(&self) {
-        self.active.store(false, Ordering::Release);
+        self._set_inactive();
         self.disposed.store(true, Ordering::Release);
     }
 

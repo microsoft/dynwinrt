@@ -45,6 +45,7 @@ use crate::com_value::{
     decrement_tracked_handle, drain_foreign_com_drops, enqueue_foreign_com_drop_with_slots,
     increment_tracked_handle,
 };
+use crate::diagnostics::{self, LiveGuard};
 use crate::runtime::{
     ApartmentCategory, SameThreadNative, detach_native, log_unsafe_native_owner_drop,
     total_managed_apartment_depth,
@@ -123,6 +124,7 @@ fn append_exit_cause(
 /// `AddRef`/`Release` design, extended for Python's free-threaded runtime,
 /// `ForeignComDropQueue`, and `ComApartment` drain barrier.
 pub(crate) struct PyRawComSlot {
+    live: Option<LiveGuard>,
     owner: ComOwner,
     foreign_drops: Option<Arc<ForeignComDropQueue>>,
     value: ManuallyDrop<IUnknown>,
@@ -146,6 +148,7 @@ impl PyRawComSlot {
             increment_tracked_handle(&foreign_drops);
         }
         Arc::new(Self {
+            live: Some(LiveGuard::new(&diagnostics::COM_REFERENCES)),
             owner,
             foreign_drops,
             value: ManuallyDrop::new(value),
@@ -159,6 +162,7 @@ impl PyRawComSlot {
         // Safety: `this` is wrapped in `ManuallyDrop` so `PyRawComSlot::drop`
         // does not run and `this.value` is moved out exactly once.
         let value = unsafe { ManuallyDrop::take(&mut this.value) };
+        this.live = None;
         let foreign_drops = this.foreign_drops.take();
         if was_tracked {
             decrement_tracked_handle(&foreign_drops);

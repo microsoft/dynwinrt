@@ -36,6 +36,7 @@ use windows::Win32::System::WinRT::{
 };
 use windows::core::{GUID, HSTRING, IInspectable, IUnknown, Interface};
 
+use crate::diagnostics::{self, LiveGuard};
 use crate::errors::{
     InputSlot, map_dynwinrt_error, map_dynwinrt_error_with_context, map_windows_error,
     non_object_receiver_error, released_input_error, released_native_container_error,
@@ -1362,6 +1363,12 @@ impl Drop for ApartmentFactoryCache {
 thread_local! {
     static APARTMENT_FACTORY_CACHE: RefCell<ApartmentFactoryCache> =
         RefCell::new(ApartmentFactoryCache::new());
+}
+
+pub(crate) fn cached_activation_factories() -> usize {
+    APARTMENT_FACTORY_CACHE
+        .try_with(|cell| cell.try_borrow().map_or(0, |cache| cache.total_entries))
+        .unwrap_or(0)
 }
 
 // Called only while detached on the invoking OS thread. No TLS borrow
@@ -4982,11 +4989,10 @@ pub struct DynWinRTValue {
 
 impl Clone for DynWinRTValue {
     fn clone(&self) -> Self {
-        let (value_arc, lifecycle, async_state, weak_parent, com_context) = {
+        let (value_arc, async_state, weak_parent, com_context) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             (
                 state.value.as_ref().map(Arc::clone),
-                state.lifecycle,
                 state.async_state.clone(),
                 state.weak_parent.clone(),
                 state.com_context.clone(),
@@ -4995,8 +5001,10 @@ impl Clone for DynWinRTValue {
         let cloned_value = value_arc.map(|v| Arc::new((*v).clone()));
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: cloned_value
+                    .as_deref()
+                    .map_or(Lifecycle::Released, Lifecycle::live),
                 value: cloned_value,
-                lifecycle,
                 async_state,
                 weak_parent,
                 composition_link: None,
@@ -5446,7 +5454,7 @@ impl Drop for DynWinRTValue {
                 .async_state
                 .as_ref()
                 .is_none_or(|s| s.can_drop_on_foreign_thread());
-        if matches!(state.lifecycle, Lifecycle::Live)
+        if matches!(state.lifecycle, Lifecycle::Live { .. })
             && state
                 .value
                 .as_ref()
@@ -5726,13 +5734,24 @@ fn tracked_native_struct(
     Ok(output)
 }
 
-/// Whether a value still owns its native payload. `release()` is the only
-/// transition and leaves `WinRTValue::Null` behind, so this state is what
-/// distinguishes a released value from a WinRT null reference.
-#[derive(Clone, Copy)]
+/// A WinRT null reference is still a live value until released.
 enum Lifecycle {
-    Live,
+    Live {
+        _value: LiveGuard,
+        _event_token: Option<LiveGuard>,
+    },
     Released,
+}
+
+impl Lifecycle {
+    fn live(value: &dynwinrt::WinRTValue) -> Self {
+        let is_token = matches!(value, dynwinrt::WinRTValue::Struct(data)
+            if data.is_event_registration_token());
+        Self::Live {
+            _value: LiveGuard::new(&diagnostics::WINRT_VALUES),
+            _event_token: is_token.then(|| LiveGuard::new(&diagnostics::EVENT_TOKENS)),
+        }
+    }
 }
 
 impl DynWinRTValue {
@@ -5770,7 +5789,7 @@ impl DynWinRTValue {
         current: Option<NativeOwner>,
     ) -> PyResult<()> {
         match state.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
+            Lifecycle::Live { .. } => ensure_native_access_thread_for(
                 self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
@@ -5788,7 +5807,7 @@ impl DynWinRTValue {
         current: Option<NativeOwner>,
     ) -> PyResult<()> {
         match state.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
+            Lifecycle::Live { .. } => ensure_native_access_thread_for(
                 self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
@@ -5902,8 +5921,8 @@ impl DynWinRTValue {
         let shared = Self::async_state_for(&value);
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: Lifecycle::live(&value),
                 value: Some(Arc::new(value)),
-                lifecycle: Lifecycle::Live,
                 async_state: shared,
                 weak_parent: None,
                 composition_link: None,
@@ -5966,8 +5985,8 @@ impl DynWinRTValue {
         let shared = Self::async_state_for_with_agility(&value, access_any_thread);
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: Lifecycle::live(&value),
                 value: Some(Arc::new(value)),
-                lifecycle: Lifecycle::Live,
                 async_state: shared,
                 weak_parent,
                 composition_link: None,
@@ -8481,7 +8500,7 @@ impl DynWinRTValue {
                 let dst = slf.get().lock_state()?;
                 (dst, src)
             };
-            if !matches!(dst.lifecycle, Lifecycle::Live)
+            if !matches!(dst.lifecycle, Lifecycle::Live { .. })
                 || !matches!(dst.value.as_deref(), Some(dynwinrt::WinRTValue::Object(_)))
             {
                 return Ok(());
@@ -8508,7 +8527,7 @@ impl DynWinRTValue {
         let live_count = owner_ref.linked_live_count.clone();
         let old = {
             let mut state = slf.get().lock_state()?;
-            if !matches!(state.lifecycle, Lifecycle::Live)
+            if !matches!(state.lifecycle, Lifecycle::Live { .. })
                 || !matches!(
                     state.value.as_deref(),
                     Some(dynwinrt::WinRTValue::Object(_))
@@ -8554,7 +8573,7 @@ impl DynWinRTValue {
             return;
         };
         let expected = link.live_count.load(Ordering::Acquire);
-        let should_disconnect = matches!(state.lifecycle, Lifecycle::Live)
+        let should_disconnect = matches!(state.lifecycle, Lifecycle::Live { .. })
             && matches!(
                 state.value.as_deref(),
                 Some(dynwinrt::WinRTValue::Object(_))
@@ -8987,6 +9006,7 @@ impl DynWinRTValue {
 
 struct DynWinRTArrayState {
     data: Option<Arc<dynwinrt::ArrayData>>,
+    live: Option<LiveGuard>,
 }
 
 #[pyclass(frozen, weakref)]
@@ -9038,6 +9058,9 @@ impl DynWinRTArray {
     ) -> Self {
         Self {
             state: Mutex::new(DynWinRTArrayState {
+                live: data
+                    .as_ref()
+                    .map(|_| LiveGuard::new(&diagnostics::WINRT_ARRAYS)),
                 data: data.map(Arc::new),
             }),
             ownership,
@@ -9574,6 +9597,7 @@ impl DynWinRTArray {
                 current,
             )?;
             self.ensure_no_active_buffer_exports()?;
+            state.live = None;
             state.data.take()
         };
         drop(old);
@@ -9624,6 +9648,7 @@ impl Drop for StructMutationGuard {
 
 struct DynWinRTStructState {
     data: Option<Arc<dynwinrt::ValueTypeData>>,
+    live: Option<LiveGuard>,
     release_any_thread: bool,
     mutation_in_progress: bool,
 }
@@ -9663,6 +9688,9 @@ impl DynWinRTStruct {
     fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<NativeOwner>, agile: bool) -> Self {
         Self {
             state: Arc::new(Mutex::new(DynWinRTStructState {
+                live: data
+                    .as_ref()
+                    .map(|_| LiveGuard::new(&diagnostics::WINRT_STRUCTS)),
                 data: data.map(Arc::new),
                 release_any_thread: agile,
                 mutation_in_progress: false,
@@ -10256,6 +10284,7 @@ impl DynWinRTStruct {
                 "DynWinRTStruct",
                 current,
             )?;
+            state.live = None;
             state.data.take()
         };
         drop(old);

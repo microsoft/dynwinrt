@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Internal infallible stderr diagnostics and FFI unwind guards shared with the
-//! native language bindings.
+//! Live runtime counters, infallible stderr diagnostics and FFI unwind guards
+//! shared with the native language bindings.
 //!
 //! On Windows, Rust's `std::io::stderr()` silently discards writes when
 //! `GetStdHandle(STD_ERROR_HANDLE)` is `NULL` or `INVALID_HANDLE_VALUE`, but
@@ -19,6 +19,77 @@ use std::io::Write;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub(crate) static DELEGATES: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ASYNC_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ASYNC_PENDING_WAITS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static MEMORY_BUFFER_PINS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WIN32_HANDLES: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WIN32_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WIN32_PENDING_IO: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WIN32_MESSAGE_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WIN32_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live owners in this copy of the runtime, across all threads. Individual
+/// counts are independent observations, not a synchronization barrier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoreRuntimeDiagnostics {
+    /// Native delegates, independent of the number of COM references.
+    pub delegates: usize,
+    /// Rust WinRT futures, including those not yet polled.
+    pub async_operations: usize,
+    /// Native completion registrations still awaiting notification.
+    pub async_pending_waits: usize,
+    /// MemoryBuffer leases, not the number of identities protected by them.
+    pub memory_buffer_pins: usize,
+    /// Open managed resources, counting shared handles only once.
+    pub win32_resources: usize,
+    /// Subset of `win32_resources` owned through a native memory allocator.
+    pub win32_allocations: usize,
+    /// Active overlapped I/O, excluding prepared and delivered buffers.
+    pub win32_pending_io: usize,
+    pub win32_message_windows: usize,
+    /// Allocated callback thunks, including those awaiting safe retirement.
+    pub win32_callbacks: usize,
+}
+
+impl CoreRuntimeDiagnostics {
+    pub fn snapshot() -> Self {
+        let win32_allocations = WIN32_ALLOCATIONS.load(Relaxed);
+        Self {
+            delegates: DELEGATES.load(Relaxed),
+            async_operations: ASYNC_OPERATIONS.load(Relaxed),
+            async_pending_waits: ASYNC_PENDING_WAITS.load(Relaxed),
+            memory_buffer_pins: MEMORY_BUFFER_PINS.load(Relaxed),
+            win32_resources: WIN32_HANDLES.load(Relaxed) + win32_allocations,
+            win32_allocations,
+            win32_pending_io: WIN32_PENDING_IO.load(Relaxed),
+            win32_message_windows: WIN32_MESSAGE_WINDOWS.load(Relaxed),
+            win32_callbacks: WIN32_CALLBACKS.load(Relaxed),
+        }
+    }
+}
+
+/// Move with the owned payload. For an explicitly releasable slot, take its
+/// guard only when ownership actually ends (not on a failed close).
+#[must_use]
+#[derive(Debug)]
+pub struct LiveGuard(&'static AtomicUsize);
+
+impl LiveGuard {
+    pub fn new(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Relaxed);
+        debug_assert_ne!(previous, 0);
+    }
+}
 
 fn discard_panic_payload(payload: Box<dyn Any + Send>) {
     if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -130,6 +201,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn live_guard_balances_early_release_and_unwind() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let mut slot = Some(LiveGuard::new(&COUNT));
+        assert_eq!(COUNT.load(Relaxed), 1);
+        assert!(
+            catch_ffi_unwind(|| {
+                let _second = LiveGuard::new(&COUNT);
+                panic!("construction failed");
+            })
+            .is_none()
+        );
+        assert_eq!(COUNT.load(Relaxed), 1);
+        drop(slot.take());
+        assert_eq!(COUNT.load(Relaxed), 0);
+        drop(slot);
+        assert_eq!(COUNT.load(Relaxed), 0);
+    }
 
     struct PanickingDisplay;
 

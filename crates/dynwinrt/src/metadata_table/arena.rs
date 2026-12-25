@@ -159,6 +159,7 @@ pub(crate) struct StructLayout {
     pub(crate) has_non_blittable: bool,
     pub(crate) contains_com_refs: bool,
     pub(crate) contains_bool: bool,
+    pub(crate) is_event_registration_token: bool,
     pub(crate) field_offsets: Box<[usize]>,
     pub(crate) field_kinds: Box<[TypeKind]>,
     pub(crate) field_sizes: Box<[usize]>,
@@ -755,6 +756,8 @@ impl MetadataTable {
             has_non_blittable,
             contains_com_refs,
             contains_bool,
+            is_event_registration_token: name == "Windows.Foundation.EventRegistrationToken"
+                && fields == [TypeKind::I64],
             field_offsets: offsets.into_boxed_slice(),
             field_kinds: fields.into_boxed_slice(),
             field_sizes: sizes.into_boxed_slice(),

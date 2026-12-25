@@ -5,9 +5,13 @@
 //! bookkeeping are independent so conversion never discards a cleanup obligation.
 
 use crate::{
-  com, com_input, com_raw, js_storage::CallStorage, value::DynWinRTValueState,
+  com, com_input, com_raw,
+  diagnostics::{ValueGuards, COM_ALLOCATIONS, COM_REFERENCES},
+  js_storage::CallStorage,
+  value::DynWinRTValueState,
   winui_dispatcher_loop_exited, DynWinRTValue,
 };
+use dynwinrt::diagnostics::LiveGuard;
 use std::cell::{Cell, Ref, RefCell};
 use std::mem;
 use windows::core::{IUnknown, Interface, GUID};
@@ -123,6 +127,7 @@ impl DynWinRTValueState {
   }
 
   fn take_owned_for_release(&mut self) -> (RawPtrCleanup, ClearedValueState) {
+    self.live.take();
     let raw_cleanup = self.take_raw_ptr_cleanup();
     let cleared = ClearedValueState {
       _winrt: mem::replace(&mut self.winrt, dynwinrt::WinRTValue::Null),
@@ -135,7 +140,12 @@ impl DynWinRTValueState {
 
   fn take_com_buffer_inner(&mut self) -> Option<dynwinrt::com::ComBufferValue> {
     match mem::take(&mut self.com.payload) {
-      ComPayload::Buffer(value) => Some(value),
+      ComPayload::Buffer(value) => {
+        if self.storage.is_none() && self.com.pointer.owner.is_none() {
+          self.live.take();
+        }
+        Some(value)
+      }
       other => {
         self.com.payload = other;
         None
@@ -620,11 +630,12 @@ impl super::ValueOwner {
     }
   }
 
-  fn new(value: dynwinrt::WinRTValue) -> Self {
+  fn new(value: dynwinrt::WinRTValue, live: ValueGuards) -> Self {
     let inputs = com_input::winrt_has_interfaces(&value).then(com_input::InputBindings::deferred);
     let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self::from_state(DynWinRTValueState {
+      live: Some(live),
       winrt: value,
       storage: None,
       com: ComValueState {
@@ -639,17 +650,26 @@ impl super::ValueOwner {
 
 impl DynWinRTValue {
   pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
+    let live = ValueGuards::winrt(&value);
     Self(crate::apartment_owners::Storage::new(
-      super::ValueOwner::new(value),
+      super::ValueOwner::new(value, live),
+    ))
+  }
+
+  pub(crate) fn tracked_classic(value: dynwinrt::WinRTValue) -> Self {
+    let live = ValueGuards::com(&value);
+    Self(crate::apartment_owners::Storage::new(
+      super::ValueOwner::new(value, live),
     ))
   }
 
   pub(crate) fn classic(value: dynwinrt::WinRTValue) -> Self {
     if com_input::winrt_has_interfaces(&value) {
-      return Self::new(value);
+      return Self::tracked_classic(value);
     }
+    let live = ValueGuards::com(&value);
     Self(crate::apartment_owners::Storage::Inline(
-      super::ValueOwner::new(value),
+      super::ValueOwner::new(value, live),
     ))
   }
 
@@ -781,10 +801,12 @@ impl DynWinRTValue {
         "Cannot replace the native value of a released DynWinRtValue",
       ));
     }
-    Ok(mem::replace(
-      &mut self.state.borrow_mut().winrt,
-      replacement,
-    ))
+    let mut state = self.state.borrow_mut();
+    // A completion installs its reference only after N-API has attached the finalizer.
+    if matches!(replacement, dynwinrt::WinRTValue::Object(_)) {
+      state.live = Some(ValueGuards::com(&replacement));
+    }
+    Ok(mem::replace(&mut state.winrt, replacement))
   }
 
   #[cfg(test)]
@@ -934,7 +956,9 @@ impl DynWinRTValue {
 
   pub(crate) fn clear_pointer_provenance(&self) {
     if self.active_borrows.get() == 0 {
-      self.state.borrow_mut().com.pointer.provenance = PointerProvenance::None;
+      let mut state = self.state.borrow_mut();
+      state.com.pointer.provenance = PointerProvenance::None;
+      state.live.take();
     }
   }
 
@@ -1087,6 +1111,7 @@ impl DynWinRTValue {
       .ok_or_else(|| napi::Error::from_reason(error))
       .and_then(f)?;
     state.com.payload = ComPayload::None;
+    state.live.take();
     Ok(result)
   }
 
@@ -1384,9 +1409,16 @@ impl DynWinRTValue {
 
   pub(crate) fn with_pointer_owner(value: dynwinrt::WinRTValue, owner: NativePointerOwner) -> Self {
     let result = match owner {
-      NativePointerOwner::CoTaskMem(_) | NativePointerOwner::RawCom(_) => Self::new(value),
+      NativePointerOwner::CoTaskMem(_) | NativePointerOwner::RawCom(_) => {
+        Self::tracked_classic(value)
+      }
       _ => Self::with_borrowed_pointer(value),
     };
+    if matches!(&owner, NativePointerOwner::CoTaskMem(ptr) if !ptr.is_null()) {
+      if let Some(live) = &mut result.state.borrow_mut().live {
+        live.detail = Some(LiveGuard::new(&COM_ALLOCATIONS));
+      }
+    }
     result.state.borrow_mut().com.pointer = NativePointerState {
       owner: Some(owner),
       provenance: PointerProvenance::Borrowed,
@@ -1405,6 +1437,7 @@ impl DynWinRTValue {
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self(crate::apartment_owners::Storage::Inline(
       super::ValueOwner::from_state(DynWinRTValueState {
+        live: Some(ValueGuards::com(&value)),
         winrt: value,
         storage: None,
         com: ComValueState {
@@ -1465,7 +1498,7 @@ impl DynWinRTValue {
     let result = match provenance {
       PointerProvenance::ComOutput
       | PointerProvenance::CoTaskMemOutput
-      | PointerProvenance::BstrOutput => Self::new(value),
+      | PointerProvenance::BstrOutput => Self::tracked_classic(value),
       _ => Self::classic(value),
     };
     {
@@ -1477,6 +1510,15 @@ impl DynWinRTValue {
       }
       state.com.pointer.provenance = provenance;
       state.com.apartment = apartment;
+      if matches!(&state.winrt, dynwinrt::WinRTValue::RawPtr(ptr) if !ptr.is_null()) {
+        if let Some(live) = &mut state.live {
+          live.detail = match provenance {
+            PointerProvenance::ComOutput => Some(LiveGuard::new(&COM_REFERENCES)),
+            PointerProvenance::CoTaskMemOutput => Some(LiveGuard::new(&COM_ALLOCATIONS)),
+            _ => None,
+          };
+        }
+      }
     }
     result
   }
@@ -1494,7 +1536,7 @@ impl DynWinRTValue {
         result
       }
       dynwinrt::com::Value::Buffer(value) => {
-        let result = Self::new(dynwinrt::WinRTValue::Null);
+        let result = Self::tracked_classic(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Buffer(value);
         result
       }
@@ -1509,7 +1551,7 @@ impl DynWinRTValue {
       | dynwinrt::com::Value::FormatEtc(_)
       | dynwinrt::com::Value::StgMedium(_)
       | dynwinrt::com::Value::AudioFormat(_)) => {
-        let result = Self::new(dynwinrt::WinRTValue::Null);
+        let result = Self::tracked_classic(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Automation(AutomationValue::new(value));
         result
       }

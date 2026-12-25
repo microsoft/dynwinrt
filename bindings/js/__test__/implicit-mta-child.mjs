@@ -11,6 +11,7 @@ const {
   DynWinRtType,
   DynWinRtValue,
   WinGuid,
+  getRuntimeDiagnostics,
   roInitialize,
 } = require('../dist/winrt.js')
 const { DynWin32, DynWin32Function } = require('../dist/win32-unsafe.js')
@@ -35,7 +36,9 @@ function apartment() {
   }
 }
 
-// Importing @microsoft/dynwinrt must leave COM uninitialized.
+// Neither importing the addon nor taking a snapshot may initialize COM.
+assert.equal(apartment().hr, -2147221008) // CO_E_NOTINITIALIZED
+assert.equal(getRuntimeDiagnostics().thread.managedApartmentDepth, 0)
 assert.equal(apartment().hr, -2147221008) // CO_E_NOTINITIALIZED
 
 const factoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')

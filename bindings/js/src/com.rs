@@ -26,7 +26,9 @@ use windows::core::{IUnknown, Interface as _};
 use super::{com_raw::DynComRaw, DynWinRTType, DynWinRTValue, WinGUID, TABLE};
 use crate::apartment_owners::{ApartmentOwner, Storage};
 use crate::com_value::{NativePointerOwner, PointerProvenance};
+use crate::diagnostics::{COM_ALLOCATIONS, COM_SAFE_ARRAYS, COM_SINKS, COM_VARIANTS};
 use crate::js_storage::{self, CallStorage, RetainedTypedBuffer, RetainedUint8Array};
+use dynwinrt::diagnostics::LiveGuard;
 
 #[cfg(all(test, feature = "test-hooks"))]
 #[path = "com_input_tests.rs"]
@@ -516,9 +518,11 @@ fn create_com_object_core(
     .map(|interface| interface.0.clone())
     .collect::<Vec<_>>();
   let make_callback = move |weak_control: std::sync::Weak<dynwinrt::com::ComSinkControl>| {
+    // A native alias can keep this callback alive after the JS handle is gone.
+    let live = LiveGuard::new(&COM_SINKS);
     let sink_callback: dynwinrt::com::SinkCallback =
       Arc::new(move |iid, vtable_index, values, output| {
-        let _keep_callback_resources_alive = &tsfn;
+        let _keep_callback_resources_alive = (&tsfn, &live);
         if std::thread::current().id() != owner_thread {
           return dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(
             0x8001010Eu32 as i32,
@@ -4131,6 +4135,7 @@ struct AutomationPayload<T> {
   value: T,
   inputs: super::com_input::InputBindings,
   retention: AutomationRetention,
+  _live: Option<LiveGuard>,
 }
 
 struct AutomationOwner<T> {
@@ -4143,6 +4148,7 @@ impl<T: 'static> AutomationOwner<T> {
     value: T,
     inputs: super::com_input::InputBindings,
     retention: AutomationRetention,
+    live: Option<LiveGuard>,
   ) -> Storage<Self> {
     Storage::new(Self {
       owner_thread: std::thread::current().id(),
@@ -4150,6 +4156,7 @@ impl<T: 'static> AutomationOwner<T> {
         value,
         inputs,
         retention,
+        _live: live,
       })),
     })
   }
@@ -4230,7 +4237,12 @@ impl DynComVariant {
     let inputs =
       super::com_input::InputBindings::capture(&dynwinrt::com::Value::Variant(value.clone()));
     Self {
-      owner: AutomationOwner::new(value, inputs, AutomationRetention::default()),
+      owner: AutomationOwner::new(
+        value,
+        inputs,
+        AutomationRetention::default(),
+        Some(LiveGuard::new(&COM_VARIANTS)),
+      ),
     }
   }
 
@@ -4651,7 +4663,7 @@ impl DynComDispatchParams {
       value.clone(),
     ));
     Self {
-      owner: AutomationOwner::new(value, inputs, retention),
+      owner: AutomationOwner::new(value, inputs, retention, None),
     }
   }
 
@@ -4923,7 +4935,7 @@ impl DynComStgMedium {
       )
     };
     Self {
-      owner: AutomationOwner::new(value, inputs, retention),
+      owner: AutomationOwner::new(value, inputs, retention, None),
     }
   }
 
@@ -5348,6 +5360,7 @@ struct AllocationOwner {
   owner_thread: ThreadId,
   allocator: RefCell<Option<windows::Win32::System::Com::IMalloc>>,
   pointer: Cell<usize>,
+  live: Cell<Option<LiveGuard>>,
 }
 
 impl DynComAllocation {
@@ -5358,6 +5371,7 @@ impl DynComAllocation {
         owner_thread: std::thread::current().id(),
         allocator: RefCell::new(Some(allocator)),
         pointer: Cell::new(pointer as usize),
+        live: Cell::new(Some(LiveGuard::new(&COM_ALLOCATIONS))),
       }),
     }
   }
@@ -5428,6 +5442,7 @@ impl DynComAllocation {
   ) -> napi::Result<*mut std::ffi::c_void> {
     self.validate_allocator(env, allocator)?;
     let pointer = self.owner.pointer.replace(0);
+    self.owner.live.take();
     drop(self.owner.allocator.take());
     Ok(pointer as *mut std::ffi::c_void)
   }
@@ -5448,6 +5463,7 @@ impl ApartmentOwner for AllocationOwner {
     self.check()?;
     let allocator = self.allocator.take();
     let pointer = self.pointer.replace(0);
+    self.live.take();
     if let Some(allocator) = allocator {
       unsafe { allocator.Free(Some(pointer as *mut std::ffi::c_void)) };
     }
@@ -5621,7 +5637,12 @@ impl DynComSafeArray {
     let inputs =
       super::com_input::InputBindings::capture(&dynwinrt::com::Value::SafeArray(value.clone()));
     Self {
-      owner: AutomationOwner::new(value, inputs, AutomationRetention::default()),
+      owner: AutomationOwner::new(
+        value,
+        inputs,
+        AutomationRetention::default(),
+        Some(LiveGuard::new(&COM_SAFE_ARRAYS)),
+      ),
     }
   }
 
@@ -6335,6 +6356,7 @@ impl DynComPropVariant {
         value,
         super::com_input::InputBindings::deferred(),
         AutomationRetention::default(),
+        Some(LiveGuard::new(&COM_VARIANTS)),
       ),
     }
   }
@@ -6962,6 +6984,10 @@ fn propvariant_kind(typ: dynwinrt::com::PropVariantType) -> &'static str {
 
 thread_local! {
   static MANUAL_COM_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn manual_apartment_depth() -> usize {
+  MANUAL_COM_APARTMENT_DEPTH.get()
 }
 
 /// Initialize COM: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).

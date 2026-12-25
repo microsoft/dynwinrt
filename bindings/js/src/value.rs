@@ -66,6 +66,7 @@ pub struct DynWinRtCancelOptions {
 }
 
 pub(crate) struct DynWinRTValueState {
+  live: Option<crate::diagnostics::ValueGuards>,
   pub(crate) winrt: dynwinrt::WinRTValue,
   pub(crate) storage: Option<js_storage::CallStorage>,
   pub(crate) com: com_value::ComValueState,

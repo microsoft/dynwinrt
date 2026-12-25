@@ -28,7 +28,7 @@ test('support is not part of the runtime root', () => {
     StaticObj StaticUri WINRT_EPOCH_OFFSET_TICKS WINRT_TICKS_PER_MILLISECOND WINRT_TICKS_PER_SECOND
     WinAppSdkInitializeOptions WinGUID WinGuid WinRtPropertyValue addComponentDllDirectory componentDllDirectories
     dateToWinrtDateTime enterRoApartment enterWinappsdk findWinappsdkBootstrapDll getComputerName getDisplayIdFromMonitor getIconFromIconId
-    getIconIdFromIcon getMonitorFromDisplayId getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
+    getIconIdFromIcon getMonitorFromDisplayId getRuntimeDiagnostics getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
     getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow inspectError isTypedPropertyValue msToWinrtTimeSpan
     objectValueView rawGetI32 rawGetString registerWinuiDispatcherQueue roInitialize roUninitialize sameWinrtObject
     shutdownWinappsdk toWinrtObject toWinrtObjectWithOwnership typedPropertyValue unboxObject unregisterWinuiDispatcherQueue
@@ -592,7 +592,11 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     import { createRequire } from 'node:module';
     const runtime = createRequire(import.meta.url)('@microsoft/dynwinrt');
     const support = createWinrtSupport(runtime, 1);
-    await support.withProjectedLifetimeScope(async () => { await Promise.resolve() });`)
+    await support.withProjectedLifetimeScope(async () => {
+      await Promise.resolve();
+      if (runtime.getRuntimeDiagnostics().thread.activeProjectedScopes !== 1) throw Error('bundled scope missing');
+    });
+    if (runtime.getRuntimeDiagnostics().thread.activeProjectedScopes !== 0) throw Error('bundled scope still active');`)
   writeFileSync(join(cwd, 'bundle.mjs'), bundled)
   run('bundle.mjs')
   const unwrap = `import { unwrapNativeValue } from '@microsoft/dynwinrt/winrt-support/v1';

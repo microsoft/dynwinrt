@@ -14,6 +14,7 @@ use windows_core::HRESULT;
 
 use super::subsystem::{SubsystemKind, SubsystemRetention};
 use super::{Cleanup, invalid_argument};
+use crate::diagnostics::{LiveGuard, WIN32_ALLOCATIONS, WIN32_HANDLES, WIN32_PENDING_IO};
 use crate::result::{Error, Result};
 
 const RPC_E_WRONG_THREAD: HRESULT = HRESULT(0x8001010Eu32 as i32);
@@ -37,6 +38,7 @@ enum ResourceActivity {
 #[derive(Debug)]
 struct ResourceState {
     value: Option<usize>,
+    live: Option<LiveGuard>,
     activity: ResourceActivity,
     borrow_threads: Vec<ThreadId>,
     gdi_selection: Option<Cleanup>,
@@ -48,6 +50,7 @@ struct ResourceState {
 impl ResourceState {
     fn retire(&mut self) -> (Option<OwnedResourceRetention>, Option<SubsystemRetention>) {
         self.value = None;
+        self.live = None;
         (self.parent.take(), self.subsystem_retention.take())
     }
 }
@@ -71,10 +74,23 @@ struct ResourceControl {
 }
 
 impl ResourceControl {
-    fn new(value: usize, subsystem_retention: Option<SubsystemRetention>) -> Self {
+    fn new(
+        value: usize,
+        cleanup: Cleanup,
+        subsystem_retention: Option<SubsystemRetention>,
+    ) -> Self {
+        let counter = match cleanup {
+            Cleanup::LocalFree
+            | Cleanup::GlobalFree
+            | Cleanup::CoTaskMemFree
+            | Cleanup::CredFree
+            | Cleanup::NetApiBufferFree => &WIN32_ALLOCATIONS,
+            _ => &WIN32_HANDLES,
+        };
         Self {
             state: Mutex::new(ResourceState {
                 value: Some(value),
+                live: Some(LiveGuard::new(counter)),
                 activity: ResourceActivity::Idle,
                 borrow_threads: Vec::new(),
                 gdi_selection: None,
@@ -531,7 +547,7 @@ impl Drop for OwnedResourceLease<'_> {
 pub struct OwnedResourceAsyncLease {
     resource: Arc<OwnedResource>,
     value: usize,
-    active: bool,
+    active: Option<LiveGuard>,
 }
 
 impl OwnedResourceAsyncLease {
@@ -550,16 +566,15 @@ impl OwnedResourceAsyncLease {
     }
 
     pub fn mark_active(&mut self) {
-        if !self.active {
+        if self.active.is_none() {
             self.resource.control.active.fetch_add(1, Ordering::AcqRel);
-            self.active = true;
+            self.active = Some(LiveGuard::new(&WIN32_PENDING_IO));
         }
     }
 
     pub fn mark_inactive(&mut self) {
-        if self.active {
+        if self.active.take().is_some() {
             self.resource.control.active.fetch_sub(1, Ordering::AcqRel);
-            self.active = false;
         }
     }
 }
@@ -628,7 +643,7 @@ impl OwnedResource {
             _ => None,
         };
         Ok(Self {
-            control: ResourceControl::new(value, subsystem_retention),
+            control: ResourceControl::new(value, cleanup, subsystem_retention),
             cleanup,
             owner_thread: cleanup
                 .is_thread_affine()
@@ -799,7 +814,7 @@ impl OwnedResource {
                     return Ok(OwnedResourceAsyncLease {
                         resource: Arc::clone(self),
                         value: raw,
-                        active: false,
+                        active: None,
                     });
                 }
                 ResourceActivity::Closing { thread } if thread == current || thread_affine => {

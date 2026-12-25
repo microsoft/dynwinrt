@@ -3,6 +3,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -11,12 +12,38 @@ use windows::core::Interface;
 use windows_core::{GUID, HRESULT, IUnknown};
 use windows_future::{AsyncActionCompletedHandler, AsyncStatus};
 
+use crate::diagnostics::{ASYNC_OPERATIONS, ASYNC_PENDING_WAITS, LiveGuard};
 use crate::metadata_table::IASYNC_ACTION;
 use crate::result::{Error, Result};
 use crate::value::{AsyncInfo, WinRTValue};
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
+
+// WinRT can keep the handler alive after Invoke. Retire the registration on
+// first notification, or on final Release if registration failed or was lost.
+struct PendingWait(AtomicUsize);
+
+impl PendingWait {
+    fn new() -> Self {
+        ASYNC_PENDING_WAITS.fetch_add(1, Relaxed);
+        Self(AtomicUsize::new(1))
+    }
+
+    fn finish(&self) {
+        if self.0.swap(0, Relaxed) != 0 {
+            ASYNC_PENDING_WAITS.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for PendingWait {
+    fn drop(&mut self) {
+        if *self.0.get_mut() != 0 {
+            ASYNC_PENDING_WAITS.fetch_sub(1, Relaxed);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // DynCompletedHandler — a minimal COM object for WinRT completion callbacks
@@ -40,6 +67,7 @@ struct DynCompletedHandler {
     ref_count: windows_core::imp::RefCount,
     handler_iid: GUID,
     callback: Arc<dyn Fn(AsyncStatus) + Send + Sync>,
+    pending: PendingWait,
 }
 
 impl DynCompletedHandler {
@@ -58,6 +86,7 @@ impl DynCompletedHandler {
             ref_count: windows_core::imp::RefCount::new(1),
             handler_iid,
             callback,
+            pending: PendingWait::new(),
         });
         unsafe { IUnknown::from_raw(Box::into_raw(handler) as *mut std::ffi::c_void) }
     }
@@ -124,6 +153,7 @@ impl DynCompletedHandler {
         }
         let _pin = unsafe { Self::pin(this) };
         let handler = unsafe { &*(this as *const Self) };
+        handler.pending.finish();
         match crate::diagnostics::catch_ffi_unwind(|| (handler.callback)(status)) {
             Some(()) => HRESULT(0), // S_OK
             None => {
@@ -183,7 +213,9 @@ fn register_completed_handler(
             callback,
             "[dynwinrt] panic while releasing a WinRT async completion callback",
         );
+        let pending = PendingWait::new();
         let handler = AsyncActionCompletedHandler::new(move |_, status| {
+            pending.finish();
             if crate::diagnostics::catch_ffi_unwind(|| (&*callback)(status)).is_none() {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] panic in a WinRT async completion callback"
@@ -469,6 +501,7 @@ pub struct WinRTAsyncFuture {
     completion: Option<AsyncCompletion>,
     cancel_on_drop: bool,
     defer_get_results: bool,
+    _live: LiveGuard,
 }
 
 // WinRT async operations are agile objects and safe to send across threads.
@@ -477,12 +510,7 @@ unsafe impl Send for WinRTAsyncFuture {}
 impl WinRTAsyncFuture {
     fn from_value(value: WinRTValue) -> Self {
         match value {
-            WinRTValue::Async(a) => Self {
-                async_info: a,
-                completion: None,
-                cancel_on_drop: false,
-                defer_get_results: false,
-            },
+            WinRTValue::Async(a) => Self::from_async_info(a),
             _ => panic!("WinRTAsyncFuture::from_value called with non-async WinRTValue"),
         }
     }
@@ -493,17 +521,15 @@ impl WinRTAsyncFuture {
             completion: None,
             cancel_on_drop: false,
             defer_get_results: false,
+            _live: LiveGuard::new(&ASYNC_OPERATIONS),
         }
     }
 
     /// Build a future reusing an existing single-shot `AsyncCompletion`.
     pub fn from_completion(info: AsyncInfo, completion: AsyncCompletion) -> Self {
-        Self {
-            async_info: info,
-            completion: Some(completion),
-            cancel_on_drop: false,
-            defer_get_results: false,
-        }
+        let mut future = Self::from_async_info(info);
+        future.completion = Some(completion);
+        future
     }
 
     /// Cancel the underlying WinRT operation if this future is dropped while pending.

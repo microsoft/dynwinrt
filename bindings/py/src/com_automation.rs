@@ -46,6 +46,7 @@ use crate::com_value::{
     ForeignDropPayload, PinnedComArg, current_thread_foreign_drops, decrement_tracked_handle,
     drain_foreign_com_drops, enqueue_foreign_payload, increment_tracked_handle,
 };
+use crate::diagnostics::{self, LiveGuard};
 use crate::runtime::{
     SameThreadNative, WinGUID, detach_native, log_unsafe_native_owner_drop, python_gil_usable,
     total_managed_apartment_depth,
@@ -685,6 +686,7 @@ fn propvariant_kind_name(typ: dynwinrt::com::PropVariantType) -> &'static str {
 // ======================================================================
 
 struct VariantState {
+    live: Option<LiveGuard>,
     value: Option<dynwinrt::com::VariantValue>,
     context_slots: Vec<OwnedContextSlot>,
     releasing: bool,
@@ -926,6 +928,7 @@ impl VariantHolderInner {
                     "Cannot release DynComVariant while a native COM invocation is in flight",
                 ));
             }
+            state.live = None;
             state.releasing = true;
             let value = state.value.take().expect("checked above");
             let context_slots = std::mem::take(&mut state.context_slots);
@@ -978,6 +981,7 @@ impl DynComVariant {
             owner,
             foreign_drops,
             state: Mutex::new(VariantState {
+                live: Some(LiveGuard::new(&diagnostics::COM_VARIANTS)),
                 value: Some(value),
                 context_slots,
                 releasing: false,
@@ -1761,6 +1765,7 @@ fn parse_safearray_bounds(
 }
 
 struct SafeArrayState {
+    live: Option<LiveGuard>,
     value: Option<dynwinrt::com::SafeArrayValue>,
     context_slots: Vec<OwnedContextSlot>,
     releasing: bool,
@@ -1999,6 +2004,7 @@ impl SafeArrayHolderInner {
                     "Cannot release DynComSafeArray while a native COM invocation is in flight",
                 ));
             }
+            state.live = None;
             state.releasing = true;
             let value = state.value.take().expect("checked above");
             let context_slots = std::mem::take(&mut state.context_slots);
@@ -2051,6 +2057,7 @@ impl DynComSafeArray {
             owner,
             foreign_drops,
             state: Mutex::new(SafeArrayState {
+                live: Some(LiveGuard::new(&diagnostics::COM_SAFE_ARRAYS)),
                 value: Some(value),
                 context_slots,
                 releasing: false,
@@ -4403,6 +4410,7 @@ impl DynComDispatchInvokeResult {
 // ======================================================================
 
 struct PropVariantState {
+    live: Option<LiveGuard>,
     value: Option<dynwinrt::com::PropVariantValue>,
     releasing: bool,
 }
@@ -4481,6 +4489,7 @@ impl PropVariantHolderInner {
                     "Cannot release DynComPropVariant while a native COM invocation is in flight",
                 ));
             }
+            state.live = None;
             state.releasing = true;
             state.value.take().expect("checked above")
         };
@@ -4504,6 +4513,7 @@ impl DynComPropVariant {
         Self {
             inner: Arc::new(PropVariantHolderInner {
                 state: Mutex::new(PropVariantState {
+                    live: Some(LiveGuard::new(&diagnostics::COM_VARIANTS)),
                     value: Some(value),
                     releasing: false,
                 }),

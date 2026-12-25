@@ -124,6 +124,7 @@ struct DynamicDelegate {
     delegate_iid: GUID,
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
+    _live: crate::diagnostics::LiveGuard,
 }
 
 // Safety: DynamicDelegate is ref-counted and the callback is Send+Sync.
@@ -255,6 +256,7 @@ impl DynamicDelegate {
             delegate_iid,
             param_types,
             callback,
+            _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::DELEGATES),
         });
         Ok(unsafe { IUnknown::from_raw(Box::into_raw(delegate) as *mut c_void) })
     }
