@@ -127,6 +127,7 @@ enum ResolverPhase {
 }
 
 struct ResolverState {
+  delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   env: sys::napi_env,
   resource_ref: sys::napi_ref,
   async_context: sys::napi_async_context,
@@ -134,6 +135,7 @@ struct ResolverState {
 }
 
 struct DetachedResolverResources {
+  delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   env: sys::napi_env,
   resource_ref: sys::napi_ref,
   async_context: sys::napi_async_context,
@@ -182,6 +184,7 @@ impl ResolverState {
       }
     };
     drop(DetachedResolverResources {
+      delivery: self.delivery.take(),
       env,
       resource_ref,
       async_context,
@@ -232,18 +235,17 @@ impl Drop for CallbackScopeGuard {
 
 fn invoke_resolver_fn(
   env: sys::napi_env,
-  resource_ref: sys::napi_ref,
-  async_context: sys::napi_async_context,
+  resources: &mut DetachedResolverResources,
   fn_val: sys::napi_value,
   arg: sys::napi_value,
 ) -> napi::Result<()> {
   let mut resource = ptr::null_mut();
   status("Read async resource for native completion", unsafe {
-    sys::napi_get_reference_value(env, resource_ref, &mut resource)
+    sys::napi_get_reference_value(env, resources.resource_ref, &mut resource)
   })?;
   let mut scope = ptr::null_mut();
   status("Open callback scope for native completion", unsafe {
-    sys::napi_open_callback_scope(env, resource, async_context, &mut scope)
+    sys::napi_open_callback_scope(env, resource, resources.async_context, &mut scope)
   })?;
   let _guard = CallbackScopeGuard { env, scope };
 
@@ -252,6 +254,8 @@ fn invoke_resolver_fn(
     sys::napi_get_global(env, &mut global)
   })?;
   let mut ignored = ptr::null_mut();
+  // Scope entry runs async_hooks.before; only the resolver may leave the apartment.
+  resources.delivery.take();
   let call_status = unsafe { sys::napi_call_function(env, global, fn_val, 1, &arg, &mut ignored) };
   if call_status != sys::Status::napi_ok {
     let mut pending = false;
@@ -331,6 +335,7 @@ unsafe extern "C" fn then_capture_callback(
             is_resolve: outcome.is_resolve,
             value_ref: outcome.value_ref,
             resources: DetachedResolverResources {
+              delivery: state.delivery.take(),
               env: state_env,
               resource_ref,
               async_context,
@@ -373,7 +378,7 @@ unsafe extern "C" fn then_capture_callback(
     if let Action::Deliver {
       is_resolve,
       value_ref,
-      resources,
+      mut resources,
     } = action
     {
       // Remove from OwnerEnv before invoking JS so continuations can reenter OWNERS.
@@ -386,13 +391,7 @@ unsafe extern "C" fn then_capture_callback(
       if unsafe { sys::napi_get_reference_value(env, value_ref, &mut val) } == sys::Status::napi_ok
       {
         let resolver_fn = if is_resolve { argv[0] } else { argv[1] };
-        if let Err(error) = invoke_resolver_fn(
-          env,
-          resources.resource_ref,
-          resources.async_context,
-          resolver_fn,
-          val,
-        ) {
+        if let Err(error) = invoke_resolver_fn(env, &mut resources, resolver_fn, val) {
           dynwinrt::diagnostics::stderr_ln!(
             "[dynwinrt] native completion microtask settlement failed: {error}"
           );
@@ -429,6 +428,7 @@ impl OwnedPromiseResolver {
     env: sys::napi_env,
     token: u64,
     promise_factory_ref: sys::napi_ref,
+    delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   ) -> napi::Result<(sys::napi_value, Self)> {
     let mut resource = ptr::null_mut();
     status("Create native completion async resource", unsafe {
@@ -440,6 +440,7 @@ impl OwnedPromiseResolver {
     })?;
 
     let state = Rc::new(RefCell::new(ResolverState {
+      delivery,
       env,
       resource_ref,
       async_context: ptr::null_mut(),
@@ -585,6 +586,7 @@ impl OwnedPromiseResolver {
             env,
             fn_ref,
             resources: DetachedResolverResources {
+              delivery: state.delivery.take(),
               env,
               resource_ref,
               async_context,
@@ -622,20 +624,14 @@ impl OwnedPromiseResolver {
       Delivery::Immediate {
         env,
         fn_ref,
-        resources,
+        mut resources,
       } => {
         self.settled = true;
         let mut fn_val = ptr::null_mut();
         status("Read native completion promise callback", unsafe {
           sys::napi_get_reference_value(env, fn_ref, &mut fn_val)
         })?;
-        invoke_resolver_fn(
-          env,
-          resources.resource_ref,
-          resources.async_context,
-          fn_val,
-          arg,
-        )
+        invoke_resolver_fn(env, &mut resources, fn_val, arg)
       }
       Delivery::QueuedForMicrotask { env } => {
         // Keep `ResolverState` alive in `OwnerEnv.delivering_microtasks` until
@@ -794,7 +790,7 @@ fn parse_contract(descriptor: &str) -> napi::Result<OneShotContract> {
 }
 
 struct PendingCompletion {
-  resolver: OwnedPromiseResolver,
+  resolver: Option<OwnedPromiseResolver>,
   signal: Arc<CompletionSignal>,
   operation: OwnerOperation,
   _handler: NativeSignalSink,
@@ -1003,7 +999,7 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       // installing its native finalizer. Keep the owned COM result in Rust
       // until an empty, finalizer-backed JS value has actually been created.
       let value = unsafe {
-        DynWinRTValue::to_napi_value(env, DynWinRTValue::classic(dynwinrt::WinRTValue::Null))
+        DynWinRTValue::to_napi_value(env, DynWinRTValue::new(dynwinrt::WinRTValue::Null))
       }
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       unsafe {
@@ -1015,9 +1011,12 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       Ok(value)
     });
+  // Promise continuations may leave the apartment synchronously.
+  let mut resolver = pending.resolver.take().expect("pending resolver");
+  drop(pending);
   match result {
-    Ok(value) => pending.resolver.resolve(value),
-    Err(error) => pending.resolver.reject_error(error),
+    Ok(value) => resolver.resolve(value),
+    Err(error) => resolver.reject_error(error),
   }
 }
 
@@ -1030,7 +1029,9 @@ fn finalized(token: u64, env: sys::napi_env) {
       "dispatch",
       "Native completion dispatcher closed before delivery",
     );
-    if let Err(error) = pending.resolver.reject_error(error) {
+    let mut resolver = pending.resolver.take().expect("pending resolver");
+    drop(pending);
+    if let Err(error) = resolver.reject_error(error) {
       dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] native completion finalization failed: {error}"
       );
@@ -1044,6 +1045,7 @@ pub(crate) fn start_with_plan<'env>(
   path: &str,
   target: GUID,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
+  let delivery = crate::apartment_owners::PendingDelivery::start("Classic COM completion delivery");
   let promise_factory_ref = ensure_owner_environment(env)?;
   let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
   // Reserve before entering COM or creating the Promise (which triggers
@@ -1055,7 +1057,7 @@ pub(crate) fn start_with_plan<'env>(
     Some(Box::new(move |env| finalized(token, env))),
   )?;
   let (promise, mut resolver) =
-    OwnedPromiseResolver::create(env.raw(), token, promise_factory_ref)?;
+    OwnedPromiseResolver::create(env.raw(), token, promise_factory_ref, delivery)?;
   let signal = CompletionSignal::new(move || {
     let result = tsfn.call(token);
     if result != Status::Ok && result != Status::Closing {
@@ -1074,7 +1076,7 @@ pub(crate) fn start_with_plan<'env>(
   match started {
     Ok((handler, operation)) => {
       reservation.publish(PendingCompletion {
-        resolver,
+        resolver: Some(resolver),
         signal: signal.clone(),
         operation,
         _handler: handler,

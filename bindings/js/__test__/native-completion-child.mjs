@@ -316,6 +316,38 @@ if (scenario === 'render-smoke') {
     )
   }
   assert.equal(stats().startCalls, 0)
+  configure('held')
+  const live = native.DynCom.coGetMalloc()
+  let completionId
+  let blocked
+  const hook = createHook({
+    init(id, type) {
+      if (type === 'dynwinrt.comCompletion') completionId = id
+    },
+    before(id) {
+      if (id !== completionId) return
+      try {
+        native.coUninitialize()
+      } catch (error) {
+        blocked = error
+      }
+    },
+  }).enable()
+  try {
+    const pending = activateAudioInterfaceAsync(path, IAudioClient)
+    assert.throws(() => native.coUninitialize(), /Classic COM completion delivery is pending/)
+    assert.equal(live.isNull(), false)
+    native.comCompletionTestRelease()
+    const delivered = await pending
+    assert.match(blocked?.message, /Classic COM completion delivery is pending/)
+    assert.equal(delivered.getBufferSize(), 384)
+    native.coUninitialize()
+    assert.equal(live.isNull(), true)
+    assert.equal(delivered._obj.isNull(), true)
+  } finally {
+    hook.disable()
+  }
+  await clean(1)
 } else if (scenario === 'bounds') {
   native.initializeCom(1)
   configure('held')
