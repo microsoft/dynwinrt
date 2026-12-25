@@ -1534,6 +1534,7 @@ mod tests {
       destroyed: Arc<AtomicUsize>,
       reentered: AtomicUsize,
       owner_value: Cell<*const DynWinRTValue>,
+      owner_struct: Cell<*const crate::DynWinRTStruct>,
       release_on_addref: bool,
       release_on_qi: bool,
     }
@@ -1567,6 +1568,15 @@ mod tests {
     unsafe extern "system" fn re_add_ref(this: *mut c_void) -> u32 {
       let obj = unsafe { &*this.cast::<ReentrantComObject>() };
       if obj.release_on_addref {
+        let structure = obj.owner_struct.replace(std::ptr::null());
+        if !structure.is_null() {
+          obj.reentered.fetch_add(1, Ordering::SeqCst);
+          let structure = unsafe { &*structure };
+          assert!(structure.set_i32(1.0, 0.0).is_err());
+          structure.release().unwrap();
+          assert!(structure.is_released());
+          assert!(structure.to_value().is_err());
+        }
         let owner = obj.owner_value.get();
         if !owner.is_null() {
           obj.reentered.fetch_add(1, Ordering::SeqCst);
@@ -1609,11 +1619,59 @@ mod tests {
         destroyed: Arc::clone(&destroyed),
         reentered: AtomicUsize::new(0),
         owner_value: Cell::new(std::ptr::null()),
+        owner_struct: Cell::new(std::ptr::null()),
         release_on_addref,
         release_on_qi,
       }));
       (raw, destroyed)
     };
+
+    // Snapshot both carriers while AddRef releases each source. Bookkeeping
+    // must follow the copied object even after logical release.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let object = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      object
+        .copy_input_bindings()
+        .unwrap()
+        .bind_current_apartment()
+        .unwrap();
+      let table = dynwinrt::MetadataTable::new();
+      let typ = crate::DynWinRTType(table.struct_type(
+        "Tests.ReentrantFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      let structure = crate::DynWinRTStruct::create(&typ).unwrap();
+      structure.set_object(0.0, &object).unwrap();
+      structure.set_i32(1.0, 42.0).unwrap();
+      object.release().unwrap();
+      unsafe { &*raw }.owner_struct.set(&structure);
+      let snapshot = structure.to_value().unwrap();
+      assert!(structure.is_released());
+      assert!(snapshot.has_apartment_bound_inputs());
+      unsafe { &*raw }.owner_value.set(&snapshot);
+      let other = crate::DynWinRTType(table.struct_type(
+        "Tests.OtherFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      assert!(snapshot
+        .checked_struct_data_with_bindings(Some(&other))
+        .is_err());
+      assert!(!snapshot.is_released(), "schema mismatch must not AddRef");
+      let restored = snapshot.as_struct().unwrap();
+      unsafe { &*raw }.owner_value.set(std::ptr::null());
+      assert!(snapshot.is_released());
+      assert_eq!(unsafe { &*raw }.reentered.load(Ordering::SeqCst), 2);
+      assert_eq!(restored.get_i32(1.0).unwrap(), 42);
+      let field = restored.get_object(0.0).unwrap();
+      assert!(field.has_apartment_bound_inputs());
+      restored.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      field.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
 
     // 1. Reentrant `value.release()` inside AddRef during `clone_checked_winrt_value`.
     {

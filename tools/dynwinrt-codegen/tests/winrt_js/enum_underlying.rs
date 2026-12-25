@@ -233,7 +233,7 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
             for expected in [
                 "[2147483648, 4294967295], DynWinRtType.u32())",
                 "_mIProbe(6).getU32(this._obj)",
-                "const fields = v.toStructFields(); return { bits: fields[0] }",
+                "const fields = v.toStructFields(FlagRecord_Type); return { bits: fields[0] }",
                 "DynWinRtStruct.fromFields(FlagRecord_Type, [_flagsU32(v.bits)])",
                 ".invoke(this._obj, [[_flagsU32(value.bits)]])",
                 "fromU32Values(values.map(item => _flagsU32(item)))",

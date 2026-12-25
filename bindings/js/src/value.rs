@@ -334,29 +334,21 @@ impl DynWinRTValue {
     Ok(data)
   }
 
-  /// Extract a cloned `ValueTypeData` without holding a `RefCell` borrow across COM `AddRef`.
-  pub(crate) fn checked_struct_data(&self) -> napi::Result<dynwinrt::ValueTypeData> {
-    if self.released.get() {
+  pub(crate) fn checked_struct_data_with_bindings(
+    &self,
+    expected_type: Option<&DynWinRTType>,
+  ) -> napi::Result<crate::winrt_struct::PackedStruct> {
+    let value = self.borrow_checked_winrt_value()?;
+    let dynwinrt::WinRTValue::Struct(data) = &*value else {
       return Err(napi::Error::from_reason("Value is not a Struct"));
-    }
-    let _guard = self.acquire_borrow_guard()?;
-    {
-      let state = self.state.borrow();
-      state.ensure_existing_com_apartment()?;
-      if state.has_com_payload() {
-        return Err(napi::Error::from_reason(
-          "Expected a WinRT value, not a Classic COM payload",
-        ));
-      }
-      if !matches!(&state.winrt, dynwinrt::WinRTValue::Struct(_)) {
-        return Err(napi::Error::from_reason("Value is not a Struct"));
-      }
-    }
-    let data = match unsafe { &(&*self.state.as_ptr()).winrt } {
-      dynwinrt::WinRTValue::Struct(data) => data.clone(),
-      _ => unreachable!("validated Struct variant"),
     };
-    Ok(data)
+    crate::winrt_struct::check_struct_type(data, expected_type.map(|typ| &typ.0))?;
+    // AddRef during clone can logically release the source and hide its bindings.
+    let inputs = self.copy_input_bindings();
+    Ok(crate::winrt_struct::PackedStruct {
+      data: data.clone(),
+      inputs,
+    })
   }
 
   /// Borrow a non-null `WinRTValue::Object` raw pointer with zero COM
@@ -1325,21 +1317,29 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn as_struct(&self) -> napi::Result<DynWinRTStruct> {
-    let data = self.checked_struct_data()?;
-    let inputs = self.copy_input_bindings();
-    Ok(DynWinRTStruct::from_data(data, inputs.as_ref()))
+    if self.released.get() {
+      return Err(napi::Error::from_reason("Value is not a Struct"));
+    }
+    let snapshot = self.checked_struct_data_with_bindings(None)?;
+    Ok(DynWinRTStruct::from_data(
+      snapshot.data,
+      snapshot.inputs.as_ref(),
+    ))
   }
 
-  #[napi(ts_return_type = "unknown[]")]
-  pub fn to_struct_fields<'env>(&self, env: Env) -> napi::Result<Vec<Unknown<'env>>> {
+  #[napi(
+    ts_args_type = "expectedType?: DynWinRtType",
+    ts_return_type = "unknown[]"
+  )]
+  pub fn to_struct_fields<'env>(
+    &self,
+    env: Env,
+    expected_type: Unknown<'_>,
+  ) -> napi::Result<Vec<Unknown<'env>>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    if self.released.get() {
-      return Err(napi::Error::from_reason(
-        "Cannot use a released DynWinRtValue",
-      ));
-    }
-    let data = self.checked_struct_data()?;
-    crate::winrt_struct::unpack_fields(env, &data, self.copy_input_bindings().as_ref(), 0)
+    let expected_type = crate::winrt_struct::expected_struct_type(expected_type)?;
+    let snapshot = self.checked_struct_data_with_bindings(expected_type)?;
+    crate::winrt_struct::unpack_fields(env, &snapshot.data, snapshot.inputs.as_ref(), 0)
   }
 }
 

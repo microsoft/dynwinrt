@@ -23,6 +23,29 @@ pub(crate) struct PackedStruct {
   pub inputs: Option<InputBindings>,
 }
 
+pub(crate) fn expected_struct_type(value: Unknown<'_>) -> napi::Result<Option<&DynWinRTType>> {
+  if value.get_type()? == ValueType::Undefined {
+    return Ok(None);
+  }
+  <&DynWinRTType>::from_unknown(value).map(Some)
+}
+
+pub(crate) fn check_struct_type(
+  data: &ValueTypeData,
+  expected: Option<&TypeHandle>,
+) -> napi::Result<()> {
+  if let Some(typ) = expected {
+    if !matches!(typ.kind(), TypeKind::Struct(_)) || data.type_handle() != typ {
+      return Err(napi::Error::from_reason(format!(
+        "Expected struct {}, found {}",
+        typ.display_name(),
+        data.type_handle().display_name()
+      )));
+    }
+  }
+  Ok(())
+}
+
 pub(crate) fn read_struct(
   env: Env,
   typ: &TypeHandle,
@@ -36,19 +59,7 @@ pub(crate) fn read_struct(
   }
   if !item.is_array()? {
     let value = <&DynWinRTStruct>::from_unknown(item)?;
-    value.ensure_existing_com_apartment()?;
-    let data = value.data()?;
-    if data.type_handle() != typ {
-      return Err(napi::Error::from_reason(format!(
-        "Expected struct {}, found {}",
-        typ.signature_string(),
-        data.type_handle().signature_string()
-      )));
-    }
-    return Ok(PackedStruct {
-      data: data.clone(),
-      inputs: value.field_bindings(),
-    });
+    return value.checked_struct_data(Some(typ));
   }
   let array = Array::from_unknown(item)?;
   let count = typ.field_count();
@@ -189,30 +200,81 @@ fn object_field(
 
 struct StructOwner {
   generation: Cell<Option<u64>>,
+  active_borrows: Cell<u32>,
+  deferred_release: Cell<bool>,
   data: RefCell<Option<dynwinrt::ValueTypeData>>,
   fields: RefCell<Vec<Option<com_input::InputBindings>>>,
 }
 
+struct ActiveBorrowGuard<'a>(&'a StructOwner);
+
+impl Drop for ActiveBorrowGuard<'_> {
+  fn drop(&mut self) {
+    let remaining = self.0.active_borrows.get() - 1;
+    self.0.active_borrows.set(remaining);
+    if remaining == 0 && self.0.deferred_release.replace(false) {
+      self.0.release_storage();
+    }
+  }
+}
+
+impl StructOwner {
+  fn release_storage(&self) {
+    let data = self.data.take();
+    let fields = self.fields.take();
+    drop((data, fields));
+  }
+}
+
 impl ApartmentOwner for StructOwner {
   fn check(&self) -> napi::Result<()> {
-    self
-      .data
-      .try_borrow_mut()
-      .map_err(|_| napi::Error::from_reason("Active WinRT struct borrow"))?;
+    if self.active_borrows.get() != 0 || self.data.try_borrow_mut().is_err() {
+      return Err(napi::Error::from_reason("Active WinRT struct borrow"));
+    }
     for input in self.fields.borrow().iter().flatten() {
       input.ensure_owner()?;
     }
     Ok(())
   }
   fn release(&self) -> napi::Result<()> {
-    let data = self.data.take();
-    let fields = self.fields.take();
-    drop((data, fields));
+    if self.active_borrows.get() != 0 {
+      self.deferred_release.set(true);
+    } else {
+      self.check()?;
+      self.release_storage();
+    }
     Ok(())
   }
 }
 
 impl DynWinRTStruct {
+  fn checked_struct_data(&self, expected: Option<&TypeHandle>) -> napi::Result<PackedStruct> {
+    // The outermost guard must be able to take storage on exit. A field
+    // accessor that already holds a Ref cannot participate in that protocol.
+    if self.0.active_borrows.get() == 0 {
+      self.0.check()?;
+    } else {
+      self.ensure_existing_com_apartment()?;
+    }
+    let next = self
+      .0
+      .active_borrows
+      .get()
+      .checked_add(1)
+      .ok_or_else(|| napi::Error::from_reason("Active struct borrow count overflow"))?;
+    self.0.active_borrows.set(next);
+    let _guard = ActiveBorrowGuard(&self.0);
+    check_struct_type(&*self.data()?, expected)?;
+    let inputs = self.field_bindings();
+    // SAFETY: the guard blocks data_mut and defers physical release. The
+    // validation Ref was dropped before cloning, which can reenter via AddRef.
+    let data = unsafe { &*self.0.data.as_ptr() }
+      .as_ref()
+      .expect("validated struct")
+      .clone();
+    Ok(PackedStruct { data, inputs })
+  }
+
   fn field_bindings(&self) -> Option<InputBindings> {
     let fields = self.0.fields.borrow();
     fields
@@ -231,6 +293,8 @@ impl DynWinRTStruct {
       .collect();
     let owner = StructOwner {
       generation: Cell::new(None),
+      active_borrows: Cell::new(0),
+      deferred_release: Cell::new(false),
       data: RefCell::new(Some(data)),
       fields: RefCell::new(fields),
     };
@@ -253,12 +317,27 @@ impl DynWinRTStruct {
   }
 
   fn data(&self) -> napi::Result<Ref<'_, dynwinrt::ValueTypeData>> {
-    Ref::filter_map(self.0.data.borrow(), Option::as_ref)
-      .map_err(|_| napi::Error::from_reason("DynWinRtStruct has been released"))
+    let data = self
+      .0
+      .data
+      .try_borrow()
+      .map_err(|_| napi::Error::from_reason("Active WinRT struct mutation"))?;
+    Ref::filter_map(data, |data| {
+      data.as_ref().filter(|_| !self.0.deferred_release.get())
+    })
+    .map_err(|_| napi::Error::from_reason("DynWinRtStruct has been released"))
   }
 
-  fn data_mut(&mut self) -> napi::Result<RefMut<'_, dynwinrt::ValueTypeData>> {
-    RefMut::filter_map(self.0.data.borrow_mut(), Option::as_mut)
+  fn data_mut(&self) -> napi::Result<RefMut<'_, dynwinrt::ValueTypeData>> {
+    if self.0.active_borrows.get() != 0 {
+      return Err(napi::Error::from_reason("Active WinRT struct borrow"));
+    }
+    let data = self
+      .0
+      .data
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Active WinRT struct borrow"))?;
+    RefMut::filter_map(data, Option::as_mut)
       .map_err(|_| napi::Error::from_reason("DynWinRtStruct has been released"))
   }
 
@@ -332,12 +411,19 @@ impl DynWinRTStruct {
     Ok(Self::from_data(packed.data, packed.inputs.as_ref()))
   }
 
-  #[napi(ts_return_type = "unknown[]")]
-  pub fn to_fields<'env>(&self, env: Env) -> napi::Result<Vec<Unknown<'env>>> {
+  #[napi(
+    ts_args_type = "expectedType?: DynWinRtType",
+    ts_return_type = "unknown[]"
+  )]
+  pub fn to_fields<'env>(
+    &self,
+    env: Env,
+    expected_type: Unknown<'_>,
+  ) -> napi::Result<Vec<Unknown<'env>>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    self.ensure_existing_com_apartment()?;
-    let data = self.data()?.clone();
-    unpack_fields(env, &data, self.field_bindings().as_ref(), 0)
+    let expected_type = expected_struct_type(expected_type)?;
+    let snapshot = self.checked_struct_data(expected_type.map(|typ| &typ.0))?;
+    unpack_fields(env, &snapshot.data, snapshot.inputs.as_ref(), 0)
   }
 
   /// Create a zero-initialized struct of the given type.
@@ -354,11 +440,11 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn is_released(&self) -> bool {
-    self.0.data.borrow().is_none()
+    self.0.deferred_release.get() || self.0.data.try_borrow().is_ok_and(|data| data.is_none())
   }
 
   #[napi]
-  pub fn release(&mut self) -> napi::Result<()> {
+  pub fn release(&self) -> napi::Result<()> {
     self.ensure_existing_com_apartment()?;
     self.0.release()
   }
@@ -370,7 +456,7 @@ impl DynWinRTStruct {
     Ok(i32::from(self.data()?.get_field::<i8>(index)))
   }
   #[napi]
-  pub fn set_i8(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_i8(&self, index: f64, value: f64) -> napi::Result<()> {
     let index =
       self.checked_field_index(index, "setI8", "i8", |kind| kind == dynwinrt::TypeKind::I8)?;
     let value = js_i8(value, "setI8")?;
@@ -386,7 +472,7 @@ impl DynWinRTStruct {
     Ok(u32::from(self.data()?.get_field::<u8>(index)))
   }
   #[napi]
-  pub fn set_u8(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_u8(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setU8", "u8 or bool", |kind| {
       matches!(kind, dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool)
     })?;
@@ -403,7 +489,7 @@ impl DynWinRTStruct {
     Ok(i32::from(self.data()?.get_field::<i16>(index)))
   }
   #[napi]
-  pub fn set_i16(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_i16(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setI16", "i16", |kind| {
       kind == dynwinrt::TypeKind::I16
     })?;
@@ -420,7 +506,7 @@ impl DynWinRTStruct {
     Ok(u32::from(self.data()?.get_field::<u16>(index)))
   }
   #[napi]
-  pub fn set_u16(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_u16(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setU16", "u16 or char16", |kind| {
       matches!(kind, dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16)
     })?;
@@ -437,7 +523,7 @@ impl DynWinRTStruct {
     Ok(self.data()?.get_field::<i32>(index))
   }
   #[napi]
-  pub fn set_i32(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_i32(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setI32", "i32, enum, or HRESULT", |kind| {
       matches!(kind, dynwinrt::TypeKind::I32 | dynwinrt::TypeKind::HResult)
     })?;
@@ -453,7 +539,7 @@ impl DynWinRTStruct {
     Ok(self.data()?.get_field::<u32>(index))
   }
   #[napi]
-  pub fn set_u32(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_u32(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setU32", "u32", |kind| {
       kind == dynwinrt::TypeKind::U32
     })?;
@@ -469,7 +555,7 @@ impl DynWinRTStruct {
     Ok(f64::from(self.data()?.get_field::<f32>(index)))
   }
   #[napi]
-  pub fn set_f32(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_f32(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setF32", "f32", |kind| {
       kind == dynwinrt::TypeKind::F32
     })?;
@@ -486,7 +572,7 @@ impl DynWinRTStruct {
     Ok(self.data()?.get_field::<f64>(index))
   }
   #[napi]
-  pub fn set_f64(&mut self, index: f64, value: f64) -> napi::Result<()> {
+  pub fn set_f64(&self, index: f64, value: f64) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setF64", "f64", |kind| {
       kind == dynwinrt::TypeKind::F64
     })?;
@@ -502,7 +588,7 @@ impl DynWinRTStruct {
     Ok(BigInt::from(self.data()?.get_field::<i64>(index)))
   }
   #[napi]
-  pub fn set_i64(&mut self, index: f64, value: Either<BigInt, f64>) -> napi::Result<()> {
+  pub fn set_i64(&self, index: f64, value: Either<BigInt, f64>) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setI64", "i64", |kind| {
       kind == dynwinrt::TypeKind::I64
     })?;
@@ -519,7 +605,7 @@ impl DynWinRTStruct {
     Ok(BigInt::from(self.data()?.get_field::<u64>(index)))
   }
   #[napi]
-  pub fn set_u64(&mut self, index: f64, value: Either<BigInt, f64>) -> napi::Result<()> {
+  pub fn set_u64(&self, index: f64, value: Either<BigInt, f64>) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setU64", "u64", |kind| {
       kind == dynwinrt::TypeKind::U64
     })?;
@@ -544,7 +630,7 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn set_hstring(
-    &mut self,
+    &self,
     index: f64,
     #[napi(ts_arg_type = "string")] value: JsHString,
   ) -> napi::Result<()> {
@@ -570,7 +656,7 @@ impl DynWinRTStruct {
   }
 
   #[napi]
-  pub fn set_guid(&mut self, index: f64, value: &WinGUID) -> napi::Result<()> {
+  pub fn set_guid(&self, index: f64, value: &WinGUID) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setGuid", "GUID", |kind| {
       kind == dynwinrt::TypeKind::Guid
     })?;
@@ -590,7 +676,7 @@ impl DynWinRTStruct {
   }
 
   #[napi]
-  pub fn set_struct(&mut self, index: f64, value: &DynWinRTStruct) -> napi::Result<()> {
+  pub fn set_struct(&self, index: f64, value: &DynWinRTStruct) -> napi::Result<()> {
     let _call = crate::initialization::NativeCallGuard::enter();
     value.ensure_existing_com_apartment()?;
     let nested = value.data()?;
@@ -628,7 +714,7 @@ impl DynWinRTStruct {
   }
 
   #[napi]
-  pub fn set_object(&mut self, index: f64, value: &DynWinRTValue) -> napi::Result<()> {
+  pub fn set_object(&self, index: f64, value: &DynWinRTValue) -> napi::Result<()> {
     let _call = crate::initialization::NativeCallGuard::enter();
     let is_null = value.checked_winrt_value()?.is_null_object();
     let index = self.checked_field_index(index, "setObject", "WinRT object", |kind| {
@@ -656,12 +742,11 @@ impl DynWinRTStruct {
   /// Wrap as DynWinRTValue::Struct for passing to call().
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
-    self.ensure_existing_com_apartment()?;
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
-    if value.has_input_bindings() {
-      value.set_input_bindings(Some(com_input::InputBindings::fields(
-        &self.0.fields.borrow(),
-      )));
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let snapshot = self.checked_struct_data(None)?;
+    let value = DynWinRTValue::new(WinRTValue::Struct(snapshot.data));
+    if snapshot.inputs.is_some() {
+      value.set_input_bindings(snapshot.inputs);
     }
     Ok(value)
   }

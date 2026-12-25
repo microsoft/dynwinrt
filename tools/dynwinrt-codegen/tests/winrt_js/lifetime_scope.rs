@@ -2204,6 +2204,9 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
     for (dir, format, classes) in [
         ("a", "cjs", "Windows.Foundation.Uri"),
         ("b", "esm", "Windows.Foundation.Uri"),
+        ("rect", "cjs", "Windows.Foundation.Rect"),
+        ("point", "cjs", "Windows.Foundation.Point"),
+        ("rect-esm", "esm", "Windows.Foundation.Rect"),
         ("property", "cjs", "Windows.Foundation.IPropertyValue"),
         ("property-esm", "esm", "Windows.Foundation.IPropertyValue"),
         ("async", "cjs", "Windows.Storage.StorageFile"),
@@ -2227,6 +2230,7 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
         assert!(js.len() < 4096 && !js.contains("WINRT_SUPPORT_VERSION"));
         assert_eq!(js.matches("createWinrtSupport(runtime, 1, ").count(), 1);
         let expected = match dir {
+            "rect" | "point" | "rect-esm" => r#"["struct-fields","structs"]"#,
             "async" => {
                 r#"["arrays","async","delegates","implementations","progress","struct-fields","structs"]"#
             }
@@ -2263,6 +2267,30 @@ fs.copyFileSync(src + '/package.json', pkg + '/package.json');
 fs.cpSync(src + '/dist', pkg + '/dist', {recursive:true, filter: path => !path.endsWith('.mjs')});
 const runtime = require('@microsoft/dynwinrt');
 const entry = require.cache[require.resolve('@microsoft/dynwinrt')];
+class LegacyStruct extends runtime.DynWinRtStruct {}
+Object.defineProperty(LegacyStruct, 'fromFields', {value: undefined});
+entry.exports = {...runtime, DynWinRtStruct: LegacyStruct};
+const rect = require('./rect/index.js');
+assert.throws(() => rect.packRect, /DynWinRtStruct\.fromFields/);
+assert.throws(() => rect.unpackRect, /DynWinRtStruct\.fromFields/);
+entry.exports = runtime;
+const apt = runtime.enterRoApartment(1);
+try {
+  const expected = {x: 1, y: 2, width: 3, height: 4};
+  const point = require('./point/index.js').packPoint({x: 1, y: 2});
+  const buffer = runtime.DynWinRtValue.fromBuffer(Buffer.from([7]));
+  const T = runtime.DynWinRtType;
+  const holder = runtime.DynWinRtStruct.fromFields(T.structType('Tests.Holder', [T.object()]), [buffer]);
+  buffer.release();
+  for (const s of [point, holder, rect.packRect(expected)]) {
+    const v = s.toValue();
+    s.release();
+    try {
+      if (s === point || s === holder) assert.throws(() => rect.unpackRect(v), /Expected struct/);
+      else assert.deepEqual(rect.unpackRect(v), expected);
+    } finally { v.release(); }
+  }
+} finally { apt.dispose(); }
 for (const [pkg, name, method, instance] of [
   ['a', 'DynWinRtType', 'arrayType', false],
   ['a', 'DynWinRtMethodSig', 'addOutFill', true],
@@ -2286,6 +2314,7 @@ assert.equal(require('./a/lifetime.js'), a);
 require('./property/lifetime.js');
 require('./async/lifetime.js');
 fs.copyFileSync(src + '/dist/winrt-support-v1.mjs', pkg + '/dist/winrt-support-v1.mjs');
+assert.match(fs.readFileSync('./rect-esm/windows/foundation/Rect.js', 'utf8'), /from '\.\.\/\.\.\/lifetime\.js'/);
 import('./b/lifetime.js').then(b => {
   assert.deepEqual(Object.keys(b).sort(), Object.keys(a).sort());
   let released = 0;

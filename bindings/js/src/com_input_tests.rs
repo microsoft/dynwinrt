@@ -366,7 +366,7 @@ fn unbound_winrt_bookkeeping_allows_cross_thread_use_and_frees_on_drop() {
     let array =
       DynWinRTArray::from_object_values(vec![&alias], &DynWinRTType(TABLE.interface(TEST_IID)))
         .unwrap();
-    let mut structure = DynWinRTStruct::create(&DynWinRTType(
+    let structure = DynWinRTStruct::create(&DynWinRTType(
       TABLE.struct_type("UnboundTransferField", &[TABLE.interface(TEST_IID)]),
     ))
     .unwrap();
@@ -446,7 +446,7 @@ fn unbound_winrt_values_first_enter_com_on_the_consumer_thread() {
       DynWinRTArray::from_object_values(vec![&value], &DynWinRTType(TABLE.interface(TEST_IID)))
         .unwrap();
     let array_value = array.to_value().unwrap();
-    let mut structure = DynWinRTStruct::create(&DynWinRTType(
+    let structure = DynWinRTStruct::create(&DynWinRTType(
       TABLE.struct_type("ConsumerAdmissionField", &[TABLE.interface(TEST_IID)]),
     ))
     .unwrap();
@@ -497,7 +497,7 @@ fn com_argument_apartment_rejection_precedes_all_interface_refcount_and_qi_actio
   )
   .unwrap();
   let extracted = winrt_array.get(0.0).unwrap();
-  let mut structure = super::super::DynWinRTStruct::create(&DynWinRTType(
+  let structure = super::super::DynWinRTStruct::create(&DynWinRTType(
     TABLE.struct_type("ApartmentGuardField", &[TABLE.interface(TEST_IID)]),
   ))
   .unwrap();
@@ -698,9 +698,9 @@ fn com_argument_typed_struct_fields_keep_independent_snapshot_bindings() {
   let mut value = media(&fixture);
   let typ = DynWinRTType(TABLE.struct_type("InputInterfaceField", &[TABLE.interface(MF_BUFFER)]));
   let outer_type = DynWinRTType(TABLE.struct_type("InputNestedField", &[typ.0.clone()]));
-  let mut inner = DynWinRTStruct::create(&typ).unwrap();
+  let inner = DynWinRTStruct::create(&typ).unwrap();
   inner.set_object(0.0, &value).unwrap();
-  let mut outer = DynWinRTStruct::create(&outer_type).unwrap();
+  let outer = DynWinRTStruct::create(&outer_type).unwrap();
   outer.set_struct(0.0, &inner).unwrap();
   let snapshot = outer.to_value().unwrap();
   let field = snapshot

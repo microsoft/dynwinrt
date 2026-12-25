@@ -241,7 +241,15 @@ test('struct fields follow metadata recursively and reject invalid snapshots', (
   for (const value of [nested, fields]) {
     const record = DynWinRtStruct.fromFields(outer, ['a\ud800\0', value, guid, 1.25, -1])
     const raw = own(t, record.toValue())
-    for (const result of [record.toFields(), raw.toStructFields()]) {
+    for (const expected of [inner, T.i32()]) {
+      t.throws(() => record.toFields(expected), { message: /Expected struct/ })
+      t.throws(() => raw.toStructFields(expected), { message: /Expected struct/ })
+    }
+    // @ts-expect-error an expected schema must be a DynWinRtType
+    t.throws(() => raw.toStructFields(record))
+    // @ts-expect-error null is not an expected type
+    t.throws(() => record.toFields(null))
+    for (const result of [record.toFields(), raw.toStructFields(), record.toFields(outer), raw.toStructFields(outer)]) {
       t.true(result[2] instanceof WinGuid)
       t.is(String(result[2]), guid.toString())
       t.deepEqual(result.slice(0, 2), ['a\ud800\0', [...fields]])

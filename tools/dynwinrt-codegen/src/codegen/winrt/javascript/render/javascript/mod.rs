@@ -1155,6 +1155,11 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         }
     }
 
+    if file.structs.iter().any(|s| s.requires_struct_fields)
+        && !grouped.iter().any(|(from, _)| from == "./lifetime.js")
+    {
+        out.push_str("import {} from './lifetime.js';\n");
+    }
     for (from, symbols) in &grouped {
         out.push_str(&format!(
             "import {{ {} }} from '{}';\n",
@@ -1260,6 +1265,10 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     if !lifetime.is_empty() || !runtime_classes.is_empty() {
         out.push('\n');
+    }
+    if lifetime.is_empty() && file.structs.iter().any(|s| s.requires_struct_fields) {
+        // Standalone helpers may be the first lazy export loaded by the caller.
+        out.push_str("require('./lifetime.js');\n");
     }
     out.push_str(&body);
 
