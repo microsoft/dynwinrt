@@ -15,13 +15,49 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 // Struct field type helpers (Python)
 // ======================================================================
 
+/// Convert between projected fields and the runtime's declaration-order tuples.
+pub(super) fn tuple_field(
+    context: &PythonProjectionContext,
+    typ: &TypeMeta,
+    value: &str,
+    packing: bool,
+) -> String {
+    if ireference_inner_type(typ).is_some() {
+        if packing {
+            return py_wrap_arg(value, typ, context);
+        }
+        let concrete = context.projected_name_for_type(typ);
+        let wrapper = py_runtime_symbol(context, &context.identity_for_type(typ), &concrete);
+        return format!("None if {value}.is_null() else {wrapper}({value}).value");
+    }
+    match typ {
+        TypeMeta::Struct { name, .. } if name != "HResult" => {
+            let role = if packing {
+                PythonSymbol::StructFields
+            } else {
+                PythonSymbol::StructFromFields
+            };
+            format!("{}({value})", context.struct_symbol(typ, role))
+        }
+        TypeMeta::Guid if !packing => format!("_dynwinrt_uuid({value})"),
+        TypeMeta::Enum { .. } if packing => format!("int({value})"),
+        TypeMeta::Enum { .. } => format!(
+            "_dynwinrt_enum('{}', '{}', {value})",
+            context.implementation_module_for_type(typ),
+            context.projected_name_for_type(typ),
+        ),
+        TypeMeta::Bool if packing => format!("bool({value})"),
+        _ => value.to_owned(),
+    }
+}
+
 /// Python struct field getter expression.
 pub(crate) fn py_struct_field_getter(
     context: &PythonProjectionContext,
     typ: &TypeMeta,
     index: usize,
 ) -> String {
-    if let Some(_inner) = ireference_inner_type(typ) {
+    if ireference_inner_type(typ).is_some() {
         let concrete = context.projected_name_for_type(typ);
         return format!(
             "(lambda value: None if value.is_null() else {}(value).value)(s.get_object({}))",
@@ -29,7 +65,6 @@ pub(crate) fn py_struct_field_getter(
             index
         );
     }
-
     match typ {
         TypeMeta::Bool => format!("s.get_u8({}) != 0", index),
         TypeMeta::I8 => format!("s.get_i8({})", index),

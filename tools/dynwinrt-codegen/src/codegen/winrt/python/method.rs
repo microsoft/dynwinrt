@@ -14,7 +14,7 @@ use super::delegates::{
     py_runtime_delegate_param_type,
 };
 use super::member_plan::{Candidate, LegacyPreservation, MethodGroup};
-use super::naming::{PythonProjectionContext, PythonSupportSymbol, to_snake_case};
+use super::naming::{PythonProjectionContext, PythonSupportSymbol, PythonSymbol, to_snake_case};
 use super::nullability::AnnotationSurface;
 use super::shared::py_deprecated_decorator;
 use super::signature::{
@@ -32,7 +32,7 @@ fn is_delegate_type(typ: &TypeMeta, context: &PythonProjectionContext) -> bool {
     context.is_known_delegate(typ)
 }
 
-pub(crate) fn py_wrap_method_arg(
+pub(crate) fn py_wrap_composed_arg(
     name: &str,
     typ: &TypeMeta,
     context: &PythonProjectionContext,
@@ -41,6 +41,16 @@ pub(crate) fn py_wrap_method_arg(
         return delegate;
     }
     py_wrap_arg(name, typ, context)
+}
+
+fn py_wrap_method_arg(name: &str, typ: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if matches!(typ, TypeMeta::Struct { name, .. } if name != "HResult") {
+        return format!(
+            "{}({name})",
+            context.struct_symbol(typ, PythonSymbol::StructArgument)
+        );
+    }
+    py_wrap_composed_arg(name, typ, context)
 }
 
 fn py_build_method_args_expr(

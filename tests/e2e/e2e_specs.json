@@ -238,7 +238,7 @@
       "id": "pod_geoposition_collection_input",
       "namespace": "Windows.Devices.Geolocation",
       "class": "Geopath",
-      "extra_classes": ["GeoboundingBox"],
+      "extra_classes": ["GeoboundingBox", "Geopoint"],
       "langs": ["py", "ts"],
       "instantiate": { "kind": "none" },
       "checks": [

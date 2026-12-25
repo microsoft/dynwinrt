@@ -10,6 +10,7 @@ use super::imports::{
 use super::*;
 use crate::codegen::winrt::python::naming::{PythonSymbol, STRUCT_SYMBOLS};
 use crate::codegen::winrt::python::native_types::{FoundationType, foundation_type};
+use crate::codegen::winrt::python::structs::tuple_field;
 use crate::codegen::winrt::python::type_helpers::py_optional_type;
 use crate::types::FieldMeta;
 
@@ -237,8 +238,46 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
     ));
     out.push('\n');
 
-    // unpack function
+    let to_fields = context.struct_symbol(s, PythonSymbol::StructFields);
+    let from_fields = context.struct_symbol(s, PythonSymbol::StructFromFields);
+    let inputs = fields
+        .iter()
+        .map(|f| {
+            tuple_field(
+                context,
+                &f.typ,
+                &format!("v.{}", to_snake_case(&f.name)),
+                true,
+            )
+        })
+        .collect::<Vec<_>>();
+    let outputs = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| tuple_field(context, &f.typ, &format!("fields[{i}]"), false))
+        .collect::<Vec<_>>();
+    let comma = if fields.len() == 1 { "," } else { "" };
+    out.push_str(&format!(
+        "\ndef {to_fields}(v):\n    return ({}{comma})\n",
+        inputs.join(", ")
+    ));
+    let constructor = if outputs
+        .iter()
+        .enumerate()
+        .all(|(i, v)| *v == format!("fields[{i}]"))
+    {
+        format!("{name}(*fields)")
+    } else {
+        format!("{name}({})", outputs.join(", "))
+    };
+    out.push_str(&format!(
+        "\ndef {from_fields}(fields):\n    return {constructor}\n"
+    ));
+    out.push_str(STRUCT_CAPABILITY);
     out.push_str(&format!("\ndef {unpack}(v: DynWinRTValue) -> {name}:\n",));
+    out.push_str(&format!(
+        "    if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields({type_constant}))\n"
+    ));
     out.push_str("    s = v.as_struct()\n");
     let field_args: Vec<String> = fields
         .iter()
@@ -267,6 +306,7 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
 
     // pack function
     out.push_str(&format!("\ndef {pack}(v: {name}) -> DynWinRTStruct:\n",));
+    out.push_str(&format!("    if _has_struct_fields:\n        return DynWinRTStruct.from_fields({type_constant}, {to_fields}(v))\n"));
     out.push_str(&format!("    s = DynWinRTStruct.create({type_constant})\n"));
     for (i, f) in fields.iter().enumerate() {
         out.push_str(&format!(
@@ -276,8 +316,20 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
     }
     out.push_str("    return s\n");
     out.push_str(&format!("{private_pack} = {pack}\n"));
+    out.push_str(&struct_argument(context, s));
 
     out
+}
+
+const STRUCT_CAPABILITY: &str = "\n_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')\n";
+
+fn struct_argument(context: &PythonProjectionContext, s: &TypeMeta) -> String {
+    let argument = context.struct_symbol(s, PythonSymbol::StructArgument);
+    let fields = context.struct_symbol(s, PythonSymbol::StructFields);
+    let pack = context.struct_symbol(s, PythonSymbol::PrivatePack);
+    format!(
+        "\nif _has_struct_fields:\n    {argument} = {fields}\nelse:\n    def {argument}(v):\n        return {pack}(v).to_value()\n"
+    )
 }
 
 fn py_struct_slot_name(field: &FieldMeta) -> String {
@@ -375,18 +427,26 @@ fn generate_foundation_struct_helpers(
         .map(|field| py_dynwinrt_type(&field.typ))
         .collect::<Vec<_>>()
         .join(", ");
+    let to_fields = context.struct_symbol(s, PythonSymbol::StructFields);
+    let from_fields = context.struct_symbol(s, PythonSymbol::StructFromFields);
+    let argument = struct_argument(context, s);
     format!(
-        "\ndef {unpack}(v: DynWinRTValue) -> {native_type}:\n\
+        "\ndef {to_fields}(v):\n    return ({to_ticks}(v),)\n\
+         \ndef {from_fields}(fields):\n    return {from_ticks}(fields[0])\n\
+         {STRUCT_CAPABILITY}\n\
+         def {unpack}(v: DynWinRTValue) -> {native_type}:\n\
+         \x20   if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields({type_constant}))\n\
          \x20   return {from_ticks}(v.as_struct().get_i64(0))\n\
          {private_unpack} = {unpack}\n\
          {type_constant} = DynWinRTType.struct_type('{namespace}.{name}', [{field_types}])\n\
          {private_type_constant} = {type_constant}\n\
          \n\
          def {pack}(v: {native_type}) -> DynWinRTStruct:\n\
+         \x20   if _has_struct_fields:\n        return DynWinRTStruct.from_fields({type_constant}, {to_fields}(v))\n\
          \x20   s = DynWinRTStruct.create({type_constant})\n\
          \x20   s.set_i64(0, {to_ticks}(v))\n\
          \x20   return s\n\
-         {private_pack} = {pack}\n"
+         {private_pack} = {pack}\n{argument}"
     )
 }
 
