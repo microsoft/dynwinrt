@@ -139,6 +139,9 @@ def check_runtime_stubs() -> None:
     record = DynWinRTStruct.from_fields(point, (1.0, 2.0))
     assert_type(record.to_fields(), tuple[Any, ...])
     assert_type(value.to_struct_fields(), tuple[Any, ...])
+    assert_type(record.to_fields(expected_type=point), tuple[Any, ...])
+    assert_type(value.to_struct_fields(point), tuple[Any, ...])
+    value.to_struct_fields(record)  # type: ignore[arg-type]
     assert_type(method.invoke(value, [record]), DynWinRTValue)
     assert_type(method.bind_factory("Example", iid).invoke_all([(1.0, 2.0)]), list[DynWinRTValue])
     method.invoke(value, [[1.0, 2.0]])  # type: ignore[list-item]

@@ -104,7 +104,7 @@ _has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRT
 
 def unpack_date_time(v: DynWinRTValue) -> datetime:
     if _has_struct_fields:
-        return _struct_from_fields_date_time(v.to_struct_fields())
+        return _struct_from_fields_date_time(v.to_struct_fields(DateTime_TYPE))
     return _dynwinrt_ticks_to_datetime(v.as_struct().get_i64(0))
 _unpack_date_time = unpack_date_time
 DateTime_TYPE = DynWinRTType.struct_type('Windows.Foundation.DateTime', [DynWinRTType.i64_type()])
@@ -135,7 +135,7 @@ _has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRT
 
 def unpack_time_span(v: DynWinRTValue) -> timedelta:
     if _has_struct_fields:
-        return _struct_from_fields_time_span(v.to_struct_fields())
+        return _struct_from_fields_time_span(v.to_struct_fields(TimeSpan_TYPE))
     return _dynwinrt_ticks_to_timedelta(v.as_struct().get_i64(0))
 _unpack_time_span = unpack_time_span
 TimeSpan_TYPE = DynWinRTType.struct_type('Windows.Foundation.TimeSpan', [DynWinRTType.i64_type()])

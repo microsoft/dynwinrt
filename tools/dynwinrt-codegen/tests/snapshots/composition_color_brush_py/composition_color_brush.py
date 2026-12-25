@@ -187,7 +187,7 @@ _has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRT
 
 def unpack_color(v: DynWinRTValue) -> Color:
     if _has_struct_fields:
-        return _struct_from_fields_color(v.to_struct_fields())
+        return _struct_from_fields_color(v.to_struct_fields(Color_TYPE))
     s = v.as_struct()
     return Color(a=s.get_u8(0), r=s.get_u8(1), g=s.get_u8(2), b=s.get_u8(3))
 _unpack_color = unpack_color

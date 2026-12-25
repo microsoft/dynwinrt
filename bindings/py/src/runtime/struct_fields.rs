@@ -5,15 +5,47 @@ use super::*;
 use dynwinrt::{TypeHandle, TypeKind, ValueTypeData, WinRTValue};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
-use pyo3::types::{PySequence, PyTuple};
+use pyo3::types::{PyByteArray, PySequence, PyTuple, PyType};
+
+static UUID_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+fn check_depth(depth: usize) -> PyResult<()> {
+    if depth > 64 {
+        return Err(PyValueError::new_err("struct nesting exceeds 64 levels"));
+    }
+    Ok(())
+}
 
 pub(super) fn pack(typ: &TypeHandle, fields: &Bound<'_, PyAny>) -> PyResult<ValueTypeData> {
     if !matches!(typ.kind(), TypeKind::Struct(_)) {
         return Err(PyTypeError::new_err("expected a WinRT struct type"));
     }
+    pack_nested(typ, fields, 0)
+}
+
+fn pack_nested(
+    typ: &TypeHandle,
+    fields: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<ValueTypeData> {
+    check_depth(depth)?;
     let py = fields.py();
-    // Snapshot mutable sequences before any field conversion can reenter Python.
-    let fields = fields.cast::<PySequence>()?.to_tuple()?;
+    let snapshot;
+    let fields = if let Ok(tuple) = fields.cast::<PyTuple>() {
+        tuple
+    } else {
+        if fields.is_instance_of::<PyString>()
+            || fields.is_instance_of::<PyBytes>()
+            || fields.is_instance_of::<PyByteArray>()
+        {
+            return Err(PyTypeError::new_err(
+                "expected a sequence of fields, not text or bytes",
+            ));
+        }
+        // Snapshot mutable sequences before any field conversion can reenter Python.
+        snapshot = fields.cast::<PySequence>()?.to_tuple()?;
+        &snapshot
+    };
     let count = typ.field_count();
     if fields.len() != count {
         return Err(PyValueError::new_err(format!(
@@ -30,7 +62,7 @@ pub(super) fn pack(typ: &TypeHandle, fields: &Bound<'_, PyAny>) -> PyResult<Valu
     }
     let mut data = typ.default_value();
     for (index, value) in fields.iter().enumerate() {
-        if let Err(err) = write_field(&mut data, index, &value) {
+        if let Err(err) = write_field(&mut data, index, &value, depth) {
             if owns_com {
                 detach_native(py, data, drop);
             }
@@ -51,7 +83,12 @@ pub(super) fn pack(typ: &TypeHandle, fields: &Bound<'_, PyAny>) -> PyResult<Valu
     Ok(data)
 }
 
-fn write_field(data: &mut ValueTypeData, index: usize, value: &Bound<'_, PyAny>) -> PyResult<()> {
+fn write_field(
+    data: &mut ValueTypeData,
+    index: usize,
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<()> {
     let py = value.py();
     let field = data.type_handle().field_type(index);
     match field.underlying_kind() {
@@ -73,10 +110,19 @@ fn write_field(data: &mut ValueTypeData, index: usize, value: &Bound<'_, PyAny>)
         TypeKind::Guid => {
             let guid = if let Ok(guid) = value.cast::<WinGUID>() {
                 guid.get().0
-            } else if value.is_instance(&py.import("uuid")?.getattr("UUID")?)? {
-                GUID::from_u128(value.getattr("int")?.extract()?)
             } else {
-                return Err(PyTypeError::new_err("expected WinGUID or uuid.UUID"));
+                let uuid = UUID_TYPE.get_or_try_init(py, || {
+                    Ok::<_, PyErr>(
+                        py.import("uuid")?
+                            .getattr("UUID")?
+                            .cast_into::<PyType>()?
+                            .unbind(),
+                    )
+                })?;
+                if !value.is_instance(uuid.bind(py))? {
+                    return Err(PyTypeError::new_err("expected WinGUID or uuid.UUID"));
+                }
+                GUID::from_u128(value.getattr("int")?.extract()?)
             };
             data.set_field(index, guid);
         }
@@ -94,7 +140,7 @@ fn write_field(data: &mut ValueTypeData, index: usize, value: &Bound<'_, PyAny>)
                     .map_err(map_dynwinrt_error)
                 })?;
             } else if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
-                let nested = pack(&field, value)?;
+                let nested = pack_nested(&field, value, depth + 1)?;
                 if owns_com {
                     detach_native(py, (data, nested), move |(data, nested)| {
                         data.set_field_struct_checked(index, &nested)
@@ -150,7 +196,34 @@ fn write_field(data: &mut ValueTypeData, index: usize, value: &Bound<'_, PyAny>)
     Ok(())
 }
 
-pub(super) fn unpack<'py>(py: Python<'py>, data: &ValueTypeData) -> PyResult<Bound<'py, PyTuple>> {
+pub(super) fn unpack<'py>(
+    py: Python<'py>,
+    data: &ValueTypeData,
+    expected_type: Option<&DynWinRTType>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    if let Some(expected) = expected_type {
+        if !matches!(expected.0.kind(), TypeKind::Struct(_)) {
+            return Err(PyTypeError::new_err(
+                "expected_type must be a WinRT struct type",
+            ));
+        }
+        if data.type_handle() != &expected.0 {
+            return Err(PyTypeError::new_err(format!(
+                "expected {}, got {}",
+                expected.0.display_name(),
+                data.type_handle().display_name()
+            )));
+        }
+    }
+    unpack_nested(py, data, 0)
+}
+
+fn unpack_nested<'py>(
+    py: Python<'py>,
+    data: &ValueTypeData,
+    depth: usize,
+) -> PyResult<Bound<'py, PyTuple>> {
+    check_depth(depth)?;
     let typ = data.type_handle();
     let mut fields = Vec::with_capacity(typ.field_count());
     for i in 0..typ.field_count() {
@@ -183,7 +256,7 @@ pub(super) fn unpack<'py>(py: Python<'py>, data: &ValueTypeData) -> PyResult<Bou
                     data.get_field_struct_checked(i)
                 }
                 .map_err(map_dynwinrt_error)?;
-                let result = unpack(py, &nested);
+                let result = unpack_nested(py, &nested, depth + 1);
                 if owns_com {
                     detach_native(py, nested, drop);
                 }

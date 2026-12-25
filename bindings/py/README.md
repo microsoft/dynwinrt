@@ -1748,7 +1748,11 @@ is not automatically tied to a dynwinrt-managed apartment.
 
 `DynWinRTStruct.from_fields(typ, fields)` packs a sequence in declaration
 order in one native call. `struct.to_fields()` and `value.to_struct_fields()`
-return tuples, including nested tuples. For example:
+return tuples, including nested tuples. Pass `expected_type` to either
+reader to require exact struct identity before any fields are read.
+The field sequence cannot be a string, bytes or bytearray. Recursive
+packing and unpacking support up to 64 nested levels below the root.
+For example:
 
 ```python
 from dynwinrt import DynWinRTStruct, DynWinRTType
@@ -1756,7 +1760,7 @@ from dynwinrt import DynWinRTStruct, DynWinRTType
 f32 = DynWinRTType.f32_type()
 point = DynWinRTType.struct_type("Windows.Foundation.Point", [f32, f32])
 p = DynWinRTStruct.from_fields(point, (1.5, 2.0))
-assert p.to_fields() == p.to_value().to_struct_fields() == (1.5, 2.0)
+assert p.to_fields() == p.to_value().to_struct_fields(point) == (1.5, 2.0)
 ```
 
 For a struct parameter, method and bound factory `invoke` / `invoke_all`

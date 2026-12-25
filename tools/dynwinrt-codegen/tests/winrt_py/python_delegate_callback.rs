@@ -925,7 +925,8 @@ class FakeValue:
         return FakeStruct()
 
 class BatchValue:
-    def to_struct_fields(self):
+    def to_struct_fields(self, expected_type):
+        assert expected_type is Payload_TYPE
         return (43,)
 
 class BatchStruct:
@@ -935,7 +936,8 @@ helpers = ast.Module(body=[payload, capability, from_fields, unpack, alias], typ
 ast.fix_missing_locations(helpers)
 ast.fix_missing_locations(projection)
 for struct, value, expected in [(FakeStruct, FakeValue, 42), (BatchStruct, BatchValue, 43)]:
-    namespace = {"DynWinRTStruct": struct, "DynWinRTValue": value}
+    Payload_TYPE = object()
+    namespace = {"DynWinRTStruct": struct, "DynWinRTValue": value, "Payload_TYPE": Payload_TYPE}
     exec(compile(helpers, sys.argv[1], "exec"), namespace)
     project = eval(compile(ast.Expression(projection), sys.argv[1], "eval"), namespace)
     result = project(value())

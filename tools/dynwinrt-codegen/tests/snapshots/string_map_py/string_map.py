@@ -102,7 +102,7 @@ _has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRT
 
 def unpack_event_registration_token(v: DynWinRTValue) -> EventRegistrationToken:
     if _has_struct_fields:
-        return _struct_from_fields_event_registration_token(v.to_struct_fields())
+        return _struct_from_fields_event_registration_token(v.to_struct_fields(EventRegistrationToken_TYPE))
     s = v.as_struct()
     return EventRegistrationToken(value=s.get_i64(0))
 _unpack_event_registration_token = unpack_event_registration_token

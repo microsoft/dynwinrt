@@ -392,7 +392,7 @@ fn nested_struct_defaults_and_enum_fields_are_python_native() {
         "{py}"
     );
     assert!(
-        py.contains("_struct_from_fields_outer(v.to_struct_fields())"),
+        py.contains("_struct_from_fields_outer(v.to_struct_fields(Outer_TYPE))"),
         "{py}"
     );
     assert!(!pyi.contains("_struct_fields_"));

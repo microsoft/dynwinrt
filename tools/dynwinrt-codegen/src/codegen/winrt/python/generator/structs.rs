@@ -276,7 +276,7 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
     out.push_str(STRUCT_CAPABILITY);
     out.push_str(&format!("\ndef {unpack}(v: DynWinRTValue) -> {name}:\n",));
     out.push_str(&format!(
-        "    if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields())\n"
+        "    if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields({type_constant}))\n"
     ));
     out.push_str("    s = v.as_struct()\n");
     let field_args: Vec<String> = fields
@@ -435,7 +435,7 @@ fn generate_foundation_struct_helpers(
          \ndef {from_fields}(fields):\n    return {from_ticks}(fields[0])\n\
          {STRUCT_CAPABILITY}\n\
          def {unpack}(v: DynWinRTValue) -> {native_type}:\n\
-         \x20   if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields())\n\
+         \x20   if _has_struct_fields:\n        return {from_fields}(v.to_struct_fields({type_constant}))\n\
          \x20   return {from_ticks}(v.as_struct().get_i64(0))\n\
          {private_unpack} = {unpack}\n\
          {type_constant} = DynWinRTType.struct_type('{namespace}.{name}', [{field_types}])\n\

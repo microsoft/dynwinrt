@@ -57,6 +57,44 @@ def test_struct_fields_range(kind, bad):
         DynWinRTStruct.from_fields(typ, [bad])
 
 
+def test_struct_fields_expected_type():
+    t = DynWinRTType
+    typ = t.struct_type("Batch.Ticks", [t.i64_type()])
+    other = t.struct_type("Batch.Duration", [t.i64_type()])
+    record = DynWinRTStruct.from_fields(typ, (123,))
+    for read in (record.to_fields, record.to_value().to_struct_fields):
+        assert read() == read(None) == read(expected_type=typ) == (123,)
+        with pytest.raises(TypeError, match="expected .*Duration.*Ticks"):
+            read(other)
+        with pytest.raises(TypeError, match="struct type"):
+            read(t.i64_type())
+
+
+@pytest.mark.parametrize("fields", ["A", b"A", bytearray(b"A")])
+def test_struct_fields_reject_text_and_bytes(fields):
+    t = DynWinRTType
+    field = t.char16() if isinstance(fields, str) else t.u8_type()
+    with pytest.raises(TypeError, match="sequence"):
+        DynWinRTStruct.from_fields(t.struct_type("Batch.Sequence", [field]), fields)
+
+
+def test_struct_fields_nesting_limit():
+    t = DynWinRTType
+    typ = t.struct_type("Batch.Depth0", [t.i32_type()])
+    fields = (42,)
+    for depth in range(1, 65):
+        typ = t.struct_type(f"Batch.Depth{depth}", [typ])
+        fields = (fields,)
+    assert DynWinRTStruct.from_fields(typ, fields).to_fields() == fields
+    too_deep = t.struct_type("Batch.Depth65", [typ])
+    cyclic = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValueError, match="nesting"):
+        DynWinRTStruct.from_fields(too_deep, cyclic)
+    with pytest.raises(ValueError, match="nesting"):
+        DynWinRTStruct.create(too_deep).to_fields()
+
+
 def test_struct_fields_validation_and_release():
     t = DynWinRTType
     typ = t.struct_type("Batch.Char", [t.char16()])

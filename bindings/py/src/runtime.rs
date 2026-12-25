@@ -2658,6 +2658,7 @@ unsafe impl SameThreadNative for &dynwinrt::com::MethodHandle {}
 unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
+unsafe impl SameThreadNative for Arc<dynwinrt::ValueTypeData> {}
 unsafe impl SameThreadNative for &dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for &mut dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for dynwinrt::AsyncInfo {}
@@ -8717,12 +8718,19 @@ impl DynWinRTValue {
             .is_some_and(|value| value.as_struct().is_some())
     }
 
-    fn to_struct_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+    #[pyo3(signature = (expected_type=None))]
+    fn to_struct_fields<'py>(
+        &self,
+        py: Python<'py>,
+        expected_type: Option<&DynWinRTType>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
         let value = self.snapshot_live_arc()?;
-        let dynwinrt::WinRTValue::Struct(data) = &*value else {
-            return Err(PyRuntimeError::new_err("Value is not a Struct"));
+        let result = match &*value {
+            dynwinrt::WinRTValue::Struct(data) => struct_fields::unpack(py, data, expected_type),
+            _ => Err(PyRuntimeError::new_err("Value is not a Struct")),
         };
-        struct_fields::unpack(py, data)
+        drop_pinned_receiver_off_gil(py, PinnedArcReceiver(value));
+        result
     }
 
     fn as_struct(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTStruct>> {
@@ -9590,8 +9598,18 @@ impl DynWinRTStruct {
         tracked_native_struct(fields.py(), struct_fields::pack(&typ.0, fields)?)
     }
 
-    fn to_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        self.with_data(|data| struct_fields::unpack(py, data))
+    #[pyo3(signature = (expected_type=None))]
+    fn to_fields<'py>(
+        &self,
+        py: Python<'py>,
+        expected_type: Option<&DynWinRTType>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let data = self.snapshot_data()?;
+        let result = struct_fields::unpack(py, &data, expected_type);
+        if data.type_handle().contains_com_references() {
+            detach_native(py, data, drop);
+        }
+        result
     }
 
     /// Create a zero-initialized struct of the given type.
