@@ -6,14 +6,13 @@ from ._runtime import (
     _dynwinrt_lazy_reg, _dynwinrt_collection_item, _property, _dynwinrt_array,
     _dynwinrt_wrap_values,
 )
-from ._runtime import _dynwinrt_get_obj
 from dynwinrt.dynwinrt import _WinRTIteratorMixin
 
 if TYPE_CHECKING:
     from .windows__foundation__i_www_form_url_decoder_entry import IWwwFormUrlDecoderEntry  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_windows__foundation__i_www_form_url_decoder_entry = _dynwinrt_lazy_type('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')
+_dynwinrt_resolve_49_windows__foundation__i_www_form_url_decoder_entry_IWwwFormUrlDecoderEntry = _dynwinrt_lazy_type('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')
 
 IID_IIterator_IWwwFormUrlDecoderEntry = DynWinRTType.parameterized(WinGUID.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]).iid()
 
@@ -48,7 +47,7 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
 
     @_property
     def current(self) -> IWwwFormUrlDecoderEntry | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IIterator_IWwwFormUrlDecoderEntry[6] or _m_IIterator_IWwwFormUrlDecoderEntry(6)), self._obj)) is None else _dynwinrt_resolve_windows__foundation__i_www_form_url_decoder_entry()._from_native(_value)
+        return None if (_value := (_s_IIterator_IWwwFormUrlDecoderEntry[6] or _m_IIterator_IWwwFormUrlDecoderEntry(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_49_windows__foundation__i_www_form_url_decoder_entry_IWwwFormUrlDecoderEntry()._from_native(_value)
 
     @_property
     def has_current(self) -> bool:

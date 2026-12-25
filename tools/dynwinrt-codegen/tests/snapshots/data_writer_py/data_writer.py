@@ -10,7 +10,6 @@ from ._runtime import (
     _dynwinrt_legacy_call, _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta,
     _dynwinrt_timedelta_to_ticks, _dynwinrt_symbol, _dynwinrt_track_projected,
 )
-from ._runtime import _dynwinrt_get_obj
 from dynwinrt import WinRTCoroutine
 from dynwinrt.dynwinrt import _DynWinRTAsync
 
@@ -21,8 +20,8 @@ if TYPE_CHECKING:
     from .windows__storage__streams__unicode_encoding import UnicodeEncoding  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_windows__storage__streams__i_buffer = _dynwinrt_lazy_type('windows__storage__streams__i_buffer', 'IBuffer')
-_dynwinrt_resolve_windows__storage__streams__i_output_stream = _dynwinrt_lazy_type('windows__storage__streams__i_output_stream', 'IOutputStream')
+_dynwinrt_resolve_35_windows__storage__streams__i_buffer_IBuffer = _dynwinrt_lazy_type('windows__storage__streams__i_buffer', 'IBuffer')
+_dynwinrt_resolve_42_windows__storage__streams__i_output_stream_IOutputStream = _dynwinrt_lazy_type('windows__storage__streams__i_output_stream', 'IOutputStream')
 
 IID_IDataWriter = WinGUID.parse('64b89265-d341-4922-b38a-dd4af8808c4e')
 IID_IDataWriterFactory = WinGUID.parse('338c67c2-8b84-4c2b-9c50-7b8767847a1f')
@@ -302,10 +301,10 @@ class DataWriter(_RuntimeClassBase):
         return _dynwinrt_track_projected(_DynWinRTAsync((_s_IDataWriter[30] or _m_IDataWriter(30)).invoke(self._obj, []), lambda value: value.to_bool()), 'WinRTAsync')
 
     def detach_buffer(self) -> IBuffer | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IDataWriter[31] or _m_IDataWriter(31)), self._obj)) is None else _dynwinrt_resolve_windows__storage__streams__i_buffer()._from_native(_value)
+        return None if (_value := (_s_IDataWriter[31] or _m_IDataWriter(31)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_35_windows__storage__streams__i_buffer_IBuffer()._from_native(_value)
 
     def detach_stream(self) -> IOutputStream | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IDataWriter[32] or _m_IDataWriter(32)), self._obj)) is None else _dynwinrt_resolve_windows__storage__streams__i_output_stream()._from_native(_value)
+        return None if (_value := (_s_IDataWriter[32] or _m_IDataWriter(32)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_42_windows__storage__streams__i_output_stream_IOutputStream()._from_native(_value)
 
     @unicode_encoding.setter
     def unicode_encoding(self, value: 'UnicodeEncoding'):

@@ -330,6 +330,11 @@ fn nullable_method_projection(
     value: &str,
 ) -> Option<String> {
     super::signature::nullable_projection(typ, context, value, || {
+        if let Some(owner) = &context.local_class
+            && *owner == context.identity_for_type(typ)
+        {
+            return context.declaration_name(owner);
+        }
         format!("{}()", super::signature::return_type_resolver(context, typ))
     })
 }
@@ -488,11 +493,7 @@ fn build_method_call(
                                 && let Some(project) =
                                     nullable_method_projection(return_type, context, "_value")
                             {
-                                let get = if receiver.is_some() {
-                                    format!("_dynwinrt_get_obj({slot_call}, {obj_expr})")
-                                } else {
-                                    format!("_dynwinrt_get_obj({slot_call})")
-                                };
+                                let get = format!("{slot_call}.get_obj_or_none({obj_expr})");
                                 return BuiltCall {
                                     expr: if project == "_value" {
                                         get
@@ -1894,7 +1895,7 @@ mod tests {
             code.contains("def get_handler() -> DynWinRTValue | None:"),
             "{code}"
         );
-        assert!(code.contains("return _dynwinrt_get_obj("), "{code}");
+        assert!(code.contains(".get_obj_or_none()"), "{code}");
         assert!(!code.contains("_dynwinrt_symbol('handler', 'Handler')"));
     }
 

@@ -190,11 +190,6 @@ fn filtered_runtime_imports(
 ) -> String {
     let mut imports =
         imports::format_filtered_from_import("._runtime", &runtime_imports(context), used);
-    imports.push_str(&imports::format_filtered_from_import(
-        "._runtime",
-        &["_dynwinrt_get_obj".into()],
-        used,
-    ));
     // A projected method named WithoutFillCount is not a signature builder.
     if body
         .lines()
@@ -420,30 +415,28 @@ _require({}, {}, ({required_caps}))
     out.push_str(
         r#"
 from typing import Any as _Any
-from dynwinrt import _projection_v1 as _projection
 from functools import cache as _cache
 
 def _dynwinrt_lazy_type(module: str, name: str) -> Callable[[], _Any]:
     return _cache(lambda: _dynwinrt_symbol(module, name))
 
-def _dynwinrt_get_obj(method: _Any, *args: _Any) -> DynWinRTValue | None:
-    get = getattr(type(method), "get_obj_or_none", None)
-    if get is not None:
-        result: DynWinRTValue | None = get(method, *args)
-        return result
-    value: DynWinRTValue = method.get_obj(*args)
-    return None if value.is_null() else value
-
-class _LegacyFactoryMethod:
-    def __init__(self, method: _Any, class_name: str, iid: WinGUID) -> None:
+class _LegacyMethod:
+    def __init__(self, method: _Any, class_name: str | None = None, iid: WinGUID | None = None) -> None:
         self.method = method
         self.class_name = class_name
         self.iid = iid
 
+    def get_obj_or_none(self, *args: _Any) -> DynWinRTValue | None:
+        value: DynWinRTValue = self.get_obj(*args)
+        return None if value.is_null() else value
+
     def __getattr__(self, name: str) -> Callable[..., _Any]:
-        call = getattr(self.method, name)
+        call: Callable[..., _Any] = getattr(self.method, name)
+        class_name, iid = self.class_name, self.iid
+        if class_name is None or iid is None:
+            return call
         def invoke(*args: _Any) -> _Any:
-            factory = _dynwinrt_cached_factory(self.class_name, self.iid)
+            factory = _dynwinrt_cached_factory(class_name, iid)
             try:
                 return call(factory, *args)
             finally:
@@ -452,19 +445,18 @@ class _LegacyFactoryMethod:
 
 def _dynwinrt_make_slot_getter(slots: _Any, getter: Callable[[], DynWinRTType],
                                class_name: str | None = None, iid: WinGUID | None = None) -> Callable[[int], _Any]:
-    if class_name is None or iid is None:
-        return _projection._dynwinrt_make_slot_getter(slots, getter)
-
-    make = getattr(_projection, "_dynwinrt_make_factory_slot_getter", None)
-    if make is not None and hasattr(getattr(_rt, "DynWinRTMethodHandle", None), "bind_factory"):
-        result: Callable[[int], _Any] = make(slots, getter, class_name, iid)
-        return result
-
     def get_slot(slot: int) -> _Any:
         handle = slots[slot] if isinstance(slots, list) else slots.get(slot)
         if handle is None:
-            method = _dynwinrt_bind_method(getter().method(slot))
-            handle = _LegacyFactoryMethod(method, class_name, iid)
+            method = getter().method(slot)
+            if class_name is None or iid is None:
+                handle = _dynwinrt_bind_method(method)
+            elif hasattr(method, "bind_factory"):
+                handle = method.bind_factory(class_name, iid)
+            else:
+                handle = _LegacyMethod(_dynwinrt_bind_method(method), class_name, iid)
+            if not hasattr(handle, "get_obj_or_none"):
+                handle = _LegacyMethod(handle)
             slots[slot] = handle
         return handle
     return get_slot

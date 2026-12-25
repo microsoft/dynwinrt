@@ -1395,10 +1395,10 @@ pub(crate) fn py_has_permissive_guard(typ: &TypeMeta, context: &PythonProjection
 }
 
 pub(super) fn return_type_resolver(context: &PythonProjectionContext, typ: &TypeMeta) -> String {
-    format!(
-        "_dynwinrt_resolve_{}",
-        context.implementation_module_for_type(typ)
-    )
+    let module = context.implementation_module_for_type(typ);
+    let name = context.projected_name_for_type(typ);
+    // Both components can contain underscores, so delimit the module by length.
+    format!("_dynwinrt_resolve_{}_{module}_{name}", module.len())
 }
 
 /// Dynamic Object/class projection and callable delegates handle null themselves.

@@ -7,15 +7,14 @@ from ._runtime import (
     _dynwinrt_collection_item, _property, _dynwinrt_array, _dynwinrt_bind_overload,
     _dynwinrt_wrap_values,
 )
-from ._runtime import _dynwinrt_get_obj
 from dynwinrt.dynwinrt import _WinRTIterableMixin, _WinRTSequenceMixin
 
 if TYPE_CHECKING:
     from .windows__foundation__i_www_form_url_decoder_entry import IWwwFormUrlDecoderEntry  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_i_iterator_i_www_form_url_decoder_entry = _dynwinrt_lazy_type('i_iterator_i_www_form_url_decoder_entry', 'IIterator_IWwwFormUrlDecoderEntry')
-_dynwinrt_resolve_windows__foundation__i_www_form_url_decoder_entry = _dynwinrt_lazy_type('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')
+_dynwinrt_resolve_39_i_iterator_i_www_form_url_decoder_entry_IIterator_IWwwFormUrlDecoderEntry = _dynwinrt_lazy_type('i_iterator_i_www_form_url_decoder_entry', 'IIterator_IWwwFormUrlDecoderEntry')
+_dynwinrt_resolve_49_windows__foundation__i_www_form_url_decoder_entry_IWwwFormUrlDecoderEntry = _dynwinrt_lazy_type('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')
 
 IID_IWwwFormUrlDecoderRuntimeClass = WinGUID.parse('d45a0451-f225-4542-9296-0e1df5d254df')
 IID_IWwwFormUrlDecoderRuntimeClassFactory = WinGUID.parse('5b8c6b3d-24ae-41b5-a1bf-f0c3d544845b')
@@ -130,7 +129,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
 
     def get_at(self, index: int) -> IWwwFormUrlDecoderEntry | None:
         _value = (_s_IVectorView_IWwwFormUrlDecoderEntry[6] or _m_IVectorView_IWwwFormUrlDecoderEntry(6)).invoke_u32(self._collection_obj, index)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__foundation__i_www_form_url_decoder_entry()._from_native(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_49_windows__foundation__i_www_form_url_decoder_entry_IWwwFormUrlDecoderEntry()._from_native(_value)
 
     def index_of(self, value: IWwwFormUrlDecoderEntry | None) -> tuple[int, bool]:
         _results = (_s_IVectorView_IWwwFormUrlDecoderEntry[8] or _m_IVectorView_IWwwFormUrlDecoderEntry(8)).invoke_all(self._collection_obj, [_dynwinrt_collection_item(value, lambda item: getattr(item, '_obj', item), True, 'collection element')])
@@ -142,7 +141,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
 
     def first(self) -> Iterator[IWwwFormUrlDecoderEntry | None] | None:
         _value = (_s_IIterable_IWwwFormUrlDecoderEntry[6] or _m_IIterable_IWwwFormUrlDecoderEntry(6)).get_obj_on_iid(self._obj, IID_IIterable_IWwwFormUrlDecoderEntry)
-        return None if _value.is_null() else _dynwinrt_resolve_i_iterator_i_www_form_url_decoder_entry()(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_39_i_iterator_i_www_form_url_decoder_entry_IIterator_IWwwFormUrlDecoderEntry()(_value)
 
 
 class IVectorView_IWwwFormUrlDecoderEntry(_WinRTSequenceMixin, _InterfaceBase):
@@ -159,7 +158,7 @@ class IVectorView_IWwwFormUrlDecoderEntry(_WinRTSequenceMixin, _InterfaceBase):
 
     def get_at(self, index: int) -> IWwwFormUrlDecoderEntry | None:
         _value = (_s_IVectorView_IWwwFormUrlDecoderEntry[6] or _m_IVectorView_IWwwFormUrlDecoderEntry(6)).invoke_u32(self._obj, index)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__foundation__i_www_form_url_decoder_entry()._from_native(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_49_windows__foundation__i_www_form_url_decoder_entry_IWwwFormUrlDecoderEntry()._from_native(_value)
 
     def index_of(self, value: IWwwFormUrlDecoderEntry | None) -> tuple[int, bool]:
         _results = (_s_IVectorView_IWwwFormUrlDecoderEntry[8] or _m_IVectorView_IWwwFormUrlDecoderEntry(8)).invoke_all(self._obj, [_dynwinrt_collection_item(value, lambda item: getattr(item, '_obj', item), True, 'collection element')])
@@ -179,7 +178,7 @@ class IIterable_IWwwFormUrlDecoderEntry(_WinRTIterableMixin, _InterfaceBase):
         return (DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')),)
 
     def first(self) -> Iterator[IWwwFormUrlDecoderEntry | None] | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IIterable_IWwwFormUrlDecoderEntry[6] or _m_IIterable_IWwwFormUrlDecoderEntry(6)), self._obj)) is None else _dynwinrt_resolve_i_iterator_i_www_form_url_decoder_entry()(_value)
+        return None if (_value := (_s_IIterable_IWwwFormUrlDecoderEntry[6] or _m_IIterable_IWwwFormUrlDecoderEntry(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_39_i_iterator_i_www_form_url_decoder_entry_IIterator_IWwwFormUrlDecoderEntry()(_value)
 
 WwwFormUrlDecoderLike = WwwFormUrlDecoder
 

@@ -6,15 +6,14 @@ from ._runtime import (
     _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_lazy_reg,
     _dynwinrt_collection_item, _property, _dynwinrt_new_map, _dynwinrt_string, _dynwinrt_symbol,
 )
-from ._runtime import _dynwinrt_get_obj
 from dynwinrt.dynwinrt import _WinRTMutableMappingMixin
 
 if TYPE_CHECKING:
     from .i_key_value_pair_string_string import IKeyValuePair_String_String  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_i_iterator_i_key_value_pair_string_string = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
-_dynwinrt_resolve_i_map_view_string_string = _dynwinrt_lazy_type('i_map_view_string_string', 'IMapView_String_String')
+_dynwinrt_resolve_24_i_map_view_string_string_IMapView_String_String = _dynwinrt_lazy_type('i_map_view_string_string', 'IMapView_String_String')
+_dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
 
 IID_IMap_String_String = DynWinRTType.parameterized(WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'), [DynWinRTType.hstring(), DynWinRTType.hstring()]).iid()
 
@@ -88,7 +87,7 @@ class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):
         return (_s_IMap_String_String[8] or _m_IMap_String_String(8)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_bool()
 
     def get_view(self) -> Mapping[str, str] | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IMap_String_String[9] or _m_IMap_String_String(9)), self._obj)) is None else _dynwinrt_resolve_i_map_view_string_string()(_value)
+        return None if (_value := (_s_IMap_String_String[9] or _m_IMap_String_String(9)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_24_i_map_view_string_string_IMapView_String_String()(_value)
 
     def insert(self, key: str, value: str) -> bool:
         return (_s_IMap_String_String[10] or _m_IMap_String_String(10)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key'), _dynwinrt_collection_item(value, lambda item: DynWinRTValue.from_hstring(item), False, 'map value')]).to_bool()
@@ -101,7 +100,7 @@ class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
         _value = _dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IIterable_IKeyValuePair_String_String')._dynwinrt_interface_method(6).get_obj_on_iid(self._obj, _dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IID_IIterable_IKeyValuePair_String_String'))
-        return None if _value.is_null() else _dynwinrt_resolve_i_iterator_i_key_value_pair_string_string()(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String()(_value)
 
 if not TYPE_CHECKING:
     __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={

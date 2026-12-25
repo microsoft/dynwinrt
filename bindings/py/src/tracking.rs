@@ -1732,7 +1732,7 @@ pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
     };
     if let Err(err) = initialize() {
         if let Some(view) = collection {
-            view.get().release_fast()?;
+            let _ = view.get().release_fast();
         }
         return Err(err);
     }

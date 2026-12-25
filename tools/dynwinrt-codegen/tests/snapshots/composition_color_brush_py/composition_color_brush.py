@@ -6,7 +6,6 @@ from ._runtime import (
     _dynwinrt_make_lazy_getattr, _dynwinrt_struct_replace, _dynwinrt_invoke_iid, _property,
     _dynwinrt_bind_overload, _dynwinrt_can_cast, _dynwinrt_legacy_call, _dynwinrt_symbol,
 )
-from ._runtime import _dynwinrt_get_obj
 
 if TYPE_CHECKING:
     from .windows__system__dispatcher_queue import DispatcherQueue  # noqa: F401
@@ -20,12 +19,12 @@ if TYPE_CHECKING:
     from .windows__ui__core__core_dispatcher import CoreDispatcher  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_windows__system__dispatcher_queue = _dynwinrt_lazy_type('windows__system__dispatcher_queue', 'DispatcherQueue')
-_dynwinrt_resolve_windows__ui__composition__animation_controller = _dynwinrt_lazy_type('windows__ui__composition__animation_controller', 'AnimationController')
-_dynwinrt_resolve_windows__ui__composition__composition_property_set = _dynwinrt_lazy_type('windows__ui__composition__composition_property_set', 'CompositionPropertySet')
-_dynwinrt_resolve_windows__ui__composition__compositor = _dynwinrt_lazy_type('windows__ui__composition__compositor', 'Compositor')
-_dynwinrt_resolve_windows__ui__composition__implicit_animation_collection = _dynwinrt_lazy_type('windows__ui__composition__implicit_animation_collection', 'ImplicitAnimationCollection')
-_dynwinrt_resolve_windows__ui__core__core_dispatcher = _dynwinrt_lazy_type('windows__ui__core__core_dispatcher', 'CoreDispatcher')
+_dynwinrt_resolve_33_windows__system__dispatcher_queue_DispatcherQueue = _dynwinrt_lazy_type('windows__system__dispatcher_queue', 'DispatcherQueue')
+_dynwinrt_resolve_34_windows__ui__core__core_dispatcher_CoreDispatcher = _dynwinrt_lazy_type('windows__ui__core__core_dispatcher', 'CoreDispatcher')
+_dynwinrt_resolve_36_windows__ui__composition__compositor_Compositor = _dynwinrt_lazy_type('windows__ui__composition__compositor', 'Compositor')
+_dynwinrt_resolve_46_windows__ui__composition__animation_controller_AnimationController = _dynwinrt_lazy_type('windows__ui__composition__animation_controller', 'AnimationController')
+_dynwinrt_resolve_50_windows__ui__composition__composition_property_set_CompositionPropertySet = _dynwinrt_lazy_type('windows__ui__composition__composition_property_set', 'CompositionPropertySet')
+_dynwinrt_resolve_55_windows__ui__composition__implicit_animation_collection_ImplicitAnimationCollection = _dynwinrt_lazy_type('windows__ui__composition__implicit_animation_collection', 'ImplicitAnimationCollection')
 
 IID_ICompositionColorBrush = WinGUID.parse('2b264c5e-bf35-4831-8642-cf70c20fff2f')
 IID_ICompositionObject = WinGUID.parse('bcb4ad45-7609-4550-934f-16002a68fded')
@@ -235,17 +234,17 @@ class CompositionColorBrush(_RuntimeClassBase):
     @_property
     def compositor(self) -> Compositor | None:
         _value = (_s_ICompositionObject[6] or _m_ICompositionObject(6)).get_obj_on_iid(self._obj, IID_ICompositionObject)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__composition__compositor()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_36_windows__ui__composition__compositor_Compositor()._from_native_exact(_value)
 
     @_property
     def dispatcher(self) -> CoreDispatcher | None:
         _value = (_s_ICompositionObject[7] or _m_ICompositionObject(7)).get_obj_on_iid(self._obj, IID_ICompositionObject)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__core__core_dispatcher()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_34_windows__ui__core__core_dispatcher_CoreDispatcher()._from_native_exact(_value)
 
     @_property
     def properties(self) -> CompositionPropertySet | None:
         _value = (_s_ICompositionObject[8] or _m_ICompositionObject(8)).get_obj_on_iid(self._obj, IID_ICompositionObject)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__composition__composition_property_set()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_50_windows__ui__composition__composition_property_set_CompositionPropertySet()._from_native_exact(_value)
 
     def _start_animation_9(self, property_name: str, animation: 'CompositionAnimationLike') -> None:
         _dynwinrt_invoke_iid(self._obj, IID_ICompositionObject, (_s_ICompositionObject[9] or _m_ICompositionObject(9)), [DynWinRTValue.from_hstring(property_name), getattr(animation, '_obj', animation)])
@@ -272,7 +271,7 @@ class CompositionColorBrush(_RuntimeClassBase):
     @_property
     def implicit_animations(self) -> ImplicitAnimationCollection | None:
         _value = (_s_ICompositionObject2[8] or _m_ICompositionObject2(8)).get_obj_on_iid(self._obj, IID_ICompositionObject2)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__composition__implicit_animation_collection()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_55_windows__ui__composition__implicit_animation_collection_ImplicitAnimationCollection()._from_native_exact(_value)
 
     def start_animation_group(self, value: 'ICompositionAnimationBase') -> None:
         _dynwinrt_invoke_iid(self._obj, IID_ICompositionObject2, (_s_ICompositionObject2[10] or _m_ICompositionObject2(10)), [getattr(value, '_obj', value)])
@@ -283,11 +282,11 @@ class CompositionColorBrush(_RuntimeClassBase):
     @_property
     def dispatcher_queue(self) -> DispatcherQueue | None:
         _value = (_s_ICompositionObject3[6] or _m_ICompositionObject3(6)).get_obj_on_iid(self._obj, IID_ICompositionObject3)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__system__dispatcher_queue()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_33_windows__system__dispatcher_queue_DispatcherQueue()._from_native_exact(_value)
 
     def try_get_animation_controller(self, property_name: str) -> AnimationController | None:
         _value = _dynwinrt_invoke_iid(self._obj, IID_ICompositionObject4, (_s_ICompositionObject4[6] or _m_ICompositionObject4(6)), [DynWinRTValue.from_hstring(property_name)])
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__composition__animation_controller()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_46_windows__ui__composition__animation_controller_AnimationController()._from_native_exact(_value)
 
     def populate_property_info(self, property_name: str, property_info: 'AnimationPropertyInfoLike') -> None:
         _dynwinrt_invoke_iid(self._obj, IID_IAnimationObject, (_s_IAnimationObject[6] or _m_IAnimationObject(6)), [DynWinRTValue.from_hstring(property_name), getattr(property_info, '_obj', property_info)])
@@ -329,15 +328,15 @@ class ICompositionObject(_InterfaceBase):
 
     @_property
     def compositor(self) -> Compositor | None:
-        return None if (_value := _dynwinrt_get_obj((_s_ICompositionObject[6] or _m_ICompositionObject(6)), self._obj)) is None else _dynwinrt_resolve_windows__ui__composition__compositor()._from_native_exact(_value)
+        return None if (_value := (_s_ICompositionObject[6] or _m_ICompositionObject(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_36_windows__ui__composition__compositor_Compositor()._from_native_exact(_value)
 
     @_property
     def dispatcher(self) -> CoreDispatcher | None:
-        return None if (_value := _dynwinrt_get_obj((_s_ICompositionObject[7] or _m_ICompositionObject(7)), self._obj)) is None else _dynwinrt_resolve_windows__ui__core__core_dispatcher()._from_native_exact(_value)
+        return None if (_value := (_s_ICompositionObject[7] or _m_ICompositionObject(7)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_34_windows__ui__core__core_dispatcher_CoreDispatcher()._from_native_exact(_value)
 
     @_property
     def properties(self) -> CompositionPropertySet | None:
-        return None if (_value := _dynwinrt_get_obj((_s_ICompositionObject[8] or _m_ICompositionObject(8)), self._obj)) is None else _dynwinrt_resolve_windows__ui__composition__composition_property_set()._from_native_exact(_value)
+        return None if (_value := (_s_ICompositionObject[8] or _m_ICompositionObject(8)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_50_windows__ui__composition__composition_property_set_CompositionPropertySet()._from_native_exact(_value)
 
     def start_animation(self, property_name: str, animation: 'CompositionAnimationLike') -> None:
         (_s_ICompositionObject[9] or _m_ICompositionObject(9)).invoke(self._obj, [DynWinRTValue.from_hstring(property_name), getattr(animation, '_obj', animation)])
@@ -361,7 +360,7 @@ class ICompositionObject2(_InterfaceBase):
 
     @_property
     def implicit_animations(self) -> ImplicitAnimationCollection | None:
-        return None if (_value := _dynwinrt_get_obj((_s_ICompositionObject2[8] or _m_ICompositionObject2(8)), self._obj)) is None else _dynwinrt_resolve_windows__ui__composition__implicit_animation_collection()._from_native_exact(_value)
+        return None if (_value := (_s_ICompositionObject2[8] or _m_ICompositionObject2(8)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_55_windows__ui__composition__implicit_animation_collection_ImplicitAnimationCollection()._from_native_exact(_value)
 
     @implicit_animations.setter
     def implicit_animations(self, value: 'ImplicitAnimationCollectionLike'):
@@ -381,7 +380,7 @@ class ICompositionObject3(_InterfaceBase):
 
     @_property
     def dispatcher_queue(self) -> DispatcherQueue | None:
-        return None if (_value := _dynwinrt_get_obj((_s_ICompositionObject3[6] or _m_ICompositionObject3(6)), self._obj)) is None else _dynwinrt_resolve_windows__system__dispatcher_queue()._from_native_exact(_value)
+        return None if (_value := (_s_ICompositionObject3[6] or _m_ICompositionObject3(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_33_windows__system__dispatcher_queue_DispatcherQueue()._from_native_exact(_value)
 
 
 class ICompositionObject4(_InterfaceBase):
@@ -391,7 +390,7 @@ class ICompositionObject4(_InterfaceBase):
 
     def try_get_animation_controller(self, property_name: str) -> AnimationController | None:
         _value = (_s_ICompositionObject4[6] or _m_ICompositionObject4(6)).invoke_hstring(self._obj, property_name)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__ui__composition__animation_controller()._from_native_exact(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_46_windows__ui__composition__animation_controller_AnimationController()._from_native_exact(_value)
 
 
 class ICompositionObject5(_InterfaceBase):

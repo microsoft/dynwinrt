@@ -170,7 +170,9 @@ fn ireference_values_are_projected_as_native_nullable_values() {
         common::generate_class_stub(class, &known_types, &delegate_type_names, &HashSet::new());
 
     assert!(py.contains("def day(self) -> int | None:"));
-    assert!(py.contains("is None else _dynwinrt_resolve_i_reference_uint32()(_value).value"));
+    assert!(py.contains(
+        "is None else _dynwinrt_resolve_18_i_reference_uint32_IReference_UInt32()(_value).value"
+    ));
     assert!(py.contains("def day(self, value: int | None | IReference_UInt32):"));
     assert!(py.contains(
         "_dynwinrt_box_reference(value, DynWinRTType.u32_type(), lambda value: DynWinRTValue.from_u32(value))"

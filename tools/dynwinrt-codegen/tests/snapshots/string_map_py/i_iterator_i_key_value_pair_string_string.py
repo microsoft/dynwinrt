@@ -6,14 +6,13 @@ from ._runtime import (
     _dynwinrt_lazy_reg, _dynwinrt_collection_item, _property, _dynwinrt_array,
     _dynwinrt_wrap_values,
 )
-from ._runtime import _dynwinrt_get_obj
 from dynwinrt.dynwinrt import _WinRTIteratorMixin
 
 if TYPE_CHECKING:
     from .i_key_value_pair_string_string import IKeyValuePair_String_String  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_i_key_value_pair_string_string = _dynwinrt_lazy_type('i_key_value_pair_string_string', 'IKeyValuePair_String_String')
+_dynwinrt_resolve_30_i_key_value_pair_string_string_IKeyValuePair_String_String = _dynwinrt_lazy_type('i_key_value_pair_string_string', 'IKeyValuePair_String_String')
 
 IID_IIterator_IKeyValuePair_String_String = DynWinRTType.parameterized(WinGUID.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()])]).iid()
 
@@ -48,7 +47,7 @@ class IIterator_IKeyValuePair_String_String(_WinRTIteratorMixin, _UnsupportedInt
 
     @_property
     def current(self) -> IKeyValuePair_String_String | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IIterator_IKeyValuePair_String_String[6] or _m_IIterator_IKeyValuePair_String_String(6)), self._obj)) is None else _dynwinrt_resolve_i_key_value_pair_string_string()(_value)
+        return None if (_value := (_s_IIterator_IKeyValuePair_String_String[6] or _m_IIterator_IKeyValuePair_String_String(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_30_i_key_value_pair_string_string_IKeyValuePair_String_String()(_value)
 
     @_property
     def has_current(self) -> bool:

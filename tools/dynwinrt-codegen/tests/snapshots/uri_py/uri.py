@@ -6,14 +6,12 @@ from ._runtime import (
     _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap, _dynwinrt_ctor_error, _property,
     _dynwinrt_bind_overload,
 )
-from ._runtime import _dynwinrt_get_obj
 
 if TYPE_CHECKING:
     from .windows__foundation__www_form_url_decoder import WwwFormUrlDecoder  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_windows__foundation__uri = _dynwinrt_lazy_type('windows__foundation__uri', 'Uri')
-_dynwinrt_resolve_windows__foundation__www_form_url_decoder = _dynwinrt_lazy_type('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')
+_dynwinrt_resolve_41_windows__foundation__www_form_url_decoder_WwwFormUrlDecoder = _dynwinrt_lazy_type('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')
 
 IID_IUriRuntimeClass = WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
 IID_IUriRuntimeClassFactory = WinGUID.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
@@ -207,7 +205,7 @@ class Uri(_RuntimeClassBase):
 
     @_property
     def query_parsed(self) -> WwwFormUrlDecoder | None:
-        return None if (_value := _dynwinrt_get_obj((_s_IUriRuntimeClass[15] or _m_IUriRuntimeClass(15)), self._obj)) is None else _dynwinrt_resolve_windows__foundation__www_form_url_decoder()._from_native_exact(_value)
+        return None if (_value := (_s_IUriRuntimeClass[15] or _m_IUriRuntimeClass(15)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_41_windows__foundation__www_form_url_decoder_WwwFormUrlDecoder()._from_native_exact(_value)
 
     @_property
     def raw_uri(self) -> str:
@@ -234,7 +232,7 @@ class Uri(_RuntimeClassBase):
 
     def combine_uri(self, relative_uri: str) -> Uri | None:
         _value = (_s_IUriRuntimeClass[22] or _m_IUriRuntimeClass(22)).invoke_hstring(self._obj, relative_uri)
-        return None if _value.is_null() else _dynwinrt_resolve_windows__foundation__uri()._from_native_exact(_value)
+        return None if _value.is_null() else Uri._from_native_exact(_value)
 
     @_property
     def absolute_canonical_uri(self) -> str:

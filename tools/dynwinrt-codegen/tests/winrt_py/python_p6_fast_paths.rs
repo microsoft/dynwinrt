@@ -414,9 +414,13 @@ import fbpkg._runtime as rt
 
 for null in (True, False):
     value = types.SimpleNamespace(is_null=lambda: null)
-    legacy = types.SimpleNamespace(get_obj=lambda *args: value)
-    assert rt._dynwinrt_get_obj(legacy, object()) is (None if null else value)
-    assert rt._dynwinrt_get_obj(legacy) is (None if null else value)
+    legacy = PreP5Method(lambda obj, args: value)
+    reg = types.SimpleNamespace(method=lambda slot: legacy)
+    for factory, args in (((), (object(),)), (("Test.Widget", "IID_X"), ())):
+        slots = [None] * 7
+        get = rt._dynwinrt_make_slot_getter(slots, lambda: reg, *factory)
+        assert get(6) is slots[6] is get(6)
+        assert slots[6].get_obj_or_none(*args) is (None if null else value)
 
 # 1. Pre-P5 invoke_2_hstring must deterministically release arg 1 if arg 2 conversion throws.
 releases.clear()
@@ -497,7 +501,7 @@ except ValueError as exc:
 assert releases.count("cast:base_factory:Test.Widget:IID_X") == 2
 
 calls = []
-bound = object()
+bound = types.SimpleNamespace(get_obj_or_none=lambda: None)
 stub.DynWinRTMethodHandle = FullP5Handle
 FullP5Handle.bind_factory = lambda self, cls, iid: calls.append((cls, iid)) or bound
 for slots in ([None] * 7, {{}}):
@@ -875,8 +879,10 @@ fn sealed_returns_use_from_native_exact_while_unsealed_and_object_keep_dynamic_p
     let py = python::generate_class(&ctx, &consumer, &HashSet::new());
     assert!(
         py.contains("_dynwinrt_lazy_type('contoso__sealed_item', 'SealedItem')")
-            && py.contains("_dynwinrt_get_obj((_s_IConsumer[6] or _m_IConsumer(6)), self._obj)")
-            && py.contains("_dynwinrt_resolve_contoso__sealed_item()._from_native_exact(_value)")
+            && py.contains("(_s_IConsumer[6] or _m_IConsumer(6)).get_obj_or_none(self._obj)")
+            && py.contains(
+                "_dynwinrt_resolve_20_contoso__sealed_item_SealedItem()._from_native_exact(_value)"
+            )
             && !py.contains("lambda value:"),
         "sealed return must use a lazy exact wrapper and a nullable getter:\n{py}"
     );

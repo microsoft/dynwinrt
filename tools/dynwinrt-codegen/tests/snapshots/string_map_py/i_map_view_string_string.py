@@ -12,8 +12,8 @@ if TYPE_CHECKING:
     from .i_key_value_pair_string_string import IKeyValuePair_String_String  # noqa: F401
 
 from ._runtime import _dynwinrt_lazy_type
-_dynwinrt_resolve_i_iterator_i_key_value_pair_string_string = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
-_dynwinrt_resolve_i_map_view_string_string = _dynwinrt_lazy_type('i_map_view_string_string', 'IMapView_String_String')
+_dynwinrt_resolve_24_i_map_view_string_string_IMapView_String_String = _dynwinrt_lazy_type('i_map_view_string_string', 'IMapView_String_String')
+_dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
 
 IID_IMapView_String_String = DynWinRTType.parameterized(WinGUID.parse('e480ce40-a338-4ada-adcf-272272e48cb9'), [DynWinRTType.hstring(), DynWinRTType.hstring()]).iid()
 
@@ -62,11 +62,11 @@ class IMapView_String_String(_WinRTMappingMixin, _UnsupportedInterfaceBase):
 
     def split(self) -> tuple[Mapping[str, str] | None, Mapping[str, str] | None]:
         _results = (_s_IMapView_String_String[9] or _m_IMapView_String_String(9)).invoke_all(self._obj, [])
-        return (None if _results[0].is_null() else _dynwinrt_resolve_i_map_view_string_string()(_results[0]), None if _results[1].is_null() else _dynwinrt_resolve_i_map_view_string_string()(_results[1]))
+        return (None if _results[0].is_null() else _dynwinrt_resolve_24_i_map_view_string_string_IMapView_String_String()(_results[0]), None if _results[1].is_null() else _dynwinrt_resolve_24_i_map_view_string_string_IMapView_String_String()(_results[1]))
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
         _value = _dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IIterable_IKeyValuePair_String_String')._dynwinrt_interface_method(6).get_obj_on_iid(self._obj, _dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IID_IIterable_IKeyValuePair_String_String'))
-        return None if _value.is_null() else _dynwinrt_resolve_i_iterator_i_key_value_pair_string_string()(_value)
+        return None if _value.is_null() else _dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String()(_value)
 
 if not TYPE_CHECKING:
     __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
