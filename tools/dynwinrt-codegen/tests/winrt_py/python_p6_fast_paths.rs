@@ -1547,6 +1547,21 @@ fn runtime_class_named_globals_imports_cleanly_and_resolves_lazy_attributes() {
         MethodImplAttributes::default(),
     );
 
+    file.MethodDef(
+        "Transform",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named("Contoso.Shadow", "globals"),
+            types: vec![Type::String],
+        },
+        MethodAttributes::Public
+            | MethodAttributes::Abstract
+            | MethodAttributes::Virtual
+            | MethodAttributes::NewSlot,
+        MethodImplAttributes::default(),
+    );
+    file.Param("globals", 1, ParamAttributes::In);
+
     let iextra = file.TypeDef(
         "Contoso.Shadow",
         "IExtra",
@@ -1618,6 +1633,29 @@ fn runtime_class_named_globals_imports_cleanly_and_resolves_lazy_attributes() {
             && !impl_py.contains("_dynwinrt_make_lazy_getattr(globals(),"),
         "emit_module_lazy_getattr must not call bare globals():\n{impl_py}"
     );
+
+    let python = common::resolve_python();
+    if dynwinrt_wheel_installed(&python) {
+        run_python(
+            &python,
+            r#"
+import dynwinrt as dw
+from globals_cls_pkg import globals as Owner, IGlobals
+
+class Handler:
+    def get_tag(self):
+        return "tag"
+    def transform(self, globals):
+        return obj if globals == "live" else None
+
+with dw.RoApartment(), dw.projected_lifetime_scope(), IGlobals.implement(Handler()) as impl:
+    obj = Owner._from_native(impl.value._obj.cast(Owner._dynwinrt_default_iid))
+    assert obj.transform(globals="null") is None
+    assert obj.transform(globals="live") is obj
+"#,
+            Some(&src_dir),
+        );
+    }
 
     let runtime_script = format!(
         "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",

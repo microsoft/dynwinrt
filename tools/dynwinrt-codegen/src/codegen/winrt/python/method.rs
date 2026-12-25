@@ -325,6 +325,7 @@ fn emit_dispatch_candidate(
 }
 
 fn nullable_method_projection(
+    method: &MethodMeta,
     typ: &TypeMeta,
     context: &PythonProjectionContext,
     value: &str,
@@ -333,7 +334,15 @@ fn nullable_method_projection(
         if let Some(owner) = &context.local_class
             && *owner == context.identity_for_type(typ)
         {
-            return context.declaration_name(owner);
+            let name = context.declaration_name(owner);
+            // A bare class reference must not bind to a Python parameter or temporary.
+            if !matches!(
+                name.as_str(),
+                "self" | "cls" | "_value" | "_results" | "_temps" | "_args"
+            ) && !method.params.iter().any(|p| to_snake_case(&p.name) == name)
+            {
+                return name;
+            }
         }
         format!("{}()", super::signature::return_type_resolver(context, typ))
     })
@@ -490,8 +499,12 @@ fn build_method_call(
                         } else {
                             if getter == "get_obj"
                                 && allow_direct_return
-                                && let Some(project) =
-                                    nullable_method_projection(return_type, context, "_value")
+                                && let Some(project) = nullable_method_projection(
+                                    method,
+                                    return_type,
+                                    context,
+                                    "_value",
+                                )
                             {
                                 let get = format!("{slot_call}.get_obj_or_none({obj_expr})");
                                 return BuiltCall {
@@ -672,7 +685,7 @@ fn emit_method_result_with_indent(
     }
 
     if py_method_abi_output_count(method) == 1 {
-        if let Some(project) = nullable_method_projection(outputs[0].1, context, "_value") {
+        if let Some(project) = nullable_method_projection(method, outputs[0].1, context, "_value") {
             out.push_str(&format!(
                 "{indent}_value = {}\n{indent}return None if _value.is_null() else {project}\n",
                 call.expr
@@ -712,7 +725,7 @@ fn emit_method_result_with_indent(
                 format!("{}[:_results[{}].to_number()]", converted, count_index)
             } else {
                 let item = format!("_results[{index}]");
-                if let Some(project) = nullable_method_projection(typ, context, &item) {
+                if let Some(project) = nullable_method_projection(method, typ, context, &item) {
                     format!("None if {item}.is_null() else {project}")
                 } else {
                     convert_method_output(&item, typ, context)
