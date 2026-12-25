@@ -680,6 +680,7 @@ pub struct PythonProjectionContext {
     shared: Arc<PythonSharedProjection>,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
     local_reference_overrides: HashMap<PythonTypeIdentity, String>,
+    pub(super) local_class: Option<PythonTypeIdentity>,
     module_symbols: HashMap<(PythonTypeIdentity, PythonSymbol), String>,
     module_support_symbols: HashMap<PythonSupportSymbol, String>,
     module_argument_iids: HashMap<String, String>,
@@ -834,6 +835,7 @@ impl PythonProjectionContext {
             }),
             implementation_helpers: Arc::default(),
             local_reference_overrides: HashMap::new(),
+            local_class: None,
             module_symbols: HashMap::new(),
             module_support_symbols: HashMap::new(),
             module_argument_iids: HashMap::new(),
@@ -951,7 +953,7 @@ impl PythonProjectionContext {
                 .chain(class.overridable_interfaces.iter())
                 .flat_map(|interface| interface.methods.iter()),
         );
-        self.with_local_types_and_iids(
+        let mut context = self.with_local_types_and_iids(
             Some(owner.clone()),
             structs,
             imports,
@@ -961,7 +963,9 @@ impl PythonProjectionContext {
                 .all_interfaces()
                 .chain(class.overridable_interfaces.iter())
                 .map(InterfaceMeta::type_identity),
-        )
+        );
+        context.to_mut().local_class = Some(owner);
+        context
     }
 
     pub(super) fn for_interface_module(

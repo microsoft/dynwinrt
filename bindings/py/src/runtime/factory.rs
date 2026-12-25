@@ -12,6 +12,14 @@ pub struct DynWinRTFactoryMethodHandle {
 }
 
 impl DynWinRTFactoryMethodHandle {
+    fn object_getter(&self, py: Python<'_>) -> PyResult<DetachedValue> {
+        self.call(
+            py,
+            || Ok(()),
+            |method, raw, ()| DetachedValue::resolve(method.call_getter_object(raw)?),
+        )
+    }
+
     fn call<I: SameThreadNative, O: SameThreadNative>(
         &self,
         py: Python<'_>,
@@ -212,12 +220,11 @@ impl DynWinRTFactoryMethodHandle {
     }
 
     fn get_obj(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.call(
-            py,
-            || Ok(()),
-            |method, raw, ()| DetachedValue::resolve(method.call_getter_object(raw)?),
-        )?;
-        tracked_detached_value(py, value)
+        tracked_detached_value(py, self.object_getter(py)?)
+    }
+
+    fn get_obj_or_none(&self, py: Python<'_>) -> PyResult<Option<Py<DynWinRTValue>>> {
+        track_nullable_object(py, self.object_getter(py)?)
     }
 
     fn set_hstring(&self, py: Python<'_>, value: &Bound<'_, PyString>) -> PyResult<()> {

@@ -209,8 +209,9 @@ else:
 def test_generated_runtime_and_live_shim(storage_sdk, tmp_path, monkeypatch):
     original = import_module(f"{storage_sdk.__name__}._runtime")
     runtime = Path(original.__file__)
-    # Allow 1.5 KiB beyond the 4 KiB shim for the legacy factory adapter.
-    assert runtime.stat().st_size <= 4096 + 1536
+    # The 4 KiB shim also includes legacy factory (1.5 KiB) and nullable
+    # getter / lazy type adapters (0.5 KiB) for pre-existing wheels.
+    assert runtime.stat().st_size <= 4096 + 1536 + 512
     for file in runtime.parent.rglob("*.py"):
         for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ImportFrom) and node.module == "_runtime":

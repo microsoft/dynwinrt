@@ -324,6 +324,30 @@ fn emit_dispatch_candidate(
     }
 }
 
+fn nullable_method_projection(
+    method: &MethodMeta,
+    typ: &TypeMeta,
+    context: &PythonProjectionContext,
+    value: &str,
+) -> Option<String> {
+    super::signature::nullable_projection(typ, context, value, || {
+        if let Some(owner) = &context.local_class
+            && *owner == context.identity_for_type(typ)
+        {
+            let name = context.declaration_name(owner);
+            // A bare class reference must not bind to a Python parameter or temporary.
+            if !matches!(
+                name.as_str(),
+                "self" | "cls" | "_value" | "_results" | "_temps" | "_args"
+            ) && !method.params.iter().any(|p| to_snake_case(&p.name) == name)
+            {
+                return name;
+            }
+        }
+        format!("{}()", super::signature::return_type_resolver(context, typ))
+    })
+}
+
 fn convert_method_output(expr: &str, typ: &TypeMeta, context: &PythonProjectionContext) -> String {
     py_convert_return(expr, Some(typ), typ.is_async(), context)
 }
@@ -473,6 +497,25 @@ fn build_method_call(
                                 }
                             }
                         } else {
+                            if getter == "get_obj"
+                                && allow_direct_return
+                                && let Some(project) = nullable_method_projection(
+                                    method,
+                                    return_type,
+                                    context,
+                                    "_value",
+                                )
+                            {
+                                let get = format!("{slot_call}.get_obj_or_none({obj_expr})");
+                                return BuiltCall {
+                                    expr: if project == "_value" {
+                                        get
+                                    } else {
+                                        format!("None if (_value := {get}) is None else {project}")
+                                    },
+                                    direct_return: true,
+                                };
+                            }
                             let raw = format!("{slot_call}.{getter}({obj_expr})");
                             if getter != "get_obj" && allow_direct_return {
                                 return BuiltCall {
@@ -642,6 +685,13 @@ fn emit_method_result_with_indent(
     }
 
     if py_method_abi_output_count(method) == 1 {
+        if let Some(project) = nullable_method_projection(method, outputs[0].1, context, "_value") {
+            out.push_str(&format!(
+                "{indent}_value = {}\n{indent}return None if _value.is_null() else {project}\n",
+                call.expr
+            ));
+            return;
+        }
         let converted = convert_method_output(&call.expr, outputs[0].1, context);
         out.push_str(&format!("{indent}return {converted}\n"));
         return;
@@ -674,7 +724,12 @@ fn emit_method_result_with_indent(
                 let converted = convert_method_output(&format!("_results[{}]", index), typ, context);
                 format!("{}[:_results[{}].to_number()]", converted, count_index)
             } else {
-                convert_method_output(&format!("_results[{}]", index), typ, context)
+                let item = format!("_results[{index}]");
+                if let Some(project) = nullable_method_projection(method, typ, context, &item) {
+                    format!("None if {item}.is_null() else {project}")
+                } else {
+                    convert_method_output(&item, typ, context)
+                }
             }
         })
         .collect::<Vec<_>>();
@@ -1853,7 +1908,7 @@ mod tests {
             code.contains("def get_handler() -> DynWinRTValue | None:"),
             "{code}"
         );
-        assert!(code.contains("None if value.is_null() else value"));
+        assert!(code.contains(".get_obj_or_none()"), "{code}");
         assert!(!code.contains("_dynwinrt_symbol('handler', 'Handler')"));
     }
 

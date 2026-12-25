@@ -443,12 +443,13 @@ fn snapshot_uri_py_class() {
         .map(|i| i.name.clone())
         .collect();
     let shared_iids: HashSet<String> = HashSet::new();
-    let context = common::projection_context(
+    let mut context = common::projection_context(
         &all_classes,
         &all_interfaces,
         &known_types,
         &delegate_type_names,
     );
+    context.register_unsealed_classes(&all_classes);
 
     let mut generated: HashMap<String, String> = HashMap::new();
     for iface in &all_interfaces {
