@@ -100,21 +100,23 @@ with `using` or explicit `.dispose()` on the creating thread before Worker exit.
 
 Explicit WinRT (`enterRoApartment` / `roInitialize`) and Classic COM
 (`enterComApartment` / `initializeCom`) leases on the same thread share one
-WinRT lifetime. Leaving the **last** lease clears cached activation factories,
-disconnects remaining WinRT implementations, composition overrides and element
-factory callbacks, then releases WinRT handles created in that apartment before
+apartment lifetime. Leaving the **last** lease clears cached activation factories,
+disconnects Classic COM sinks, WinRT implementations, composition overrides and
+element factory callbacks, then releases WinRT and Classic COM handles before
 `RoUninitialize()` or `CoUninitialize()`. This includes unscoped handles and
 callback arguments. Match manual calls with `roUninitialize()` and
 `coUninitialize()` respectively. Handles do not become usable
 again when you re-enter. The registry is weak: it does not prevent earlier GC
 or replace explicit event unsubscription, `close()`, or lifetime scopes.
-Implicit MTA calls are unaffected. Classic COM objects are not drained;
-release them explicitly before leaving their apartment.
+This includes managed COM objects, owned raw COM references, IMalloc allocations
+and Automation containers created under an explicit lease. Pure Classic COM
+scalar values and implicit MTA calls are unaffected. Inner leases do not drain
+handles. Explicit release remains useful for earlier cleanup.
 
 Final teardown throws and leaves the lease active during a synchronous
 WinRT or COM sink callback, native argument conversion, a native borrow, or an active
 `withByteView` lease. Retry after the call returns. Await outstanding
-`invokeScheduled()`, `toPromise()` and `waitTerminal()` deliveries before
+Classic COM completions, `invokeScheduled()`, `toPromise()` and `waitTerminal()` deliveries before
 leaving. A terminal notification alone does not mean `toPromise()` has
 collected the result. For a cancelled operation that still holds native
 resources, await `waitTerminal()` before retrying.

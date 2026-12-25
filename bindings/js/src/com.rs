@@ -23,6 +23,7 @@ use windows::core::GUID;
 use windows::core::{IUnknown, Interface as _};
 
 use super::{com_raw::DynComRaw, DynWinRTType, DynWinRTValue, WinGUID, TABLE};
+use crate::apartment_owners::{ApartmentOwner, Storage};
 use crate::com_value::{NativePointerOwner, PointerProvenance};
 use crate::js_storage::{self, CallStorage, RetainedTypedBuffer, RetainedUint8Array};
 
@@ -47,6 +48,8 @@ impl<T> TestTransfer<T> {
 unsafe impl Send for TestTransfer<DynWinRTValue> {}
 #[cfg(test)]
 unsafe impl Send for TestTransfer<DynComStgMedium> {}
+#[cfg(test)]
+unsafe impl Send for TestTransfer<DynComDispatchParams> {}
 #[cfg(all(test, feature = "test-hooks"))]
 unsafe impl Send for TestTransfer<crate::DynWinRTArray> {}
 #[cfg(all(test, feature = "test-hooks"))]
@@ -65,6 +68,13 @@ thread_local! {
 struct ComSinkEnvironment {
   closed: Cell<bool>,
   sinks: RefCell<HashMap<u64, std::sync::Weak<dynwinrt::com::ComSinkControl>>>,
+}
+
+impl ApartmentOwner for dynwinrt::com::ComSinkControl {
+  fn disconnect(&self) -> napi::Result<()> {
+    self.disconnect();
+    Ok(())
+  }
 }
 
 fn com_sink_environment(env: Env) -> napi::Result<Rc<ComSinkEnvironment>> {
@@ -563,6 +573,8 @@ fn create_com_object_core(
     return Err(error);
   }
   value.set_com_sink_control(Some(control.clone()));
+  // Native aliases may outlive every JS view. Track the control itself.
+  crate::apartment_owners::register_shared(&control);
   sink_env
     .sinks
     .borrow_mut()
@@ -596,23 +608,10 @@ native_class! {
     env_key: usize,
     id: u64,
     owner_thread: ThreadId,
-    object: Option<IUnknown>,
+    object: DynWinRTValue,
     control: Arc<dynwinrt::com::ComSinkControl>,
   }
 }
-
-impl Drop for DynComSink {
-  fn drop(&mut self) {
-    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-      if let Some(object) = self.object.take() {
-        std::mem::forget(object);
-      }
-    }
-  }
-}
-
-unsafe impl Send for DynComSink {}
-unsafe impl Sync for DynComSink {}
 
 #[napi]
 impl DynComSink {
@@ -625,9 +624,8 @@ impl DynComSink {
     }
     let object = self
       .object
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?;
     let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(object));
     value.bind_current_com_apartment_in(env)?;
     value.set_com_sink_control(Some(self.control.clone()));
@@ -641,8 +639,7 @@ impl DynComSink {
         "DynComSink used from a different apartment thread",
       ));
     }
-    self.object = None;
-    Ok(())
+    self.object.release()
   }
 
   #[napi]
@@ -662,8 +659,7 @@ impl DynComSink {
     }
     self.control.disconnect();
     forget_com_sink(self.env_key, self.id);
-    self.object = None;
-    Ok(())
+    self.object.release()
   }
 
   #[napi(getter)]
@@ -1549,10 +1545,12 @@ pub(super) fn with_com_invocation_args<T>(
 struct ComInputGuard {
   pins: Vec<super::com_input::InputBindings>,
   bindings: Vec<crate::com_value::ComApartmentBinding>,
+  _call: crate::initialization::NativeCallGuard,
 }
 
 impl ComInputGuard {
   fn pin(env: Option<Env>, args: &[&DynWinRTValue]) -> napi::Result<Self> {
+    let call = crate::initialization::NativeCallGuard::enter();
     // Admit the whole batch before cloning even its first interface reference.
     for arg in args {
       arg.check_com_input_state_opt(env)?;
@@ -1563,6 +1561,7 @@ impl ComInputGuard {
         .filter_map(|arg| arg.pin_input_bindings())
         .collect::<napi::Result<Vec<_>>>()?,
       bindings: args.iter().filter_map(|arg| arg.com_binding()).collect(),
+      _call: call,
     })
   }
 
@@ -2210,6 +2209,7 @@ native_class! {
 }
 
 struct DispatchInvokeResultState {
+  owner_thread: ThreadId,
   released: bool,
   result: Option<DynWinRTValue>,
   excep_info: Option<DynWinRTValue>,
@@ -2217,36 +2217,37 @@ struct DispatchInvokeResultState {
 
 native_class! {
   pub struct DynComDispatchInvokeResult {
-    owner_thread: std::thread::ThreadId,
     hresult: i32,
-    state: std::cell::RefCell<DispatchInvokeResultState>,
+    state: Storage<RefCell<DispatchInvokeResultState>>,
     arg_err: Option<u32>,
     finalization_error: Option<String>,
   }
 }
 
-impl DynComDispatchInvokeResult {
-  fn ensure_owner_thread(&self) -> napi::Result<()> {
-    if std::thread::current().id() != self.owner_thread {
+impl ApartmentOwner for RefCell<DispatchInvokeResultState> {
+  fn check(&self) -> napi::Result<()> {
+    let state = self
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Active COM dispatch result borrow"))?;
+    if state.owner_thread != std::thread::current().id() {
       return Err(napi::Error::from_reason(
         "Apartment-bound DynComDispatchInvokeResult used from a different thread",
       ));
     }
     Ok(())
   }
-}
 
-impl Drop for DynComDispatchInvokeResult {
-  fn drop(&mut self) {
-    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-      let state = self.state.get_mut();
-      if let Some(result) = state.result.take() {
-        std::mem::forget(result);
-      }
-      if let Some(excep_info) = state.excep_info.take() {
-        std::mem::forget(excep_info);
-      }
-    }
+  fn release(&self) -> napi::Result<()> {
+    self.check()?;
+    let (result, excep_info) = {
+      let mut state = self.borrow_mut();
+      state.released = true;
+      (state.result.take(), state.excep_info.take())
+    };
+    // Both slots must be empty before either native release can reenter JS.
+    let result = result.map(|v| v.release()).transpose();
+    let info = excep_info.map(|v| v.release()).transpose();
+    result.and(info).map(|_| ())
   }
 }
 
@@ -2274,7 +2275,7 @@ impl DynComDispatchInvokeResult {
 
   #[napi]
   pub fn take_result(&self) -> napi::Result<Option<DynWinRTValue>> {
-    self.ensure_owner_thread()?;
+    self.state.check()?;
     let mut state = self.state.borrow_mut();
     if state.released {
       return Err(napi::Error::from_reason(
@@ -2286,7 +2287,7 @@ impl DynComDispatchInvokeResult {
 
   #[napi]
   pub fn take_excep_info(&self) -> napi::Result<Option<DynWinRTValue>> {
-    self.ensure_owner_thread()?;
+    self.state.check()?;
     let mut state = self.state.borrow_mut();
     if state.released {
       return Err(napi::Error::from_reason(
@@ -2298,30 +2299,7 @@ impl DynComDispatchInvokeResult {
 
   #[napi]
   pub fn release(&self) -> napi::Result<()> {
-    self.ensure_owner_thread()?;
-    // Drain both owned slots and drop the RefMut guard before releasing
-    // native COM payloads so synchronous IUnknown::Release() reentrancy into
-    // JS can inspect or dispose this result without aliasing or BorrowMutError.
-    let (result, excep_info) = {
-      let mut state = self.state.borrow_mut();
-      state.released = true;
-      (state.result.take(), state.excep_info.take())
-    };
-    let mut first_error = None;
-    if let Some(result) = result {
-      if let Err(error) = result.release() {
-        first_error.get_or_insert(error);
-      }
-    }
-    if let Some(excep_info) = excep_info {
-      if let Err(error) = excep_info.release() {
-        first_error.get_or_insert(error);
-      }
-    }
-    if let Some(error) = first_error {
-      return Err(error);
-    }
-    Ok(())
+    self.state.release()
   }
 
   #[napi]
@@ -2517,9 +2495,9 @@ impl DynComMethodHandle {
       .map_err(|error| com_error_in(*env, error))?;
       let (hresult, result, excep_info, arg_err, finalization_error) = result.into_parts();
       Ok(DynComDispatchInvokeResult {
-        owner_thread: std::thread::current().id(),
         hresult: hresult.0,
-        state: std::cell::RefCell::new(DispatchInvokeResultState {
+        state: Storage::new(RefCell::new(DispatchInvokeResultState {
+          owner_thread: std::thread::current().id(),
           released: false,
           result: result.map(|value| {
             method_output(
@@ -2534,7 +2512,7 @@ impl DynComMethodHandle {
               dynwinrt::com::PointerOutputKind::None,
             )
           }),
-        }),
+        })),
         arg_err,
         finalization_error: finalization_error.map(|error| error.message()),
       })
@@ -4094,7 +4072,7 @@ impl AutomationRetention {
   }
 
   fn variants(values: &[&DynComVariant]) -> Self {
-    Self::array(values.iter().map(|value| value.retention.clone()))
+    Self::array(values.iter().map(|value| value.owner.retention()))
   }
 
   fn element(&self, index: usize) -> &Self {
@@ -4137,11 +4115,103 @@ pub struct DynComDecimal {
   pub lo64: BigInt,
 }
 
-native_class! {
-  pub struct DynComVariant {
-    value: Option<dynwinrt::com::VariantValue>,
+// Detach the payload and its pins together. Native cleanup can reenter JS,
+// and must see a released slot while the subsystem is still retained.
+struct AutomationPayload<T> {
+  value: T,
+  inputs: super::com_input::InputBindings,
+  retention: AutomationRetention,
+}
+
+struct AutomationOwner<T> {
+  owner_thread: ThreadId,
+  payload: RefCell<Option<AutomationPayload<T>>>,
+}
+
+impl<T: 'static> AutomationOwner<T> {
+  fn new(
+    value: T,
     inputs: super::com_input::InputBindings,
     retention: AutomationRetention,
+  ) -> Storage<Self> {
+    Storage::new(Self {
+      owner_thread: std::thread::current().id(),
+      payload: RefCell::new(Some(AutomationPayload {
+        value,
+        inputs,
+        retention,
+      })),
+    })
+  }
+
+  fn value(&self, name: &str) -> napi::Result<std::cell::Ref<'_, T>> {
+    if self.owner_thread != std::thread::current().id() {
+      return Err(napi::Error::from_reason(format!(
+        "Apartment-bound {name} used from a different thread"
+      )));
+    }
+    let payload = std::cell::Ref::filter_map(self.payload.borrow(), Option::as_ref)
+      .map_err(|_| napi::Error::from_reason(format!("{name} has been released")))?;
+    payload.inputs.ensure_idle()?;
+    Ok(std::cell::Ref::map(payload, |p| &p.value))
+  }
+
+  fn retention(&self) -> AutomationRetention {
+    self
+      .payload
+      .borrow()
+      .as_ref()
+      .map(|p| p.retention.clone())
+      .unwrap_or_default()
+  }
+
+  fn set_retention(&self, retention: AutomationRetention) {
+    if let Some(payload) = self.payload.borrow_mut().as_mut() {
+      if payload.inputs.contains_interfaces() {
+        payload.retention = retention;
+      }
+    }
+  }
+
+  fn mutable(&self) -> napi::Result<std::cell::RefMut<'_, Option<AutomationPayload<T>>>> {
+    if self.owner_thread != std::thread::current().id() {
+      return Err(napi::Error::from_reason(
+        "COM Automation owner used from a different apartment thread",
+      ));
+    }
+    self
+      .payload
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Active COM Automation borrow"))
+  }
+}
+
+impl<T: 'static> ApartmentOwner for AutomationOwner<T> {
+  fn check(&self) -> napi::Result<()> {
+    if let Some(payload) = self.mutable()?.as_ref() {
+      payload.inputs.ensure_owner()?;
+    }
+    Ok(())
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    let payload = self.mutable()?.take();
+    drop(payload);
+    Ok(())
+  }
+}
+
+impl<T> Drop for AutomationOwner<T> {
+  fn drop(&mut self) {
+    if self.owner_thread != std::thread::current().id() || super::winui_dispatcher_loop_exited() {
+      std::mem::forget(self.payload.get_mut().take());
+    }
+  }
+}
+
+native_class! {
+  pub struct DynComVariant {
+    owner: Storage<AutomationOwner<dynwinrt::com::VariantValue>>,
   }
 }
 
@@ -4150,36 +4220,17 @@ impl DynComVariant {
     let inputs =
       super::com_input::InputBindings::capture(&dynwinrt::com::Value::Variant(value.clone()));
     Self {
-      value: Some(value),
-      inputs,
-      retention: AutomationRetention::default(),
+      owner: AutomationOwner::new(value, inputs, AutomationRetention::default()),
     }
   }
 
-  fn with_retention(mut self, retention: AutomationRetention) -> Self {
-    if self.inputs.contains_interfaces() {
-      self.retention = retention;
-    }
+  fn with_retention(self, retention: AutomationRetention) -> Self {
+    self.owner.set_retention(retention);
     self
   }
 
-  fn value(&self) -> napi::Result<&dynwinrt::com::VariantValue> {
-    self.inputs.ensure_idle()?;
-    self
-      .value
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("VARIANT has been released"))
-  }
-}
-
-impl Drop for DynComVariant {
-  fn drop(&mut self) {
-    if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
-      if let Some(value) = self.value.take() {
-        std::mem::forget(value);
-        std::mem::forget(std::mem::take(&mut self.retention));
-      }
-    }
+  fn value(&self) -> napi::Result<std::cell::Ref<'_, dynwinrt::com::VariantValue>> {
+    self.owner.value("VARIANT")
   }
 }
 
@@ -4335,8 +4386,8 @@ impl DynComVariant {
 
   #[napi(js_name = "safeArray")]
   pub fn safe_array_js(env: Env, value: &DynComSafeArray) -> napi::Result<Self> {
-    dynwinrt::com::VariantValue::from_safe_array(value.value()?)
-      .map(|array| Self::new(array).with_retention(value.retention.clone()))
+    dynwinrt::com::VariantValue::from_safe_array(&*value.value()?)
+      .map(|array| Self::new(array).with_retention(value.owner.retention()))
       .map_err(|error| com_error_in(env, error))
   }
 
@@ -4469,7 +4520,7 @@ impl DynComVariant {
     match self.variant_data(env)? {
       dynwinrt::com::VariantData::Unknown(value) | dynwinrt::com::VariantData::Dispatch(value) => {
         value
-          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.retention.pin.clone()))
+          .map(|v| apartment_bound_com_object_opt(Some(env), v, self.owner.retention().pin.clone()))
           .transpose()
       }
       _ => Err(napi::Error::from_reason(
@@ -4482,7 +4533,7 @@ impl DynComVariant {
   pub fn to_safe_array_js(&self, env: Env) -> napi::Result<DynComSafeArray> {
     match self.variant_data(env)? {
       dynwinrt::com::VariantData::SafeArray(value) => {
-        Ok(DynComSafeArray::new(value).with_retention(self.retention.clone()))
+        Ok(DynComSafeArray::new(value).with_retention(self.owner.retention()))
       }
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain a SAFEARRAY",
@@ -4492,11 +4543,7 @@ impl DynComVariant {
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
-    self.inputs.ensure_owner()?;
-    self.value = None;
-    self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = AutomationRetention::default();
-    Ok(())
+    self.owner.release()
   }
 
   #[napi]
@@ -4514,8 +4561,8 @@ impl DynComVariant {
   }
 
   fn safe_array(value: &DynComSafeArray) -> napi::Result<Self> {
-    dynwinrt::com::VariantValue::from_safe_array(value.value()?)
-      .map(|array| Self::new(array).with_retention(value.retention.clone()))
+    dynwinrt::com::VariantValue::from_safe_array(&*value.value()?)
+      .map(|array| Self::new(array).with_retention(value.owner.retention()))
       .map_err(com_error)
   }
 
@@ -4526,7 +4573,7 @@ impl DynComVariant {
   fn to_safe_array(&self) -> napi::Result<DynComSafeArray> {
     match self.value()?.data().map_err(com_error)? {
       dynwinrt::com::VariantData::SafeArray(value) => {
-        Ok(DynComSafeArray::new(value).with_retention(self.retention.clone()))
+        Ok(DynComSafeArray::new(value).with_retention(self.owner.retention()))
       }
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain a SAFEARRAY",
@@ -4551,10 +4598,7 @@ impl DynComVariant {
 
 native_class! {
   pub struct DynComDispatchParams {
-    owner_thread: std::thread::ThreadId,
-    value: Option<dynwinrt::com::DispatchParamsValue>,
-    inputs: super::com_input::InputBindings,
-    retention: AutomationRetention,
+    owner: Storage<AutomationOwner<dynwinrt::com::DispatchParamsValue>>,
   }
 }
 
@@ -4567,7 +4611,7 @@ impl DynComDispatchParams {
     let retention = AutomationRetention::variants(&arguments);
     let arguments = arguments
       .into_iter()
-      .map(DynComVariant::value)
+      .map(|value| value.value().map(|v| v.clone()))
       .collect::<napi::Result<Vec<_>>>()?;
     let named_dispids = named_dispids
       .unwrap_or_default()
@@ -4582,12 +4626,9 @@ impl DynComDispatchParams {
         .map(|value| value as i32)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    dynwinrt::com::DispatchParamsValue::new(
-      &arguments.into_iter().cloned().collect::<Vec<_>>(),
-      &named_dispids,
-    )
-    .map(|value| Self::from_value(value, retention))
-    .map_err(|error| com_error_opt(env, error))
+    dynwinrt::com::DispatchParamsValue::new(&arguments, &named_dispids)
+      .map(|value| Self::from_value(value, retention))
+      .map_err(|error| com_error_opt(env, error))
   }
 
   #[cfg(test)]
@@ -4600,42 +4641,14 @@ impl DynComDispatchParams {
       value.clone(),
     ));
     Self {
-      owner_thread: std::thread::current().id(),
-      value: Some(value),
-      inputs,
-      retention,
+      owner: AutomationOwner::new(value, inputs, retention),
     }
   }
 
-  fn value(&self) -> napi::Result<&dynwinrt::com::DispatchParamsValue> {
-    if std::thread::current().id() != self.owner_thread {
-      return Err(napi::Error::from_reason(
-        "Apartment-bound DISPPARAMS used from a different thread",
-      ));
-    }
-    self.inputs.ensure_idle()?;
-    self
-      .value
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("DISPPARAMS has been released"))
+  fn value(&self) -> napi::Result<std::cell::Ref<'_, dynwinrt::com::DispatchParamsValue>> {
+    self.owner.value("DISPPARAMS")
   }
 }
-
-impl Drop for DynComDispatchParams {
-  fn drop(&mut self) {
-    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-      if let Some(value) = self.value.take() {
-        std::mem::forget(value);
-        std::mem::forget(std::mem::take(&mut self.retention));
-      }
-    }
-  }
-}
-
-// Safety: every public operation rejects access away from the creating
-// apartment, and wrong-thread/shutdown destruction deliberately leaks.
-unsafe impl Send for DynComDispatchParams {}
-unsafe impl Sync for DynComDispatchParams {}
 
 #[napi]
 impl DynComDispatchParams {
@@ -4663,21 +4676,13 @@ impl DynComDispatchParams {
   pub fn clone_value(&self) -> napi::Result<Self> {
     Ok(Self::from_value(
       self.value()?.clone(),
-      self.retention.clone(),
+      self.owner.retention(),
     ))
   }
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
-    if std::thread::current().id() != self.owner_thread {
-      return Err(napi::Error::from_reason(
-        "Apartment-bound DISPPARAMS used from a different thread",
-      ));
-    }
-    self.value = None;
-    self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = AutomationRetention::default();
-    Ok(())
+    self.owner.release()
   }
 
   #[napi]
@@ -4890,9 +4895,7 @@ impl DynComFormatEtc {
 
 native_class! {
   pub struct DynComStgMedium {
-    value: Option<dynwinrt::com::StgMediumValue>,
-    inputs: super::com_input::InputBindings,
-    retention: AutomationRetention,
+    owner: Storage<AutomationOwner<dynwinrt::com::StgMediumValue>>,
   }
 }
 
@@ -4910,29 +4913,12 @@ impl DynComStgMedium {
       )
     };
     Self {
-      value: Some(value),
-      inputs,
-      retention,
+      owner: AutomationOwner::new(value, inputs, retention),
     }
   }
 
-  fn value(&self) -> napi::Result<&dynwinrt::com::StgMediumValue> {
-    self.inputs.ensure_idle()?;
-    self
-      .value
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("STGMEDIUM has been released"))
-  }
-}
-
-impl Drop for DynComStgMedium {
-  fn drop(&mut self) {
-    if self.inputs.is_apartment_bound()
-      && (!self.inputs.is_owner() || super::winui_dispatcher_loop_exited())
-    {
-      std::mem::forget(self.value.take());
-      std::mem::forget(std::mem::take(&mut self.retention));
-    }
+  fn value(&self) -> napi::Result<std::cell::Ref<'_, dynwinrt::com::StgMediumValue>> {
+    self.owner.value("STGMEDIUM")
   }
 }
 
@@ -5008,16 +4994,15 @@ impl DynComStgMedium {
       .value()?
       .to_stream()
       .map_err(|error| com_error_in(env, error))?;
-    apartment_bound_com_object_opt(Some(env), stream, self.retention.pin.clone())
+    apartment_bound_com_object_opt(Some(env), stream, self.owner.retention().pin.clone())
   }
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
-    self.inputs.ensure_idle()?;
-    self.value = None;
-    self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = AutomationRetention::default();
-    Ok(())
+    if let Some(payload) = self.owner.payload.borrow().as_ref() {
+      payload.inputs.ensure_idle()?;
+    }
+    self.owner.release()
   }
 
   #[napi]
@@ -5345,24 +5330,30 @@ impl DynComStatStg {
 
 native_class! {
   pub struct DynComAllocation {
-    owner_thread: std::thread::ThreadId,
-    allocator: Option<windows::Win32::System::Com::IMalloc>,
-    pointer: usize,
+    owner: Storage<AllocationOwner>,
   }
+}
+
+struct AllocationOwner {
+  owner_thread: ThreadId,
+  allocator: RefCell<Option<windows::Win32::System::Com::IMalloc>>,
+  pointer: Cell<usize>,
 }
 
 impl DynComAllocation {
   fn new(allocator: windows::Win32::System::Com::IMalloc, pointer: *mut std::ffi::c_void) -> Self {
     debug_assert!(!pointer.is_null());
     Self {
-      owner_thread: std::thread::current().id(),
-      allocator: Some(allocator),
-      pointer: pointer as usize,
+      owner: Storage::new(AllocationOwner {
+        owner_thread: std::thread::current().id(),
+        allocator: RefCell::new(Some(allocator)),
+        pointer: Cell::new(pointer as usize),
+      }),
     }
   }
 
   fn ensure_owner_thread(&self) -> napi::Result<()> {
-    if std::thread::current().id() == self.owner_thread {
+    if std::thread::current().id() == self.owner.owner_thread {
       Ok(())
     } else {
       Err(napi::Error::from_reason(
@@ -5378,7 +5369,9 @@ impl DynComAllocation {
   ) -> napi::Result<()> {
     self.ensure_owner_thread()?;
     let expected: IUnknown = self
+      .owner
       .allocator
+      .borrow()
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("IMalloc allocation has been released"))?
       .cast()
@@ -5391,7 +5384,7 @@ impl DynComAllocation {
         "IMalloc allocation belongs to a different allocator",
       ));
     }
-    if self.pointer == 0 {
+    if self.owner.pointer.get() == 0 {
       return Err(napi::Error::from_reason(
         "IMalloc allocation has been released",
       ));
@@ -5405,17 +5398,17 @@ impl DynComAllocation {
     allocator: &windows::Win32::System::Com::IMalloc,
   ) -> napi::Result<*mut std::ffi::c_void> {
     self.validate_allocator(env, allocator)?;
-    Ok(self.pointer as *mut std::ffi::c_void)
+    Ok(self.owner.pointer.get() as *mut std::ffi::c_void)
   }
 
   fn inspection_pointer(&self) -> napi::Result<*mut std::ffi::c_void> {
     self.ensure_owner_thread()?;
-    if self.pointer == 0 {
+    if self.owner.pointer.get() == 0 {
       return Err(napi::Error::from_reason(
         "IMalloc allocation has been released",
       ));
     }
-    Ok(self.pointer as *mut std::ffi::c_void)
+    Ok(self.owner.pointer.get() as *mut std::ffi::c_void)
   }
 
   fn take_pointer(
@@ -5424,33 +5417,44 @@ impl DynComAllocation {
     allocator: &windows::Win32::System::Com::IMalloc,
   ) -> napi::Result<*mut std::ffi::c_void> {
     self.validate_allocator(env, allocator)?;
-    let pointer = std::mem::replace(&mut self.pointer, 0);
-    self.allocator = None;
+    let pointer = self.owner.pointer.replace(0);
+    drop(self.owner.allocator.take());
     Ok(pointer as *mut std::ffi::c_void)
-  }
-
-  fn release_inner(&mut self) {
-    if self.pointer != 0 {
-      if let Some(allocator) = &self.allocator {
-        unsafe { allocator.Free(Some(self.pointer as *mut std::ffi::c_void)) };
-      }
-      self.pointer = 0;
-      self.allocator = None;
-    }
   }
 }
 
-impl Drop for DynComAllocation {
+impl ApartmentOwner for AllocationOwner {
+  fn check(&self) -> napi::Result<()> {
+    if self.owner_thread != std::thread::current().id() || self.allocator.try_borrow_mut().is_err()
+    {
+      return Err(napi::Error::from_reason(
+        "Cannot release borrowed or foreign IMalloc allocation",
+      ));
+    }
+    Ok(())
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    self.check()?;
+    let allocator = self.allocator.take();
+    let pointer = self.pointer.replace(0);
+    if let Some(allocator) = allocator {
+      unsafe { allocator.Free(Some(pointer as *mut std::ffi::c_void)) };
+    }
+    Ok(())
+  }
+}
+
+impl Drop for AllocationOwner {
   fn drop(&mut self) {
     if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
       // Never invoke an apartment-bound allocator from a foreign or shut-down thread.
-      self.pointer = 0;
       if let Some(allocator) = self.allocator.take() {
         std::mem::forget(allocator);
       }
       return;
     }
-    self.release_inner();
+    let _ = self.release();
   }
 }
 
@@ -5458,14 +5462,13 @@ impl Drop for DynComAllocation {
 impl DynComAllocation {
   #[napi(getter)]
   pub fn released(&self) -> bool {
-    self.pointer == 0
+    self.owner.pointer.get() == 0
   }
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
     self.ensure_owner_thread()?;
-    self.release_inner();
-    Ok(())
+    self.owner.release()
   }
 
   #[napi]
@@ -5599,9 +5602,7 @@ pub struct DynComSafeArrayBound {
 
 native_class! {
   pub struct DynComSafeArray {
-    value: Option<dynwinrt::com::SafeArrayValue>,
-    inputs: super::com_input::InputBindings,
-    retention: AutomationRetention,
+    owner: Storage<AutomationOwner<dynwinrt::com::SafeArrayValue>>,
   }
 }
 
@@ -5610,25 +5611,17 @@ impl DynComSafeArray {
     let inputs =
       super::com_input::InputBindings::capture(&dynwinrt::com::Value::SafeArray(value.clone()));
     Self {
-      value: Some(value),
-      inputs,
-      retention: AutomationRetention::default(),
+      owner: AutomationOwner::new(value, inputs, AutomationRetention::default()),
     }
   }
 
-  fn with_retention(mut self, retention: AutomationRetention) -> Self {
-    if self.inputs.contains_interfaces() {
-      self.retention = retention;
-    }
+  fn with_retention(self, retention: AutomationRetention) -> Self {
+    self.owner.set_retention(retention);
     self
   }
 
-  fn value(&self) -> napi::Result<&dynwinrt::com::SafeArrayValue> {
-    self.inputs.ensure_idle()?;
-    self
-      .value
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("SAFEARRAY has been released"))
+  fn value(&self) -> napi::Result<std::cell::Ref<'_, dynwinrt::com::SafeArrayValue>> {
+    self.owner.value("SAFEARRAY")
   }
 
   fn create(
@@ -5817,7 +5810,7 @@ impl DynComSafeArray {
       .map(|value| {
         value
           .value()
-          .cloned()
+          .map(|v| v.clone())
           .map(dynwinrt::com::SafeArrayElementValue::Variant)
       })
       .collect::<napi::Result<Vec<_>>>()?;
@@ -5858,7 +5851,11 @@ impl DynComSafeArray {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
           .map(|v| {
-            apartment_bound_com_object_opt(None, v, self.retention.element(index).pin.clone())
+            apartment_bound_com_object_opt(
+              None,
+              v,
+              self.owner.retention().element(index).pin.clone(),
+            )
           })
           .transpose(),
         _ => Err(napi::Error::from_reason(
@@ -5866,17 +5863,6 @@ impl DynComSafeArray {
         )),
       })
       .collect()
-  }
-}
-
-impl Drop for DynComSafeArray {
-  fn drop(&mut self) {
-    if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
-      if let Some(value) = self.value.take() {
-        std::mem::forget(value);
-        std::mem::forget(std::mem::take(&mut self.retention));
-      }
-    }
   }
 }
 
@@ -6282,7 +6268,11 @@ impl DynComSafeArray {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
         | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
           .map(|v| {
-            apartment_bound_com_object_opt(Some(env), v, self.retention.element(index).pin.clone())
+            apartment_bound_com_object_opt(
+              Some(env),
+              v,
+              self.owner.retention().element(index).pin.clone(),
+            )
           })
           .transpose(),
         _ => Err(napi::Error::from_reason(
@@ -6301,9 +6291,9 @@ impl DynComSafeArray {
       .into_iter()
       .enumerate()
       .map(|(index, value)| match value {
-        dynwinrt::com::SafeArrayElementValue::Variant(value) => {
-          Ok(DynComVariant::new(value).with_retention(self.retention.element(index).clone()))
-        }
+        dynwinrt::com::SafeArrayElementValue::Variant(value) => Ok(
+          DynComVariant::new(value).with_retention(self.owner.retention().element(index).clone()),
+        ),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_VARIANT",
         )),
@@ -6313,11 +6303,7 @@ impl DynComSafeArray {
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
-    self.inputs.ensure_owner()?;
-    self.value = None;
-    self.inputs = super::com_input::InputBindings::deferred();
-    self.retention = AutomationRetention::default();
-    Ok(())
+    self.owner.release()
   }
 
   #[napi]
@@ -6328,20 +6314,23 @@ impl DynComSafeArray {
 
 native_class! {
   pub struct DynComPropVariant {
-    value: Option<dynwinrt::com::PropVariantValue>,
+    owner: Storage<AutomationOwner<dynwinrt::com::PropVariantValue>>,
   }
 }
 
 impl DynComPropVariant {
   fn new(value: dynwinrt::com::PropVariantValue) -> Self {
-    Self { value: Some(value) }
+    Self {
+      owner: AutomationOwner::new(
+        value,
+        super::com_input::InputBindings::deferred(),
+        AutomationRetention::default(),
+      ),
+    }
   }
 
-  fn value(&self) -> napi::Result<&dynwinrt::com::PropVariantValue> {
-    self
-      .value
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("PROPVARIANT has been released"))
+  fn value(&self) -> napi::Result<std::cell::Ref<'_, dynwinrt::com::PropVariantValue>> {
+    self.owner.value("PROPVARIANT")
   }
 }
 
@@ -6831,13 +6820,13 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn release(&mut self) {
-    self.value = None;
+  pub fn release(&mut self) -> napi::Result<()> {
+    self.owner.release()
   }
 
   #[napi]
-  pub fn dispose(&mut self) {
-    self.release();
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -7534,12 +7523,11 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, vec![interface], callback, false)?;
-    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
       owner_thread: std::thread::current().id(),
-      object,
+      object: value,
       control: control.clone(),
     };
     let mut instance = match sink.into_instance(env) {
@@ -7567,12 +7555,11 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, interfaces, callback, true)?;
-    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
       owner_thread: std::thread::current().id(),
-      object,
+      object: value,
       control: control.clone(),
     };
     let mut instance = match sink.into_instance(env) {
@@ -8865,7 +8852,7 @@ impl DynCom {
   pub fn variant(value: &DynComVariant) -> napi::Result<DynWinRTValue> {
     Ok(retained_com_value(
       dynwinrt::com::Value::Variant(value.value()?.clone()),
-      value.retention.clone(),
+      value.owner.retention(),
     ))
   }
 
@@ -8873,7 +8860,7 @@ impl DynCom {
   pub fn safe_array(value: &DynComSafeArray) -> napi::Result<DynWinRTValue> {
     Ok(retained_com_value(
       dynwinrt::com::Value::SafeArray(value.value()?.clone()),
-      value.retention.clone(),
+      value.owner.retention(),
     ))
   }
 
@@ -8889,7 +8876,7 @@ impl DynCom {
   pub fn dispatch_params(value: &DynComDispatchParams) -> napi::Result<DynWinRTValue> {
     Ok(retained_com_value(
       dynwinrt::com::Value::DispatchParams(value.value()?.clone()),
-      value.retention.clone(),
+      value.owner.retention(),
     ))
   }
 
@@ -8905,7 +8892,7 @@ impl DynCom {
   pub fn stg_medium(value: &DynComStgMedium) -> napi::Result<DynWinRTValue> {
     Ok(retained_com_value(
       dynwinrt::com::Value::StgMedium(value.value()?.clone()),
-      value.retention.clone(),
+      value.owner.retention(),
     ))
   }
 
@@ -9503,7 +9490,7 @@ impl DynCom {
     let retention = AutomationRetention::variants(&values);
     let values = values
       .into_iter()
-      .map(|value| value.value().cloned())
+      .map(|value| value.value().map(|v| v.clone()))
       .collect::<napi::Result<Vec<_>>>()?;
     dynwinrt::com::ComBufferValue::variant_array(values)
       .map(|value| retained_com_value(dynwinrt::com::Value::Buffer(value), retention))
@@ -9522,20 +9509,43 @@ mod tests {
   use crate::com_value::AutomationValue;
   use std::ffi::c_void;
 
+  fn enter() -> DynComApartment {
+    let lease = dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+      .unwrap()
+      .into_explicit();
+    crate::initialization::record_managed_apartment_enter();
+    DynComApartment {
+      apartment_type: COM_APARTMENT_MTA,
+      owner_thread: std::thread::current().id(),
+      lease: Some(lease),
+    }
+  }
+
+  #[test]
+  fn automation_borrow_blocks_the_whole_drain_until_retry() {
+    let outside = DynComVariant::empty();
+    let mut apartment = enter();
+    let variant = DynComVariant::empty();
+    let borrow = variant.value().unwrap();
+    let allocator = co_get_malloc_impl(None).unwrap();
+    let malloc = malloc_allocator(None, &allocator).unwrap();
+    let pointer = unsafe { malloc.Alloc(16) };
+    assert!(!pointer.is_null());
+    let allocation = DynComAllocation::new(malloc, pointer);
+    let error = apartment.dispose_with(com_error).unwrap_err();
+    assert!(error.reason.contains("Automation borrow"));
+    assert!(!allocation.released());
+    assert!(!allocator.is_null());
+    drop(borrow);
+    apartment.dispose_with(com_error).unwrap();
+    assert!(allocation.released());
+    assert!(allocator.is_null());
+    assert!(variant.value().is_err());
+    assert!(outside.value().is_ok());
+  }
+
   #[test]
   fn wrong_thread_dispose_preserves_both_apartments() {
-    fn enter() -> DynComApartment {
-      let lease = dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
-        .unwrap()
-        .into_explicit();
-      crate::initialization::record_managed_apartment_enter();
-      DynComApartment {
-        apartment_type: COM_APARTMENT_MTA,
-        owner_thread: std::thread::current().id(),
-        lease: Some(lease),
-      }
-    }
-
     let mut foreign = enter();
     let mut owner = std::thread::spawn(move || {
       let mut local = enter();
@@ -9984,8 +9994,8 @@ mod tests {
     assert!(DynComDispatchParams::new(vec![&first], Some(vec![1.5])).is_err());
     assert!(DynComDispatchParams::new(vec![&first], Some(vec![i32::MAX as f64 + 1.0])).is_err());
 
-    let cross_thread = clone.clone_value().unwrap();
-    let error = std::thread::spawn(move || cross_thread.argument_count().unwrap_err())
+    let cross_thread = TestTransfer(clone.clone_value().unwrap());
+    let error = std::thread::spawn(move || cross_thread.take().argument_count().unwrap_err())
       .join()
       .unwrap();
     assert!(error.reason.contains("different thread"));
@@ -10809,16 +10819,16 @@ mod tests {
     assert_eq!(destroyed.load(Ordering::SeqCst), 0);
 
     let invoke_result = Rc::new(DynComDispatchInvokeResult {
-      owner_thread: std::thread::current().id(),
       hresult: 0,
-      state: RefCell::new(DispatchInvokeResultState {
+      state: Storage::new(RefCell::new(DispatchInvokeResultState {
+        owner_thread: std::thread::current().id(),
         released: false,
         result: Some(DynWinRTValue::from_com_value(
           dynwinrt::com::Value::Variant(variant),
           dynwinrt::com::PointerOutputKind::None,
         )),
         excep_info: None,
-      }),
+      })),
       arg_err: None,
       finalization_error: None,
     });

@@ -81,13 +81,35 @@ pub(super) struct RawComReference {
   value: Mutex<Option<Arc<RawComSlot>>>,
 }
 
+impl crate::apartment_owners::ApartmentOwner for RawComReference {
+  fn check(&self) -> napi::Result<()> {
+    self.ensure_owner_thread()?;
+    if self
+      .lock_value()?
+      .as_ref()
+      .is_some_and(|slot| Arc::strong_count(slot) > 1)
+    {
+      return Err(napi::Error::from_reason(
+        "Cannot leave during an active raw COM borrow",
+      ));
+    }
+    Ok(())
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    self.release()
+  }
+}
+
 impl RawComReference {
   fn new(value: IUnknown) -> Arc<Self> {
     let owner_thread = std::thread::current().id();
-    Arc::new(Self {
+    let owner = Arc::new(Self {
       owner_thread,
       value: Mutex::new(Some(RawComSlot::new(owner_thread, value))),
-    })
+    });
+    crate::apartment_owners::register_shared(&owner);
+    owner
   }
 
   fn ensure_owner_thread(&self) -> napi::Result<()> {

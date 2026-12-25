@@ -209,7 +209,7 @@ retryable explicit cleanup and Automation destruction remain COM-local.
 
 Explicit WinRT and Classic COM leases share a per-thread depth and generation,
 with separate counts for matching manual uninitialization calls. The shared
-registry keeps weak references to native WinRT owners, not JS objects.
+registry keeps weak references to native WinRT and Classic COM owners, not JS objects.
 Mutable reference-bearing structs can join on a
 setter even if created before the first lease. The last lease checks native
 call and callback depth, borrows, byte-view slots and pending deliveries,
@@ -221,7 +221,14 @@ The dispatcher retains a delivery token through `GetResults` and result
 conversion. Scheduled calls retain one through dispatch and cleanup. Both
 retire their native owners and tokens before invoking JS Promise resolvers,
 which can synchronously run a continuation that leaves the apartment.
-Classic COM constructors bypass this registry even when both leases coexist.
+Classic COM registers interface values, owned COM/BSTR/CoTaskMem outputs,
+IMalloc allocations, Automation containers and raw COM references only during
+explicit leases. Pure COM scalars stay inline. Sink controls register independently
+of their JS views so even native-retained sinks disconnect before object release.
+Automation cleanup detaches the payload and its pins before native destruction.
+Pending COM deliveries block final exit through result collection and resolver
+capture. Inner exits and implicit MTA calls do not drain owners. The final drain
+precedes either `CoUninitialize()` or `RoUninitialize()`.
 
 Win32 byte/string pointers use `win32_storage::PointerStorage` directly, without
 a WinRT/COM value carrier. `RetainedNativePointer` distinguishes that storage
@@ -237,7 +244,7 @@ call plans retain their existing `Arc` ownership and synchronization.
 
 | Modules | Responsibility |
 |---|---|
-| `initialization.rs`, `apartment_owners.rs` | Shared COM/WinRT lease depth and WinRT owner teardown, WinAppSDK initialization and thread-local WinUI loop state. |
+| `initialization.rs`, `apartment_owners.rs` | Shared COM/WinRT lease depth and owner teardown, WinAppSDK initialization and thread-local WinUI loop state. |
 | `winrt_types.rs`, `winrt_methods.rs` | The single lazy metadata table, type/signature wrappers, method invocation and fast getters. |
 | `value.rs`, `winrt_array.rs`, `winrt_struct.rs`, `property_value.rs` | Existing WinRT value, container and explicit property-value conversions. |
 | `com_value.rs`, `com_input.rs` | COM carrier state, ownership and apartment/input lifetime checks. |

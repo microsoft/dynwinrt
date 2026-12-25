@@ -316,6 +316,18 @@ if (scenario === 'render-smoke') {
     )
   }
   assert.equal(stats().startCalls, 0)
+  configure('held')
+  const live = native.DynCom.coGetMalloc()
+  const pending = activateAudioInterfaceAsync(path, IAudioClient)
+  assert.throws(() => native.coUninitialize(), /Classic COM completion delivery is pending/)
+  assert.equal(live.isNull(), false)
+  native.comCompletionTestRelease()
+  const delivered = await pending
+  assert.equal(delivered.getBufferSize(), 384)
+  native.coUninitialize()
+  assert.equal(live.isNull(), true)
+  assert.equal(delivered._obj.isNull(), true)
+  await clean(1)
 } else if (scenario === 'bounds') {
   native.initializeCom(1)
   configure('held')

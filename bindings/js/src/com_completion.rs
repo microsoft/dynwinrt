@@ -127,6 +127,7 @@ enum ResolverPhase {
 }
 
 struct ResolverState {
+  delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   env: sys::napi_env,
   resource_ref: sys::napi_ref,
   async_context: sys::napi_async_context,
@@ -324,6 +325,7 @@ unsafe extern "C" fn then_capture_callback(
         ResolverPhase::WaitingForCapture {
           pending: Some(outcome),
         } => {
+          state.delivery.take();
           let state_env = std::mem::replace(&mut state.env, ptr::null_mut());
           let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
           let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
@@ -429,6 +431,7 @@ impl OwnedPromiseResolver {
     env: sys::napi_env,
     token: u64,
     promise_factory_ref: sys::napi_ref,
+    delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
   ) -> napi::Result<(sys::napi_value, Self)> {
     let mut resource = ptr::null_mut();
     status("Create native completion async resource", unsafe {
@@ -440,6 +443,7 @@ impl OwnedPromiseResolver {
     })?;
 
     let state = Rc::new(RefCell::new(ResolverState {
+      delivery,
       env,
       resource_ref,
       async_context: ptr::null_mut(),
@@ -577,6 +581,7 @@ impl OwnedPromiseResolver {
           resolve_ref,
           reject_ref,
         } => {
+          state.delivery.take();
           state.env = ptr::null_mut();
           let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
           let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
@@ -794,7 +799,7 @@ fn parse_contract(descriptor: &str) -> napi::Result<OneShotContract> {
 }
 
 struct PendingCompletion {
-  resolver: OwnedPromiseResolver,
+  resolver: Option<OwnedPromiseResolver>,
   signal: Arc<CompletionSignal>,
   operation: OwnerOperation,
   _handler: NativeSignalSink,
@@ -1003,7 +1008,7 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       // installing its native finalizer. Keep the owned COM result in Rust
       // until an empty, finalizer-backed JS value has actually been created.
       let value = unsafe {
-        DynWinRTValue::to_napi_value(env, DynWinRTValue::classic(dynwinrt::WinRTValue::Null))
+        DynWinRTValue::to_napi_value(env, DynWinRTValue::new(dynwinrt::WinRTValue::Null))
       }
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       unsafe {
@@ -1015,9 +1020,12 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       Ok(value)
     });
+  // Promise continuations may leave the apartment synchronously.
+  let mut resolver = pending.resolver.take().expect("pending resolver");
+  drop(pending);
   match result {
-    Ok(value) => pending.resolver.resolve(value),
-    Err(error) => pending.resolver.reject_error(error),
+    Ok(value) => resolver.resolve(value),
+    Err(error) => resolver.reject_error(error),
   }
 }
 
@@ -1030,7 +1038,9 @@ fn finalized(token: u64, env: sys::napi_env) {
       "dispatch",
       "Native completion dispatcher closed before delivery",
     );
-    if let Err(error) = pending.resolver.reject_error(error) {
+    let mut resolver = pending.resolver.take().expect("pending resolver");
+    drop(pending);
+    if let Err(error) = resolver.reject_error(error) {
       dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] native completion finalization failed: {error}"
       );
@@ -1044,6 +1054,7 @@ pub(crate) fn start_with_plan<'env>(
   path: &str,
   target: GUID,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
+  let delivery = crate::apartment_owners::PendingDelivery::start("Classic COM completion delivery");
   let promise_factory_ref = ensure_owner_environment(env)?;
   let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
   // Reserve before entering COM or creating the Promise (which triggers
@@ -1055,7 +1066,7 @@ pub(crate) fn start_with_plan<'env>(
     Some(Box::new(move |env| finalized(token, env))),
   )?;
   let (promise, mut resolver) =
-    OwnedPromiseResolver::create(env.raw(), token, promise_factory_ref)?;
+    OwnedPromiseResolver::create(env.raw(), token, promise_factory_ref, delivery)?;
   let signal = CompletionSignal::new(move || {
     let result = tsfn.call(token);
     if result != Status::Ok && result != Status::Closing {
@@ -1074,7 +1085,7 @@ pub(crate) fn start_with_plan<'env>(
   match started {
     Ok((handler, operation)) => {
       reservation.publish(PendingCompletion {
-        resolver,
+        resolver: Some(resolver),
         signal: signal.clone(),
         operation,
         _handler: handler,
