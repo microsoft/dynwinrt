@@ -1232,6 +1232,12 @@ pub(crate) fn generate_class_with_plan<'a>(
     }
     out.push('\n');
     emit_type_checking_imports(&mut out, type_checking_imports);
+    super::emit_return_resolvers(
+        &mut out,
+        context,
+        &used,
+        class.all_interfaces().flat_map(|i| &i.methods),
+    );
     out.push_str(&body);
     out
 }

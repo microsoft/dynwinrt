@@ -332,6 +332,12 @@ def test_fast_getters_setters_typed_invokes_and_on_iid_against_real_winrt():
         assert uri_t.method(19).get_i32(u1) == 8080
         assert uri_t.method(20).get_bool(u1) is False
         assert not uri_t.method(15).get_obj(u1).is_null()
+        with projected_lifetime_scope():
+            parsed = uri_t.method(15).get_obj_or_none(u1)
+            assert parsed is not None and not parsed.is_null()
+        assert parsed.is_released()
+        with pytest.raises(RuntimeError, match="released"):
+            uri_t.method(15).get_obj_or_none(parsed)
         assert uri_t.method(21).invoke_obj_to_bool(u1, u2) is True
         assert uri_t.method(21).invoke_obj_to_bool(u1, u3) is False
         assert (
@@ -407,6 +413,8 @@ def test_fast_getters_setters_typed_invokes_and_on_iid_against_real_winrt():
             )
 
         assert bind(6).get_obj().is_null()
+        assert bind(6).get_obj_or_none() is None
+        assert pv_statics_t.method(6).get_obj_or_none(pv_fac) is None
         assert dw.unbox_object(bind(10).invoke_i32(-42)) == -42
         assert dw.unbox_object(bind(11).invoke_u32(3_000_000_000)) == 3_000_000_000
         assert dw.unbox_object(bind(15).invoke_f64(3.25)) == 3.25
@@ -1027,6 +1035,19 @@ def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
             "Windows.Foundation.Uri", IID_IURI_FACTORY
         )
         raw1 = uri_fac_t.method(6).invoke_hstring(fac, "https://example.com/exact")
+        views = []
+
+        class _RejectView:
+            def __setattr__(self, name, value):
+                if name == "_collection_obj":
+                    views.append(value)
+                    raise ValueError("rejected view")
+                super().__setattr__(name, value)
+
+        with pytest.raises(ValueError, match="rejected view"):
+            _dynwinrt_projected_from_native_exact(_RejectView, raw1, collection_iid=IID_IURI)
+        assert views[0].is_released() and not raw1.is_released()
+
         w1 = _dynwinrt_projected_from_native_exact(_ExactUri, raw1, closable=True)
         assert isinstance(w1, _ExactUri)
         assert w1._obj is raw1
@@ -1085,6 +1106,7 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
                 _f64: float = m.get_f64(obj)
                 _b: bool = m.get_bool(obj)
                 _o: DynWinRTValue = m.get_obj(obj)
+                _maybe: DynWinRTValue | None = m.get_obj_or_none(obj)
 
                 _s2: str = m.get_string_on_iid(obj, iid)
                 _i32_2: int = m.get_i32_on_iid(obj, iid)
@@ -1114,6 +1136,7 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
                 _b3: bool = m.invoke_obj_to_bool(obj, obj)
                 _fac: DynWinRTValue = DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", iid)
                 bound = m.bind_factory("Windows.Foundation.Uri", iid)
+                _maybe_bound: DynWinRTValue | None = bound.get_obj_or_none()
                 _raw: DynWinRTValue = bound.invoke_hstring("https://example.com")
                 _text: str = bound.invoke_hstring_to_str("a b")
             """
@@ -1131,6 +1154,8 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
                 m.get_string_on_iid(obj, "not-a-guid")
                 m.invoke_2_hstring(obj, "only-one")
                 m.bind_factory("Windows.Foundation.Uri", iid).get_obj(obj)
+                _required: DynWinRTValue = m.get_obj_or_none(obj)
+                _required_bound: DynWinRTValue = m.bind_factory("Windows.Foundation.Uri", iid).get_obj_or_none()
                 DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", "not-a-guid")
             """
         ),
@@ -1170,7 +1195,7 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
         timeout=60,
     )
     assert neg_mypy.returncode == 1, neg_mypy.stdout + neg_mypy.stderr
-    assert neg_mypy.stdout.count("error:") == 5, neg_mypy.stdout
+    assert neg_mypy.stdout.count("error:") == 7, neg_mypy.stdout
 
     pyright_bin = Path(sys.executable).with_name("pyright.exe")
     pyright_cmd = str(pyright_bin) if pyright_bin.is_file() else shutil.which("pyright")
@@ -1190,4 +1215,4 @@ def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
             timeout=60,
         )
         assert neg_pyright.returncode == 1, neg_pyright.stdout + neg_pyright.stderr
-        assert "5 errors" in neg_pyright.stdout, neg_pyright.stdout
+        assert "7 errors" in neg_pyright.stdout, neg_pyright.stdout

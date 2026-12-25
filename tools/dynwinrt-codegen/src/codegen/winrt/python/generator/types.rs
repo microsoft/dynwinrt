@@ -994,6 +994,12 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     }
     out.push('\n');
     emit_type_checking_imports(&mut out, type_checking_imports);
+    super::emit_return_resolvers(
+        &mut out,
+        context,
+        &used,
+        instance_ifaces.iter().flat_map(|i| &i.methods),
+    );
     out.push_str(&body);
     out
 }
