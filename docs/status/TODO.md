@@ -1,6 +1,6 @@
 # dynwinrt — TODO / Roadmap
 
-Living document as of `v0.1.0-preview.27` (`6fb2ff11`). Newest items first
+Living document as of `3199b7d8`. Newest items first
 in each section. Remove shipped items after one release cycle.
 
 ## P0 — Release blockers
@@ -13,10 +13,7 @@ _No open items tracked here._
 
 ## P2 — Feature completeness
 
-- [ ] **WinRT struct auto-marshaling.** Extend whole-struct conversion to Python.
-      JS supports ad hoc schemas via `fromFields`, `toFields`, `toStructFields`
-      and direct `invoke`/`invokeAll` inputs. Generated JS keeps per-field
-      lifetime scopes for structs containing object references.
+_No open items tracked here._
 
 ## P3 — Developer experience & performance
 
@@ -28,6 +25,16 @@ _No open items tracked here._
       ARM64 WinUI validation, live-object diagnostics, and internal distribution.
 
 ## Completed
+
+### Wave 18
+
+- [x] **WinRT struct auto-marshaling.** JS packs or reads a whole struct in one
+      native call with `fromFields`, `toFields` or `toStructFields`. `invoke` and
+      `invokeAll` accept field arrays or matching structs. Generated JS passes
+      arrays for plain-data structs and keeps lifetime scopes for reference fields.
+      Python provides `from_fields`, `to_fields` and `to_struct_fields`.
+      `invoke` accepts tuples or matching structs directly. Generated Python
+      methods and factories pass field tuples and check struct identity on read.
 
 ### Preview.27 highlights
 
