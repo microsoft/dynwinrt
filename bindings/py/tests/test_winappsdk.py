@@ -4,6 +4,7 @@
 import copy
 import hashlib
 import importlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -412,6 +413,82 @@ def test_real_native_bootstrap_parameter_validation_and_idempotent_shutdown(monk
         dynwinrt.init_winappsdk(1, 8, options=-1)
     with pytest.raises(OSError, match="NUL"):
         dynwinrt.init_winappsdk(1, 8, version_tag="bad\0tag")
+
+
+@pytest.fixture
+def live_bootstrap(monkeypatch):
+    dll = os.environ.get("DYNWINRT_TEST_BOOTSTRAP_1_8")
+    if not dll:
+        pytest.skip("Set DYNWINRT_TEST_BOOTSTRAP_1_8 to a matching Bootstrap DLL")
+    monkeypatch.delenv(ENVIRONMENT, raising=False)
+    with dynwinrt.RoApartment():
+        try:
+            yield Path(dll)
+        finally:
+            dynwinrt.shutdown_winappsdk()
+
+
+def test_matching_bootstrap_leases_and_conflicts(live_bootstrap, tmp_path):
+    same = tmp_path / DLL
+    same.write_bytes(live_bootstrap.read_bytes())
+    other = tmp_path / "other.dll"
+    other.write_bytes(b"different selection; must not load")
+    with dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=live_bootstrap) as outer:
+        pri = outer.resource_pri_path()
+        assert Path(pri).is_file()
+        with dynwinrt.init_winappsdk(1, 8, version_tag="", min_version="0.0.0.0") as inner:
+            assert inner.resource_pri_path() == pri
+            with dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=same) as copied:
+                assert copied.resource_pri_path() == pri
+        inner.shutdown()
+        assert inner.is_shutdown
+        with pytest.raises(RuntimeError, match="shut down"):
+            inner.resource_pri_path()
+        for major, minor, kwargs, field in [
+            (2, 8, {}, "major"),
+            (1, 7, {}, "minor"),
+            (1, 8, {"version_tag": "preview"}, "version_tag"),
+            (1, 8, {"min_version": (0, 0, 0, 1)}, "min_version"),
+            (1, 8, {"options": 16}, "options"),
+            (1, 8, {"bootstrap_dll_path": other}, "bootstrap_dll_path"),
+        ]:
+            with pytest.raises(ValueError, match=rf"{field}.*shutdown_winappsdk"):
+                dynwinrt.init_winappsdk(major, minor, **kwargs)
+            assert outer.resource_pri_path() == pri
+    assert outer.is_shutdown
+    with pytest.raises(OSError, match="bootstrap DLL path is required"):
+        dynwinrt.init_winappsdk(1, 8)
+
+
+def test_discarded_bootstrap_and_global_shutdown(live_bootstrap, monkeypatch):
+    monkeypatch.setenv(ENVIRONMENT, str(live_bootstrap))
+    dynwinrt.init_winappsdk(1, 8)
+    monkeypatch.delenv(ENVIRONMENT)
+    with dynwinrt.init_winappsdk(1, 8) as scoped:
+        pri = scoped.resource_pri_path()
+    assert dynwinrt.get_winappsdk_resource_pri_path() == pri
+    stale = dynwinrt.init_winappsdk(1, 8)
+    with pytest.raises(ValueError, match="bootstrap_dll_path"):
+        dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=live_bootstrap)
+    dynwinrt.shutdown_winappsdk()
+    dynwinrt.shutdown_winappsdk()
+    assert stale.is_shutdown
+    with pytest.raises(RuntimeError, match="shut down"):
+        stale.resource_pri_path()
+    with dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=live_bootstrap) as current:
+        stale.shutdown()
+        assert current.resource_pri_path() == pri
+
+
+def test_switch_bootstrap_version_after_shutdown(live_bootstrap):
+    previous = os.environ.get("DYNWINRT_TEST_BOOTSTRAP_1_7")
+    if not previous:
+        pytest.skip("Set DYNWINRT_TEST_BOOTSTRAP_1_7 to a matching Bootstrap DLL")
+    old = dynwinrt.init_winappsdk(1, 8, bootstrap_dll_path=live_bootstrap)
+    dynwinrt.shutdown_winappsdk()
+    with dynwinrt.init_winappsdk(1, 7, bootstrap_dll_path=previous) as current:
+        old.shutdown()
+        assert Path(current.resource_pri_path()).is_file()
 
 
 @pytest.fixture

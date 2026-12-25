@@ -24,6 +24,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString, PyTuple};
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
@@ -701,31 +702,141 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct WinAppSdkRequestKey {
+    major: u32,
+    minor: u32,
+    version_tag: Option<String>,
+    min_version: u64,
+    options: u32,
+    bootstrap_dll_digest: Option<[u8; 32]>,
+}
+
+struct GlobalWinAppSdkState<T> {
+    request: WinAppSdkRequestKey,
+    active_leases: usize,
+    context: Arc<T>,
+}
+
+impl<T> GlobalWinAppSdkState<T> {
+    fn acquire(&mut self, request: &WinAppSdkRequestKey) -> PyResult<Arc<T>> {
+        let active = &self.request;
+        let conflict = if active.major != request.major || active.minor != request.minor {
+            "version (major/minor)"
+        } else if active.version_tag != request.version_tag {
+            "version_tag"
+        } else if active.min_version != request.min_version {
+            "min_version"
+        } else if active.options != request.options {
+            "options"
+        } else if request.bootstrap_dll_digest.is_some()
+            && active.bootstrap_dll_digest != request.bootstrap_dll_digest
+        {
+            "bootstrap_dll_path (Bootstrap DLL selection)"
+        } else {
+            self.active_leases += 1;
+            return Ok(self.context.clone());
+        };
+        Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Windows App SDK is already initialized with a different {conflict}; call shutdown_winappsdk() first"
+        )))
+    }
+}
+
+struct GlobalWinAppSdk<T>(Mutex<Option<GlobalWinAppSdkState<T>>>);
+
+impl<T> GlobalWinAppSdk<T> {
+    fn acquire(
+        &self,
+        request: WinAppSdkRequestKey,
+        initialize: impl FnOnce(&WinAppSdkRequestKey) -> PyResult<T>,
+        shutdown: impl FnOnce(&T) -> PyResult<()>,
+    ) -> PyResult<Arc<T>> {
+        if let Some(active) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            return active.acquire(&request);
+        }
+
+        // Loader calls and cache releases may reenter; never hold the slot across them.
+        let initialized = initialize(&request)?;
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_mut() {
+            let result = active.acquire(&request);
+            drop(slot);
+            shutdown(&initialized)?;
+            return result;
+        }
+        let context = Arc::new(initialized);
+        *slot = Some(GlobalWinAppSdkState {
+            request,
+            active_leases: 1,
+            context: context.clone(),
+        });
+        Ok(context)
+    }
+
+    fn release(&self, lease: Option<&Arc<T>>) -> Option<Arc<T>> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lease) = lease {
+            let active = slot.as_mut()?;
+            // Stale handles must not release a later initialization, even with the same key.
+            if !Arc::ptr_eq(lease, &active.context) {
+                return None;
+            }
+            active.active_leases -= 1;
+            if active.active_leases != 0 {
+                return None;
+            }
+        }
+        slot.take().map(|active| active.context)
+    }
+}
+
+static WINAPP_SDK: GlobalWinAppSdk<dynwinrt::WinAppSdkContext> = GlobalWinAppSdk(Mutex::new(None));
+
+fn shutdown_bootstrap(py: Python<'_>, context: &dynwinrt::WinAppSdkContext) -> PyResult<()> {
+    clear_activation_factory_cache_detached(Some(py));
+    py.detach(|| context.shutdown()).map_err(map_windows_error)
+}
+
+// A discarded handle leaves its lease active until module-level shutdown.
 #[pyclass(frozen)]
-pub struct WinAppSDKContext(pub(crate) dynwinrt::WinAppSdkContext);
+pub struct WinAppSDKContext {
+    context: Arc<dynwinrt::WinAppSdkContext>,
+    released: AtomicBool,
+}
 
 #[pymethods]
 impl WinAppSDKContext {
     /// Return the framework resources.pri path selected by init_winappsdk.
     fn resource_pri_path(&self) -> PyResult<String> {
-        self.0.resource_pri_path().map_err(map_windows_error)
+        if self.is_shutdown() {
+            return Err(PyRuntimeError::new_err(
+                "Windows App SDK bootstrap context has been shut down",
+            ));
+        }
+        self.context.resource_pri_path().map_err(map_windows_error)
     }
 
     /// Return whether this bootstrap context lease has been shut down.
     #[getter]
     fn is_shutdown(&self) -> bool {
-        self.0.is_shutdown()
+        self.released.load(Ordering::Acquire) || self.context.is_shutdown()
     }
 
-    /// Explicitly shut down this Windows App SDK bootstrap lease via `MddBootstrapShutdown()`.
+    /// Release this lease, shutting down Bootstrap only on the last release.
     ///
     /// Idempotent: subsequent calls on the same context are no-ops.
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| self.0.shutdown()).map_err(map_windows_error)
+        if !self.released.swap(true, Ordering::AcqRel)
+            && let Some(context) = WINAPP_SDK.release(Some(&self.context))
+        {
+            shutdown_bootstrap(py, &context)?;
+        }
+        Ok(())
     }
 
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
-        if slf.borrow(py).0.is_shutdown() {
+        if slf.borrow(py).is_shutdown() {
             return Err(PyRuntimeError::new_err(
                 "Windows App SDK bootstrap context has already been shut down",
             ));
@@ -740,7 +851,7 @@ impl WinAppSDKContext {
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        py.detach(|| self.0.shutdown()).map_err(map_windows_error)?;
+        self.shutdown(py)?;
         Ok(false)
     }
 }
@@ -1912,27 +2023,60 @@ pub fn init_winappsdk(
         Some(value) if !value.is_none() => parse_winappsdk_options(value)?,
         _ => dynwinrt::WinAppSdkInitializeOptions::NONE,
     };
-    py.detach(move || {
-        dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
-            major_version: major,
-            minor_version: minor,
-            build_version: 0,
-            revision_version: 0,
-            version_tag,
-            min_version,
-            options: options_flags,
-            bootstrap_dll_path,
-        })
+    let (bootstrap_dll_path, bootstrap_dll_digest) = py.detach(move || -> std::io::Result<_> {
+        let Some(path) = bootstrap_dll_path else {
+            return Ok((None, None));
+        };
+        let path = std::fs::canonicalize(path)?;
+        let mut file = std::fs::File::open(&path)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        Ok((
+            Some(path.to_string_lossy().into_owned()),
+            Some(digest.finalize().into()),
+        ))
+    })?;
+    let request = WinAppSdkRequestKey {
+        major,
+        minor,
+        version_tag: version_tag.filter(|tag| !tag.is_empty()),
+        min_version: min_version.unwrap_or(0),
+        options: options_flags,
+        bootstrap_dll_digest,
+    };
+    let context = WINAPP_SDK.acquire(
+        request,
+        |request| {
+            py.detach(move || {
+                dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
+                    major_version: request.major,
+                    minor_version: request.minor,
+                    version_tag: request.version_tag.clone(),
+                    min_version: Some(request.min_version),
+                    options: request.options,
+                    bootstrap_dll_path,
+                    ..Default::default()
+                })
+            })
+            .map_err(map_windows_error)
+        },
+        |context| shutdown_bootstrap(py, context),
+    )?;
+    Ok(WinAppSDKContext {
+        context,
+        released: AtomicBool::new(false),
     })
-    .map(WinAppSDKContext)
-    .map_err(map_windows_error)
 }
 
-/// Balance one active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`.
+/// Shut down the shared Windows App SDK bootstrap and invalidate all outstanding leases.
 #[pyfunction]
 pub fn shutdown_winappsdk(py: Python<'_>) -> PyResult<()> {
-    py.detach(dynwinrt::shutdown_winappsdk)
-        .map_err(map_windows_error)
+    if let Some(context) = WINAPP_SDK.release(None) {
+        shutdown_bootstrap(py, &context)?;
+    } else {
+        clear_activation_factory_cache_detached(Some(py));
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -10519,6 +10663,125 @@ pub(crate) mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn winappsdk_reuses_matching_leases_and_rejects_conflicts_without_acquiring() {
+        let sdk = GlobalWinAppSdk(Mutex::new(None));
+        let key = WinAppSdkRequestKey {
+            major: 1,
+            minor: 8,
+            bootstrap_dll_digest: Some([1; 32]),
+            ..Default::default()
+        };
+        let acquire = |key| {
+            sdk.acquire(
+                key,
+                |_| panic!("unexpected native init"),
+                |_| unreachable!(),
+            )
+        };
+        let first = sdk
+            .acquire(key.clone(), |_| Ok(1), |_| unreachable!())
+            .unwrap();
+        let second = acquire(WinAppSdkRequestKey {
+            bootstrap_dll_digest: None,
+            ..key.clone()
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        for conflict in [
+            WinAppSdkRequestKey {
+                major: 2,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                minor: 7,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                version_tag: Some("preview".into()),
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                min_version: 1,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                options: 16,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                bootstrap_dll_digest: Some([2; 32]),
+                ..key.clone()
+            },
+        ] {
+            assert!(acquire(conflict).is_err());
+        }
+        assert!(sdk.release(Some(&second)).is_none());
+        assert_eq!(sdk.release(Some(&first)).as_deref(), Some(&1));
+        assert!(sdk.release(None).is_none());
+    }
+
+    #[test]
+    fn winappsdk_discarded_and_stale_leases_do_not_affect_next_generation() {
+        let sdk = GlobalWinAppSdk(Mutex::new(None));
+        let acquire = |minor| {
+            sdk.acquire(
+                WinAppSdkRequestKey {
+                    minor,
+                    ..Default::default()
+                },
+                |_| Ok(minor),
+                |_| unreachable!(),
+            )
+        };
+        drop(acquire(8).unwrap());
+        let stale = acquire(8).unwrap();
+        assert!(acquire(7).is_err());
+        assert_eq!(sdk.release(None).as_deref(), Some(&8));
+        let current = acquire(7).unwrap();
+        assert!(sdk.release(Some(&stale)).is_none());
+        assert_eq!(sdk.release(Some(&current)).as_deref(), Some(&7));
+    }
+
+    #[test]
+    fn winappsdk_first_call_race_balances_redundant_native_context() {
+        for matching in [true, false] {
+            let sdk = GlobalWinAppSdk(Mutex::new(None));
+            let barrier = std::sync::Barrier::new(2);
+            let shutdowns = AtomicUsize::new(0);
+            let acquire = |minor| {
+                sdk.acquire(
+                    WinAppSdkRequestKey {
+                        minor,
+                        ..Default::default()
+                    },
+                    |_| {
+                        barrier.wait();
+                        Ok(minor)
+                    },
+                    |_| {
+                        shutdowns.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+            };
+            let (a, b) = thread::scope(|scope| {
+                let other = scope.spawn(|| acquire(8));
+                let here = acquire(if matching { 8 } else { 7 });
+                (here, other.join().unwrap())
+            });
+            assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
+            let leases: Vec<_> = [a, b].into_iter().flatten().collect();
+            assert_eq!(leases.len(), if matching { 2 } else { 1 });
+            for (index, lease) in leases.iter().enumerate() {
+                assert_eq!(
+                    sdk.release(Some(lease)).is_some(),
+                    index + 1 == leases.len()
+                );
+            }
+        }
+    }
 
     struct LateDropProbe {
         apartment: Option<RoApartment>,
