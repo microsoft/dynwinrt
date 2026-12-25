@@ -4,7 +4,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import sys
+from threading import Event
 from typing import TYPE_CHECKING, assert_type
+import weakref
 
 import pytest
 
@@ -68,6 +71,42 @@ def test_thread_diagnostics_are_local_and_do_not_retain_weak_entries() -> None:
 
     with projected_lifetime_scope(), ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(worker).result(timeout=15)
+
+
+def test_snapshot_never_promotes_apartment_weakrefs() -> None:
+    ready, done = Event(), Event()
+    callbacks: list[str] = []
+
+    def watch_refcount(owner: DynWinRTStruct) -> bool:
+        # On free-threaded CPython even a transient upgrade can make the
+        # snapshot thread responsible for the final DECREF.
+        baseline = sys.getrefcount(owner)
+        ready.set()
+        while not done.is_set():
+            if sys.getrefcount(owner) > baseline:
+                return True
+        return False
+
+    with RoApartment():
+        before = get_runtime_diagnostics().thread.apartment_tracked_objects
+        typ = DynWinRTType.struct_type("Tests.DiagnosticsOwner", [DynWinRTType.object()])
+        owner = DynWinRTStruct.create(typ)
+        ref = weakref.ref(owner, lambda _: callbacks.append("released"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            promoted = pool.submit(watch_refcount, owner)
+            try:
+                assert ready.wait(timeout=5)
+                for _ in range(1000):
+                    assert get_runtime_diagnostics().thread.apartment_tracked_objects == before + 1
+            finally:
+                done.set()
+        assert not promoted.result()
+        assert not callbacks
+        del owner
+        gc.collect()
+        assert ref() is None
+        assert get_runtime_diagnostics().thread.apartment_tracked_objects == before
+        assert callbacks == ["released"]
 
 
 def test_winrt_diagnostics_count_payloads_not_released_shells() -> None:

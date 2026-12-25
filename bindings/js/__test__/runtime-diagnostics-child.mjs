@@ -78,6 +78,19 @@ for (const payload of [scalar, struct, token, array]) {
 }
 assert.deepEqual(snapshot().winrt, baseline.winrt)
 
+const mallocIid = rt.WinGuid.parse('00000002-0000-0000-c000-000000000046')
+const source = com.DynCom.coGetMalloc()
+const cast = source.cast(mallocIid)
+source.release()
+assert.deepEqual(snapshot().com, { ...baseline.com, values: 1, references: 1 })
+assert.equal(snapshot().winrt.values, 0)
+const clone = rt.unwrapNativeValue(cast)
+cast.release()
+assert.deepEqual(snapshot().com, { ...baseline.com, values: 1, references: 1 })
+assert.equal(snapshot().winrt.values, 0)
+clone.release()
+assert.deepEqual(snapshot().com, baseline.com)
+
 const delegate = rt.DynWinRtDelegate.create(rt.WinGuid.parse('45396ba0-cd24-42d4-9685-6863e032d69d'), [], () => {})
 const alias = delegate.toValue()
 delegate.release()
@@ -108,17 +121,25 @@ const fileType = Type.runtimeClass(
   'Windows.Storage.StorageFile',
   Type.interface(rt.WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')),
 )
-const operation = new Sig()
-  .addIn(Type.hstring())
-  .addOut(Type.iAsyncOperation(fileType))
-  .bindSlot(6)
-  .invoke(storage, [process.execPath])
-assert.equal(snapshot().winrt.asyncOperations, 1)
-const file = await operation.toPromise()
-assert.equal(snapshot().winrt.asyncPendingWaits, 0)
-file.release()
-operation.release()
-assert.equal(snapshot().winrt.asyncOperations, 0)
+const asyncType = Type.iAsyncOperation(fileType)
+const getFile = (resultType) =>
+  new Sig().addIn(Type.hstring()).addOut(resultType).bindSlot(6).invoke(storage, [process.execPath])
+for (const project of [false, true]) {
+  const before = snapshot()
+  const raw = getFile(project ? Type.object() : asyncType)
+  const operation = project ? com.DynCom.projectWinRtAsync(raw, asyncType) : raw
+  if (project) raw.release()
+  assert.equal(snapshot().winrt.asyncOperations, 1)
+  assert.equal(snapshot().com.values, 0)
+  const file = await operation.toPromise()
+  assert.equal(snapshot().winrt.asyncPendingWaits, 0)
+  assert.equal(snapshot().winrt.asyncOperations, 1)
+  assert.equal(snapshot().com.values, 0)
+  file.release()
+  operation.release()
+  assert.deepEqual(snapshot().winrt, before.winrt)
+  assert.deepEqual(snapshot().com, before.com)
+}
 
 const variant = com.DynComVariant.i32(10)
 const safeArray = com.DynComSafeArray.i32([1, 2])
@@ -144,7 +165,7 @@ sink.dispose()
 assert.deepEqual(snapshot().com, { ...baseline.com, variants: 1 })
 
 const allocator = com.DynCom.coGetMalloc()
-const alloc = com.DynCom.registerIUnknownInterface('IMalloc', rt.WinGuid.parse('00000002-0000-0000-c000-000000000046'))
+const alloc = com.DynCom.registerIUnknownInterface('IMalloc', mallocIid)
   .addMethodAt(3, 'Alloc', new com.DynComMethodSig().addIn(com.DynCom.usizeType()).returns(com.DynCom.pointerType()))
   .method(3)
 const size = com.DynCom.usize(16n)

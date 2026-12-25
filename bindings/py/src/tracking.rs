@@ -66,6 +66,38 @@ fn create_weakref(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>>
     Ok(unsafe { Bound::from_owned_ptr(py, raw) }.unbind())
 }
 
+#[cfg(Py_3_14)]
+include!(concat!(env!("OUT_DIR"), "/weakref.rs"));
+
+// A temporary strong reference could run the referent's finalizer on the
+// observing thread if another thread releases the last owner concurrently.
+#[cfg(Py_3_14)]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the registry owns a PyWeakref_NewRef result for the entire call.
+    match unsafe { PyWeakref_IsDead(weakref.as_ptr()) } {
+        -1 => Err(PyErr::fetch(py)),
+        status => Ok(status == 0),
+    }
+}
+
+#[cfg(all(not(Py_3_14), not(Py_GIL_DISABLED)))]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the GIL protects the borrowed pointer, which never escapes.
+    #[allow(deprecated)] // PyWeakref_GetRef would promote the referent.
+    let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
+    if borrowed.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(borrowed != unsafe { ffi::Py_None() })
+}
+
+#[cfg(all(not(Py_3_14), Py_GIL_DISABLED))]
+fn weakref_is_live(_py: Python<'_>, _weakref: &Py<PyAny>) -> PyResult<bool> {
+    Err(PyRuntimeError::new_err(
+        "Non-promoting weakref diagnostics require free-threaded CPython 3.14 or newer",
+    ))
+}
+
 #[inline]
 fn upgrade_weakref<'py>(
     py: Python<'py>,
@@ -417,22 +449,21 @@ pub(crate) fn active_projected_scopes() -> usize {
 }
 
 pub(crate) fn apartment_tracked_objects(py: Python<'_>) -> PyResult<usize> {
-    // Unlike apartment_snapshot_live, observation must not prune or compact.
-    // Release the TLS borrow before upgrading or dropping any Python objects.
-    let snapshot = APARTMENT_NATIVE_REGISTRY
+    // The liveness probe neither runs Python callbacks nor prunes dead entries.
+    APARTMENT_NATIVE_REGISTRY
         .try_with(|cell| {
-            cell.try_borrow()
-                .map(|table| table.snapshot_raw(py))
-                .unwrap_or_default()
+            let table = cell
+                .try_borrow()
+                .map_err(|_| PyRuntimeError::new_err("Apartment registry is being modified"))?;
+            let mut count = 0;
+            for entry in table.entries.iter().flatten() {
+                if weakref_is_live(py, &entry.weakref)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
         })
-        .unwrap_or_default();
-    let mut count = 0;
-    for (_, weakref) in snapshot {
-        if upgrade_weakref(py, &weakref)?.is_some() {
-            count += 1;
-        }
-    }
-    Ok(count)
+        .unwrap_or(Ok(0))
 }
 
 fn apartment_compact_if_needed(py: Python<'_>, force: bool) -> PyResult<()> {

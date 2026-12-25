@@ -6,6 +6,24 @@ use std::{env, fs, io::ErrorKind, path::PathBuf};
 fn main() {
     pyo3_build_config::use_pyo3_cfgs();
 
+    // PyO3 links individual symbols via raw-dylib on Windows, but does not
+    // declare PyWeakref_IsDead yet. Use the same interpreter DLL (including t).
+    let python = pyo3_build_config::get();
+    if python.version().minor >= 14 {
+        let lib = python.lib_name().expect("CPython DLL name");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        fs::write(
+            out.join("weakref.rs"),
+            format!(
+                r#"#[link(name = {lib:?}, kind = "raw-dylib")]
+                unsafe extern "C" {{
+                    fn PyWeakref_IsDead(reference: *mut ffi::PyObject) -> std::ffi::c_int;
+                }}"#
+            ),
+        )
+        .expect("declare CPython weakref probe");
+    }
+
     // Mixed maturin packages do not copy the root native stub automatically.
     // Keep it authoritative and preserve the wheel's existing root stub shape.
     println!("cargo:rerun-if-changed=dynwinrt.pyi");

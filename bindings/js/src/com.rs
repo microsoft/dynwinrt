@@ -1360,7 +1360,7 @@ fn project_winrt_async(
   }
   let cloned = value.clone_winrt();
   dynwinrt::com::project_winrt_async(&cloned, async_type.type_handle())
-    .map(DynWinRTValue::classic)
+    .map(DynWinRTValue::new)
     .map_err(|error| com_error_in(env, error))
 }
 
