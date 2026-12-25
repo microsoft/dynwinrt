@@ -12,8 +12,6 @@ These are recorded snapshots, not predictions for current builds.
 | Host | Xeon Platinum 8370C, Windows 11 x64 build 26300 |
 | Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit |
 | Perf Wave | Node.js 26.13.0, CPython 3.13.17, Windows SDK 10.0.26100.0, Win32Metadata 71.0.14-preview |
-| Live Python comparison | CPython 3.13.17, dynwinrt `a2fc1742c48e356ac56bc75f6a3282897f9c2146` |
-| PyWinRT | Static: runtime and projections 3.2.1. Dynamic: runtime 4.2.1, Foundation and other projections `4!10.0.28000.3231` |
 
 The recorded Node.js and Python loops checked live results, warmed up 500 times and timed 10,000 calls. Startup is the median of five fresh processes.
 
@@ -152,39 +150,70 @@ Criterion point estimates. Caching the `IVector<String>` IID cut lookup time fro
 
 The baseline used P0’s `core_micro` harness (`10b79277`). Perf Wave used typed URI signatures and a QueryInterface-verified inspectable, so the URI and inspectable rows compare different call paths.
 
-## Python vs PyWinRT (December 2026)
+## Waves 17 and 18 (December 25, 2026)
+
+We rebuilt each revision with its own release generator and bindings. The benchmark scripts were unchanged across revisions. All measurements below are from the same host, not the Perf Wave snapshot above.
+
+| Environment | Details |
+|---|---|
+| Host | Intel Xeon Platinum 8370C @ 2.80 GHz, 8 cores / 16 logical processors, Windows 11 Enterprise x64 build 26300 |
+| Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit, Windows SDK 10.0.26100.0 |
+| Runtimes | Node.js 26.15.1 x64, CPython 3.13.17 x64 |
+| PyWinRT | Static: runtime and projections 3.2.1. Dynamic: runtime 4.2.1, projections `4!10.0.28000.3231` |
+| Pre-Wave 17 | `eee1f1c7` |
+| Pre-struct | `b38082e1` (Wave 17 plus the subsequent JS apartment fix and documentation changes) |
+| Wave 18 | `3199b7d8` (includes both struct changes) |
+
+### Python vs PyWinRT (December 2026)
 
 We ran each projection in a separate CPython 3.13 environment on the same host. Each round checks live results after 500 warmups. Times are medians of five rounds of 10,000 calls.
 
-**Read across the three live columns.** They include object release on every call (`release_projected` for dynwinrt, dropping the last reference for PyWinRT). **Before** is historical context only: the Perf Wave harness timed batches without cleanup, reused a position and boxed `"hello world"` instead of `"hello"`.
+All five columns include release of owned results inside the timed loop (`release_projected` for dynwinrt, dropping the last reference for PyWinRT). Each `Geopoint` call constructs a fresh `BasicGeoposition`. The position read checks the result outside the timer.
 
-| API (ns/call) | PyWinRT v3 (static) | PyWinRT v4 (dynamic) | dynwinrt (Before) | dynwinrt (current) |
-|---|---:|---:|---:|---:|
-| `uri.port` | 196.5 | 223.1 | 1,406.2 | 293.1 |
-| `uri.host` | 227.3 | 254.2 | 1,314.0 | 339.8 |
-| `uri.suspicious` | 189.2 | 209.8 | 971.7 | 289.2 |
-| `uri.query_parsed` | 350.7 | 345.4 | 4,482.9 | 4,025.8 |
-| `uri.equals(uri2)` | 4,157.1 | 3,970.3 | 5,864.7 | 4,269.3 |
-| `uri.combine_uri('/sub')` | 5,244.1 | 5,192.2 | 14,722.6 | 9,540.0 |
-| `Uri.create_uri(url)` | 3,981.6 | 4,545.5 | 18,146.2 | 7,417.7 |
-| `PropertyValue.create_int32(42)` | 584.6 | 823.1 | 6,327.9 | 3,251.4 |
-| `PropertyValue.create_double(3.14)` | 586.0 | 808.0 | 6,463.6 | 3,372.8 |
-| `PropertyValue.create_string('hello')` | 750.6 | 909.2 | 7,771.9 | 3,468.6 |
-| `Geopoint(BasicGeoposition(...))` | 923.4 | 1,107.0 | 16,227.3 | 6,039.0 |
-| `Buffer(64)` + `length = 16` | 620.3 | 1,084.7 | 12,968.2 | 3,662.2 |
+| API (ns/call) | PyWinRT v3 (static) | PyWinRT v4 (dynamic) | Pre-Wave 17 | Pre-struct | Wave 18 |
+|---|---:|---:|---:|---:|---:|
+| `uri.port` | 197.1 | 222.0 | 287.2 | 299.6 | 309.8 |
+| `uri.host` | 241.6 | 260.4 | 340.7 | 354.9 | 367.8 |
+| `uri.suspicious` | 186.9 | 209.2 | 279.1 | 298.4 | 309.7 |
+| `uri.query_parsed` | 326.5 | 344.6 | 3,704.5 | 2,373.8 | 2,419.1 |
+| `uri.equals(uri2)` | 3,946.0 | 3,929.0 | 4,197.1 | 4,258.8 | 4,343.0 |
+| `uri.combine_uri('/sub')` | 5,122.9 | 5,229.4 | 8,296.8 | 7,336.4 | 7,443.5 |
+| `Uri.create_uri(url)` | 3,938.2 | 4,560.4 | 7,260.0 | 5,663.5 | 5,783.7 |
+| `PropertyValue.create_int32(42)` | 568.9 | 824.5 | 3,084.3 | 1,781.2 | 1,816.0 |
+| `PropertyValue.create_double(3.14)` | 591.2 | 813.5 | 3,033.7 | 1,821.1 | 1,797.4 |
+| `PropertyValue.create_string('hello')` | 724.1 | 911.3 | 3,138.9 | 1,852.5 | 1,881.5 |
+| `Geopoint(BasicGeoposition(...))` | 917.4 | 1,104.2 | 5,200.0 | 3,853.3 | 3,255.4 |
+| `Buffer(64)` + `length = 16` | 611.5 | 1,077.6 | 3,579.8 | 2,190.3 | 2,230.8 |
 
-`equals` took **1.03x** the v3 time and **1.08x** the v4 time. The largest gap was `query_parsed`: **11.48x** v3 and **11.66x** v4.
+Wave 17 moved `release_projected` to Rust ([#424](https://github.com/microsoft/dynwinrt/pull/424)) and fused factory lookup and dispatch in `DynWinRTFactoryMethodHandle` ([#425](https://github.com/microsoft/dynwinrt/pull/425)). From `eee1f1c7` to `b38082e1`, the three `PropertyValue` calls took **40–42% less time** and `query_parsed` took **36% less**. The latter returns an object but calls no factory. Scalar getters did not improve.
 
-| Import (ms) | PyWinRT v3 | PyWinRT v4 | dynwinrt (Before) | dynwinrt (current) |
-|---|---:|---:|---:|---:|
-| Runtime | 206.01 | 203.31 | 241.11 | 109.91 |
-| `Uri` | 190.61 | 191.74 | 261.20 | 137.78 |
+Generated Python factories now pass field tuples directly to native dispatch ([#433](https://github.com/microsoft/dynwinrt/pull/433)). `Geopoint` time fell another **15.5%**. The largest remaining gap was `query_parsed`: **7.41x** the v3 time and **7.02x** the v4 time.
+
+| Import (ms) | PyWinRT v3 | PyWinRT v4 | Pre-Wave 17 | Pre-struct | Wave 18 |
+|---|---:|---:|---:|---:|---:|
+| Runtime | 174.97 | 181.53 | 97.13 | 96.48 | 96.06 |
+| `Uri` | 176.71 | 178.61 | 125.43 | 126.28 | 123.89 |
 
 Live imports use warm `.pyc` files and five fresh processes per probe. Each timer starts inside Python and measures only the import (`winrt.system` or `dynwinrt` for the runtime). `Uri` includes its dependencies.
 
+### Node.js · Generated WinRT factories
+
+Generated JS passes `BasicGeoposition` fields as an array in the native invocation ([#432](https://github.com/microsoft/dynwinrt/pull/432)). `Geopoint.create` took **42.8% less time in CommonJS** and **42.5% less in ESM**. The other factories did not show a comparable change.
+
+| Factory (ns/call) | CJS `b38082e1` | CJS `3199b7d8` | ESM `b38082e1` | ESM `3199b7d8` |
+|---|---:|---:|---:|---:|
+| `Uri.createUri (no scope)` | 11,799.60 | 11,891.04 | 11,894.42 | 11,681.09 |
+| `PropertyValue.createInt32` | 9,480.01 | 9,702.95 | 9,508.54 | 9,718.22 |
+| `PropertyValue.createDouble` | 8,845.84 | 9,041.57 | 9,119.31 | 9,093.14 |
+| `PropertyValue.createString` | 9,344.80 | 9,411.12 | 9,308.09 | 9,212.94 |
+| `Geopoint.create` | 16,221.07 | 9,282.91 | 16,164.64 | 9,299.17 |
+| `Buffer.create(64) + length` | 8,474.39 | 8,339.01 | 8,382.23 | 8,465.42 |
+
+Each case warms up 500 times before the first of five 10,000-call rounds. Unlike the Python comparison, JS reuses the position and releases batches of 500 results outside the timer. The harness verifies `position` separately, so neither table measures unpacking speed.
+
 ## How to reproduce
 
-From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). Use the Python environment with the local wheel installed. The commands rerun the workloads, not the historical revisions.
+From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). For the Wave 17/18 tables, repeat the two Node.js `bench_generated.mjs` commands and the Python `bench_vs_pywinrt.py` comparison in separate checkouts of the indicated revisions. Install each checkout’s wheel in its own clean venv. The other commands exercise the older Perf Wave workloads.
 
 ```powershell
 $cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
@@ -195,7 +224,7 @@ node benchmarks\js\bench_generated.mjs --module-format esm --rounds 5 --startup-
 node benchmarks\js\bench_win32.mjs
 python benchmarks\py\bench_generated.py --rounds 5 --startup-runs 5
 python benchmarks\py\bench_com.py
-python benchmarks\py\bench_vs_pywinrt.py dynwinrt
+python benchmarks\py\bench_vs_pywinrt.py dynwinrt --rounds 5
 ```
 
 Append `--xaml` to the dynwinrt comparison to also run the Perf Wave `FrameworkElement` import probe.
@@ -208,7 +237,7 @@ $runtime = '3.2.1'; $projection = '3.2.1'
 $packages = 'Foundation','Foundation.Collections','Devices.Geolocation','Storage.Streams' |
     ForEach-Object { "winrt-Windows.$_==$projection" }
 python -m pip install "winrt-runtime==$runtime" $packages
-python benchmarks\py\bench_vs_pywinrt.py pywinrt
+python benchmarks\py\bench_vs_pywinrt.py pywinrt --rounds 5
 ```
 
 ---
