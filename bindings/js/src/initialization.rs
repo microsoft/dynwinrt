@@ -63,6 +63,7 @@ thread_local! {
   static WINUI_DISPATCHER_LOOP_ACTIVE: Cell<bool> = const { Cell::new(false) };
   static WINUI_DISPATCHER_LOOP_ENTERED: Cell<bool> = const { Cell::new(false) };
   static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+  // RoInitialize and CoInitializeEx share the thread's native apartment count.
   static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
   static LEAVING: Cell<bool> = const { Cell::new(false) };
   static SYNC_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -549,21 +550,23 @@ impl Drop for LeaveGuard {
   }
 }
 
-fn ensure_not_leaving() -> napi::Result<()> {
+pub(crate) fn ensure_not_leaving() -> napi::Result<()> {
   if LEAVING.get() {
     return Err(napi::Error::from_reason(
-      "WinRT apartment teardown cannot be reentered",
+      "COM/WinRT apartment teardown cannot be reentered",
     ));
   }
   Ok(())
 }
 
-fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Result<i32> {
+fn enter_managed_apartment(
+  env: Env,
+  init_type: windows::Win32::System::WinRT::RO_INIT_TYPE,
+) -> napi::Result<()> {
   use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
   use windows::Win32::System::WinRT::RoInitialize;
 
   ensure_not_leaving()?;
-  let (init_type, normalized) = ro_init_type(apartment_type);
   // Both S_OK and S_FALSE (same apartment model already initialized, e.g. Electron STA
   // or repeated roInitialize(1)) return Ok(()) and increment the thread's COM init count.
   // Incompatible modes (RPC_E_CHANGED_MODE) and other failures return Err without
@@ -585,16 +588,30 @@ fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Resul
       env, &error, message,
     ));
   }
+  record_managed_apartment_enter();
+  Ok(())
+}
+
+pub(crate) fn record_managed_apartment_enter() {
   if !managed_apartment_active() {
     APARTMENT_GENERATION.set(APARTMENT_GENERATION.get().wrapping_add(1));
   }
   MANAGED_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
-  Ok(normalized)
 }
 
 fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   use windows::Win32::System::WinRT::RoUninitialize;
 
+  leave_managed_apartment_with(operation, || {
+    unsafe { RoUninitialize() };
+    Ok(())
+  })
+}
+
+pub(crate) fn leave_managed_apartment_with(
+  operation: &str,
+  uninit: impl FnOnce() -> napi::Result<()>,
+) -> napi::Result<()> {
   ensure_not_leaving()?;
   LEAVING.set(true);
   let _guard = LeaveGuard;
@@ -606,25 +623,24 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   let depth = MANAGED_APARTMENT_DEPTH.with(Cell::get);
   if depth == 0 {
     return Err(napi::Error::from_reason(
-      "No active dynwinrt RoInitialize lease remains on this thread",
+      "No active dynwinrt COM/WinRT apartment lease remains on this thread",
     ));
   }
   if depth == 1 {
     if SYNC_CALLBACK_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "{operation} cannot leave the WinRT apartment during a synchronous native callback"
+        "{operation} cannot leave the COM/WinRT apartment during a synchronous native callback"
       )));
     }
     if NATIVE_CALL_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "{operation} cannot leave the WinRT apartment during an active native call"
+        "{operation} cannot leave the COM/WinRT apartment during an active native call"
       )));
     }
     crate::apartment_owners::drain(operation)?;
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
-  unsafe { RoUninitialize() };
-  Ok(())
+  uninit().inspect_err(|_| MANAGED_APARTMENT_DEPTH.set(depth))
 }
 
 pub(crate) fn check_cancelled_operations(operation: &str) -> napi::Result<()> {
@@ -658,7 +674,7 @@ pub(crate) fn check_cancelled_operations(operation: &str) -> napi::Result<()> {
 /// `RPC_E_CHANGED_MODE` (`error.hresult === -2147417850`).
 #[napi]
 pub fn ro_initialize(env: Env, apartment_type: Option<i32>) -> napi::Result<()> {
-  enter_managed_apartment(env, apartment_type)?;
+  enter_managed_apartment(env, ro_init_type(apartment_type).0)?;
   MANUAL_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
   Ok(())
 }
@@ -796,23 +812,17 @@ pub fn enter_ro_apartment<'env>(
   env: &'env Env,
   apartment_type: Option<i32>,
 ) -> napi::Result<ClassInstance<'env, DynWinRtApartment>> {
-  let normalized = enter_managed_apartment(*env, apartment_type)?;
+  ensure_not_leaving()?;
+  let (init_type, normalized) = ro_init_type(apartment_type);
   let apartment = DynWinRtApartment {
     apartment_type: normalized,
-    active: Cell::new(true),
+    active: Cell::new(false),
     owner_thread: std::thread::current().id(),
   };
-  let instance = match apartment.into_instance(env) {
-    Ok(instance) => instance,
-    Err(error) => {
-      let _ = leave_managed_apartment("enterRoApartment()");
-      return Err(error);
-    }
-  };
-  if let Err(error) = attach_symbol_dispose(*env, instance.as_object(env).raw()) {
-    let _ = instance.dispose();
-    return Err(error);
-  }
+  let instance = apartment.into_instance(env)?;
+  attach_symbol_dispose(*env, instance.as_object(env).raw())?;
+  enter_managed_apartment(*env, init_type)?;
+  instance.active.set(true);
   Ok(instance)
 }
 

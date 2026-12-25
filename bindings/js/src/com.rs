@@ -420,6 +420,7 @@ fn invoke_com_sink_callback<R>(
     });
   }
 
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let env = direct.env;
   let mut scope = crate::direct_callback::CallbackHandleScope::open(env).map_err(|error| {
     SinkCallbackFailure {
@@ -6960,18 +6961,33 @@ fn propvariant_kind(typ: dynwinrt::com::PropVariantType) -> &'static str {
   }
 }
 
+thread_local! {
+  static MANUAL_COM_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Initialize COM: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).
 /// Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Balance each success with `coUninitialize()`.
 /// Prefer `enterComApartment(COM_APARTMENT_MTA)` with `using` or `.dispose()` before thread or Worker exit.
 #[napi]
 pub fn initialize_com(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
   let (apartment_type, _) = parse_apartment_type(apartment_type)?;
-  dynwinrt::com::initialize_apartment(apartment_type).map_err(|error| com_error_in(env, error))
+  crate::initialization::ensure_not_leaving()?;
+  dynwinrt::com::initialize_apartment(apartment_type).map_err(|error| com_error_in(env, error))?;
+  crate::initialization::record_managed_apartment_enter();
+  MANUAL_COM_APARTMENT_DEPTH.set(MANUAL_COM_APARTMENT_DEPTH.get() + 1);
+  Ok(())
 }
 
 #[napi]
 pub fn co_uninitialize(env: Env) -> napi::Result<()> {
-  dynwinrt::com::co_uninitialize().map_err(|error| com_error_in(env, error))
+  let depth = MANUAL_COM_APARTMENT_DEPTH.get();
+  let uninit = || dynwinrt::com::co_uninitialize().map_err(|error| com_error_in(env, error));
+  if depth == 0 {
+    return uninit();
+  }
+  crate::initialization::leave_managed_apartment_with("coUninitialize()", uninit)?;
+  MANUAL_COM_APARTMENT_DEPTH.set(depth - 1);
+  Ok(())
 }
 
 #[napi]
@@ -7007,7 +7023,8 @@ native_class! {
   /// (not GC-driven), matching `DynWinRtApartment`.
   pub struct DynComApartment {
     apartment_type: i32,
-    lease: dynwinrt::com::ExplicitComApartment,
+    owner_thread: ThreadId,
+    lease: Option<dynwinrt::com::ExplicitComApartment>,
   }
 }
 
@@ -7020,15 +7037,35 @@ impl DynComApartment {
 
   #[napi(getter)]
   pub fn disposed(&self) -> bool {
-    self.lease.is_disposed()
+    self
+      .lease
+      .as_ref()
+      .is_none_or(dynwinrt::com::ExplicitComApartment::is_disposed)
   }
 
   #[napi]
   pub fn dispose(&mut self, env: Env) -> napi::Result<()> {
-    self
-      .lease
-      .dispose()
-      .map_err(|error| com_error_in(env, error))
+    self.dispose_with(|error| com_error_in(env, error))
+  }
+}
+
+impl DynComApartment {
+  fn dispose_with(
+    &mut self,
+    map_error: impl FnOnce(dynwinrt::Error) -> napi::Error,
+  ) -> napi::Result<()> {
+    let Some(lease) = &mut self.lease else {
+      return Ok(());
+    };
+    if std::thread::current().id() != self.owner_thread {
+      return lease.dispose().map_err(map_error);
+    }
+    if lease.is_disposed() {
+      return Ok(());
+    }
+    crate::initialization::leave_managed_apartment_with("DynComApartment.dispose()", || {
+      lease.dispose().map_err(map_error)
+    })
   }
 }
 
@@ -7041,24 +7078,22 @@ pub fn enter_com_apartment<'env>(
   apartment_type: Option<f64>,
 ) -> napi::Result<ClassInstance<'env, DynComApartment>> {
   let (kind, normalized) = parse_apartment_type(apartment_type)?;
+  crate::initialization::ensure_not_leaving()?;
+  let apartment = DynComApartment {
+    apartment_type: normalized,
+    owner_thread: std::thread::current().id(),
+    lease: None,
+  };
+  let mut instance = apartment.into_instance(env)?;
+  crate::attach_symbol_dispose(*env, instance.as_object(env).raw())?;
+
+  // Symbol lookup can run JS. Acquire only after all fallible JS setup succeeds.
+  crate::initialization::ensure_not_leaving()?;
   let lease = dynwinrt::com::enter_com_apartment(kind)
     .map_err(|error| com_error_in(*env, error))?
     .into_explicit();
-  let apartment = DynComApartment {
-    apartment_type: normalized,
-    lease,
-  };
-  let mut instance = match apartment.into_instance(env) {
-    Ok(instance) => instance,
-    Err(error) => {
-      unsafe { windows::Win32::System::Com::CoUninitialize() };
-      return Err(error);
-    }
-  };
-  if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
-    let _ = instance.dispose(*env);
-    return Err(error);
-  }
+  instance.lease = Some(lease);
+  crate::initialization::record_managed_apartment_enter();
   Ok(instance)
 }
 
@@ -9486,6 +9521,44 @@ mod tests {
   use super::*;
   use crate::com_value::AutomationValue;
   use std::ffi::c_void;
+
+  #[test]
+  fn wrong_thread_dispose_preserves_both_apartments() {
+    fn enter() -> DynComApartment {
+      let lease = dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+        .unwrap()
+        .into_explicit();
+      crate::initialization::record_managed_apartment_enter();
+      DynComApartment {
+        apartment_type: COM_APARTMENT_MTA,
+        owner_thread: std::thread::current().id(),
+        lease: Some(lease),
+      }
+    }
+
+    let mut foreign = enter();
+    let mut owner = std::thread::spawn(move || {
+      let mut local = enter();
+      let pending = crate::apartment_owners::PendingDelivery::start("test").unwrap();
+      let error = foreign
+        .dispose_with(|error| {
+          assert!(matches!(&error, dynwinrt::Error::WindowsError(e)
+          if e.code() == windows::Win32::Foundation::RPC_E_WRONG_THREAD));
+          com_error(error)
+        })
+        .unwrap_err();
+      assert!(error.reason.contains("OS thread"));
+      assert!(!foreign.disposed());
+      drop(pending);
+      local.dispose_with(com_error).unwrap();
+      assert!(!crate::initialization::managed_apartment_active());
+      foreign
+    })
+    .join()
+    .unwrap();
+    owner.dispose_with(com_error).unwrap();
+    assert!(!crate::initialization::managed_apartment_active());
+  }
 
   const TEST_POD_DESCRIPTOR: &str = r#"{"name":"Test.Pod","x86":{"size":8,"alignment":4,"fields":[{"name":"first","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"second","offset":4,"count":2,"type":{"kind":"u16"}}]},"x64":{"size":8,"alignment":4,"fields":[{"name":"first","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"second","offset":4,"count":2,"type":{"kind":"u16"}}]},"arm64":{"size":8,"alignment":4,"fields":[{"name":"first","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"second","offset":4,"count":2,"type":{"kind":"u16"}}]}}"#;
   const TEST_INITIALIZED_POD_DESCRIPTOR: &str = r#"{"name":"Test.Initialized","initializers":[{"kind":"sizeOfLayout","field":"size"}],"x86":{"size":8,"alignment":4,"fields":[{"name":"size","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"value","offset":4,"count":1,"type":{"kind":"u32"}}]},"x64":{"size":8,"alignment":4,"fields":[{"name":"size","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"value","offset":4,"count":1,"type":{"kind":"u32"}}]},"arm64":{"size":8,"alignment":4,"fields":[{"name":"size","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"value","offset":4,"count":1,"type":{"kind":"u32"}}]}}"#;

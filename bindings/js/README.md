@@ -98,17 +98,21 @@ MTA (the default), unlike Win32's `COINIT_MULTITHREADED = 0`. Prefer
 `enterRoApartment(RO_INIT_MULTITHREADED)` or `enterComApartment(COM_APARTMENT_MTA)`
 with `using` or explicit `.dispose()` on the creating thread before Worker exit.
 
-Leaving the **last** explicit WinRT lease on a thread (`dispose()` or
-`roUninitialize()`) disconnects remaining WinRT implementations, composition
-overrides and element factory callbacks, then releases WinRT handles created in that apartment
-before calling `RoUninitialize()`. This includes unscoped handles and callback
-arguments. Nested leases share this lifetime. Handles do not become usable
+Explicit WinRT (`enterRoApartment` / `roInitialize`) and Classic COM
+(`enterComApartment` / `initializeCom`) leases on the same thread share one
+WinRT lifetime. Leaving the **last** lease clears cached activation factories,
+disconnects remaining WinRT implementations, composition overrides and element
+factory callbacks, then releases WinRT handles created in that apartment before
+`RoUninitialize()` or `CoUninitialize()`. This includes unscoped handles and
+callback arguments. Match manual calls with `roUninitialize()` and
+`coUninitialize()` respectively. Handles do not become usable
 again when you re-enter. The registry is weak: it does not prevent earlier GC
 or replace explicit event unsubscription, `close()`, or lifetime scopes.
-Implicit MTA calls and separate Classic COM leases are unaffected.
+Implicit MTA calls are unaffected. Classic COM objects are not drained;
+release them explicitly before leaving their apartment.
 
 Final teardown throws and leaves the lease active during a synchronous
-WinRT callback, native argument conversion, a native borrow, or an active
+WinRT or COM sink callback, native argument conversion, a native borrow, or an active
 `withByteView` lease. Retry after the call returns. Await outstanding
 `invokeScheduled()`, `toPromise()` and `waitTerminal()` deliveries before
 leaving. A terminal notification alone does not mean `toPromise()` has

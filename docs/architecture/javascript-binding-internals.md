@@ -207,8 +207,10 @@ snapshots preserve the existing shared identity slots and independent native
 references. Wrong-thread and post-WinUI teardown handling, native-output adoption,
 retryable explicit cleanup and Automation destruction remain COM-local.
 
-An explicit WinRT apartment keeps weak references to thread-local native
-owners, not JS objects. Mutable reference-bearing structs can join on a
+Explicit WinRT and Classic COM leases share a per-thread depth and generation,
+with separate counts for matching manual uninitialization calls. The shared
+registry keeps weak references to native WinRT owners, not JS objects.
+Mutable reference-bearing structs can join on a
 setter even if created before the first lease. The last lease checks native
 call and callback depth, borrows, byte-view slots and pending deliveries,
 checks cancelled operations, clears factories, disconnects callback owners
@@ -235,7 +237,7 @@ call plans retain their existing `Arc` ownership and synchronization.
 
 | Modules | Responsibility |
 |---|---|
-| `initialization.rs`, `apartment_owners.rs` | Explicit WinRT lease depth and native owner teardown, WinAppSDK initialization and thread-local WinUI loop state. |
+| `initialization.rs`, `apartment_owners.rs` | Shared COM/WinRT lease depth and WinRT owner teardown, WinAppSDK initialization and thread-local WinUI loop state. |
 | `winrt_types.rs`, `winrt_methods.rs` | The single lazy metadata table, type/signature wrappers, method invocation and fast getters. |
 | `value.rs`, `winrt_array.rs`, `winrt_struct.rs`, `property_value.rs` | Existing WinRT value, container and explicit property-value conversions. |
 | `com_value.rs`, `com_input.rs` | COM carrier state, ownership and apartment/input lifetime checks. |
