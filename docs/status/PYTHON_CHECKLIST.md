@@ -1,8 +1,8 @@
 # Python readiness checklist
 
-This checklist records the shipped Python preview and tracks the remaining work
-toward a stable, broadly supported WinRT projection. The `dynwinrt` runtime and
-standalone `dynwinrt-codegen` command are published on PyPI.
+Status as of `v0.1.0-preview.27` (`6fb2ff11`). The `dynwinrt` runtime and
+standalone `dynwinrt-codegen` command are published on PyPI for Windows x64
+and ARM64.
 
 See [`docs/guides/python/python-ui-ecosystem.md`](../guides/python/python-ui-ecosystem.md) for research on
 Python UI frameworks, static pywinrt adoption, real integrations, and the value
@@ -17,8 +17,9 @@ of a dynamic projection.
   typing, async, events, collections, errors, and lifecycle.
 - **WinUI preview (x64 validated):** Python can bootstrap the Windows App SDK,
   enter an STA, construct composable WinUI classes, and load Fluent resources.
-  Native ARM64 immediate teardown remains tracked in
-  [issue #116](https://github.com/microsoft/dynwinrt/issues/116).
+  The native ARM64 Hello World teardown regression was
+  [fixed and verified](https://github.com/microsoft/dynwinrt/pull/156).
+  The full interactive application suite is a separate check.
 
 ## Verified baseline
 
@@ -27,10 +28,13 @@ of a dynamic projection.
       APIs on ARM64.
 - [x] Python generation emits `.py` implementations.
 - [x] `--lang py` emits `.pyi`, `__init__.pyi`, and `py.typed` by default.
-- [x] Generated Python E2E covers 42 API specs and 88 checks.
+- [x] The [generated WinRT E2E suite](../../tests/e2e/e2e_specs.json) contains
+      58 enabled specs and 120 checks after the Python runner's language filters.
 - [x] Runtime primitives exist for arrays, structs, delegates, events,
       cancellation, progress callbacks, vectors, and maps.
-- [x] Python codegen snapshots cover the `Uri` implementation and stubs.
+- [x] Python snapshots cover `Uri`, `StringMap`, `DeviceWatcher`, and
+      `CompositionColorBrush` implementations and stubs, plus the `DataWriter`
+      implementation.
 
 ## P0: generated package correctness
 
@@ -42,7 +46,6 @@ of a dynamic projection.
       input annotations without changing runtime inheritance.
 - [x] Add an import regression for a real cyclic graph such as
       `Windows.Data.Xml.Dom.XmlDocument`.
-- [x] Preserve `Uri` implementation and `.pyi` snapshots.
 - [x] Organize output by WinRT namespace instead of one flat short-name
       namespace.
 - [x] Derive Python symbols, implementation modules, facade modules, and stable
@@ -80,10 +83,8 @@ of a dynamic projection.
       accepting native values, `None`, and legacy wrappers on writes.
 - [x] Preserve the full `UInt32` / `UInt64` range when converting to Python
       integers.
-- [x] Make Python stubs part of E2E and run a static type checker.
-- [x] Make `.pyi` generation the default for `--lang py`.
-- [x] Pass full-package `mypy --strict`, including collection overrides and
-      cross-module struct arguments.
+- [x] Check generated stubs and consumers with `mypy --strict` and strict
+      `pyright`, including collection overrides and cross-module struct arguments.
 
 ## P0: async semantics
 
@@ -99,21 +100,20 @@ of a dynamic projection.
 
 - [x] Execute all tests under `bindings/py/tests` in CI.
 - [x] Build and install wheels before running Python E2E.
-- [x] Complete the first live CPython 3.11–3.14 x64/ARM64 release-matrix run.
-      Native ARM64 builds and isolated consumers run on GitHub-hosted Windows
-      ARM64 runners.
+- [x] Build and consume CPython 3.11–3.15 wheels, including free-threaded
+      3.14t and 3.15t, on x64 and native ARM64 in the
+      [release matrix](../../.github/workflows/python-release.yml).
 - [x] Remove unverified PyPy metadata.
 - [x] Derive Python artifact versions from ordinary `v<version>` release tags,
       inject them only into ephemeral CI workspaces, and attach the complete
       wheel set to the shared JavaScript GitHub release.
-- [ ] Publish signed/provenanced wheels to an approved internal Python feed.
+- [ ] Publish signed wheels with provenance to an approved internal Python
+      feed, distinct from the public PyPI and GitHub release channels.
 - [x] Route production PyPI publication through the official 1ES ADO release
       pipeline and Microsoft ESRP identity. `PublishPyPI` is enabled by default
       for tag releases and can be disabled for non-PyPI rehearsals.
 - [x] Complete one-time ESRP/PyPI onboarding for `dynwinrt` and
       `dynwinrt-codegen`, including release owners and approvers.
-- [x] Add complete tested Python wheel assets and installation notes to GitHub
-      releases.
 - [x] Provide a Python-native codegen CLI wheel using maturin binary bindings.
 - [x] Add clean, isolated wheel consumers that import/call stock WinRT and run
       codegen with Cargo/Rust unavailable.
@@ -156,8 +156,9 @@ of a dynamic projection.
 
 ## P1: tooling and documentation
 
-- [ ] Add a Python configuration surface to winapp CLI or a dedicated Python
-      orchestration command.
+- [ ] Integrate Python binding generation into `winapp` configuration or a
+      dedicated orchestration command. The [Python samples](../../samples/python/README.md)
+      currently pair `winapp restore` with separate generation scripts.
 - [x] Generate package names and imports consistently across Windows SDK,
       Windows App SDK, and custom WinMD namespaces.
 - [x] Add runnable samples for files, notifications, imaging, async, events,
@@ -187,13 +188,16 @@ of a dynamic projection.
 - [x] Register arbitrary Python runtime-class names and compose them into the
       XAML metadata-provider chain so custom types can be instantiated by name
       from XAML markup.
-- [ ] Make Windows App SDK initialization idempotent and version-aware.
-- [ ] Explicitly provision the bootstrap DLL for non-bundled workflows
-      (explicit `bootstrap_dll_path`, `WINAPPSDK_BOOTSTRAP_DLL_PATH`, and
-      SHA-256-verified generated-package `dynwinrt.winappsdk` entry points
-      from `--winappsdk-version` / `--winappsdk-bootstrap-path` are shipped;
-      ambient `~/.nuget/packages` auto-discovery is intentionally omitted for
-      integrity — see [`docs/guides/troubleshooting.md`](../guides/troubleshooting.md)).
+- [ ] Make repeated `init_winappsdk()` calls idempotent for matching settings
+      and reject conflicting versions or options, as JS does. Python accepts
+      `version_tag` and `min_version` but each successful call still acquires
+      a separate bootstrap lease that must be balanced.
+- [x] Support non-bundled bootstrap DLLs via `bootstrap_dll_path` or
+      `WINAPPSDK_BOOTSTRAP_DLL_PATH`. After restoring the SDK, callers can
+      opt into `find_winappsdk_bootstrap_dll()` to search local restores and
+      package caches. It does not download or load the DLL. Bundled packages
+      use SHA-256-verified `dynwinrt.winappsdk` entry points. See the
+      [bootstrap guide](../guides/troubleshooting.md).
 - [x] Expose the selected framework `resources.pri` path.
 - [x] Add Python-specific implicit XAML metadata provider generation.
 - [x] Generate the specialized `Application.create_with_metadata_provider()`
@@ -211,70 +215,36 @@ of a dynamic projection.
 - [x] Add a GIL-safe Python `IElementFactory` bridge and live ItemsRepeater
       get/recycle identity coverage.
 - [x] Load and validate Fluent Light, Dark, and High Contrast resources.
-- [x] Add a real Python WinUI application E2E on x64.
-- [ ] Add Python WinUI application E2E coverage on ARM64.
+- [ ] Verify the full application suite on an interactive native ARM64 host
+      with the ARM64 Windows App Runtime installed. The
+      [manual workflow](../../.github/workflows/winui-arm64.yml) runs the
+      [WinUI suite](../../tests/e2e/python_winui_e2e.ps1) on a self-hosted
+      runner, not in the standard ARM64 data API job.
 
-## Later
+## Buffers, delegates, and diagnostics
 
 - [x] Preserve projected object identity where it affects Python semantics.
 - [x] Support complete delegate signatures, including more than two parameters,
       returns, explicit outputs, and pass/fill/receive arrays.
-- [ ] Add zero-copy Python buffer protocol integration.
-- [ ] Add performance benchmarks against pywinrt for representative APIs.
-- [ ] Add diagnostics for active COM wrappers, delegates, and async operations.
+- [x] Expose PEP 3118 `memoryview` for supported `DynWinRTArray` elements,
+      Classic COM POD arrays, and flat Win32 POD structs.
+- [x] Expose writable zero-copy byte views for `IBuffer` (`Length`) and
+      `IMemoryBuffer` / `IMemoryBufferReference` (`Capacity`) through
+      `memoryview()` on projections and `DynWinRTValue.as_memoryview()` on
+      raw values. See [buffer lifetimes](../../bindings/py/README.md#python-native-values).
+- [x] [Benchmark representative APIs](../../benchmarks/py/bench_vs_pywinrt.py)
+      against static and dynamic PyWinRT and publish the
+      [comparison](../benchmarks/BENCHMARK_ANALYSIS.md).
+- [ ] Expose diagnostics for active COM wrappers, delegates, and async
+      operations. `inspect_error()` describes a failure, not live objects.
 
-## Current implementation slice
+## Classic COM and flat Win32
 
-1. [x] Make generated runtime imports cycle-safe.
-2. [x] Add a real cyclic-package import regression.
-3. [x] Re-run Python snapshots, codegen tests, and generated Python E2E.
-4. [x] Return known enum values as generated `IntEnum` instances.
-5. [x] Verify `Calendar.day_of_week` is a `DayOfWeek` at runtime.
-6. [x] Use `invoke_all()` for arbitrary multiple-out methods.
-7. [x] Model FillArray as caller-owned `(capacity, buffer)` ABI.
-8. [x] Verify Python and JavaScript `IndexOf` and `GetMany`, including zero items.
-9. [x] Ship typed `dynwinrt` wheels and validate the native extension stubs.
-10. [x] Generate Python stubs by default and type-check generated E2E APIs.
-11. [x] Unbox `IReference<T>` returns as `T | None`.
-12. [x] Box native Python values and `None` for `IReference<T>` inputs.
-13. [x] Map synchronous and asynchronous HRESULT failures to `OSError`.
-14. [x] Preserve signed HRESULTs in `.winerror` and captured WinRT error messages.
-15. [x] Project WinRT collections through Python sequence, mapping, and iterator protocols.
-16. [x] Accept Python-native containers, bytes, UUID, datetime, and timedelta values.
-17. [x] Route delegate exceptions through `sys.unraisablehook` and fail WinRT invocation.
-18. [x] Emit `IntFlag`, overload dispatch/stubs, and idiomatic runtime-class constructors.
-19. [x] Balance COM initialization with `RoApartment` and add deterministic `IClosable` cleanup.
-20. [x] Make reference returns null-safe without lying in generated annotations.
-21. [x] Preserve `UInt32` / `UInt64` values across the Python boundary.
-22. [x] Project and box `IReference<T>` struct fields, including struct-valued `T`.
-23. [x] Add typed event arguments while preserving token subscriptions and adding
-        idempotent unsubscribe helpers.
-24. [x] Project public composable constructors and reject protected composition.
-25. [x] Add an experimental, typed WinUI `Application` bootstrap path backed
-        by a shared `codegen/winrt/extensions/winui` spec consumed by both
-        JavaScript and Python projection.
-26. [x] Run a real unpackaged x64 Python WinUI app with Fluent resources,
-        Window/Grid/Button/TextBlock, automation-driven Click, and clean
-        apartment shutdown.
-27. [x] Release the GIL around blocking WinUI host calls and verify asyncio
-        worker progress, WinRT async completion, and DispatcherQueue UI dispatch.
-28. [x] Ship Classic COM Python Phases 1–4 (`dynwinrt.com`, `dynwinrt.com.abi`,
-        `dynwinrt.com.unsafe` raw runtime + `*Unsafe` v2 companion codegen, POD
-        named field accessors with live nested/array sub-views and PEP 688
-        `memoryview`, 35 `NewType` branded Win32 handles, PEP 562 lazy
-        `com.unsafe` index, PEP 517 wheel `support.json`, and 14 live E2E
-        runners under `-Lang com-py`).
-29. [x] Ship Flat Win32 Python support (`dynwinrt.win32`, `dynwinrt.win32.abi`,
-        `dynwinrt.win32.unsafe` over pure-Rust core `crates/dynwinrt/src/win32*.rs`,
-        `--lang py` + `--emit-wheel` with `WIN32_PY_MANIFEST_VERSION = 1`,
-        full 183-namespace census parity with JS — 9,521 complete functions,
-        including eleven fixed-IID factories returning managed `DynComValue`
-        objects (including Shell items, Direct2D and DirectWrite), bounded window and monitor enumeration snapshots,
-        GDI+ offscreen drawing with parent-image retention and pixel readback,
-        scoped GDI bitmap selection, bounded desktop capture and GDI+ PNG export,
-        523 POD structs with PEP 688 `memoryview`, 71,635 constants, shared
-        `NewType` handle brands, `shell_notify_icon_w` with a `NOTIFYICONDATAW`
-        builder, owned popup menus and icon copies, `FreeWith`
-        string outputs, `asyncio` IOCP overlapped I/O, strict `mypy`/`pyright`
-        checks, and live stock-Windows E2E under `-Lang win32-py` on x64 and
-        native ARM64).
+- [x] Ship [Classic COM](../guides/windows/classic-com-usage.md) through
+      `dynwinrt.com`, `dynwinrt.com.abi`, and `dynwinrt.com.unsafe`, including
+      typed POD views, branded handles, and late-bound Automation.
+- [x] Ship [flat Win32](../architecture/flat-win32-contracts.md) through
+      `dynwinrt.win32`, `dynwinrt.win32.abi`, and `dynwinrt.win32.unsafe`,
+      including managed resources, fixed-IID COM factories, and `asyncio` I/O.
+- [x] Run both generated projections against stock Windows on x64 and native
+      ARM64 with `-Lang com-py,win32-py`.
