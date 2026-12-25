@@ -932,6 +932,7 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
                 is_closable: false,
             }],
             static_accessors: vec![],
+            factory_bindings: vec![],
             is_closable: false,
             composable: None,
             runtime_class_registration: None,

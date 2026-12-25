@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import type { DynWinRtMethodHandle, DynWinRtValue } from '../../dist/winrt.js'
+import type { DynWinRtMethodHandle, DynWinRtValue, WinGuid } from '../../dist/winrt.js'
 import {
+  DynWinRtFactoryMethodHandle,
   RO_INIT_MULTITHREADED,
   RO_INIT_SINGLETHREADED,
   enterRoApartment,
@@ -30,6 +31,19 @@ withByteView({ _obj: receiver }, async () => 1)
 const inputs = ['text', 42, 42n, false, null, receiver] as const
 method.invoke(receiver, inputs)
 method.invokeAll(receiver, inputs)
+declare const iid: WinGuid
+// @ts-expect-error Only bindFactory can create a factory method handle.
+new DynWinRtFactoryMethodHandle()
+const bound: DynWinRtFactoryMethodHandle = method.bindFactory('Windows.Foundation.Uri', iid)
+bound.invoke(inputs).release()
+bound.invokeAll([[1, 2, 3]]).forEach((value) => value.release())
+bound.invokeHstringToString('x').toUpperCase()
+// @ts-expect-error Bound dispatch has no explicit receiver.
+bound.invoke(receiver, inputs)
+// @ts-expect-error An IID must be a WinGuid, not a string.
+method.bindFactory('Windows.Foundation.Uri', 'iid')
+// @ts-expect-error Factory inputs reject arbitrary projected objects.
+bound.invoke([{ _obj: receiver }])
 fn.invoke([wrapped, 42, 42n, false, null, undefined, new Uint8Array(8)] as const)
 // @ts-expect-error Projected objects are not native values.
 method.invoke(receiver, [{ _obj: receiver }])

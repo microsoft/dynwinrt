@@ -1565,7 +1565,7 @@ pub(crate) fn generate_interface_registration(
 
 pub(crate) fn shared_interface_registration(iface_name: &str) -> super::ir::ProjectedRegistration {
     super::ir::ProjectedRegistration {
-        accessor_name: interface_method_accessor(iface_name),
+        accessor_name: interface_method_accessor(&format!("_{iface_name}")),
         shared_from_module: Some(iface_name.to_string()),
         exported: false,
         inline_code: String::new(),

@@ -78,6 +78,133 @@ native_class! {
 unsafe impl Send for DynWinRTMethodHandle {}
 unsafe impl Sync for DynWinRTMethodHandle {}
 
+native_class! {
+  /// A factory slot resolved in the calling thread's current apartment.
+  pub struct DynWinRTFactoryMethodHandle {
+    method: DynWinRTMethodHandle,
+    key: crate::activation_factory::Key,
+  }
+}
+
+impl DynWinRTFactoryMethodHandle {
+  fn call<T>(
+    &self,
+    env: Env,
+    invoke: impl FnOnce(&DynWinRTValue) -> napi::Result<T>,
+  ) -> napi::Result<T> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let factory = crate::activation_factory::borrow_cached(env, &self.key)?;
+    invoke(&factory)
+  }
+}
+
+// Forward directly to the instance implementation, including its argument
+// validation, input leases, result ownership and restricted-error capture.
+macro_rules! factory_methods {
+  ($($(#[napi($attr:meta)])? fn $name:ident($($(#[napi($param:meta)])? $arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    #[napi]
+    impl DynWinRTFactoryMethodHandle {
+      $(
+        #[napi $(($attr))?]
+        pub fn $name(&self, env: Env, $($(#[napi($param)])? $arg: $ty),*) -> napi::Result<$ret> {
+          self.call(env, |factory| self.method.$name(env, factory, $($arg),*))
+        }
+      )*
+    }
+  };
+}
+
+factory_methods! {
+  fn invoke(#[napi(ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]")] args: Array<'_>) -> DynWinRTValue;
+  fn invoke_all(#[napi(ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]")] args: Array<'_>) -> Vec<DynWinRTValue>;
+  #[napi(ts_return_type = "string")]
+  fn get_string() -> JsHString;
+  fn get_i32() -> i32;
+  fn get_u32() -> u32;
+  fn get_i64() -> BigInt;
+  fn get_u64() -> BigInt;
+  fn get_f32() -> f64;
+  fn get_f64() -> f64;
+  fn get_bool() -> bool;
+  fn get_obj() -> DynWinRTValue;
+  fn set_hstring(#[napi(ts_arg_type = "string")] value: JsHString) -> ();
+  fn set_bool(value: bool) -> ();
+  fn set_i32(value: f64) -> ();
+  fn set_u32(value: f64) -> ();
+  fn set_i64(value: Either<BigInt, f64>) -> ();
+  fn set_u64(value: Either<BigInt, f64>) -> ();
+  fn set_f32(value: f64) -> ();
+  fn set_f64(value: f64) -> ();
+  fn set_obj(value: &DynWinRTValue) -> ();
+  fn invoke_hstring(#[napi(ts_arg_type = "string")] arg: JsHString) -> DynWinRTValue;
+  #[napi(ts_return_type = "string")]
+  fn invoke_hstring_to_string(#[napi(ts_arg_type = "string")] arg: JsHString) -> JsHString;
+  fn invoke_2_hstring(#[napi(ts_arg_type = "string")] arg1: JsHString, #[napi(ts_arg_type = "string")] arg2: JsHString) -> DynWinRTValue;
+  fn invoke_i32(arg: f64) -> DynWinRTValue;
+  fn invoke_u32(arg: f64) -> DynWinRTValue;
+  fn invoke_f64(arg: f64) -> DynWinRTValue;
+  fn invoke_bool(arg: bool) -> DynWinRTValue;
+  fn invoke_obj(arg: &DynWinRTValue) -> DynWinRTValue;
+  fn invoke_obj_to_bool(arg: &DynWinRTValue) -> bool;
+}
+
+#[napi]
+impl DynWinRTFactoryMethodHandle {
+  #[napi]
+  pub fn invoke_scheduled<'env>(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
+  ) -> napi::Result<PromiseRaw<'env, ()>> {
+    self.call(env, |factory| {
+      self.method.invoke_scheduled(env, factory, args)
+    })
+  }
+
+  #[napi]
+  pub fn set_string(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "string")] value: JsHString,
+  ) -> napi::Result<()> {
+    self.set_hstring(env, value)
+  }
+
+  #[napi]
+  pub fn invoke_i64(&self, env: Env, arg: Either<BigInt, f64>) -> napi::Result<DynWinRTValue> {
+    self.call(env, |factory| {
+      invoke_single_value(
+        env,
+        &self.method.0,
+        factory,
+        "invoke_i64: not an Object",
+        "invoke_i64: no result",
+        &[dynwinrt::WinRTValue::I64(crate::js_numbers::js_i64(
+          arg,
+          "invokeI64",
+        )?)],
+      )
+    })
+  }
+
+  #[napi]
+  pub fn invoke_u64(&self, env: Env, arg: Either<BigInt, f64>) -> napi::Result<DynWinRTValue> {
+    self.call(env, |factory| {
+      invoke_single_value(
+        env,
+        &self.method.0,
+        factory,
+        "invoke_u64: not an Object",
+        "invoke_u64: no result",
+        &[dynwinrt::WinRTValue::U64(crate::js_numbers::js_u64(
+          arg,
+          "invokeU64",
+        )?)],
+      )
+    })
+  }
+}
+
 enum BorrowedRawReceiver<'a> {
   Borrowed(ReceiverBorrowGuard<'a>),
   // Drop the QI reference before unpinning the receiver, even on error.
@@ -403,6 +530,24 @@ fn attach_memory_buffer_parent(
 
 #[napi]
 impl DynWinRTMethodHandle {
+  /// Bind metadata only; activation remains lazy and apartment-local.
+  #[napi]
+  pub fn bind_factory(
+    &self,
+    class_name: String,
+    iid: &WinGUID,
+  ) -> napi::Result<DynWinRTFactoryMethodHandle> {
+    if iid.0 == GUID::zeroed() || self.0.interface_iid() != iid.0 {
+      return Err(napi::Error::from_reason(
+        "bindFactory(): iid does not match the method handle's registered interface IID",
+      ));
+    }
+    Ok(DynWinRTFactoryMethodHandle {
+      method: DynWinRTMethodHandle(self.0.clone()),
+      key: (class_name, Some(iid.0)),
+    })
+  }
+
   /// Invoke this method on a COM object.
   #[napi]
   pub fn invoke(

@@ -76,16 +76,16 @@ class Uri {
     static _fromNativeExact(obj) { const _v = __rt.trackProjectedValue(obj, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static _fromNativeBorrowed(obj) { const _v = __rt.castProjectedValueBorrowed(obj, IID_IUriRuntimeClass, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static createUri(uri) {
-        return Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(6).invokeHstring(__factory, uri)));
+        return Uri._fromNativeExact(_fb$Uri$f_IUriRuntimeClassFactory(6).invokeHstring(uri));
     }
     static createWithRelativeUri(baseUri, relativeUri) {
-        return Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(7).invoke2Hstring(__factory, baseUri, relativeUri)));
+        return Uri._fromNativeExact(_fb$Uri$f_IUriRuntimeClassFactory(7).invoke2Hstring(baseUri, relativeUri));
     }
     static unescapeComponent(toUnescape) {
-        return Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(6).invokeHstringToString(__factory, toUnescape));
+        return _fb$Uri$s_IUriEscapeStatics(6).invokeHstringToString(toUnescape);
     }
     static escapeComponent(toEscape) {
-        return Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(7).invokeHstringToString(__factory, toEscape));
+        return _fb$Uri$s_IUriEscapeStatics(7).invokeHstringToString(toEscape);
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -155,5 +155,7 @@ class Uri {
         return _mIUriRuntimeClassWithAbsoluteCanonicalUri(7).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
     }
 }
+const _fb$Uri$f_IUriRuntimeClassFactory = __rt.bindFactoryMethodHandle(slot => _mIUriRuntimeClassFactory(slot), 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, Uri.f_IUriRuntimeClassFactory);
+const _fb$Uri$s_IUriEscapeStatics = __rt.bindFactoryMethodHandle(slot => _mIUriEscapeStatics(slot), 'Windows.Foundation.Uri', IID_IUriEscapeStatics, Uri.s_IUriEscapeStatics);
 exports.IID_Uri = IID_Uri;
 exports.Uri = Uri;

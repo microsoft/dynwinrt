@@ -34,6 +34,7 @@ function capture(target, method, before) {
   return calls;
 }
 const factories = capture(Value, '_cachedActivationFactory');
+const factoryWrappersPerCall = typeof runtime.DynWinRtMethodHandle.prototype.bindFactory === 'function' ? 0 : 1;
 const boxes = capture(Value, 'boxReference');
 const arrays = capture(ArrayHandle, 'fromObjectValues');
 const arrayValues = capture(ArrayHandle.prototype, 'toValue');
@@ -586,16 +587,16 @@ const scenarios = {
     const map = new g.StringMap();
     map.insert('key', 'value');
     assert.equal(map.lookup('key'), 'value');
-    assert.ok(factories.length > 0);
+    assert.equal(factories.length, factoryWrappersPerCall);
     releaseProjected(map);
   },
   uri() {
     const uri = g.Uri.createUri('https://example.com/path');
     assert.equal(uri.host, 'example.com');
-    assert.equal(factories.length, 1);
+    assert.equal(factories.length, factoryWrappersPerCall);
     checkTemps();
     assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
-    assert.equal(factories.length, 1);
+    assert.equal(factories.length, factoryWrappersPerCall);
     releaseProjected(uri);
   },
   vector() {

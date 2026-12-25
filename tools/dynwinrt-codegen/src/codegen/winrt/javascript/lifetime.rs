@@ -2026,6 +2026,23 @@ function ovrSync(value, label) {\n\
     };
 }
 
+// Also emitted by package-local shims for v1 runtimes predating factory handles.
+macro_rules! factory_binding {
+    () => {
+        r#"function bindFactoryMethodHandle(methodAt, name, iid, withFactory) {
+  const slots = [];
+  return slot => {
+    if (slots[slot]) return slots[slot];
+    const method = methodAt(slot);
+    return slots[slot] = typeof method.bindFactory === 'function'
+      ? method.bindFactory(name, iid)
+      : new Proxy({}, { get: (_, key) => (...args) => withFactory(factory => method[key](factory, ...args)) });
+  };
+}
+"#
+    };
+}
+
 macro_rules! lifetime_cjs_exports {
     () => {
         "\
@@ -2039,6 +2056,7 @@ exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
 exports.installInterfaceMixin = installInterfaceMixin;\n\
 exports.bindMethodHandle = bindMethodHandle;\n\
+exports.bindFactoryMethodHandle = bindFactoryMethodHandle;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
 exports.withActivationFactory = withActivationFactory;\n\
 exports.boxOwnedObject = boxOwnedObject;\n\
@@ -2194,6 +2212,7 @@ pub const LIFETIME_MODULE_JS: &str = concat!(
     lifetime_part2!(),
     lifetime_cjs_bind_als!(),
     lifetime_part3!(),
+    factory_binding!(),
     lifetime_cjs_exports!(),
 );
 
@@ -2204,7 +2223,9 @@ pub const LIFETIME_MODULE_ESM_JS: &str = concat!(
     lifetime_part2!(),
     lifetime_esm_bind_als!(),
     lifetime_part3!(),
+    factory_binding!(),
     lifetime_esm_exports!(),
+    "  bindFactoryMethodHandle,\n",
     // The export list is shared with the package-local shims.
     support_exports!(),
     "};\n",
@@ -2300,14 +2321,17 @@ impl SupportCapabilities {
             "const support = createWinrtSupport(runtime, {WINRT_SUPPORT_VERSION}, {capabilities});"
         )
         .unwrap();
+        js.push_str(factory_binding!());
         match format {
             JavaScriptModuleFormat::Cjs => {
+                js.push_str("exports.bindFactoryMethodHandle = support.bindFactoryMethodHandle ?? bindFactoryMethodHandle;\n");
                 // Static assignments preserve Node's named imports from CommonJS.
                 for name in support_exports!().split_terminator(",\n") {
                     writeln!(js, "exports.{name} = support.{name};").unwrap();
                 }
             }
             JavaScriptModuleFormat::Esm => {
+                js.push_str("export { bindFactoryMethodHandle };\n");
                 js.push_str(concat!(
                     "export const {\n",
                     support_exports!(),

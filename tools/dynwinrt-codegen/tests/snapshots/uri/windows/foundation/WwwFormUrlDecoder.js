@@ -56,7 +56,7 @@ class WwwFormUrlDecoder {
     static _fromNativeExact(obj) { const _v = __rt.trackProjectedValue(obj, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
     static _fromNativeBorrowed(obj) { const _v = __rt.castProjectedValueBorrowed(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
     static createWwwFormUrlDecoder(query) {
-        return WwwFormUrlDecoder._fromNativeExact(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(__factory => _mIWwwFormUrlDecoderRuntimeClassFactory(6).invokeHstring(__factory, query)));
+        return WwwFormUrlDecoder._fromNativeExact(_fb$WwwFormUrlDecoder$f_IWwwFormUrlDecoderRuntimeClassFactory(6).invokeHstring(query));
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -108,6 +108,7 @@ class WwwFormUrlDecoder {
         return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb(6).getObjOnIid(this._obj, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb));
     }
 }
+const _fb$WwwFormUrlDecoder$f_IWwwFormUrlDecoderRuntimeClassFactory = __rt.bindFactoryMethodHandle(slot => _mIWwwFormUrlDecoderRuntimeClassFactory(slot), 'Windows.Foundation.WwwFormUrlDecoder', IID_IWwwFormUrlDecoderRuntimeClassFactory, WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory);
 
 class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     _obj;
