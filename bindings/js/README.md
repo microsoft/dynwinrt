@@ -485,6 +485,14 @@ parentPort.postMessage(getWindowsDirectory())
 
 ### Plain arguments to low-level calls
 
+`method.bindFactory(className, iid)` returns a `DynWinRtFactoryMethodHandle`
+for a registered interface slot. The IID must match the registration. Call
+`bound.invoke(args)` or a typed method such as `bound.invokeHstring(text)`
+without a receiver. The handle stores only metadata; each call pins the
+current apartment's cached factory until dispatch returns. Generated static
+and activation methods use this path when available and fall back to scoped
+factory acquisition on older runtimes. Composition still uses `invokeComposed`.
+
 `DynWinRtMethodHandle.invoke` and `invokeAll` accept plain inputs alongside
 `DynWinRtValue` wrappers. For example, a method taking `(HString, Int32)` can
 use `method.invoke(obj, ['hello', 42])`. The declared type selects the native

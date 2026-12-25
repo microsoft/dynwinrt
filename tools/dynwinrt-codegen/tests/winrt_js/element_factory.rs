@@ -165,8 +165,8 @@ fn projection_scopes_activation_factories_and_caches_only_the_method() {
     );
     assert!(
         !js.contains("static __defaultActivationFactory;")
-            && !js.contains("static _f_")
-            && !js.contains("static _s_")
+            && js.contains("static _f_IWidgetFactory = __rt.bindFactoryMethodHandle(")
+            && js.contains("static _s_IWidgetStatics = __rt.bindFactoryMethodHandle(")
             && js.contains("(DynWinRtValue, 'Contoso.Widget', null, fn)"),
         "{js}"
     );
@@ -179,9 +179,7 @@ fn projection_scopes_activation_factories_and_caches_only_the_method() {
         "{js}"
     );
     assert!(
-        js.contains(
-            "Widget._fromNative(Widget._defaultActivationFactory(__factory => __get_ActivateInstance().invoke(__factory, [])))"
-        ),
+        js.contains("Widget._fromNative(Widget._activate(6).invoke([]))"),
         "{js}"
     );
 }
@@ -561,11 +559,11 @@ fn sealed_vs_unsealed_exact_iid_and_slot_handle_caching() {
         &HashMap::new(),
     ));
     assert!(sealed_js.contains("static _fromNativeExact(obj)"));
-    assert!(
-        sealed_js.contains("SealedItem._fromNativeExact(SealedItem.f_ISealedItemFactory(__factory => _mISealedItemFactory(6).invokeHstring(")
-    );
+    assert!(sealed_js.contains(
+        "SealedItem._fromNativeExact(SealedItem._f_ISealedItemFactory(6).invokeHstring("
+    ));
     // ActivateInstance returns IInspectable*, so createDefault() MUST keep _fromNative (full QI).
-    assert!(sealed_js.contains("SealedItem._fromNative(SealedItem._defaultActivationFactory(__factory => __get_ActivateInstance().invoke("));
+    assert!(sealed_js.contains("SealedItem._fromNative(SealedItem._activate(6).invoke([]))"));
     // static from() borrows an untrusted input, so it MUST keep _fromNativeBorrowed.
     assert!(sealed_js.contains("SealedItem._fromNativeBorrowed("));
 

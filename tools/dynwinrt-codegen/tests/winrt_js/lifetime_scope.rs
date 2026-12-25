@@ -2309,7 +2309,7 @@ for (const [pkg, name, method, instance] of [
 }
 entry.exports = runtime;
 const a = require('./a/lifetime.js');
-assert.equal(Object.keys(a).length, 43);
+assert.equal(Object.keys(a).length, 44);
 assert.equal(require('./a/lifetime.js'), a);
 require('./property/lifetime.js');
 require('./async/lifetime.js');
@@ -2362,7 +2362,7 @@ function Native() {{ assert.fail('unexpected native construction'); }}
 Native.prototype = new Proxy({{}}, methods);
 const ctor = new Proxy(Native, {{ get: (target, key) => key === 'prototype' ? target.prototype : assert.fail }});
 const support = createWinrtSupport(new Proxy({{}}, {{ get: () => ctor }}), 1);
-assert.equal(Object.keys(support).length, 43);
+assert.equal(Object.keys(support).length, 44);
 for (const original of [cjs, esm]) {{
   for (const key of [null, 'ev', 'impl', 'ProjectedLifetimeErrorCode']) {{
     const actual = key ? support[key] : support;

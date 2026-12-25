@@ -293,6 +293,8 @@ test('round-trip WinRT structs through Geopoint', (t) => {
   const activationFactory = own(t, DynWinRtValue.activationFactory('Windows.Devices.Geolocation.Geopoint'))
   const factory = own(t, activationFactory.cast(factoryIid))
   const create = factoryType.method(6)
+  const bound = create.bindFactory('Windows.Devices.Geolocation.Geopoint', factoryIid)
+  t.throws(() => bound.invoke([[1, 2, '3']]), { message: /argument 0.*field 2/ })
   const wrong = DynWinRtStruct.create(DynWinRtType.structType('Tests.OtherPosition', Array(3).fill(DynWinRtType.f64())))
   t.throws(() => create.invoke(factory, [wrong]), { message: /Expected struct/ })
   wrong.release()
@@ -310,7 +312,7 @@ test('round-trip WinRT structs through Geopoint', (t) => {
     for (const arg of [input, expected] as const) {
       const [result] = create.invokeAll(factory, [arg])
       const direct = own(t, create.invoke(factory, [arg]))
-      for (const item of [own(t, result), direct]) {
+      for (const item of [own(t, result), direct, own(t, bound.invoke([arg]))]) {
         t.deepEqual(own(t, geopointType.method(6).invoke(item, [])).toStructFields(), expected)
       }
     }

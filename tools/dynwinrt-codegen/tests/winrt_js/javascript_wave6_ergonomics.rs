@@ -1004,6 +1004,9 @@ const runtime = {{
 const lifetime = {{
   impl: {{ tempValue: array => array.toValue() }},
   withActivationFactory(Value, name, iid, fn) {{ return fn(Value.activationFactory(name).cast(iid)); }},
+  bindFactoryMethodHandle(at, name, iid, withFactory) {{
+    return slot => ({{ invokeObj: arg => withFactory(o => at(slot).invokeObj(o, arg)), invoke: args => withFactory(o => at(slot).invoke(o, args)) }});
+  }},
   bindMethodHandle(m) {{ return {{ invoke: (o, a) => m.invoke(o, a), invokeObj: (o, a) => m.invoke(o, [a]) }}; }},
   withOwnedInputs(fn) {{ return fn(() => {{}}); }},
   boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {{ return toWinrtObject(value); }},

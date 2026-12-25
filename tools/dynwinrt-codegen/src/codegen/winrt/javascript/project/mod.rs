@@ -284,6 +284,7 @@ pub(super) enum InvokeTarget<'a> {
     /// Borrowed target expression that must not be released.
     Borrowed(&'a str),
     StaticFactory(&'a str),
+    BoundFactory(&'a str),
     /// Temporary `this._obj.cast(IID_...)` target released in `finally`.
     TemporaryCast {
         iid_const: &'a str,
@@ -295,14 +296,29 @@ impl<'a> InvokeTarget<'a> {
         match self {
             Self::Borrowed(expr) => expr,
             Self::StaticFactory(_) => "__factory",
+            Self::BoundFactory(_) => "",
             Self::TemporaryCast { .. } => "__target",
         }
     }
 
     pub(super) fn cast_iid(self) -> Option<String> {
         match self {
-            Self::Borrowed(_) | Self::StaticFactory(_) => None,
+            Self::Borrowed(_) | Self::StaticFactory(_) | Self::BoundFactory(_) => None,
             Self::TemporaryCast { iid_const } => Some(iid_const.to_string()),
+        }
+    }
+
+    fn method_call(self, iface_var: &str, slot: usize) -> String {
+        match self {
+            Self::BoundFactory(accessor) => format!("{accessor}({slot})"),
+            _ => interface_method_call(iface_var, slot),
+        }
+    }
+
+    fn receiver_prefix(self) -> String {
+        match self {
+            Self::BoundFactory(_) => String::new(),
+            _ => format!("{}, ", self.obj_expr()),
         }
     }
 
@@ -322,10 +338,23 @@ impl<'a> InvokeTarget<'a> {
 
     fn event_target(self) -> &'a str {
         match self {
-            Self::StaticFactory(accessor) => accessor,
+            Self::StaticFactory(accessor) | Self::BoundFactory(accessor) => accessor,
             _ => self.obj_expr(),
         }
     }
+}
+
+fn is_composable_factory(class: &ClassMeta, iface: &InterfaceMeta) -> bool {
+    use crate::meta::ConstructorKind;
+    class.constructors.iter().any(|ctor| {
+        matches!(
+            ctor.kind,
+            ConstructorKind::PublicComposition | ConstructorKind::ProtectedComposition
+        ) && ctor
+            .factory_interface
+            .as_ref()
+            .is_some_and(|r| r.name == iface.name && r.namespace == iface.namespace)
+    })
 }
 
 use collections::{
@@ -1043,10 +1072,7 @@ pub fn project_class(
     // Default constructor (static create/createDefault)
     if class.has_default_constructor {
         let ctor_name = default_activation_method_name(class);
-        let activate = format!(
-            "{}._defaultActivationFactory(__factory => __get_ActivateInstance().invoke(__factory, []))",
-            class.name
-        );
+        let activate = format!("{}._activate(6).invoke([])", class.name);
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: ctor_name.into(),
             doc: Some(DocInfo {
@@ -1408,6 +1434,10 @@ pub fn project_class(
             "static _defaultActivationFactory(fn) {{ return {with_factory}(DynWinRtValue, '{full}', null, fn); }}",
             full = class.full_name,
         ));
+        static_accessors.push(format!(
+            "static _activate = {}(__get_ActivateInstance, '{}', __activationIid, {}._defaultActivationFactory);",
+            lifetime_marker("bindFactoryMethodHandle"), class.full_name, class.name,
+        ));
     }
     for (prefix, iface) in class
         .factory_interfaces
@@ -1421,6 +1451,16 @@ pub fn project_class(
                 "static {key}(fn) {{ return {with_factory}(DynWinRtValue, '{full}', IID_{iface}, fn); }}",
                 iface = iface.name, full = class.full_name
             ));
+            if prefix == "s" || !is_composable_factory(class, iface) {
+                let bind = lifetime_marker("bindFactoryMethodHandle");
+                let method = interface_method_accessor(&iface.name);
+                static_accessors.push(format!(
+                    "static _{key} = {bind}({method}, '{full}', IID_{iface}, {class}.{key});",
+                    iface = iface.name,
+                    full = class.full_name,
+                    class = class.name
+                ));
+            }
         }
     }
 

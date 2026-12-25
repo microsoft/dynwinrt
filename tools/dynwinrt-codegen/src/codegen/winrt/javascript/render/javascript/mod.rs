@@ -204,6 +204,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "withTemporaryCast",
     "installInterfaceMixin",
     "bindMethodHandle",
+    "bindFactoryMethodHandle",
     "withOwnedInputs",
     "withActivationFactory",
     "boxOwnedObject",
@@ -820,7 +821,7 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool, helper_aliases: &HelperAl
 
     // Activation factory (if needed)
     if file.needs_activation_factory {
-        members_and_types.push_str("const _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', WinGuid.parse('00000035-0000-0000-c000-000000000046'))\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
+        members_and_types.push_str("const __activationIid = WinGuid.parse('00000035-0000-0000-c000-000000000046');\nconst _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', __activationIid)\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
         members_and_types.push_str("let __activateInstance;\nconst __get_ActivateInstance = () => (__activateInstance ??= _IActivationFactory.method(6));\n");
         members_and_types.push('\n');
     }
@@ -1805,24 +1806,21 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
             let can_cast_shorthand = !event.is_static
                 && event.cast_iid.is_some()
                 && (event.remove_vtable_index.is_none() || add_accessor == remove_accessor);
-            let event_call = |method: String, receiver: &str, arg: &str| {
+            let event_call = |iface: &str, slot: usize, receiver: &str, arg: &str| {
+                let method = interface_method_call(iface, slot);
                 if let Some(ref iid) = event.cast_iid {
                     let with_cast = lifetime_marker("withTemporaryCast");
                     format!(
                         "{with_cast}(this._obj, {iid}, __target => {method}.invoke(__target, [{arg}]))"
                     )
                 } else if event.is_static {
-                    format!("{receiver}(__factory => {method}.invoke(__factory, [{arg}]))")
+                    format!("{receiver}({slot}).invoke([{arg}])")
                 } else {
                     format!("{method}.invoke({receiver}, [{arg}])")
                 }
             };
             let remove_expr = |idx: usize, tok: &str| {
-                event_call(
-                    interface_method_call(&event.remove_iface_var, idx),
-                    &event.remove_obj_expr,
-                    tok,
-                )
+                event_call(&event.remove_iface_var, idx, &event.remove_obj_expr, tok)
             };
             // Subscribe (onX)
             if !event.subscribe_name.is_empty() {
@@ -1841,7 +1839,8 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     let event_context = lifetime_marker("impl");
                     let subscription_callbacks = || {
                         let add = event_call(
-                            interface_method_call(&event.add_iface_var, event.add_vtable_index),
+                            &event.add_iface_var,
+                            event.add_vtable_index,
                             &event.add_obj_expr,
                             "h",
                         );

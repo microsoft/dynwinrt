@@ -20,9 +20,9 @@ const create = () => cjs.createWinrtSupport(runtime, 1)
 
 test('support is not part of the runtime root', () => {
   const baseline = `
-    AsyncStatus DynWinRTArray DynWinRTMethodHandle DynWinRTMethodSig DynWinRTStruct DynWinRTType DynWinRTValue
+    AsyncStatus DynWinRTArray DynWinRTFactoryMethodHandle DynWinRTMethodHandle DynWinRTMethodSig DynWinRTStruct DynWinRTType DynWinRTValue
     DynWinRtApartment DynWinRtArray DynWinRtCompositionOwner DynWinRtDelegate DynWinRtDelegateMethod
-    DynWinRtElementFactory DynWinRtImplementation DynWinRtImplementationHandle DynWinRtInterfacePlan
+    DynWinRtElementFactory DynWinRtFactoryMethodHandle DynWinRtImplementation DynWinRtImplementationHandle DynWinRtInterfacePlan
     DynWinRtMethodHandle DynWinRtMethodSig DynWinRtStruct DynWinRtType DynWinRtValue DynWinRtWinAppSdkContext
     MutableObjectValueView ObjectValueView PropertyType RO_INIT_MULTITHREADED RO_INIT_SINGLETHREADED RustStaticBench
     StaticObj StaticUri WINRT_EPOCH_OFFSET_TICKS WINRT_TICKS_PER_MILLISECOND WINRT_TICKS_PER_SECOND
@@ -36,6 +36,41 @@ test('support is not part of the runtime root', () => {
     getForWindow getSystemMediaTransportControlsForWindow getWindowNativeHandle showShareUiForWindow unwrapNativeValue
     winrtDateTimeToDate winrtDateTimeToEpochMs winrtTimeSpanToMs withByteView`
   assert.deepEqual(Object.keys(runtime).sort(), baseline.trim().split(/\s+/).sort())
+})
+
+test('bound factories survive cache eviction and balanced apartment exit on main and worker threads', () => {
+  const child = fileURLToPath(new URL('./fixtures/factory-handles.cjs', import.meta.url))
+  const output = execFileSync(process.execPath, [child], { encoding: 'utf8', timeout: 30000 })
+  assert.match(output, /worker completed/)
+  assert.match(output, /main completed/)
+})
+
+test('legacy factory adapter passes the receiver and releases it on failure', () => {
+  const support = create()
+  const receiver = {
+    release() {
+      released++
+    },
+  }
+  let released = 0
+  const Value = { _cachedActivationFactory: () => receiver }
+  const at = support.bindFactoryMethodHandle(
+    () => ({
+      invoke(obj, args) {
+        assert.equal(obj, receiver)
+        return args[0]
+      },
+      getBool() {
+        throw Error('failed')
+      },
+    }),
+    'Class',
+    null,
+    (fn) => support.withActivationFactory(Value, 'Class', null, fn),
+  )
+  assert.equal(at(6).invoke([42]), 42)
+  assert.throws(() => at(7).getBool(), /failed/)
+  assert.equal(released, 2)
 })
 
 test('both entries check the actual addon against the generated contract', () => {
@@ -540,7 +575,7 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
   typecheck('--declaration', '--emitDeclarationOnly')
   const entry = `import { createWinrtSupport, WINRT_SUPPORT_VERSION } from '@microsoft/dynwinrt/winrt-support/v1';
     import * as runtime from '@microsoft/dynwinrt';
-    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 43) throw Error('contract');`
+    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 44) throw Error('contract');`
   run('--input-type=module', '-e', entry)
   const bundle = (contents, format = 'esm') =>
     buildSync({

@@ -59,7 +59,9 @@ const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_rm_IUriRuntimeClassW
 class Uri {
     _obj;
     static f_IUriRuntimeClassFactory(fn) { return __rt.withActivationFactory(DynWinRtValue, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, fn); }
+    static _f_IUriRuntimeClassFactory = __rt.bindFactoryMethodHandle(_mIUriRuntimeClassFactory, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory, Uri.f_IUriRuntimeClassFactory);
     static s_IUriEscapeStatics(fn) { return __rt.withActivationFactory(DynWinRtValue, 'Windows.Foundation.Uri', IID_IUriEscapeStatics, fn); }
+    static _s_IUriEscapeStatics = __rt.bindFactoryMethodHandle(_mIUriEscapeStatics, 'Windows.Foundation.Uri', IID_IUriEscapeStatics, Uri.s_IUriEscapeStatics);
 
     constructor(...args) {
         if (args.length === 1) {
@@ -76,16 +78,16 @@ class Uri {
     static _fromNativeExact(obj) { const _v = __rt.trackProjectedValue(obj, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static _fromNativeBorrowed(obj) { const _v = __rt.castProjectedValueBorrowed(obj, IID_IUriRuntimeClass, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static createUri(uri) {
-        return Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(6).invokeHstring(__factory, uri)));
+        return Uri._fromNativeExact(Uri._f_IUriRuntimeClassFactory(6).invokeHstring(uri));
     }
     static createWithRelativeUri(baseUri, relativeUri) {
-        return Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(7).invoke2Hstring(__factory, baseUri, relativeUri)));
+        return Uri._fromNativeExact(Uri._f_IUriRuntimeClassFactory(7).invoke2Hstring(baseUri, relativeUri));
     }
     static unescapeComponent(toUnescape) {
-        return Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(6).invokeHstringToString(__factory, toUnescape));
+        return Uri._s_IUriEscapeStatics(6).invokeHstringToString(toUnescape);
     }
     static escapeComponent(toEscape) {
-        return Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(7).invokeHstringToString(__factory, toEscape));
+        return Uri._s_IUriEscapeStatics(7).invokeHstringToString(toEscape);
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
