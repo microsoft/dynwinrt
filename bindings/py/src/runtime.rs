@@ -3495,19 +3495,20 @@ impl DynWinRTMethodHandle {
             )));
         };
         let data = if let Ok(s) = arg.cast::<DynWinRTStruct>() {
-            let data = s.get().snapshot_data()?;
-            if data.type_handle() != &typ {
-                return Err(PyTypeError::new_err(format!(
-                    "{operation} argument {index} expected {}, got {}",
-                    typ.display_name(),
-                    data.type_handle().display_name()
-                )));
-            }
-            if typ.contains_com_references() {
-                detach_native(arg.py(), &*data, Clone::clone)
-            } else {
-                (*data).clone()
-            }
+            s.get().with_pinned_data(arg.py(), |data| {
+                if data.type_handle() != &typ {
+                    return Err(PyTypeError::new_err(format!(
+                        "{operation} argument {index} expected {}, got {}",
+                        typ.display_name(),
+                        data.type_handle().display_name()
+                    )));
+                }
+                Ok(if typ.contains_com_references() {
+                    detach_native(arg.py(), data, Clone::clone)
+                } else {
+                    data.clone()
+                })
+            })?
         } else {
             struct_fields::pack(&typ, arg.cast::<PyTuple>()?)?
         };
@@ -9485,6 +9486,21 @@ impl DynWinRTStruct {
         f(&data)
     }
 
+    // A detached operation can race release() on an agile source, leaving
+    // this snapshot responsible for the final Release of every COM field.
+    fn with_pinned_data<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&dynwinrt::ValueTypeData) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let data = self.snapshot_data()?;
+        let result = f(&data);
+        if data.type_handle().contains_com_references() {
+            detach_native(py, data, drop);
+        }
+        result
+    }
+
     fn with_data_mut<T>(
         &self,
         f: impl FnOnce(&mut dynwinrt::ValueTypeData) -> PyResult<T>,
@@ -9604,12 +9620,7 @@ impl DynWinRTStruct {
         py: Python<'py>,
         expected_type: Option<&DynWinRTType>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let data = self.snapshot_data()?;
-        let result = struct_fields::unpack(py, &data, expected_type);
-        if data.type_handle().contains_com_references() {
-            detach_native(py, data, drop);
-        }
-        result
+        self.with_pinned_data(py, |data| struct_fields::unpack(py, data, expected_type))
     }
 
     /// Create a zero-initialized struct of the given type.
@@ -9887,7 +9898,7 @@ impl DynWinRTStruct {
         let py = slf.py();
         let index = checked_index(index)?;
         slf.get()
-            .with_data(|data| struct_fields::object_field(py, data, index))
+            .with_pinned_data(py, |data| struct_fields::object_field(py, data, index))
     }
 
     fn set_object(
@@ -10878,6 +10889,9 @@ pub(crate) mod tests {
         releases: AtomicU32,
         wrong_thread_addrefs: AtomicU32,
         wrong_thread_releases: AtomicU32,
+        agile: bool,
+        pause_addref: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        releases_with_gil: AtomicU32,
     }
 
     #[repr(C)]
@@ -10899,7 +10913,14 @@ pub(crate) mod tests {
         };
 
         fn new() -> (IUnknown, Arc<QueryCounts>) {
-            let counts = Arc::new(QueryCounts::default());
+            Self::with_agility(false)
+        }
+
+        fn with_agility(agile: bool) -> (IUnknown, Arc<QueryCounts>) {
+            let counts = Arc::new(QueryCounts {
+                agile,
+                ..Default::default()
+            });
             let object = Box::new(Self {
                 vtable: &Self::VTABLE,
                 references: AtomicU32::new(1),
@@ -10924,7 +10945,9 @@ pub(crate) mod tests {
             object.counts.queries.fetch_add(1, Ordering::SeqCst);
             unsafe { *result = std::ptr::null_mut() };
             match unsafe { *iid } {
-                Self::SUPPORTED => {
+                iid if iid == Self::SUPPORTED
+                    || (object.counts.agile && iid == windows::core::imp::IAgileObject::IID) =>
+                {
                     unsafe { *result = this };
                     unsafe { Self::add_ref(this) };
                     windows::core::HRESULT(0)
@@ -11004,6 +11027,16 @@ pub(crate) mod tests {
 
         unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
             let object = unsafe { &*this.cast::<Self>() };
+            let pause = object
+                .counts
+                .pause_addref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((started, resume)) = pause {
+                let _ = started.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
             if thread::current().id() != object.owner_thread {
                 object
                     .counts
@@ -11016,6 +11049,12 @@ pub(crate) mod tests {
 
         unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let object = unsafe { &*this.cast::<Self>() };
+            if object.counts.agile && unsafe { pyo3::ffi::PyGILState_Check() != 0 } {
+                object
+                    .counts
+                    .releases_with_gil
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             if thread::current().id() != object.owner_thread {
                 object
                     .counts
@@ -11029,6 +11068,45 @@ pub(crate) mod tests {
             }
             remaining
         }
+    }
+
+    #[test]
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn get_object_drops_last_agile_struct_snapshot_off_gil() {
+        use std::sync::mpsc::channel;
+
+        Python::initialize();
+        let (first, first_counts) = QueryProbe::with_agility(true);
+        let (second, second_counts) = QueryProbe::with_agility(true);
+        let field = TABLE.interface(IUnknown::IID);
+        let mut data = TABLE
+            .struct_type("Tests.AgileSnapshot", &[field.clone(), field])
+            .default_value();
+        data.set_field_object(0, Some(&first)).unwrap();
+        data.set_field_object(1, Some(&second)).unwrap();
+        drop((first, second));
+        Python::attach(|py| {
+            let source = tracked_native_struct(py, data).unwrap();
+            assert!(source.get().is_agile_flag());
+            let (started, wait) = channel();
+            let (resume, paused) = channel();
+            *first_counts.pause_addref.lock().unwrap() = Some((started, paused));
+            let other = source.clone_ref(py);
+            let worker = thread::spawn(move || {
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                Python::attach(|_| other.get().release().unwrap());
+                resume.send(()).unwrap();
+            });
+            let result = DynWinRTStruct::get_object(source.bind(py), 0);
+            py.detach(move || worker.join().unwrap());
+            result.unwrap().get().release().unwrap();
+            assert!(source.get().is_released());
+            assert_eq!(
+                second_counts.releases.load(Ordering::SeqCst),
+                second_counts.addrefs.load(Ordering::SeqCst) + 1
+            );
+            assert_eq!(second_counts.releases_with_gil.load(Ordering::SeqCst), 0);
+        });
     }
 
     #[repr(C)]

@@ -4063,6 +4063,22 @@ async def run_check(
             from dynwinrt import release_projected
 
             position_type = generated_type(pkg_name, 'BasicGeoposition')
+            geopoint = generated_type(pkg_name, 'Geopoint')
+            pack = importlib.import_module(position_type.__module__).pack_basic_geoposition
+
+            class Interrupted(int):
+                def __float__(self):
+                    raise failure
+
+            for failure in (KeyboardInterrupt(), asyncio.CancelledError()):
+                for convert in (pack, geopoint.create):
+                    try:
+                        convert(position_type(Interrupted(1), 2, 3))
+                    except (KeyboardInterrupt, asyncio.CancelledError) as error:
+                        assert error is failure
+                    else:
+                        raise AssertionError('struct field conversion swallowed an interrupt')
+
             positions = [
                 position_type(latitude=10, longitude=20, altitude=30),
                 position_type(latitude=11, longitude=21, altitude=40),

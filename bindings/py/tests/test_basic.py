@@ -107,7 +107,7 @@ def test_struct_fields_validation_and_release():
     with pytest.raises(TypeError, match="field 0"):
         DynWinRTStruct.from_fields(typ, [None])
     s = DynWinRTStruct.from_fields(typ, ["A"])
-    with pytest.raises((TypeError, RuntimeError), match="field 0"):
+    with pytest.raises(TypeError, match="field 0.*OtherChar.*Batch.Char"):
         DynWinRTStruct.from_fields(t.struct_type("Batch.Parent", [
             t.struct_type("Batch.OtherChar", [t.char16()])]), [s])
     v = s.to_value()

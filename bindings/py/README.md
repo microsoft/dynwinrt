@@ -1751,7 +1751,9 @@ order in one native call. `struct.to_fields()` and `value.to_struct_fields()`
 return tuples, including nested tuples. Pass `expected_type` to either
 reader to require exact struct identity before any fields are read.
 The field sequence cannot be a string, bytes or bytearray. Recursive
-packing and unpacking support up to 64 nested levels below the root.
+packing and unpacking traverse up to 64 nested levels below the root.
+Packing copies an already packed nested struct without traversing its
+Python fields; unpacking still counts every level.
 For example:
 
 ```python

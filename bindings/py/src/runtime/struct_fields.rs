@@ -66,15 +66,16 @@ fn pack_nested(
             if owns_com {
                 detach_native(py, data, drop);
             }
-            let message = format!("{} field {index}: {err}", typ.display_name());
-            let error = if err.is_instance_of::<PyOverflowError>(py) {
-                PyOverflowError::new_err(message)
-            } else if err.is_instance_of::<PyTypeError>(py) {
-                PyTypeError::new_err(message)
-            } else if err.is_instance_of::<PyValueError>(py) {
-                PyValueError::new_err(message)
+            let kind = err.get_type(py);
+            let message = || format!("{} field {index}: {err}", typ.display_name());
+            let error = if kind.is(&py.get_type::<PyOverflowError>()) {
+                PyOverflowError::new_err(message())
+            } else if kind.is(&py.get_type::<PyTypeError>()) {
+                PyTypeError::new_err(message())
+            } else if kind.is(&py.get_type::<PyValueError>()) {
+                PyValueError::new_err(message())
             } else {
-                PyRuntimeError::new_err(message)
+                return Err(err);
             };
             error.set_cause(py, Some(err));
             return Err(error);
@@ -129,7 +130,14 @@ fn write_field(
         TypeKind::Struct(_) => {
             let owns_com = field.contains_com_references();
             if let Ok(nested) = value.cast::<DynWinRTStruct>() {
-                nested.get().with_data(|nested| {
+                nested.get().with_pinned_data(py, |nested| {
+                    if nested.type_handle() != &field {
+                        return Err(PyTypeError::new_err(format!(
+                            "expected {}, got {}",
+                            field.display_name(),
+                            nested.type_handle().display_name()
+                        )));
+                    }
                     if owns_com {
                         detach_native(py, (data, nested), move |(data, nested)| {
                             data.set_field_struct_checked(index, nested)

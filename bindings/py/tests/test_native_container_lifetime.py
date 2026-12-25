@@ -3,6 +3,7 @@
 
 """Native container owners must be disposed before their COM apartment exits."""
 
+import asyncio
 import gc
 from pathlib import Path
 import subprocess
@@ -41,6 +42,16 @@ def test_struct_fields_reference_tracking_and_rollback():
     del callback
     with pytest.raises(OverflowError, match="field 2"):
         DynWinRTStruct.from_fields(typ, [raw, "rollback", -1])
+
+    class Interrupted:
+        def __index__(self):
+            raise failure
+
+    for failure in (KeyboardInterrupt(), asyncio.CancelledError(), SystemExit(), OSError()):
+        with pytest.raises(type(failure)) as caught:
+            DynWinRTStruct.from_fields(typ, [raw, "rollback", Interrupted()])
+        assert caught.value is failure
+
     with projected_lifetime_scope():
         record = DynWinRTStruct.from_fields(typ, [SimpleNamespace(_obj=raw), "owned", 1])
         obj = record.to_fields()[0]
