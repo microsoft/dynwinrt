@@ -54,6 +54,21 @@ fn projected_handles_release_before_apartment_teardown() {
     fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
     link_runtime(&runtime, &root.join("node_modules/@microsoft/dynwinrt"));
     link_runtime(&runtime, &root.join("node_modules/custom-runtime"));
+    if let Some(winmd) = support::resolve_win32_winmd() {
+        let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--class-name",
+                "Windows.Win32.System.Com.Apis",
+                "--winmd",
+            ])
+            .arg(winmd)
+            .arg("--output")
+            .arg(root.join("factories"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "COM factories: {output:?}");
+    }
     fs::write(
         root.join("owners.cjs"),
         include_str!("apartment_owners.cjs"),
@@ -122,6 +137,7 @@ fn projected_handles_release_before_apartment_teardown() {
                         "com-cache",
                         "com-values",
                         "com-manual",
+                        "com-owners",
                         "com-async",
                         "com-mixed",
                         "com-guards",

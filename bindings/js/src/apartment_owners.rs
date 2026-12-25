@@ -91,8 +91,8 @@ enum Owner<L, S> {
   Shared(S),
 }
 
-type WeakOwner = Owner<Weak<dyn ApartmentOwner>, std::sync::Weak<dyn ApartmentOwner + Send + Sync>>;
-type LiveOwner = Owner<Rc<dyn ApartmentOwner>, Arc<dyn ApartmentOwner + Send + Sync>>;
+type WeakOwner = Owner<Weak<dyn ApartmentOwner>, std::sync::Weak<dyn ApartmentOwner>>;
+type LiveOwner = Owner<Rc<dyn ApartmentOwner>, Arc<dyn ApartmentOwner>>;
 
 impl WeakOwner {
   fn alive(&self) -> bool {
@@ -142,10 +142,12 @@ fn insert<T: ApartmentOwner + 'static>(owner: &Rc<T>) {
   ));
 }
 
-pub(crate) fn register_shared<T: ApartmentOwner + Send + Sync + 'static>(owner: &Arc<T>) {
+// Only the creating thread upgrades the weak entry. Arc-backed raw COM
+// references are not Send, unlike cross-thread callback controls.
+pub(crate) fn register_shared<T: ApartmentOwner + 'static>(owner: &Arc<T>) {
   if crate::initialization::managed_apartment_active() {
     push(Owner::Shared(
-      Arc::downgrade(owner) as std::sync::Weak<dyn ApartmentOwner + Send + Sync>
+      Arc::downgrade(owner) as std::sync::Weak<dyn ApartmentOwner>
     ));
   }
 }

@@ -645,6 +645,9 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn classic(value: dynwinrt::WinRTValue) -> Self {
+    if com_input::winrt_has_interfaces(&value) {
+      return Self::new(value);
+    }
     Self(crate::apartment_owners::Storage::Inline(
       super::ValueOwner::new(value),
     ))
@@ -1230,7 +1233,7 @@ impl DynWinRTValue {
   pub(crate) fn ensure_com_apartment(&self) -> napi::Result<()> {
     if self.released.get() {
       return Err(napi::Error::from_reason(
-        "Classic COM object must be apartment-bound before native invocation",
+        "Classic COM object has been released",
       ));
     }
     self.state.borrow().ensure_com_apartment()
@@ -1263,21 +1266,8 @@ impl DynWinRTValue {
     &self,
     env: Option<napi::Env>,
   ) -> napi::Result<dynwinrt::com::borrowed::Identity> {
-    if self.released.get() {
-      return Err(napi::Error::from_reason(
-        "Classic COM object must be apartment-bound before native invocation",
-      ));
-    }
-    let binding = {
-      let state = self.state.borrow();
-      state.ensure_com_apartment()?;
-      state
-        .com
-        .apartment
-        .as_ref()
-        .expect("checked apartment")
-        .clone()
-    };
+    self.ensure_com_apartment()?;
+    let binding = self.com_binding().expect("checked apartment");
     binding.ensure_identity_opt(env)?;
     if let Some(context) = binding.context.borrow().clone() {
       return Ok(context);
@@ -1295,21 +1285,8 @@ impl DynWinRTValue {
     &self,
     env: Option<napi::Env>,
   ) -> napi::Result<Option<dynwinrt::com::borrowed::Identity>> {
-    if self.released.get() {
-      return Err(napi::Error::from_reason(
-        "Classic COM object must be apartment-bound before native invocation",
-      ));
-    }
-    let binding = {
-      let state = self.state.borrow();
-      state.ensure_com_apartment()?;
-      state
-        .com
-        .apartment
-        .as_ref()
-        .expect("checked apartment")
-        .clone()
-    };
+    self.ensure_com_apartment()?;
+    let binding = self.com_binding().expect("checked apartment");
     binding.ensure_identity_opt(env)?;
     let object = self
       .winrt_as_object()
@@ -1406,8 +1383,14 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn with_pointer_owner(value: dynwinrt::WinRTValue, owner: NativePointerOwner) -> Self {
-    let result = Self::with_borrowed_pointer(value);
-    result.state.borrow_mut().com.pointer.owner = Some(owner);
+    let result = match owner {
+      NativePointerOwner::CoTaskMem(_) | NativePointerOwner::RawCom(_) => Self::new(value),
+      _ => Self::with_borrowed_pointer(value),
+    };
+    result.state.borrow_mut().com.pointer = NativePointerState {
+      owner: Some(owner),
+      provenance: PointerProvenance::Borrowed,
+    };
     result
   }
 
@@ -1479,7 +1462,12 @@ impl DynWinRTValue {
     } else {
       None
     };
-    let result = Self::classic(value);
+    let result = match provenance {
+      PointerProvenance::ComOutput
+      | PointerProvenance::CoTaskMemOutput
+      | PointerProvenance::BstrOutput => Self::new(value),
+      _ => Self::classic(value),
+    };
     {
       let mut state = result.state.borrow_mut();
       if let (Some(inputs), Some(binding)) = (&state.com.inputs, &apartment) {
@@ -1506,7 +1494,7 @@ impl DynWinRTValue {
         result
       }
       dynwinrt::com::Value::Buffer(value) => {
-        let result = Self::classic(dynwinrt::WinRTValue::Null);
+        let result = Self::new(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Buffer(value);
         result
       }
@@ -1521,7 +1509,7 @@ impl DynWinRTValue {
       | dynwinrt::com::Value::FormatEtc(_)
       | dynwinrt::com::Value::StgMedium(_)
       | dynwinrt::com::Value::AudioFormat(_)) => {
-        let result = Self::classic(dynwinrt::WinRTValue::Null);
+        let result = Self::new(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Automation(AutomationValue::new(value));
         result
       }

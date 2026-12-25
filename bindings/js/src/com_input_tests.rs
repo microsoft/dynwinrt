@@ -83,7 +83,7 @@ fn owned_variant_output_preserves_nested_media_identity_after_transfer() {
   let array = DynComSafeArray::unknown(vec![&source], None).unwrap();
   let output = method_output(
     dynwinrt::com::Value::Variant(
-      dynwinrt::com::VariantValue::from_safe_array(array.value().unwrap()).unwrap(),
+      dynwinrt::com::VariantValue::from_safe_array(&*array.value().unwrap()).unwrap(),
     ),
     dynwinrt::com::PointerOutputKind::None,
     &None,
