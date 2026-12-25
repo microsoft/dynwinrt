@@ -199,6 +199,7 @@ fn object_field(
 }
 
 struct StructOwner {
+  live: Cell<Option<dynwinrt::diagnostics::LiveGuard>>,
   generation: Cell<Option<u64>>,
   active_borrows: Cell<u32>,
   deferred_release: Cell<bool>,
@@ -222,6 +223,7 @@ impl StructOwner {
   fn release_storage(&self) {
     let data = self.data.take();
     let fields = self.fields.take();
+    self.live.take();
     drop((data, fields));
   }
 }
@@ -292,6 +294,9 @@ impl DynWinRTStruct {
       .map(|index| inputs.map(|inputs| inputs.element_bookkeeping(index)))
       .collect();
     let owner = StructOwner {
+      live: Cell::new(Some(dynwinrt::diagnostics::LiveGuard::new(
+        &crate::diagnostics::STRUCTS,
+      ))),
       generation: Cell::new(None),
       active_borrows: Cell::new(0),
       deferred_release: Cell::new(false),

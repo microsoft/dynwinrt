@@ -999,7 +999,10 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       // installing its native finalizer. Keep the owned COM result in Rust
       // until an empty, finalizer-backed JS value has actually been created.
       let value = unsafe {
-        DynWinRTValue::to_napi_value(env, DynWinRTValue::new(dynwinrt::WinRTValue::Null))
+        DynWinRTValue::to_napi_value(
+          env,
+          DynWinRTValue::tracked_classic(dynwinrt::WinRTValue::Null),
+        )
       }
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       unsafe {
@@ -1117,7 +1120,6 @@ impl DynComAsync {
   }
 }
 
-#[cfg(feature = "test-hooks")]
 pub(crate) fn pending_count(env: Env) -> usize {
   OWNERS.with(|owners| {
     owners

@@ -57,6 +57,7 @@ use crate::com_structs::{
     NativeStructArrayLease, NativeStructInner, NativeStructLease, NativeUnionInner,
     NativeUnionLease, parse_native_struct_descriptor,
 };
+use crate::diagnostics::{self, LiveGuard};
 use crate::errors::map_com_hresult as map_windows_error;
 use crate::runtime::{
     ApartmentCategory, DetachedValue, DynWinRTValue, SameThreadNative, WinGUID,
@@ -855,10 +856,22 @@ struct DetachedReleasePayload {
 // owned Rust heap memory, never any Python `'py` handle.
 unsafe impl SameThreadNative for DetachedReleasePayload {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
-    Live,
+    Live {
+        _value: LiveGuard,
+        _reference: Option<LiveGuard>,
+    },
     Released,
+}
+
+impl Lifecycle {
+    fn live(kind: ComValueKind) -> Self {
+        Self::Live {
+            _value: LiveGuard::new(&diagnostics::COM_VALUES),
+            _reference: (kind == ComValueKind::ComObject)
+                .then(|| LiveGuard::new(&diagnostics::COM_REFERENCES)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -945,7 +958,7 @@ impl Drop for ComValueInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let was_tracked = std::mem::replace(&mut state.tracked, false);
         let mut context_slots = std::mem::take(&mut state.context_slots);
-        if matches!(state.lifecycle, Lifecycle::Live)
+        if matches!(state.lifecycle, Lifecycle::Live { .. })
             && let Some(owner) = self.owner
         {
             // A medium input only holds an Arc. Its backing owner handles foreign drops.
@@ -1219,7 +1232,7 @@ impl ComValueInner {
 
     fn lock_live_state(&self, operation: &str) -> PyResult<MutexGuard<'_, ComValueState>> {
         let state = self.lock_state()?;
-        if !matches!(state.lifecycle, Lifecycle::Live) {
+        if !matches!(state.lifecycle, Lifecycle::Live { .. }) {
             return Err(released_com_error());
         }
         self.verify_owner(operation)?;
@@ -2192,7 +2205,7 @@ impl DynComValue {
         Self {
             inner: Arc::new(ComValueInner {
                 state: Mutex::new(ComValueState {
-                    lifecycle: Lifecycle::Live,
+                    lifecycle: Lifecycle::live(kind),
                     value: Some(Arc::new(ComValueHolder(value))),
                     storage: None,
                     context_slots: Vec::new(),
@@ -2215,7 +2228,7 @@ impl DynComValue {
         Self {
             inner: Arc::new(ComValueInner {
                 state: Mutex::new(ComValueState {
-                    lifecycle: Lifecycle::Live,
+                    lifecycle: Lifecycle::live(kind),
                     value: Some(Arc::new(ComValueHolder(value))),
                     storage: Some(storage),
                     context_slots: Vec::new(),
@@ -2253,7 +2266,7 @@ impl DynComValue {
         };
         let inner = Arc::new(ComValueInner {
             state: Mutex::new(ComValueState {
-                lifecycle: Lifecycle::Live,
+                lifecycle: Lifecycle::live(kind),
                 value: Some(Arc::new(ComValueHolder(value))),
                 storage,
                 context_slots,
@@ -3736,7 +3749,7 @@ impl DynComValue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(state.lifecycle, Lifecycle::Live) {
+        if !matches!(state.lifecycle, Lifecycle::Live { .. }) {
             return true;
         }
         if matches!(
@@ -5060,7 +5073,7 @@ impl DynComValue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(state.lifecycle, Lifecycle::Live) {
+        if !matches!(state.lifecycle, Lifecycle::Live { .. }) {
             return "DynComValue(<released>)".to_string();
         }
         format!("DynComValue({:?})", state.kind)

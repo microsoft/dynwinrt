@@ -29,6 +29,10 @@ thread_local! {
   static REGISTERED_ENVS: RefCell<HashSet<usize>> = RefCell::default();
 }
 
+pub(crate) fn cached_count() -> usize {
+  CACHE.with_borrow(|cache| cache.entries.len())
+}
+
 pub(crate) fn clear() -> bool {
   // Release may reenter the binding. Never hold a TLS borrow across COM calls.
   let cache = CACHE.with(RefCell::take);

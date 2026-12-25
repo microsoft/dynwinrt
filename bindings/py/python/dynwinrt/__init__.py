@@ -52,12 +52,70 @@ def inspect_error(exc: BaseException) -> DynErrorInfo:
     return DynErrorInfo(*dynwinrt._inspect_error(exc))
 
 
+class _ThreadDiagnostics(_typing.NamedTuple):
+    managed_apartment_depth: int
+    active_projected_scopes: int
+    apartment_tracked_objects: int
+    cached_activation_factories: int
+
+
+class _WinRTDiagnostics(_typing.NamedTuple):
+    values: int
+    arrays: int
+    structs: int
+    delegates: int
+    async_operations: int
+    async_pending_waits: int
+    memory_buffer_pins: int
+    event_tokens: int
+
+
+class _ComDiagnostics(_typing.NamedTuple):
+    values: int
+    references: int
+    variants: int
+    safe_arrays: int
+    allocations: int
+    sinks: int
+    pending_completions: int
+
+
+class _Win32Diagnostics(_typing.NamedTuple):
+    resources: int
+    pending_io: int
+    message_windows: int
+    callbacks: int
+    allocations: int
+
+
+class RuntimeDiagnostics(_typing.NamedTuple):
+    """Immutable current-thread state and runtime-wide live owner counts."""
+
+    thread: _ThreadDiagnostics
+    winrt: _WinRTDiagnostics
+    com: _ComDiagnostics
+    win32: _Win32Diagnostics
+
+
+def get_runtime_diagnostics() -> RuntimeDiagnostics:
+    """Read independent counters without initializing an apartment or draining owners."""
+    thread, winrt, com, win32 = dynwinrt._get_runtime_diagnostics()
+    return RuntimeDiagnostics(
+        _ThreadDiagnostics(*thread),
+        _WinRTDiagnostics(*winrt),
+        _ComDiagnostics(*com),
+        _Win32Diagnostics(*win32),
+    )
+
+
 __doc__ = dynwinrt.__doc__
 __all__ = [
     *dynwinrt.__all__,
     "AsyncEventScope",
     "DynErrorInfo",
     "inspect_error",
+    "RuntimeDiagnostics",
+    "get_runtime_diagnostics",
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
     "WinAppSDKInitializeOptions",

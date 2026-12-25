@@ -271,6 +271,14 @@ impl ValueTypeData {
         &self.type_handle
     }
 
+    /// Classify the stored layout without a metadata lookup or cloning its name.
+    #[doc(hidden)]
+    pub fn is_event_registration_token(&self) -> bool {
+        self.struct_layout
+            .as_ref()
+            .is_some_and(|layout| layout.is_event_registration_token)
+    }
+
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
         self.storage.as_ptr()

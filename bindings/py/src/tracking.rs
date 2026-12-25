@@ -10,11 +10,11 @@
 //! compaction, zero reference cycles, strict LIFO teardown order, and zero locks
 //! or borrows held across `Py_DECREF`, Python callbacks, or COM `Release`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
 #[cfg(not(Py_3_13))]
@@ -64,6 +64,38 @@ fn create_weakref(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>>
         return Err(PyErr::fetch(py));
     }
     Ok(unsafe { Bound::from_owned_ptr(py, raw) }.unbind())
+}
+
+#[cfg(Py_3_14)]
+include!(concat!(env!("OUT_DIR"), "/weakref.rs"));
+
+// A temporary strong reference could run the referent's finalizer on the
+// observing thread if another thread releases the last owner concurrently.
+#[cfg(Py_3_14)]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the registry owns a PyWeakref_NewRef result for the entire call.
+    match unsafe { PyWeakref_IsDead(weakref.as_ptr()) } {
+        -1 => Err(PyErr::fetch(py)),
+        status => Ok(status == 0),
+    }
+}
+
+#[cfg(all(not(Py_3_14), not(Py_GIL_DISABLED)))]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the GIL protects the borrowed pointer, which never escapes.
+    #[allow(deprecated)] // PyWeakref_GetRef would promote the referent.
+    let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
+    if borrowed.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(borrowed != unsafe { ffi::Py_None() })
+}
+
+#[cfg(all(not(Py_3_14), Py_GIL_DISABLED))]
+fn weakref_is_live(_py: Python<'_>, _weakref: &Py<PyAny>) -> PyResult<bool> {
+    Err(PyRuntimeError::new_err(
+        "Non-promoting weakref diagnostics require free-threaded CPython 3.14 or newer",
+    ))
 }
 
 #[inline]
@@ -405,6 +437,33 @@ fn upgrade_live_snapshot(
 thread_local! {
     static APARTMENT_NATIVE_REGISTRY: RefCell<WeakTableInner> =
         RefCell::new(WeakTableInner::new());
+    // One counter per participating thread, shared with its scopes so even a
+    // scope abandoned and finalized on another thread debits the right owner.
+    static THREAD_SCOPES: OnceCell<Arc<AtomicUsize>> = const { OnceCell::new() };
+}
+
+pub(crate) fn active_projected_scopes() -> usize {
+    THREAD_SCOPES
+        .try_with(|slot| slot.get().map_or(0, |count| count.load(Ordering::Relaxed)))
+        .unwrap_or(0)
+}
+
+pub(crate) fn apartment_tracked_objects(py: Python<'_>) -> PyResult<usize> {
+    // The liveness probe neither runs Python callbacks nor prunes dead entries.
+    APARTMENT_NATIVE_REGISTRY
+        .try_with(|cell| {
+            let table = cell
+                .try_borrow()
+                .map_err(|_| PyRuntimeError::new_err("Apartment registry is being modified"))?;
+            let mut count = 0;
+            for entry in table.entries.iter().flatten() {
+                if weakref_is_live(py, &entry.weakref)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+        .unwrap_or(Ok(0))
 }
 
 fn apartment_compact_if_needed(py: Python<'_>, force: bool) -> PyResult<()> {
@@ -760,7 +819,7 @@ pub(crate) fn _dynwinrt_apartment_registry() -> ApartmentRegistryView {
 pub(crate) struct NativeWeakRegistry {
     inner: Mutex<WeakTableInner>,
     scope_id: u64,
-    owner_thread: Mutex<Option<ThreadId>>,
+    owner_thread: OnceLock<(ThreadId, Arc<AtomicUsize>)>,
     active: AtomicBool,
     disposed: AtomicBool,
     projection_cache_token: AtomicU64,
@@ -772,9 +831,8 @@ impl NativeWeakRegistry {
     }
 
     fn require_owner_thread(&self, operation: &str) -> PyResult<()> {
-        let owner = *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(owner) = owner
-            && thread::current().id() != owner
+        if let Some((owner, _)) = self.owner_thread.get()
+            && thread::current().id() != *owner
         {
             return Err(PyRuntimeError::new_err(format!(
                 "Cannot {operation} {SCOPE_THREAD_MISMATCH_PREFIX}"
@@ -891,6 +949,12 @@ impl NativeWeakRegistry {
     }
 }
 
+impl Drop for NativeWeakRegistry {
+    fn drop(&mut self) {
+        self._set_inactive();
+    }
+}
+
 #[pymethods]
 impl NativeWeakRegistry {
     #[new]
@@ -899,7 +963,7 @@ impl NativeWeakRegistry {
         Self {
             inner: Mutex::new(WeakTableInner::new()),
             scope_id,
-            owner_thread: Mutex::new(None),
+            owner_thread: OnceLock::new(),
             active: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
             projection_cache_token: AtomicU64::new(0),
@@ -907,16 +971,25 @@ impl NativeWeakRegistry {
     }
 
     fn _set_entered(&self) {
-        *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
-        self.active.store(true, Ordering::Release);
+        let (_, count) = self.owner_thread.get_or_init(|| {
+            let count = THREAD_SCOPES.with(|slot| Arc::clone(slot.get_or_init(Arc::default)));
+            (thread::current().id(), count)
+        });
+        if !self.active.swap(true, Ordering::AcqRel) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_inactive(&self) {
-        self.active.store(false, Ordering::Release);
+        if self.active.swap(false, Ordering::AcqRel)
+            && let Some((_, count)) = self.owner_thread.get()
+        {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_disposed(&self) {
-        self.active.store(false, Ordering::Release);
+        self._set_inactive();
         self.disposed.store(true, Ordering::Release);
     }
 

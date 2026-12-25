@@ -72,6 +72,7 @@ pub use crate::dasync::{
     create_progress_handler_with_result, get_async_results, set_async_completed_handler,
     try_create_progress_handler, try_create_progress_handler_with_result,
 };
+pub use crate::diagnostics::CoreRuntimeDiagnostics;
 pub use crate::dispatcher_queue::{SystemDispatcherQueue, SystemDispatcherQueueHandle};
 pub use crate::element_factory::{
     ElementFactoryGetCallback, ElementFactoryRecycleCallback, create_element_factory,

@@ -46,9 +46,51 @@ class DynErrorInfo(NamedTuple):
 
 def inspect_error(exc: BaseException) -> DynErrorInfo: ...
 
+class _ThreadDiagnostics(NamedTuple):
+    managed_apartment_depth: int
+    active_projected_scopes: int
+    apartment_tracked_objects: int
+    cached_activation_factories: int
+
+class _WinRTDiagnostics(NamedTuple):
+    values: int
+    arrays: int
+    structs: int
+    delegates: int
+    async_operations: int
+    async_pending_waits: int
+    memory_buffer_pins: int
+    event_tokens: int
+
+class _ComDiagnostics(NamedTuple):
+    values: int
+    references: int
+    variants: int
+    safe_arrays: int
+    allocations: int
+    sinks: int
+    pending_completions: int
+
+class _Win32Diagnostics(NamedTuple):
+    resources: int
+    pending_io: int
+    message_windows: int
+    callbacks: int
+    allocations: int
+
+class RuntimeDiagnostics(NamedTuple):
+    thread: _ThreadDiagnostics
+    winrt: _WinRTDiagnostics
+    com: _ComDiagnostics
+    win32: _Win32Diagnostics
+
+def get_runtime_diagnostics() -> RuntimeDiagnostics: ...
+
 __all__ = [
     "DynErrorInfo",
     "inspect_error",
+    "RuntimeDiagnostics",
+    "get_runtime_diagnostics",
     "AsyncEventScope",
     "AsyncStatus",
     "RUNTIME_ABI_VERSION",

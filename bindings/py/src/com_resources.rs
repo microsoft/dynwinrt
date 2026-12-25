@@ -32,6 +32,7 @@ use crate::com_value::{
     ComOwner, DynComValue, ForeignComDropQueue, RawComPtr, current_thread_foreign_drops,
     decrement_tracked_handle, enqueue_foreign_imalloc_drop, increment_tracked_handle,
 };
+use crate::diagnostics::{self, LiveGuard};
 use crate::errors::map_com_hresult as map_windows_error;
 use crate::runtime::{
     SameThreadNative, detach_native, log_unsafe_native_owner_drop, total_managed_apartment_depth,
@@ -560,6 +561,7 @@ impl AllocationBacking {
 }
 
 struct AllocationState {
+    live: Option<LiveGuard>,
     backing: Option<AllocationBacking>,
     kind_name: &'static str,
     releasing: bool,
@@ -851,6 +853,7 @@ impl AllocationInner {
         state.releasing = false;
         match result {
             Ok(()) => {
+                state.live = None;
                 drop(state);
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
@@ -936,6 +939,7 @@ impl DynComAllocation {
                 owner: None,
                 foreign_drops: None,
                 state: Mutex::new(AllocationState {
+                    live: Some(LiveGuard::new(&diagnostics::COM_ALLOCATIONS)),
                     backing: Some(AllocationBacking::CoTaskMem {
                         ptr,
                         byte_size,
@@ -962,6 +966,7 @@ impl DynComAllocation {
             owner: Some(owner),
             foreign_drops: current_thread_foreign_drops(),
             state: Mutex::new(AllocationState {
+                live: Some(LiveGuard::new(&diagnostics::COM_ALLOCATIONS)),
                 backing: Some(AllocationBacking::IMalloc {
                     allocator,
                     allocator_identity,
@@ -1020,6 +1025,7 @@ impl DynComAllocation {
                 owner: None,
                 foreign_drops: None,
                 state: Mutex::new(AllocationState {
+                    live: Some(LiveGuard::new(&diagnostics::COM_ALLOCATIONS)),
                     backing: Some(AllocationBacking::LocalAlloc {
                         ptr: handle.0,
                         byte_size: size,
@@ -1048,6 +1054,7 @@ impl DynComAllocation {
                 owner: None,
                 foreign_drops: None,
                 state: Mutex::new(AllocationState {
+                    live: Some(LiveGuard::new(&diagnostics::COM_ALLOCATIONS)),
                     backing: Some(AllocationBacking::GlobalAlloc {
                         ptr: handle.0,
                         byte_size: size,
@@ -1573,6 +1580,7 @@ pub(crate) fn malloc_realloc(
         // allocation while the allocator is still pinned, then release the old
         // IMalloc reference and allocator pin off-GIL.
         let was_tracked = std::mem::replace(&mut state.tracked, false);
+        state.live = None;
         let old_backing = state.backing.take();
         drop(state);
         if was_tracked {
@@ -1597,6 +1605,7 @@ pub(crate) fn malloc_realloc(
     } else if new_size == 0 {
         // IMalloc::Realloc(pv, 0) frees the old block and returns NULL.
         let was_tracked = std::mem::replace(&mut state.tracked, false);
+        state.live = None;
         let old_backing = state.backing.take();
         drop(state);
         detach_native(py, (DetachedBackingDrop(old_backing), pin), |(b, pin)| {

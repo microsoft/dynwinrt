@@ -3331,6 +3331,16 @@ test('cached factories survive independent releases and tear down on apartment a
   }
 })
 
+test('runtime diagnostics observe live payloads without initializing or draining the apartment', (t) => {
+  const child = spawnSync(
+    process.execPath,
+    ['--expose-gc', fileURLToPath(new URL('./runtime-diagnostics-child.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true },
+  )
+  t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
+  t.regex(child.stdout, /runtime-diagnostics-ok/)
+})
+
 test('roInitialize reports RPC_E_CHANGED_MODE and enterRoApartment provides disposable apartment leases', async (t) => {
   const child = spawnSync(
     process.execPath,

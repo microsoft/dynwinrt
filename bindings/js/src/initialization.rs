@@ -71,6 +71,10 @@ thread_local! {
   static APARTMENT_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
+pub(crate) fn apartment_depths() -> (usize, usize) {
+  (MANAGED_APARTMENT_DEPTH.get(), MANUAL_APARTMENT_DEPTH.get())
+}
+
 pub(crate) fn winui_dispatcher_loop_active() -> bool {
   WINUI_DISPATCHER_LOOP_ACTIVE.with(Cell::get)
 }

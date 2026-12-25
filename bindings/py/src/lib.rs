@@ -18,6 +18,7 @@ mod com_sink;
 mod com_structs;
 mod com_value;
 mod delegate_method;
+mod diagnostics;
 mod errors;
 mod implementation;
 mod interop;
@@ -42,6 +43,10 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(
+            super::diagnostics::_get_runtime_diagnostics,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(super::errors::_inspect_error, m)?)?;
         m.add_function(wrap_pyfunction!(
             super::errors::_dynwinrt_mark_cancelled,

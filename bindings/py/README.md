@@ -232,6 +232,47 @@ An unmarked `OSError` with `winerror` is classified numerically; an unmarked
 `"unknown"` rather than claiming a native origin. Other unrelated exceptions
 report `ERR_UNKNOWN` and `retryable=False`.
 
+## Inspecting live owners
+
+`dynwinrt.get_runtime_diagnostics()` returns an immutable `RuntimeDiagnostics`
+snapshot. It does not initialize COM or WinRT, activate factories, collect
+garbage, or drain pending work. Compare snapshots around a specific operation:
+
+```python
+from dynwinrt import DynWinRTArray, get_runtime_diagnostics
+
+before = get_runtime_diagnostics()
+array = DynWinRTArray.from_i32_values([1, 2])
+print(get_runtime_diagnostics().winrt.arrays - before.winrt.arrays)  # 1
+array.release()
+print(get_runtime_diagnostics().winrt.arrays - before.winrt.arrays)  # 0
+```
+
+- `thread` reports the calling thread's combined COM/WinRT
+  `managed_apartment_depth`, `active_projected_scopes`, live weak registry
+  entries (`apartment_tracked_objects`), and `cached_activation_factories`.
+  An explicitly released Python object can remain registered until collected
+  or drained.
+- `winrt` counts live `values`, `arrays`, `structs`, native `delegates`,
+  `async_pending_waits` (completion registrations until notification) and
+  `memory_buffer_pins` (leases). `async_operations` counts an operation once
+  across its raw and projected owners, even before waiting. `event_tokens`
+  counts `values` with a typed `Windows.Foundation.EventRegistrationToken`
+  payload, not subscriptions.
+- `com` counts `values`, `references` (interface values and owned raw
+  references), `variants` (VARIANT and PROPVARIANT), `safe_arrays`,
+  `allocations` (`DynComAllocation`), connected `sinks`, and `pending_completions`.
+  Releasing a sink handle does not disconnect callbacks retained by another view.
+- `win32` counts managed `resources`, `pending_io`, `message_windows`, and
+  `callbacks`. `allocations` is the subset of resources whose cleanup frees
+  native memory, not an additional resource count.
+
+Outside `thread`, counts span all threads using this runtime. They measure
+live owners, not bytes, COM reference counts, or every allocation in the
+process. Fields are sampled independently; concurrent work, native retention,
+and deferred cleanup can affect a comparison. Use snapshots for diagnosis,
+not synchronization or proof that an object is safe to release.
+
 ## Python-native values
 
 Generated collection projections implement the standard `collections.abc`

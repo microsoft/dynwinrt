@@ -240,6 +240,10 @@ function createWinrtSupport(runtime, version, capabilities) {
   let fallbackScope = null
   let fallbackRun = null
   let activeScopeCount = 0
+  const trackScope = Object.getOwnPropertyDescriptor(
+    runtime.getRuntimeDiagnostics ?? {},
+    Symbol.for('dynwinrt.trackProjectedScope'),
+  )?.value
   const trackedScopes = new WeakMap()
   const scopePendingCancelled = new WeakMap()
   function getActiveScope() {
@@ -1928,10 +1932,12 @@ function createWinrtSupport(runtime, version, capabilities) {
     let runTracked = false
     let treeParentTracked = false
     let activeCounted = false
+    let untrackScope
     const releaseActiveCount = () => {
       if (activeCounted) {
         activeCounted = false
         if (activeScopeCount > 0) activeScopeCount -= 1
+        untrackScope?.(releaseActiveCount)
       }
     }
     const finalizeScope = () => {
@@ -2466,6 +2472,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     }
     activeScopeCount += 1
     activeCounted = true
+    untrackScope = trackScope?.(scope, releaseActiveCount)
     return scope
   }
   function createProjectedLifetimeScope() {
