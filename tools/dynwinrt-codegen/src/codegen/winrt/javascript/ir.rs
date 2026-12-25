@@ -372,6 +372,7 @@ pub struct ProjectedRequiredIface {
 
 pub struct ProjectedStruct {
     pub name: String,
+    pub requires_struct_fields: bool,
     pub fields: Vec<(String, String)>,
     pub unpack_params: &'static str,
     pub unpack_body: Vec<String>,

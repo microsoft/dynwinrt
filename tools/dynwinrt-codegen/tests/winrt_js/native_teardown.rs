@@ -198,7 +198,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     .unwrap();
     let roots = concat!(
         "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
-        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
+        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,Windows.Devices.Geolocation.Geopoint,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
         "Windows.Networking.XboxLive.XboxLiveDeviceAddress,Tests.Callbacks.IRead,",

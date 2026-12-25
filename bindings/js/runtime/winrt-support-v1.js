@@ -156,6 +156,10 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
         check('DynWinRtType', [], ['arrayType'])
         check('DynWinRtMethodSig', ['addOutFill'])
         break
+      case 'struct-fields':
+        check('DynWinRtStruct', ['toFields'], ['fromFields'])
+        check('DynWinRtValue', ['toStructFields'])
+        break
       case 'structs':
       case 'delegate-structs':
         check('DynWinRtValue', ['asStruct'])

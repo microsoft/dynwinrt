@@ -1813,23 +1813,14 @@ class Handle {
   }
   toString() { return 'host-string'; }
   toNumber() { return 77; }
-  asStruct() { return new StructHandle('unpacked'); }
+  toStructFields() { return [[12]]; }
 }
 class StructHandle {
   constructor(tag) {
     this.tag = tag;
     this.released = 0;
-    this.child = null;
     stats.structCreated++;
   }
-  setI32(idx, val) {
-    if (val === -999) throw new RangeError('boom');
-    this.n = val;
-  }
-  getI32() { return this.n ?? 12; }
-  setStruct(_idx, s) { this.child = s; }
-  getStruct() { return new StructHandle('nested'); }
-  toValue() { return new Handle('struct-val'); }
   release() {
     if (this.released === 0) stats.structReleased++;
     this.released++;
@@ -1875,7 +1866,13 @@ module.exports = {
     },
   },
   DynWinRtMethodSig: function() { return sig; },
-  DynWinRtStruct: { create: () => new StructHandle('created') },
+  DynWinRtStruct: {
+    fromFields(_type, fields) {
+      if (fields[0][0] === -999) throw new RangeError('boom');
+      require('node:assert/strict').deepEqual(fields, [[5]]);
+      return new StructHandle('created');
+    },
+  },
   DynWinRtValue: {
     hstring: s => new Handle('str:' + s),
     createVector: () => new Handle('raw-vec'),
@@ -1945,12 +1942,15 @@ const { ResourceHost, unpackOuter, packOuter } = require('./ResourceHost.js');
   await assert.rejects(() => host.runAsync(), /async failed/);
   assert.equal(stats.opReleased, 2);
 
-  // 3. unpackOuter / packOuter deterministically release temporary & nested structs
+  // 3. Nested POD conversion only allocates the explicitly requested outer struct.
   const rawOuter = new Handle('outer');
   const unpacked = unpackOuter(rawOuter);
   assert.deepEqual(unpacked, { child: { n: 12 } });
   rawOuter.release();
-  const packed = packOuter({ child: { n: 5 } });
+  let childReads = 0;
+  const packed = packOuter({ get child() { childReads++; return { n: 5 }; } });
+  assert.equal(childReads, 1);
+  assert.equal(stats.structCreated, 1);
   packed.release();
   assert.throws(() => packOuter({ child: { n: -999 } }), /boom/);
   assert.equal(stats.structReleased, stats.structCreated, 'every temporary and failed DynWinRtStruct must be released');
@@ -2827,7 +2827,7 @@ class TrackedValue {{
 }}
 class TrackedStruct {{
   constructor() {{ this.released = 0; structsCreated++; }}
-  setHstring(_idx, v) {{ this.label = v; }}
+  static fromFields(_type, [label]) {{ return Object.assign(new TrackedStruct(), {{ label }}); }}
   toValue() {{
     assert.equal(this.released, 0, 'struct must still be live during toValue');
     return new TrackedValue('struct:' + this.label);
@@ -2843,7 +2843,7 @@ const collRuntime = {{
   }},
   DynWinRtMethodSig: function() {{ return sig; }},
   DynWinRtValue: TrackedValue,
-  DynWinRtStruct: {{ create: () => new TrackedStruct() }},
+  DynWinRtStruct: TrackedStruct,
 }};
 const irefMod = {{}}, structMod = {{}};
 new Function('exports', 'require', {})(irefMod, (id) =>
@@ -4898,7 +4898,14 @@ const runtime = {{
   }},
   DynWinRtMethodSig: function() {{ return sig; }},
   DynWinRtValue,
-  DynWinRtStruct: {{ create: (type) => new FakeStruct(type) }},
+  DynWinRtStruct: {{
+    create: (type) => new FakeStruct(type),
+    fromFields(type, fields) {{
+      const result = new FakeStruct(type);
+      fields.forEach((field, i) => result.setF32(i, field));
+      return result;
+    }},
+  }},
 }};
 
 const consumerMod = {{}};

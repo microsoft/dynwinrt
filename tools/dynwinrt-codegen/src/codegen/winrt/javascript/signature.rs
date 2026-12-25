@@ -368,6 +368,17 @@ pub(crate) fn params_need_owned_inputs_for_method(
     })
 }
 
+pub(super) fn invoke_arg(
+    context: &JavaScriptProjectionContext,
+    name: &str,
+    typ: &TypeMeta,
+    own_fn: Option<&str>,
+    identity: bool,
+) -> String {
+    super::structs::field_array(context, typ, name)
+        .unwrap_or_else(|| wrap_arg_impl(context, name, typ, own_fn, !identity))
+}
+
 pub(crate) fn build_args_expr(
     context: &JavaScriptProjectionContext,
     in_params: &[&crate::meta::ParamMeta],
@@ -390,11 +401,13 @@ pub(crate) fn build_args_expr_for_method(
         .enumerate()
         .map(|(idx, p)| {
             let name = to_camel_case(&p.name);
-            if is_identity_lookup_param(iface, method, idx) {
-                wrap_identity_arg(context, &name, &p.typ)
-            } else {
-                wrap_arg(context, &name, &p.typ)
-            }
+            invoke_arg(
+                context,
+                &name,
+                &p.typ,
+                None,
+                is_identity_lookup_param(iface, method, idx),
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -407,7 +420,15 @@ pub(crate) fn build_args_expr_owned(
 ) -> String {
     in_params
         .iter()
-        .map(|p| wrap_owned_arg(context, &to_camel_case(&p.name), &p.typ, own_fn))
+        .map(|p| {
+            invoke_arg(
+                context,
+                &to_camel_case(&p.name),
+                &p.typ,
+                Some(own_fn),
+                false,
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -424,11 +445,13 @@ pub(crate) fn build_args_expr_owned_for_method(
         .enumerate()
         .map(|(idx, p)| {
             let name = to_camel_case(&p.name);
-            if is_identity_lookup_param(iface, method, idx) {
-                wrap_owned_identity_arg(context, &name, &p.typ, own_fn)
-            } else {
-                wrap_owned_arg(context, &name, &p.typ, own_fn)
-            }
+            invoke_arg(
+                context,
+                &name,
+                &p.typ,
+                Some(own_fn),
+                is_identity_lookup_param(iface, method, idx),
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -654,7 +677,7 @@ pub(crate) fn wrap_arg(
     name: &str,
     typ: &TypeMeta,
 ) -> String {
-    wrap_arg_impl(context, name, typ, None, true)
+    invoke_arg(context, name, typ, None, false)
 }
 
 pub(crate) fn wrap_identity_arg(
@@ -662,7 +685,7 @@ pub(crate) fn wrap_identity_arg(
     name: &str,
     typ: &TypeMeta,
 ) -> String {
-    wrap_arg_impl(context, name, typ, None, false)
+    invoke_arg(context, name, typ, None, true)
 }
 
 /// Like `wrap_arg`, but wraps every newly allocated temporary `DynWinRtValue`
