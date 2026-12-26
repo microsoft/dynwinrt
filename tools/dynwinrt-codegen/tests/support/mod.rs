@@ -1072,6 +1072,17 @@ export declare class DynComExcepInfo {
 export declare class DynComVariant {
   private constructor();
   private readonly __dynComVariantBrand: never;
+  release(): void;
+}
+export declare class DynComPropVariant {
+  private constructor();
+  private readonly __dynComPropVariantBrand: never;
+  release(): void;
+}
+export declare class DynComSafeArray {
+  private constructor();
+  private readonly __dynComSafeArrayBrand: never;
+  release(): void;
 }
 export declare class DynWinRtValue {
   private constructor();

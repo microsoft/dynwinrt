@@ -5053,11 +5053,47 @@ mod tests {
                 if name.starts_with("IWIC") { 1 } else { 4 }
             );
         }
-        assert_eq!(report.summary.safe_complete, 5_685);
-        assert_eq!(report.summary.safe_incomplete, 2_244);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_685);
-        assert_eq!(report.summary.safe_evidence.standard_derived, 5_306);
-        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 379);
+        for name in [
+            "IWbemClassObject",
+            "IWbemQualifierSet",
+            "IPropertyBag",
+            "IWICMetadataReader",
+            "IWICMetadataWriter",
+        ] {
+            let row = report
+                .interfaces
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap();
+            assert!(
+                matches!(
+                    row.evidence_class,
+                    Some(SafeEvidenceClass::ExactRegistryDependent)
+                ),
+                "{name}"
+            );
+        }
+        for name in [
+            "IWbemObjectAccess",
+            "IDispatchEx",
+            "IShellUIHelper",
+            "ITsSbPropertySet",
+        ] {
+            assert!(
+                !report
+                    .interfaces
+                    .iter()
+                    .find(|row| row.name == name)
+                    .unwrap()
+                    .safe_complete,
+                "{name}"
+            );
+        }
+        assert_eq!(report.summary.safe_complete, 5_690);
+        assert_eq!(report.summary.safe_incomplete, 2_239);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_690);
+        assert_eq!(report.summary.safe_evidence.standard_derived, 5_305);
+        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 385);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
                 + report.summary.safe_evidence.exact_registry_dependent,
@@ -5065,34 +5101,34 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            5_958
+            5_963
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_071
+            26_096
         );
-        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 547);
+        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 568);
         assert_eq!(
             report.summary.safe_evidence.metadata_matched_exact_entries,
-            547
+            568
         );
         assert_eq!(
             report.summary.safe_evidence.safe_consumed_exact_entries,
-            446
+            469
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_entry_interface_dependencies,
-            719
+            744
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_family_interface_dependencies,
-            439
+            451
         );
         assert_eq!(
             report.summary.safe_evidence.by_contract_kind,
@@ -5106,11 +5142,11 @@ mod tests {
                 ("counted-buffer".into(), 23),
                 ("enumerator-next".into(), 76),
                 ("flag-selected-buffer".into(), 3),
-                ("null-input".into(), 4),
+                ("null-input".into(), 11),
                 ("ownership".into(), 183),
-                ("parameter-direction".into(), 48),
-                ("safearray".into(), 263),
-                ("semantic-hresult".into(), 16),
+                ("parameter-direction".into(), 58),
+                ("safearray".into(), 265),
+                ("semantic-hresult".into(), 22),
             ])
         );
         assert_eq!(
@@ -5123,7 +5159,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["com.nullable-input.v1"],
-            2
+            5
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["windows.borrowed-hwnd-output.v1"],
@@ -5137,7 +5173,7 @@ mod tests {
             report.summary.safe_evidence.by_family_id["automation.idispatch-invoke.v1"],
             1
         );
-        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 446);
+        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 469);
         assert!(
             report
                 .summary
@@ -5148,7 +5184,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-output-owned-sysfreestring.v1"],
-            1_223
+            1_225
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
@@ -5182,7 +5218,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.safe_consumed)
                 .count(),
-            446
+            469
         );
         let status = &report.summary.safe_evidence.exact_entry_status;
         assert_eq!(
@@ -5384,7 +5420,7 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    418 - usize::from(target == CensusTarget::I686),
+                    413 - usize::from(target == CensusTarget::I686),
                     1_437 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )

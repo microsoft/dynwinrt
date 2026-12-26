@@ -87,6 +87,7 @@ to_winrt = _native_com.to_winrt
 get_error_info = _native_com.get_error_info
 get_running_object_table = _native_com.get_running_object_table
 co_get_object = _native_com.co_get_object
+set_proxy_impersonation = _native_com.set_proxy_impersonation
 
 from ._dispatch import DynComDispatch as DynComDispatch
 
@@ -158,6 +159,7 @@ __all__ = [
     "uninitialize_com",
     "activate_audio_interface_async",
     "project_as",
+    "set_proxy_impersonation",
     "to_capsule",
     "from_capsule",
     "from_winrt",

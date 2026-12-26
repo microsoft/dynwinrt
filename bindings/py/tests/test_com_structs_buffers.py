@@ -11,6 +11,7 @@ from __future__ import annotations
 import array
 import ctypes
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -921,6 +922,72 @@ def test_timed_wmi_next_releases_partial_and_failed_outputs():
                     for item in items:
                         item.release()
             assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
+def test_timed_wmi_next_generated_row_outputs(tmp_path, monkeypatch):
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_wbem_enumerator"):
+        pytest.skip("requires test-hooks")
+    codegen = os.environ.get("DYNWINRT_CODEGEN")
+    winmd = os.environ.get("DYNWINRT_WIN32_WINMD")
+    if not codegen or not winmd:
+        pytest.skip("requires codegen and Win32 metadata")
+    subprocess.run(
+        [
+            codegen, "generate", "--lang", "py", "--no-pyi", "--winmd", winmd,
+            "--class-name", "Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.System.Wmi.IWbemClassObject",
+            "--output", str(tmp_path / "generated_wmi"),
+        ],
+        check=True,
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    from generated_wmi.com import IEnumWbemClassObject
+
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        with native._test_wbem_enumerator(0, 2) as raw, IEnumWbemClassObject.from_value(raw) as rows:
+            status, items = rows.next(-1, 2)
+            assert status == 0
+            with items[0] as row, items[1] as failing:
+                for key, vt, cim, expected in [
+                    ("Caption", 8, 8, "Windows\0fixture"),
+                    ("Count", 3, 3, -42),
+                    ("Absent", 1, 8, None),
+                ]:
+                    value, ty, flavor = row.get(key, 0)
+                    with value:
+                        assert (value.vt, ty, flavor, value.to_py()) == (vt, cim, 32, expected)
+                with pytest.raises(ValueError, match="embedded NUL"):
+                    row.get("Caption\0truncated", 0)
+                row.put("NewCount", 0, None, 3)
+                with com.DynComVariant.from_i32(-42) as count:
+                    row.put("Count", 0, count, 0)
+                    assert count.to_int() == -42
+
+                hr, name, child, ty, flavor = row.next(0)
+                with child, child.to_interface() as nested:
+                    assert (hr, name, child.vt, ty, flavor) == (0, "Child", 13, 13, 32)
+                    assert not nested.is_null()
+                hr, name, in_signature, out_signature = row.next_method(0)
+                with in_signature, out_signature:
+                    assert (hr, name) == (0, "Run")
+                    assert not in_signature.is_null() and not out_signature.is_null()
+
+                active = dynwinrt.get_runtime_diagnostics().com.references
+                assert row.next(0) == (0x40005,)
+                assert row.next_method(0) == (0x40005,)
+                assert dynwinrt.get_runtime_diagnostics().com.references == active
+                for call in (
+                    lambda: failing.get("Caption", 0),
+                    lambda: failing.next(0),
+                    lambda: failing.next_method(0),
+                ):
+                    with pytest.raises(OSError) as error:
+                        call()
+                    assert error.value.winerror == -2147467259  # E_FAIL
+                    assert dynwinrt.get_runtime_diagnostics().com.references == active
+        assert dynwinrt.get_runtime_diagnostics().com.references == before
 
 
 def test_live_ienumstring_next_and_bstr_hstring_embedded_nul():

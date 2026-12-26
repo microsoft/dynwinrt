@@ -719,6 +719,9 @@ pub(crate) struct AbiMethodSignature {
 pub(crate) enum MethodReturn {
     HResult,
     SemanticHResult,
+    OutputsOnSuccess {
+        empty_status: i32,
+    },
     PreservedHResult,
     CapturedHResult(CapturedHResultPlan),
     Void,
@@ -733,6 +736,7 @@ impl MethodReturn {
         match self {
             Self::HResult
             | Self::SemanticHResult
+            | Self::OutputsOnSuccess { .. }
             | Self::PreservedHResult
             | Self::CapturedHResult(_) => libffi::middle::Type::i32(),
             Self::Void => libffi::middle::Type::void(),
@@ -1007,9 +1011,9 @@ impl AbiMethodSignature {
             {
                 DirectReturnSupport::ScalarValue
             }
-            MethodReturn::CapturedHResult(_) | MethodReturn::Value { .. } => {
-                DirectReturnSupport::LibffiOnly
-            }
+            MethodReturn::CapturedHResult(_)
+            | MethodReturn::OutputsOnSuccess { .. }
+            | MethodReturn::Value { .. } => DirectReturnSupport::LibffiOnly,
         };
 
         let out_is_last = self.out_count == 0
@@ -2525,6 +2529,7 @@ impl Method {
             MethodReturn::Value { typ, .. } => Some(typ),
             MethodReturn::HResult
             | MethodReturn::SemanticHResult
+            | MethodReturn::OutputsOnSuccess { .. }
             | MethodReturn::PreservedHResult
             | MethodReturn::CapturedHResult(_)
             | MethodReturn::Void => None,
@@ -2796,6 +2801,7 @@ impl Method {
         let total_outputs = match &self.info.return_kind {
             MethodReturn::HResult | MethodReturn::Void => self.info.out_count,
             MethodReturn::SemanticHResult
+            | MethodReturn::OutputsOnSuccess { .. }
             | MethodReturn::PreservedHResult
             | MethodReturn::Value { .. } => self.info.out_count + 1,
             MethodReturn::CapturedHResult(_) => {
@@ -3005,7 +3011,9 @@ impl Method {
                     let raw = call::call_0in_value(self.info.index, obj, typ.abi_type());
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct0In1Out => {
                 let param = &self.info.parameters[0];
@@ -3033,7 +3041,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct1In0Out => match &self.info.return_kind {
@@ -3059,7 +3069,9 @@ impl Method {
                     );
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct1In1Out => {
                 let out_param = self.info.parameters.last().unwrap();
@@ -3098,7 +3110,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct2In0Out => match &self.info.return_kind {
@@ -3126,7 +3140,9 @@ impl Method {
                     );
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct2In1Out => {
                 let out_param = self.info.parameters.last().unwrap();
@@ -3168,7 +3184,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct3In0Out => match &self.info.return_kind {
@@ -3529,6 +3547,16 @@ impl Method {
                 continue;
             }
 
+            // ComCallPlan has already rejected null for required inputs. A null
+            // Automation pointer is distinct from a pointer to VT_NULL/VT_EMPTY.
+            if (parameter.typ.is_variant() || parameter.typ.is_prop_variant())
+                && matches!(
+                    args[input_index],
+                    crate::com::Value::WinRt(WinRTValue::Null)
+                )
+            {
+                continue;
+            }
             if parameter.typ.is_variant() {
                 let crate::com::Value::Variant(value) = &args[input_index] else {
                     return Err(invalid_argument("Argument type mismatch: expected VARIANT"));
