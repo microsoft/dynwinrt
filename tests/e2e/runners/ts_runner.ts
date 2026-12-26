@@ -19,7 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vm from "node:vm";
-import { watchDiagnostics } from "./runtime_diagnostics.cjs";
+import { runWinrt } from "./runtime_diagnostics.cjs";
 
 interface Instantiate {
   kind: "activate" | "static_factory" | "constructor" | "none";
@@ -2137,14 +2137,18 @@ async function main() {
   );
 
   const results: SpecResult[] = [];
-  {
-    using diagnostics = watchDiagnostics("winrt", { runtime });
-    using apartment = runtime.enterRoApartment(1);
-    for (const spec of specs) {
-      results.push(await runSpec(spec, generatedDir, runtime, absRuntime));
-    }
+  try {
+    await runWinrt(runtime, async () => {
+      for (const spec of specs) {
+        results.push(await runSpec(spec, generatedDir, runtime, absRuntime));
+      }
+    });
+  } finally {
+    reportResults(results, outputPath);
   }
+}
 
+function reportResults(results: SpecResult[], outputPath: string) {
   let passed = 0;
   let failed = 0;
 

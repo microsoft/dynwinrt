@@ -191,4 +191,8 @@ all its counters. Classic COM checks all owner counts, including `values`
 only where no inline scalar temporaries depend on V8 finalization. WinRT checks
 active projected scopes, memory buffer pins, pending async waits, and native
 delegates, not temporary values whose lifetime depends on garbage collection.
-Failures show the counter, baseline, final count, and signed delta.
+Isolated WinRT scenarios check their own process, except for Python cases
+that deliberately test interpreter shutdown or work outliving the apartment.
+Failures show the counter, baseline, final count, and signed delta. The WinRT
+runners still write completed spec results to `--output` on teardown failure;
+check the process exit code as well as the report.

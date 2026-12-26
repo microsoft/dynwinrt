@@ -35,4 +35,31 @@ function watchDiagnostics(domain, {
   };
 }
 
-module.exports = { watchDiagnostics };
+// WinRT children run directly on Node 18+, without native `using` support.
+async function runWinrt(runtime, run) {
+  const diagnostics = watchDiagnostics("winrt", { runtime });
+  const owners = [];
+  const errors = [];
+  function own(owner) {
+    owners.push(owner);
+    return owner;
+  }
+  try {
+    own(runtime.enterRoApartment(1));
+    await run(own);
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    for (const owner of owners.reverse()) {
+      try { owner.dispose(); } catch (error) { errors.push(error); }
+    }
+    try { diagnostics[Symbol.dispose](); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) {
+    // The implementation runner serializes only the stack to its parent.
+    throw new AggregateError(errors, errors.map(e => e?.stack ?? String(e)).join("\n"));
+  }
+}
+
+module.exports = { watchDiagnostics, runWinrt };

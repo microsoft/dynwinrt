@@ -2,10 +2,58 @@
 // Licensed under the MIT License.
 
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { instantiateClass } from "./ts_runner.ts";
 import { watchDiagnostics } from "./runtime_diagnostics.cjs";
+
+test("a child leak fails the spec and the parent still writes results on teardown failure", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "dynwinrt-runner-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const runtime = join(root, "node_modules", "@microsoft", "dynwinrt");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "index.js"), `
+    let scopes = 0;
+    exports.getRuntimeDiagnostics = () => ({
+      thread: { activeProjectedScopes: scopes },
+      winrt: { memoryBufferPins: 0, asyncPendingWaits: 0, delegates: 0 }
+    });
+    exports.enterRoApartment = () => ({ dispose() { if (process.env.LEAK_ON_DISPOSE) scopes = 1; } });
+    exports.retainScope = () => { scopes = 1; };
+  `);
+  writeFileSync(join(root, "index.js"), `
+    exports.DeviceInformation = { async findAllAsync() {
+      require("@microsoft/dynwinrt").retainScope();
+      return { size: 1 };
+    } };
+  `);
+  const specs = join(root, "specs.json");
+  writeFileSync(specs, JSON.stringify({ specs: [{
+    namespace: "Example", class: "DeviceInformation", instantiate: { kind: "none" },
+    checks: [{ kind: "device_information_async_collection" }],
+  }] }));
+  for (const parentLeak of [false, true]) {
+    const output = join(root, `results-${parentLeak}.json`);
+    const result = spawnSync(process.execPath, [
+      ...process.execArgv, fileURLToPath(new URL("./ts_runner.ts", import.meta.url)),
+      "--generated", root, "--runtime", join(runtime, "index.js"), "--specs", specs, "--output", output,
+    ], {
+      encoding: "utf8", timeout: 40_000,
+      env: { ...process.env, LEAK_ON_DISPOSE: parentLeak ? "1" : "" },
+    });
+    assert.equal(result.status, parentLeak ? 2 : 1, result.stderr);
+    if (parentLeak) assert.match(result.stderr, /thread\.activeProjectedScopes: 0 -> 1/);
+    assert.match(result.stdout, /FAIL Example\.DeviceInformation/);
+    const report = JSON.parse(readFileSync(output, "utf8"));
+    assert.equal(report.failed, 1);
+    assert.match(report.results[0].checks[0].error, /child exited with 1: [\s\S]*thread\.activeProjectedScopes: 0 -> 1/);
+  }
+});
 
 test("teardown reports all changed counters relative to the baseline", () => {
   let win32 = { resources: 2, pendingIo: 1 };

@@ -10,17 +10,24 @@ import sys
 
 
 @contextmanager
-def watch_diagnostics(domain, snapshot):
+def watch_diagnostics(domains, snapshot):
     before = snapshot()
-    if domain == "winrt":
+    if domains == "winrt":
         sections = {
             "thread": ("active_projected_scopes",),
             "winrt": ("memory_buffer_pins", "async_pending_waits", "delegates"),
         }
     else:
-        sections = {domain: getattr(before, domain)._fields}
-    yield
-    after = snapshot()
+        if isinstance(domains, str):
+            domains = (domains,)
+        sections = {domain: getattr(before, domain)._fields for domain in domains}
+    try:
+        yield
+    finally:
+        _check_counts(before, snapshot(), sections)
+
+
+def _check_counts(before, after, sections):
     changes = []
     for section, fields in sections.items():
         for field in fields:
@@ -40,8 +47,5 @@ if __name__ == "__main__":
     sys.argv = sys.argv[1:]
     runner = Path(sys.argv[0]).resolve()
     sys.path[0] = str(runner.parent)
-    with (
-        watch_diagnostics("win32", get_runtime_diagnostics),
-        watch_diagnostics("com", get_runtime_diagnostics),
-    ):
+    with watch_diagnostics(("win32", "com"), get_runtime_diagnostics):
         namespace = runpy.run_path(str(runner), run_name="__main__")

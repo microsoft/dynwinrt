@@ -271,4 +271,9 @@ if __name__ == "__main__":
     parser.add_argument("--mode", type=int, choices=(0, 1), required=True)
     parser.add_argument("--scenario", choices=SCENARIOS, required=True)
     args = parser.parse_args()
-    run_case(args.generated, args.mode, args.scenario)
+    sys.path.insert(0, os.path.dirname(__file__))
+    from runtime_diagnostics import watch_diagnostics
+    from dynwinrt import get_runtime_diagnostics
+
+    with watch_diagnostics("winrt", get_runtime_diagnostics):
+        run_case(args.generated, args.mode, args.scenario)

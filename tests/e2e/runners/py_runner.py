@@ -21,6 +21,7 @@ import runpy
 import subprocess
 import sys
 import os
+import textwrap
 import threading
 
 from runtime_diagnostics import watch_diagnostics
@@ -162,11 +163,19 @@ def wrap_arg(val):
     return val
 
 
-def run_isolated_apartment_check(generated_dir, package, script, marker, *args):
+def run_isolated_apartment_check(generated_dir, package, script, marker, *args, check_teardown=True):
     env = os.environ.copy()
     parent = os.path.join(os.path.abspath(generated_dir), "src")
     env['PYTHONPATH'] = os.pathsep.join(filter(None, (parent, env.get('PYTHONPATH'))))
     env['DYNWINRT_E2E_PACKAGE_PARENT'] = parent
+    if check_teardown:
+        script = (
+            f'sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n'
+            'from runtime_diagnostics import watch_diagnostics\n'
+            'from dynwinrt import get_runtime_diagnostics\n'
+            'with watch_diagnostics("winrt", get_runtime_diagnostics):\n'
+            + textwrap.indent(script, '    ')
+        )
     child = subprocess.run(
         [
             sys.executable, '-B', '-c',
@@ -3326,7 +3335,8 @@ async def run_check(
             for mode in ('del', 'shutdown'):
                 marker = f'unscoped-uri-{mode}'
                 error = run_isolated_apartment_check(
-                    generated_dir, pkg_name, _UNSCOPED_URI_APARTMENT, marker, mode
+                    generated_dir, pkg_name, _UNSCOPED_URI_APARTMENT, marker, mode,
+                    check_teardown=mode != 'shutdown',
                 )
                 if error is not None:
                     cr['error'] = error
@@ -3363,7 +3373,10 @@ async def run_check(
                 ('agile', 'agile-pending-work'),
             ):
                 error = run_isolated_apartment_check(
-                    generated_dir, pkg_name, _THREADPOOL_ASYNC_APARTMENT, marker, mode
+                    generated_dir, pkg_name, _THREADPOOL_ASYNC_APARTMENT, marker, mode,
+                    # The agile case intentionally lets native work outlive the
+                    # apartment. Its final signal precedes the delegate's return.
+                    check_teardown=mode != 'agile',
                 )
                 if error is not None:
                     cr['error'] = error
@@ -4880,18 +4893,22 @@ def main():
     specs = [s for s in data['specs'] if 'py' in s.get('langs', ['py', 'ts']) and not s.get('skip_reason')]
 
     results = []
-    passed = 0
-    failed = 0
 
     async def run_all_specs():
-        all_results = []
         for spec in specs:
-            all_results.append(await run_spec(spec, args.generated, gen_pkg))
-        return all_results
+            results.append(await run_spec(spec, args.generated, gen_pkg))
 
-    with watch_diagnostics("winrt", dw.get_runtime_diagnostics), dw.RoApartment(1):
-        results = asyncio.run(run_all_specs())
+    try:
+        with watch_diagnostics("winrt", dw.get_runtime_diagnostics), dw.RoApartment(1):
+            asyncio.run(run_all_specs())
+    finally:
+        failed = report_results(results, args.output)
+    sys.exit(1 if failed else 0)
 
+
+def report_results(results, output_path):
+    passed = 0
+    failed = 0
     for r in results:
         if r['pass']:
             passed += 1
@@ -4912,11 +4929,11 @@ def main():
         'results': results,
     }
 
-    if args.output:
-        with open(args.output, 'w') as f:
+    if output_path:
+        with open(output_path, 'w') as f:
             json.dump(output, f, indent=2)
 
-    sys.exit(1 if failed > 0 else 0)
+    return failed
 
 
 if __name__ == '__main__':
