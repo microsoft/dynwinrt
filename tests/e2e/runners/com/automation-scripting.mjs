@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { DynComDispatch, DynComVariant, enterComApartment } from "../../../../bindings/js/dist/com.js";
 import { DynCom } from "../../../../bindings/js/dist/com-abi.js";
 import { IDispatch } from "../../e2e_generated/com/automation/com/windows/win32/system/com/IDispatch.js";
@@ -30,6 +31,7 @@ function child(value) {
   }
 }
 
+using diagnostics = watchDiagnostics("com", { includeComValues: true });
 using apartment = enterComApartment(1);
 using dict = activate(DICTIONARY);
 assert.equal(dict.getDispId("Item"), 0);

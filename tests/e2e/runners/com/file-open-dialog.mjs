@@ -2,13 +2,15 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { DynCom } from '../../../../bindings/js/dist/com-unsafe.js';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterComApartment } from '../../../../bindings/js/dist/com.js';
 import { FDE_OVERWRITE_RESPONSE } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/FDE_OVERWRITE_RESPONSE.js';
 import { FDE_SHAREVIOLATION_RESPONSE } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/FDE_SHAREVIOLATION_RESPONSE.js';
 import { FileOpenDialog } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/FileOpenDialog.js';
 import { IFileDialogEvents } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/IFileDialogEvents.js';
 
-DynCom.initialize(0);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(0);
 
 const dialog = new FileOpenDialog();
 const calls = [];

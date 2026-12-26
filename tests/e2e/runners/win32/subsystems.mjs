@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { createRequire } from "node:module";
 import { isMissingMediaFoundation } from "../../../../bindings/js/__test__/helpers/optional-media-foundation.mjs";
 
@@ -82,6 +83,7 @@ console.log(
   "PASS namespace and WinRT/COM imports without Win32 binding or subsystem startup",
 );
 
+using diagnostics = watchDiagnostics("win32");
 const winsock = initializeWinsock();
 assert.equal(winsock.subsystem, "winsock");
 wsaSetLastError(winsock, 12345);

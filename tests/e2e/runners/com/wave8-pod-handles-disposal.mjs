@@ -7,6 +7,7 @@
 // - Deterministic `using` / [Symbol.dispose] disposal (including DynComDispatchInvokeResult)
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 import { basename } from 'node:path';
 import {
   asHandle,
@@ -15,7 +16,7 @@ import {
   DynComDispatchParams,
   DynComPropVariant,
   DynComVariant,
-  initializeCom,
+  enterComApartment,
   projectAs,
   WinGuid,
 } from '../../../../bindings/js/dist/com.js';
@@ -102,7 +103,8 @@ const loadIconW = DynWin32Function.bind({
 
 const IDI_APPLICATION = 32512n;
 
-initializeCom(1);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 
 // --------------------------------------------------------------------------
 // 1. POD named field accessors, live array sub-views, readonly BIND_OPTS.cbStruct

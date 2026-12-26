@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import {
   getModuleHandleW,
   getProcAddress,
@@ -63,7 +64,7 @@ import { convertSidToStringSidW } from "../../e2e_generated/win32/win32/windows/
 import { existsSync } from "node:fs";
 import {
   DynWinRtValue,
-  roInitialize,
+  enterRoApartment,
 } from "../../../../bindings/js/dist/winrt.js";
 import { rm } from "node:fs/promises";
 import { pbkdf2 } from "node:crypto";
@@ -115,6 +116,7 @@ async function withAbortTimeout(start, timeoutMs, label) {
   }
 }
 
+using diagnostics = watchDiagnostics("win32");
 const first = getTickCount64();
 await new Promise((resolve) => setTimeout(resolve, 10));
 const second = getTickCount64();
@@ -478,7 +480,7 @@ assert.doesNotThrow(() => {
 });
 await assert.rejects(closedRead, /closed Win32 resource/);
 
-roInitialize(1);
+using apartment = enterRoApartment(1);
 const activationFactory = DynWinRtValue.activationFactory(
   "Windows.Foundation.Uri",
 );

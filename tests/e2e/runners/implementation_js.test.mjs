@@ -4,8 +4,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { caseIds, decodeChildResult } from './implementation_js.mjs';
+import { runWinrt } from './runtime_diagnostics.cjs';
 
 const pass = 'DYNWINRT_IMPLEMENTATION_RESULT={"id":"case","pass":true,"error":null}\n';
+
+test('fixture and teardown failures survive reverse owner and apartment cleanup', async () => {
+    const disposed = [];
+    const runtime = {
+        enterRoApartment: () => ({ dispose() { disposed.push('apartment'); } }),
+        getRuntimeDiagnostics: () => ({
+            thread: { activeProjectedScopes: disposed.length ? 1 : 0 },
+            winrt: { memoryBufferPins: 0, asyncPendingWaits: 0, delegates: 0 },
+        }),
+    };
+    await assert.rejects(runWinrt(runtime, own => {
+        own({ dispose() { disposed.push('first'); } });
+        own({ dispose() { disposed.push('second'); throw new Error('owner failed'); } });
+        throw new Error('fixture failed');
+    }), error => {
+        assert.match(error.stack, /fixture failed/);
+        assert.match(error.stack, /owner failed/);
+        assert.match(error.stack, /thread\.activeProjectedScopes: 0 -> 1 \(delta \+1\)/);
+        return true;
+    });
+    assert.deepEqual(disposed, ['second', 'first', 'apartment']);
+});
 
 test('native case result is preserved only for a successful process', () => {
     assert.equal(decodeChildResult('case', { stdout: pass, status: 0 }).pass, true);

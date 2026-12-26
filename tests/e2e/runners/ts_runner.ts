@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vm from "node:vm";
+import { runWinrt } from "./runtime_diagnostics.cjs";
 
 interface Instantiate {
   kind: "activate" | "static_factory" | "constructor" | "none";
@@ -2127,9 +2128,7 @@ async function main() {
     "Generated bindings must resolve the selected runtime package",
   );
 
-  // Import runtime and init
   const runtime = await import(`file://${absRuntime}`);
-  runtime.roInitialize(1);
 
   // Load specs
   const data: SpecFile = JSON.parse(fs.readFileSync(specsPath, "utf8"));
@@ -2138,12 +2137,22 @@ async function main() {
   );
 
   const results: SpecResult[] = [];
+  try {
+    await runWinrt(runtime, async () => {
+      for (const spec of specs) {
+        results.push(await runSpec(spec, generatedDir, runtime, absRuntime));
+      }
+    });
+  } finally {
+    reportResults(results, outputPath);
+  }
+}
+
+function reportResults(results: SpecResult[], outputPath: string) {
   let passed = 0;
   let failed = 0;
 
-  for (const spec of specs) {
-    const r = await runSpec(spec, generatedDir, runtime, absRuntime);
-    results.push(r);
+  for (const r of results) {
     if (r.pass) {
       passed++;
       console.log(`  PASS ${r.id}`);
@@ -2173,7 +2182,7 @@ async function main() {
     fs.writeFileSync(outputPath, JSON.stringify(output, null, 2));
   }
 
-  process.exit(failed > 0 ? 1 : 0);
+  process.exitCode = failed > 0 ? 1 : 0;
 }
 
 if (
@@ -2182,6 +2191,6 @@ if (
 ) {
   main().catch((e) => {
     console.error("Runner error:", e);
-    process.exit(2);
+    process.exitCode = 2;
   });
 }

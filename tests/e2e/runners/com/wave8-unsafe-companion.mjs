@@ -8,12 +8,13 @@
 // - IWICBitmapEncoderUnsafe: metadata-complete + pre-dispatch InterfaceReplacement rollback + live HRESULT error
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  initializeCom,
+  enterComApartment,
   projectAs,
 } from '../../../../bindings/js/dist/com.js';
 import { DynCom } from '../../../../bindings/js/dist/com-abi.js';
@@ -94,7 +95,8 @@ for (const iface of support.interfaces) {
   }
 }
 
-initializeCom(0);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(0);
 
 // --------------------------------------------------------------------------
 // 2. Live IWICBitmap -> IWICBitmapLockUnsafe (metadata-complete + v2 pointerOutput)

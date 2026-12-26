@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import * as ui from "../../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import * as gdi from "../../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import { getCurrentThreadId } from "../../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
 
+using diagnostics = watchDiagnostics("win32");
 const title = "dynwinrt snapshot";
 const parent = ui.createWindowExW(0, "STATIC", title, 0, 0, 0, 16, 16, null, null, null).result;
 assert.ok(parent);

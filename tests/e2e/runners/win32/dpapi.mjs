@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { DpapiScope, protectData, unprotectData } from "../../../../bindings/js/dist/win32.js";
 
+using diagnostics = watchDiagnostics("win32");
 assert.deepEqual(unprotectData(protectData(Buffer.alloc(0))), { data: Buffer.alloc(0), description: null });
 const data = Buffer.from([0, 255, 42]);
 const entropy = Uint8Array.of(1, 2, 3);

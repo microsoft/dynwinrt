@@ -12,10 +12,14 @@ import {
     TBPFLAG,
 } from '../../e2e_generated/com/shell/com/index.mjs';
 import { acquireHwndBigInt } from './hwnd.mjs';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterRoApartment } from '../../../../bindings/js/dist/winrt.js';
+
+using diagnostics = watchDiagnostics('com');
+using apartment = enterRoApartment(1);
 
 function fail(msg) {
-    console.error(`[e2e] FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(`[e2e] FAIL: ${msg}`);
 }
 
 console.log('[e2e] step 1: acquiring a process-owned HWND via napi createTestHwnd()');
@@ -101,4 +105,3 @@ try {
 t.release();
 taskbar.release();
 console.log('PASS');
-process.exit(0);
