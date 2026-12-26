@@ -423,6 +423,13 @@ if ("com" -in $Lang) {
 
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
+        --class-name Windows.Win32.Media.DirectShow.IMediaSeeking `
+        --output $comInfrastructureDir `
+        --import-name $comRuntimeImport
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM seeking generation failed"; exit 1 }
+
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
         --namespace Windows.Win32.System.Ole `
         --class-name ICreateErrorInfo `
         --output $comInfrastructureDir `
@@ -475,6 +482,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
         "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
         "Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode",
+        "Windows.Win32.Media.DirectShow.IMediaSeeking",
         "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
         "Windows.Win32.System.Ole.IDropTarget",

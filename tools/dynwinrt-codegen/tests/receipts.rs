@@ -259,7 +259,7 @@ fn mixed_namespaces_resolve_each_surface_and_safety_level() {
                     "--lang",
                     lang,
                     "--target",
-                    &format!("{xml}:IXmlReader,IXmlWriter"),
+                    &format!("{xml}:IXmlReader,IXmlResolver"),
                     "--target",
                     &format!("{shell}:ITaskbarList,Apis"),
                 ])
@@ -284,7 +284,7 @@ fn mixed_namespaces_resolve_each_surface_and_safety_level() {
         }
         let mut checks = Vec::new();
         for (ns, bucket, symbol) in [
-            (xml, "com", "IXmlWriter"),
+            (xml, "com", "IXmlResolver"),
             (xml, "comUnsafe", "IXmlReaderUnsafe"),
             (shell, "com", "ITaskbarList"),
             (

@@ -607,8 +607,7 @@ fn diagnostic_compatibility(
         || semantic_error.contains("STATSTG")
         || semantic_error.contains("IDispatch::Invoke")
         || semantic_error.contains("optional COM outputs")
-        || semantic_error.contains("ambiguous GUID storage")
-        || semantic_error.contains("fetched-count relationship")
+        || semantic_error.contains("counted character input")
         || semantic_error.contains("nested interface")
         || semantic_error.contains("nested string/interface")
         || semantic_error.contains("exact contract evidence")
@@ -715,6 +714,12 @@ fn project_method(
     let context = || method.name().to_string();
     let dynamic_iid = method.dynamic_iid_contract();
     let mut kind = match method.special_contract() {
+        Some(ComMethodSpecialContract::FlagRequiredPointers { pairs, mask }) => {
+            ProjectedComMethodKind::FlagRequiredPointers {
+                pairs: pairs.map(|(pointer, flags)| (pointer.index(), flags.index())),
+                mask,
+            }
+        }
         Some(ComMethodSpecialContract::RestrictedActivation {
             iid_param,
             context_param,
@@ -1182,45 +1187,6 @@ fn project_method(
     } = kind
     {
         params[capacity_param_index].name = "capacity".into();
-    }
-
-    // A writable GUID beside an unbound capacity/length pair may be an array.
-    // Without a count relation we cannot size that storage as a single GUID.
-    let has_count = |direction| {
-        params.iter().any(|p| {
-            p.direction == direction
-                && (p.surface_input || p.surface_result)
-                && p.typ == ComType::Primitive(ComPrimitive::U32)
-        })
-    };
-    if params
-        .iter()
-        .any(|p| p.is_plain_in_out() && p.typ == ComType::Guid)
-        && has_count(ComParamDirection::In)
-        && has_count(ComParamDirection::Out)
-    {
-        return Err(format!(
-            "{}: ambiguous GUID storage requires a validated count relationship",
-            context()
-        ));
-    }
-    // A nullable fetched count is not independent of an owning output array:
-    // the runtime must know how many elements were initialized, even on S_FALSE.
-    if typed_buffers.iter().any(|plan| {
-        matches!(
-            plan.relation,
-            TypedBufferRelation::CallerOutput {
-                actual_length_param_index: None,
-                ..
-            }
-        ) && is_owning_array_output_element(&plan.element)
-    }) && params.iter().any(|p| {
-        p.nullable && p.is_plain_in_out() && p.typ == ComType::Primitive(ComPrimitive::U32)
-    }) {
-        return Err(format!(
-            "{}: owning array requires a validated fetched-count relationship",
-            context()
-        ));
     }
 
     let optional_outputs = params
@@ -1709,9 +1675,7 @@ fn project_input_type(
             let pointee_definition = semantic
                 .type_definition(*pointee)
                 .map_err(|error| error.to_string())?;
-            if matches!(pointee_definition.abi(), ComAbiType::ComInterface { .. }) {
-                project_value_type(semantic, *pointee)
-            } else if matches!(pointee_definition.abi(), ComAbiType::Guid) {
+            if matches!(pointee_definition.abi(), ComAbiType::Guid) {
                 Ok(ComType::GuidPointer)
             } else if matches!(pointee_definition.abi(), ComAbiType::NativeStruct(_)) {
                 let ComType::NativePod { layout } = project_value_type(semantic, *pointee)? else {
@@ -3230,7 +3194,11 @@ fn project_string_buffer(
             continue;
         };
         if param.direction() == Direction::In {
-            continue;
+            return Err(format!(
+                "{}: counted character input `{}` requires a bound on the backing storage",
+                method.name(),
+                param.name()
+            ));
         }
         let (capacity_param, encoding) = match param.count() {
             Some(CountRelation::CallerCapacity {
@@ -3863,15 +3831,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let photo = model::validate_interface(&photo).unwrap();
-        let photo = project_validated_interface(&photo, &winmd, None).unwrap();
-        assert!(
-            photo
-                .methods
-                .iter()
-                .flat_map(|method| &method.params)
-                .any(|p| { p.name == "pnDeviceType" && p.nullable && p.is_plain_in_out() })
-        );
+        let error = project_com_interface(&photo, &winmd).unwrap_err();
+        assert!(error.contains("pnDeviceType"), "{error}");
 
         let recorder = crate::com_metadata::parse_com_interface(
             &winmd,

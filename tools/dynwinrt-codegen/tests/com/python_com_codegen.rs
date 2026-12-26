@@ -243,7 +243,6 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
             &["IWICBitmapFrameEncode"][..],
         ),
         ("Windows.Win32.Media.DirectShow", &["IMediaSeeking"][..]),
-        ("Windows.Win32.System.Search", &["ICommandStream"][..]),
     ];
 
     for (ns, names) in namespace_batches {
@@ -402,7 +401,6 @@ from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
     IClassFactory,
-    ICommandStream,
     IDataTransferManagerInterop,
     IEnumString,
     IErrorInfo,
@@ -442,14 +440,15 @@ def check_positive(
     init_win: IInitializeWithWindow,
     frame: IWICBitmapFrameEncode,
     seeking: IMediaSeeking,
-    command: ICommandStream,
 ) -> None:
     fmt: WinGUID = frame.set_pixel_format("6fddc324-4e03-4bfe-b185-3d77768dc90f")
     frame.set_pixel_format(fmt)
-    dialect: WinGUID | None = command.get_command_stream(None)[1]
-    command.get_command_stream(dialect)
-    positions: tuple[int | None, int | None] = seeking.set_positions(None, 0, 42, 1)
-    seeking.set_positions(0, 1, positions[1], 0)
+    supported: int = seeking.is_format_supported(str(fmt))
+    active: int = seeking.is_using_time_format(str(fmt))
+    capabilities: tuple[int, int] = seeking.check_capabilities(1)
+    _ = supported, active, capabilities
+    positions: tuple[int, int | None, int | None] = seeking.set_positions(None, 0, 42, 1)
+    seeking.set_positions(0, 1, positions[2], 0)
     hwnd = HWND(1)
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         tb.hr_init()
@@ -542,7 +541,7 @@ def check_negative(
 ) -> None:
     frame.set_pixel_format(None)  # type: ignore[arg-type]
     seeking.set_positions(None, 0, 0)  # type: ignore[call-arg]
-    current: int = seeking.set_positions(None, 0, 42, 1)[0]  # type: ignore[assignment]
+    current: int = seeking.set_positions(None, 0, 42, 1)[1]  # type: ignore[assignment]
     _ = current
     tb.set_progress_value("not_hwnd", 1, 2)  # type: ignore[arg-type]
     tb.set_progress_value(hicon, 1, 2)  # type: ignore[arg-type]
@@ -577,7 +576,7 @@ def check_negative(
 ) -> None:
     frame.set_pixel_format(None)  # pyright: ignore[reportArgumentType]
     seeking.set_positions(None, 0, 0)  # pyright: ignore[reportCallIssue]
-    current: int = seeking.set_positions(None, 0, 42, 1)[0]  # pyright: ignore[reportAssignmentType]
+    current: int = seeking.set_positions(None, 0, 42, 1)[1]  # pyright: ignore[reportAssignmentType]
     _ = current
     tb.set_progress_value("not_hwnd", 1, 2)  # pyright: ignore[reportArgumentType]
     tb.set_progress_value(hicon, 1, 2)  # pyright: ignore[reportArgumentType]
@@ -3010,8 +3009,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5747);
-    assert_eq!(py_json["incomplete_interfaces"], 2182);
+    assert_eq!(py_json["complete_interfaces"], 5688);
+    assert_eq!(py_json["incomplete_interfaces"], 2241);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3031,7 +3030,7 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5747);
+    assert_eq!(js_json["complete_interfaces"], 5688);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
@@ -3057,8 +3056,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5747);
-    assert_eq!(summary["safe_incomplete"], 2182);
+    assert_eq!(summary["safe_complete"], 5688);
+    assert_eq!(summary["safe_incomplete"], 2241);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3067,12 +3066,10 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    // Python now consumes Phase 3 borrowed-copy and audio-context exact entries,
-    // reaching full 431 / 431 parity with JS safeConsumedExactEntries.
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5747);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5381);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 366);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 431);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5688);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5316);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 372);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 437);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();

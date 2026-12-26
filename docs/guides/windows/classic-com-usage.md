@@ -988,9 +988,16 @@ the encoder may negotiate a different one.
 Nullable slots still take an argument. For `IMediaSeeking::SetPositions`,
 `seeking.setPositions(null, 0, 42n, 1)` in JS or
 `seeking.set_positions(None, 0, 42, 1)` in Python passes a native `NULL` for
-the current position and returns `null` or `None` in the first result slot.
-JS also accepts `undefined` for that slot. Zero is a real value with writable
-storage. The positioning flags must agree with the supplied pointers.
+the current position. The result is `[status, null, stop]` in JS or
+`(status, None, stop)` in Python. The first value preserves the success
+HRESULT, including `S_FALSE` (1) for no position change. The time slots
+contain their input values unless the callee updates them. JS also accepts
+explicit `undefined`. Zero is a real value with writable storage. Positioning
+or requesting `AM_SEEKING_ReturnTime` requires a non-null slot for that time.
+
+`isUsingTimeFormat` and `isFormatSupported` return `S_OK` (0) for yes and
+`S_FALSE` (1) for no; compare explicitly rather than testing truthiness.
+`checkCapabilities` returns the status followed by the updated capability mask.
 
 ## 6. JavaScript projections of common native types
 

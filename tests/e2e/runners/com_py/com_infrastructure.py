@@ -38,6 +38,7 @@ def main() -> None:
         IEnumString,
         IErrorInfo,
         IMalloc,
+        IMediaSeeking,
         IRunningObjectTable,
         IShellLinkW,
         ROT_FLAGS,
@@ -45,6 +46,21 @@ def main() -> None:
     )
 
     with ComApartment(COINIT_APARTMENTTHREADED):
+        filter_graph = "e436ebb3-524f-11ce-9f53-0020af0ba770"
+        with (
+            co_create_instance(filter_graph, IMediaSeeking.IID) as graph,
+            IMediaSeeking.from_value(graph) as seeking,
+        ):
+            assert seeking.is_using_time_format("7b785574-8c82-11cf-bc0c-00aa00ac74f6") == 0
+            assert seeking.is_using_time_format("00000000-0000-0000-0000-000000000000") == 1
+            for args in ((None, 1, 0, 0), (0, 0, None, 8)):
+                try:
+                    seeking.set_positions(*args)
+                except ValueError as exc:
+                    assert "requires" in str(exc)
+                else:
+                    raise AssertionError("Seeking flags require writable storage")
+
         name = "clsid:00021401-0000-0000-C000-000000000046"
         with (
             co_get_object(name, IClassFactory.IID) as raw_class,

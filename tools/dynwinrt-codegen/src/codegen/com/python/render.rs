@@ -1823,6 +1823,7 @@ fn render_interface_py(
                 emit_restricted_activation_py(&mut methods_body, method, &slots);
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::OwningCallerOutput { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
@@ -2772,6 +2773,15 @@ fn emit_method_py_named(
     };
     out.push_str(&sig);
     emit_docstring_py(out, doc);
+    if let ProjectedComMethodKind::FlagRequiredPointers { pairs, mask } = method.kind {
+        out.push_str("        from operator import index as _index\n");
+        for (pointer, flags) in pairs {
+            let (value, flags) = (&names[pointer], &names[flags]);
+            out.push_str(&format!(
+                "        {flags} = _index({flags})\n        if {value} is None and ({flags} & {mask}):\n            raise ValueError('{flags} requires {value}')\n"
+            ));
+        }
+    }
 
     // IMalloc safe allocator methods delegate directly to the validated Python
     // `dynwinrt.com.abi.malloc_*` helpers so ownership, identity checks,

@@ -302,6 +302,8 @@ fn map_method(
         .map_err(ModelError::InvalidContract)?;
     crate::com_metadata::validate_required_exact_contract_presence(raw)
         .map_err(ModelError::InvalidContract)?;
+    let seek_positions =
+        crate::com_metadata::validate_seeking_status(raw).map_err(ModelError::InvalidContract)?;
     if let Some(contract) = &raw.exact_contract {
         crate::com_metadata::validate_exact_method_contract(
             interface_namespace,
@@ -360,6 +362,36 @@ fn map_method(
             })
         })
         .collect::<Result<Vec<_>, ModelError>>()?;
+    for (index, param) in params.iter().enumerate() {
+        if param.direction() != Direction::InOut {
+            continue;
+        }
+        // Old MIDL declarations can label a pure output, an array, or a
+        // status-dependent cookie as a single initialized mutable slot.
+        let needs_proof = match output_value_type(model, param.abi_type())? {
+            ComAbiType::Guid => true,
+            ComAbiType::Scalar(_) | ComAbiType::Enum(_) => {
+                param.nullability() == Nullability::Nullable && !seek_positions
+            }
+            _ => false,
+        };
+        if needs_proof
+            && !raw
+                .exact_parameter_direction_contracts
+                .iter()
+                .any(|contract| {
+                    contract.parameter_index == index
+                        && contract.source_fingerprint
+                            == crate::com_metadata::raw_method_fingerprint(raw)
+                })
+        {
+            return Err(ModelError::InvalidContract(format!(
+                "{}.{} requires exact contract evidence for initialized [in, out] storage",
+                raw.metadata_name,
+                param.name()
+            )));
+        }
+    }
     let return_kind = map_return(model, raw)
         .map_err(|error| error.context(format!("{} return", raw.projected_name)))?;
     if raw.semantic_hresult.is_some()
@@ -384,7 +416,16 @@ fn map_method(
     if let Some(contract) = dynamic_iid {
         method = method.with_dynamic_iid_contract(contract)?;
     }
-    let method = if let Some(contract) = &raw.exact_interface_output_call {
+    let method = if seek_positions {
+        // AM_SEEKING_PositioningBitsMask | AM_SEEKING_ReturnTime.
+        method.with_special_contract(ComMethodSpecialContract::FlagRequiredPointers {
+            pairs: [
+                (ParamIndex::new(0), ParamIndex::new(1)),
+                (ParamIndex::new(2), ParamIndex::new(3)),
+            ],
+            mask: 0x03 | 0x08,
+        })
+    } else if let Some(contract) = &raw.exact_interface_output_call {
         if contract.public_input_param_indices.len() > 3 {
             return Err(ModelError::InvalidContract(
                 "conditional interface output supports at most three public inputs".into(),
@@ -760,6 +801,20 @@ fn map_param(
         (map_parameter_type(model, raw)?, None)
     };
     let direction = map_direction(effective_direction);
+    // WinMD interface values already include one native pointer. Only a validated
+    // counted buffer (above) can pass an additional indirection as an input.
+    if direction == Direction::In
+        && let ComAbiType::Pointer { pointee, .. } = model.types().get(abi_type)?.abi()
+        && matches!(
+            model.types().get(*pointee)?.abi(),
+            ComAbiType::ComInterface { .. }
+        )
+    {
+        return Err(ModelError::InvalidContract(format!(
+            "{}: indirect interface input requires exact contract evidence or a counted array",
+            raw.name
+        )));
+    }
     if direction == Direction::In && terminal_pointer_pointee_is_bstr(model, abi_type)? {
         return Err(ModelError::Unsupported(UnsupportedReason::Other(
             "input BSTR pointer chains have no proven pointee allocation or borrow contract".into(),
@@ -3422,6 +3477,42 @@ mod tests {
     }
 
     #[test]
+    fn interface_input_is_already_a_pointer() {
+        let mut param = raw_void_output("value", 0);
+        param.direction = RawParamDirection::In;
+        param.typ.native_type = RawNativeType::Named {
+            namespace: "Windows.Win32.System.Com".into(),
+            name: "IUnknown".into(),
+            kind: RawNamedKind::Interface,
+            iid: Some("00000000-0000-0000-c000-000000000046".into()),
+            layout: None,
+        };
+        for depth in [0, 1, 2] {
+            param.typ.pointer_depth = depth;
+            let method = raw_dynamic_method(vec![param.clone()]);
+            let result = map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &param,
+                &method,
+                false,
+            );
+            if depth == 0 {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("indirect interface input")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn variant_output_requires_one_mutable_pointer() {
         let mut param = raw_void_output("value", 1);
         param.typ = raw_named_type("Windows.Win32.System.Variant", "VARIANT", 1);
@@ -3814,20 +3905,30 @@ mod tests {
                 crate::com_metadata::parse_com_interface(&winmd, namespace, interface_name)
                     .unwrap()
                     .unwrap();
-            let semantic = map_interface(&interface).unwrap_or_else(|error| {
-                panic!("{namespace}.{interface_name} failed to map: {error}")
-            });
-            let method = semantic
-                .methods()
+            let method = interface
+                .raw_methods
+                .as_ref()
+                .unwrap()
                 .iter()
-                .find(|method| method.name() == method_name)
+                .find(|method| method.metadata_name == method_name)
                 .unwrap();
             for parameter_name in parameter_names {
-                let parameter = method
-                    .params()
+                let (index, raw) = method
+                    .params
                     .iter()
-                    .find(|parameter| parameter.name() == *parameter_name)
+                    .enumerate()
+                    .find(|(_, parameter)| parameter.name == *parameter_name)
                     .unwrap();
+                let parameter = map_param(
+                    &mut ComModel::default(),
+                    namespace,
+                    interface_name,
+                    index,
+                    raw,
+                    method,
+                    false,
+                )
+                .unwrap();
                 assert_eq!(parameter.direction(), Direction::Out);
                 assert_eq!(parameter.ownership(), &ComOwnership::BstrOwned);
                 assert_eq!(parameter.cleanup(), &Cleanup::SysFreeString);

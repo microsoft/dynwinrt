@@ -32,21 +32,34 @@ B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 | Result                                               | Interfaces | Percentage |
 | ---------------------------------------------------- | ---------: | ---------: |
 | Externally addressable Classic COM interfaces        |      7,929 |       100% |
-| Complete safe generation                             |      5,747 |     72.48% |
-| Rejected because at least one contract is incomplete |      2,182 |     27.52% |
+| Complete safe generation                             |      5,688 |     71.74% |
+| Rejected because at least one contract is incomplete |      2,241 |     28.26% |
 
 The denominator contains addressable COM interface identities, not flat Win32
 DLL exports. A complete interface means that its full inherited vtable can be
 generated without guessing ABI, layout, count relationships, ownership, or
 cleanup.
 
-The 5,747 figure is semantic codegen coverage, not a claim that every interface
+The 5,688 figure is semantic codegen coverage, not a claim that every interface
 has a dedicated live Windows test or can be activated on every machine.
 
-Mutable GUID and nullable scalar/GUID InOut slots promote **29** previously
-raw-metadata-complete interfaces, including `IWICBitmapFrameEncode`,
-`IGameExplorer`, `IMediaSeeking`, and `IPhotoAcquireDeviceSelectionDialog`.
-All 29 use standard rules; no new ownership overrides are required.
+The InOut audit adds **6** exact-registry-dependent interfaces and withdraws
+**36** previously complete projections (5,718 → 5,688). Ten passed an
+interface pointer where the ABI required another indirection, and 26 accepted
+a character count independent of the input storage. Both shapes now fail
+closed. A validated counted interface array remains distinct from a single
+borrowed interface.
+
+| Audited declarations (Windows SDK 10.0.26100) | Complete projections and contract |
+| --- | --- |
+| `wincodec.h`, frame slots 3–13 | `IWICBitmapFrameEncode`: caller-owned GUID negotiation, counted color contexts and pixel bytes, borrowed inputs and a +1 metadata writer. |
+| `wincodec.h`, transform slots 3–6 and derived slot 7 | `IWICBitmapSourceTransform`, `IWICBitmapSourceTransform2`: bounded pixel output, mutable dimensions and format, BOOL output. The extension takes an input format and a counted array of caller-supplied color contexts, and returns the actual count. |
+| `strmif.h`, slots 3–19; `sbe.h`, inherited slots and slot 20 | `IMediaSeeking`, `IStreamBufferMediaSeeking`, `IStreamBufferMediaSeeking2`: scalar/time and GUID inputs/outputs, four preserved success statuses, flag-dependent position pointers. The first derived interface adds no slots; [SetRateEx](https://learn.microsoft.com/previous-versions/ms786788(v=vs.85)) takes two values and returns ordinary success. |
+
+Unverified GUID directions, nullable cookies and output-only scalars do not
+become safe merely because storage is available. In particular, `IGameExplorer`,
+`IWiaDevMgr` and `ICommandStream` need additional success-status contracts;
+`IDirectMusic` and `IDirectMusic8` also need proven null aggregation arguments.
 `IBDA_AutoDemodulateEx` and `ITunerCap` still need a proven GUID buffer
 capacity/length relationship. Seven `IRTCEnum*` interfaces still need a
 fetched-count contract for their owning output arrays.
@@ -365,21 +378,21 @@ interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 Stage 1 of the
 [Classic COM contract evidence registry](../architecture/classic-com-contract-evidence-registry.md)
-classifies all 5,747 safe-complete interfaces exactly once:
+classifies all 5,688 safe-complete interfaces exactly once:
 
 | Evidence class | Interfaces |
 | --- | ---: |
-| `standard_derived` | 5,381 |
-| `exact_registry_dependent` | 366 |
+| `standard_derived` | 5,316 |
+| `exact_registry_dependent` | 372 |
 
-The registry declares 532 selector-specific entries; all 532 match pinned
-metadata, 431 distinct entries are consumed by complete safe plans, which contain 694
-entry/interface plus 425 family/interface dependencies. They also consume
-6,022 metadata-attribute and 26,350 universal COM-rule dependency sets.
+The registry declares 538 selector-specific entries; all 538 match pinned
+metadata, 437 distinct entries are consumed by complete safe plans, which contain 709
+entry/interface plus 431 family/interface dependencies. They also consume
+5,959 metadata-attribute and 26,089 universal COM-rule dependency sets.
 Entry/interface dependencies by kind are SAFEARRAY 263, enumerator-next 74,
-borrowed-handle 54, ownership 183, parameter-direction 45, bounded-two-call 16,
+borrowed-handle 54, ownership 183, parameter-direction 48, bounded-two-call 16,
 counted-buffer 16, conditional-output 10, flag-selected-buffer 3, null-input 4,
-semantic-HRESULT 3, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
+semantic-HRESULT 15, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
 per-family rollups, and per-interface entry IDs are retained in the summary
 and interface CSV.
 These are dependency counts, not net contribution; no ablation claim is made.
@@ -400,8 +413,8 @@ locks, and general signed-pitch/plane `IMF2DBuffer`/`IMF2DBuffer2` access remain
 unsupported. See [the bounded copy contract](../architecture/classic-com-support.md#bounded-borrowed-buffer-copies).
 
 Generic scalar BSTR output/replacement and 24 `STANDARD_NEXT` enumerator
-entries remain typed COM standard rules. Twenty-five safe interfaces consume
-the generic enumerator rule because one contract is inherited.
+entries remain typed COM standard rules. Eighteen complete safe interfaces
+consume the generic enumerator rule.
 ISequentialStream `Read`/`Write` and IDispatch `Invoke` are distinct exact
 entries with full selectors, fingerprints, and citations.
 `IAudioClient::IsFormatSupported` adds an exact shared/exclusive conditional
@@ -440,18 +453,18 @@ allocator, or ownership declaration can corrupt memory or crash the process.
 For `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview
 (`Windows.Win32.winmd` SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`),
-the safe census is 5,747 of 7,929 interfaces. The separate outbound raw census
-classifies the 2,182 safe-incomplete interfaces as:
+the safe census is 5,688 of 7,929 interfaces. The separate outbound raw census
+classifies the 2,241 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               367 |           1,426 |             389 |
-| i686   |               366 |           1,403 |             413 |
-| ARM64  |               367 |           1,426 |             389 |
+| x64    |               415 |           1,437 |             389 |
+| i686   |               414 |           1,414 |             413 |
+| ARM64  |               415 |           1,437 |             389 |
 
-Including safe-complete interfaces, x64 and ARM64 have 6,114
-metadata-complete, 1,426 manual, and 389 blocked interfaces. i686 has 6,113
-metadata-complete, 1,403 manual, and 413 blocked interfaces.
+Including safe-complete interfaces, x64 and ARM64 have 6,103
+metadata-complete, 1,437 manual, and 389 blocked interfaces. i686 has 6,102
+metadata-complete, 1,414 manual, and 413 blocked interfaces.
 
 Wave 8's classifier fix for 1-field Win32 handle structs (preventing spurious
 `nested_pointer_lifetime` flags) moved 5 safe-incomplete interfaces from
@@ -469,14 +482,14 @@ writable/readable `T*` caller-storage contract is runtime-blocked. Thus
 layout is complete.
 
 Cleanup availability is no longer represented by ambiguous booleans. Per
-target, 2,237 interfaces require no cleanup, 4,534 use a Phase 1 standard
-cleanup, none use a known external cleanup, and 1,158 have unknown cleanup.
+target, 2,240 interfaces require no cleanup, 4,530 use a Phase 1 standard
+cleanup, none use a known external cleanup, and 1,159 have unknown cleanup.
 Every missing output ownership/allocator contract has `cleanup_unknown`.
 External pointer/callback requirements affect 1,089 x64/ARM64 interfaces and
 1,090 i686 interfaces; 6,804 require external acquisition and all 7,929 retain
 the current-apartment rule.
 
-For all 5,747 safe-complete interfaces, cleanup is derived from the validated
+For all 5,688 safe-complete interfaces, cleanup is derived from the validated
 projected result conversions rather than the raw analyzer. Pure values,
 borrowed handles, caller buffers, and plain arrays are `none_required`.
 Managed COM/dynamic-IID adoption, BSTR, HSTRING, CoTaskMem, VARIANT,
@@ -541,7 +554,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,747 / 7,929`).
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,688 / 7,929`).
 - Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
 - Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
@@ -561,7 +574,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
 > metadata for both JavaScript/TypeScript and Python. With Win32Metadata
-> 71.0.14-preview, 5,747 of 7,929 addressable COM interfaces pass complete safe
+> 71.0.14-preview, 5,688 of 7,929 addressable COM interfaces pass complete safe
 > generation. Safe symbols never fall back to an unsafe implementation;
 > ordinary generation may instead emit an explicitly named `*Unsafe` outbound
 > companion under `generated/com/unsafe/` with required explicit ownership,

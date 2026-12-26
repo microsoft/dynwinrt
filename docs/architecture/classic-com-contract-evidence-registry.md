@@ -273,7 +273,8 @@ The existing canonical SHA-256 convention is unchanged for ownership,
 conditional outputs, null inputs, and parameter-direction corrections:
 `sourceFingerprint` hashes `canonical_raw_method` before that contract is
 attached. In particular, parameter-direction selectors retain the original
-WinMD `inout` direction, not the corrected `out` direction.
+WinMD `inout` direction whether the contract corrects it to `out` or confirms
+initialized `inout` storage.
 
 SAFEARRAY entries retain their original `raw_method_shape` strings verbatim
 in `sourceShape.value`. Borrowed-handle and enumerator entries now also pin
@@ -319,11 +320,11 @@ kind does not make an unimplemented JSON payload valid.
 | --- | ---: | --- |
 | `safearrays.json` | 209 | 69 borrowed inputs and 140 owned outputs; exact VARTYPE/IID, shape, cleanup, and pointee nullability |
 | `null-inputs.json` | 2 | Reserved native-NULL `IStorage` inputs |
-| `parameter-directions.json` | 3 | Exact `IMFAttributes` InOut-to-Out corrections |
+| `parameter-directions.json` | 5 | Three `IMFAttributes` InOut-to-Out corrections and two WIC GUID InOut confirmations |
 | `borrowed-handles.json` | 22 | Borrowed HWND outputs through required cells, with no cleanup or ownership transfer |
 | `enumerators.json` | 97 | Count/value/fetched roles, raw directions and optionality, exact element identity, and `S_OK`/`S_FALSE` behavior |
 
-Of the 333 records, 309 are exact entries and 24 enumerator declarations
+Of the 335 records, 311 are exact entries and 24 enumerator declarations
 remain **COM-standard**. `enumerators.json` records this distinction with
 `evidenceSource`: `com-standard` uses `com.enumerator-next.generic.v1`;
 `exact-registry` uses the existing selector-derived exception entry.
@@ -405,7 +406,7 @@ when:
 When authoring these files, validate against `schema.json`, update the
 manifest hash from the exact file bytes, and run
 `cargo test -p dynwinrt-codegen --lib registry` with the pinned
-`DYNWINRT_WIN32_WINMD`. The regression checks all 333 migrated records,
+`DYNWINRT_WIN32_WINMD`. The regression checks all 335 records in these families,
 including the 24 COM-standard rows, against real metadata. Unknown fields,
 missing required fields, kind/family mismatches, duplicate IDs/selectors,
 unsupported semantics, invalid hashes, and metadata drift fail closed.
@@ -494,7 +495,7 @@ locations, including:
 - exact fail-closed hazards such as `GetPrivateData`.
 
 Any further migration or promotion is complete only when generated safe snapshots, the
-5,721/7,929 safe census, generated unsafe manifests, and all live tests agree
+5,688/7,929 safe census, generated unsafe manifests, and all live tests agree
 with the exact evidence dependencies.
 
 ## User contracts
@@ -594,28 +595,35 @@ The safe-complete evidence census is:
 
 | Evidence class | Safe interfaces |
 | --- | ---: |
-| `standard_derived` | 5,381 |
-| `exact_registry_dependent` | 366 |
-| **Total** | **5,747** |
+| `standard_derived` | 5,316 |
+| `exact_registry_dependent` | 372 |
+| **Total** | **5,688** |
 
-The registry contains **532 declared entries**, all 532 match the pinned
-metadata, and 431 distinct entries are consumed by complete safe plans. These plans have
-694 entry/interface dependencies and 425 family/interface dependencies.
-Per-interface dependency-set totals also include 6,022 metadata-attribute
-dependencies and 26,350 COM-standard-rule dependencies.
+The registry contains **538 declared entries**, all 538 match the pinned
+metadata, and 437 distinct entries are consumed by complete safe plans. These plans have
+709 entry/interface dependencies and 431 family/interface dependencies.
+Per-interface dependency-set totals also include 5,959 metadata-attribute
+dependencies and 26,089 COM-standard-rule dependencies.
 
-PR4's explicit overload names promote 24 previously raw-metadata-complete
+Two parameter-direction records confirm initialized, single-GUID InOut storage
+for WIC format negotiation. A raw InOut attribute alone cannot distinguish an
+initialized value from a pure output or an array. Four `IMediaSeeking` method
+fingerprints preserve success HRESULTs for `CheckCapabilities`, `IsFormatSupported`,
+`IsUsingTimeFormat` and `SetPositions`. The last contract also binds the two
+optional time pointers to their respective positioning and return-time flags.
+Derived interfaces reuse the declaring slots rather than registering new entries.
+
+PR4's explicit overload names promoted 24 previously raw-metadata-complete
 interfaces: 23 standard-derived and one exact-registry-dependent.
-`IGenericDescriptor2` now consumes the existing `IGenericDescriptor::GetBody`
+`IGenericDescriptor2` reused the existing `IGenericDescriptor::GetBody`
 slot-6 ownership entry, bringing that entry's interface dependencies from one
-to two. No entries are added: registered/matched and distinct safe-consumed
-entry counts remain 532 and 431. The new names select already validated
+to two. That change added no entries. The new names select already validated
 normal methods; they do not supply missing ABI, ownership, or lifetime facts.
 
 | Exact contract kind | Safe-interface dependencies |
 | --- | ---: |
 | `ownership` | 183 |
-| `parameter-direction` | 45 |
+| `parameter-direction` | 48 |
 | `bounded-two-call` | 16 |
 | `conditional-output` | 10 |
 | `flag-selected-buffer` | 3 |
@@ -624,7 +632,7 @@ normal methods; they do not supply missing ABI, ownership, or lifetime facts.
 | `enumerator-next` | 74 |
 | `borrowed-handle` | 54 |
 | `counted-buffer` | 16 |
-| `semantic-hresult` | 3 |
+| `semantic-hresult` | 15 |
 | `compound-dispatch` | 1 |
 | `borrowed-storage` | 15 |
 | `contextual-effect` | 7 |
@@ -640,10 +648,10 @@ Family rollups deliberately count each interface once per family:
 | `buffers.counted-buffer.v1` | 3 | 2 | 2 |
 | `buffers.bounded-two-call.v1` | 2 | 2 | 16 |
 | `com.ownership.v1` | 169 | 118 | 124 |
-| `com.parameter-direction.v1` | 3 | 3 | 15 |
+| `com.parameter-direction.v1` | 5 | 5 | 18 |
 | `com.reserved-null-input.v1` | 2 | 2 | 1 |
 | `com.nullable-input.v1` | 2 | 2 | 2 |
-| `com.semantic-hresult.v1` | 2 | 2 | 3 |
+| `com.semantic-hresult.v1` | 6 | 6 | 6 |
 | `automation.idispatch-invoke.v1` | 1 | 1 | 1 |
 | `graphics.private-data-hazard.v1` | 7 | 0 | 0 |
 | `shell.flag-selected-string.v1` | 1 | 1 | 3 |
@@ -667,17 +675,17 @@ Universal rule dependencies are:
 
 | COM standard rule ID | Safe-interface dependencies |
 | --- | ---: |
-| `com.activation.output-plus-one.v1` | 979 |
-| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,228 |
-| `com.automation.bstr-replacement.v1` | 101 |
-| `com.enumerator-next.generic.v1` | 25 |
+| `com.activation.output-plus-one.v1` | 976 |
+| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,224 |
+| `com.automation.bstr-replacement.v1` | 99 |
+| `com.enumerator-next.generic.v1` | 18 |
 | `com.handle.borrowed-no-cleanup.v1` | 45 |
-| `com.hresult.failure.v1` | 5,628 |
-| `com.interface.input-borrow.v1` | 1,921 |
-| `com.interface.typed-output-plus-one.v1` | 3,492 |
-| `com.iunknown.identity-refcount.v1` | 5,747 |
-| `com.query-interface.output-plus-one.v1` | 5,747 |
-| `com.standard-cleanup.matching-allocator.v1` | 1,437 |
+| `com.hresult.failure.v1` | 5,570 |
+| `com.interface.input-borrow.v1` | 1,880 |
+| `com.interface.typed-output-plus-one.v1` | 3,470 |
+| `com.iunknown.identity-refcount.v1` | 5,688 |
+| `com.query-interface.output-plus-one.v1` | 5,688 |
+| `com.standard-cleanup.matching-allocator.v1` | 1,431 |
 
 These are dependency counts: an inherited contract can be consumed by several
 interfaces, and one interface can consume several IDs or kinds. They are not
@@ -692,7 +700,7 @@ Generic scalar BSTR Out ownership/SysFreeString behavior now uses
 `com.automation.bstr-output-owned-sysfreestring.v1`; supported BSTR replacement
 uses `com.automation.bstr-replacement.v1`. Twenty-four generic JSON-registry
 enumerator entries use `com.enumerator-next.generic.v1` after exact signature
-validation (25 safe interfaces consume the rule because of inheritance).
+validation (18 complete safe interfaces consume the rule).
 ISequentialStream `Read` and `Write` have distinct exact entries in
 `com.sequential-stream-buffer.v1`; their missing buffer relationships are not
 universal metadata-complete rules. IDispatch `Invoke` is likewise an exact
@@ -711,17 +719,19 @@ controlled contract-family ablation remain separate work.
 The strict contract data schema and its registry `manifest.json` remain
 version 2. The capability summary is version 3, and generated unsafe support
 manifests are version 12.
-The seven grouped files contain 489 records: 465 exact entries and 24
+The seven grouped files contain 491 records: 467 exact entries and 24
 COM-standard enumerator declarations. The exact subset includes the original
 seven WMI conditional-output and 149 output-ownership entries plus the 309
-migrated exact entries. Of the other 67 registered exact entries, 26
+migrated exact entries and two WIC direction records. Of the other 71 registered
+exact entries, 26
 borrowed-copy/context entries live in the native-independent packaged
-`dynwinrt-com-contracts` JSON registry, and 41 remain code-defined. Their
-locations and dependency classification are unchanged.
+`dynwinrt-com-contracts` JSON registry, and 45 are code-defined, including
+the four DirectShow success-status contracts.
 All entries use the same selector-derived `entryId`, typed `familyId`,
 selector/fingerprint/citation catalog, and pinned-metadata validation path.
 
-The five-family migration preserves the 5,721/7,929 complete-safe census,
+Before the subsequent contract audits, the five-family migration preserved
+the then-current 5,721/7,929 complete-safe census,
 all 532 registered/matched exact IDs, 431 safe-consumed entries, and all
 entry/family dependency sets and totals. A mechanical baseline comparison
 also retained all per-record fields and compared 285 declaring/inherited

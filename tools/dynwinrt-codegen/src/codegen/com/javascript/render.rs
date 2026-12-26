@@ -1453,6 +1453,7 @@ fn render_js(
                 emit_restricted_activation_js(&mut out, method, &iface_var)
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::OwningCallerOutput { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
@@ -2253,6 +2254,14 @@ fn emit_method_js_named(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!("    {js_name}({}) {{\n", params.join(", ")));
+    if let ProjectedComMethodKind::FlagRequiredPointers { pairs, mask } = method.kind {
+        for (pointer, flags) in pairs {
+            let (value, flags) = (&params[pointer], &params[flags]);
+            out.push_str(&format!(
+                "        if ({value} == null && ({flags} & {mask}) !== 0) throw new TypeError('{flags} requires {value}');\n"
+            ));
+        }
+    }
     if let Some(last) = inputs
         .iter()
         .rposition(|(_, param)| param.nullable && param.is_plain_in_out())
@@ -3858,6 +3867,7 @@ fn render_dts(
         let (params, ret) = match method.kind {
             ProjectedComMethodKind::RestrictedActivation { .. } => unreachable!("emitted above"),
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::OwningCallerOutput { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }

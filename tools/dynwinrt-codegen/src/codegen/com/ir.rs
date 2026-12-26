@@ -569,6 +569,10 @@ pub(super) struct ProjectedInterfaceRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProjectedComMethodKind {
     Normal,
+    FlagRequiredPointers {
+        pairs: [(usize, usize); 2],
+        mask: u32,
+    },
     RestrictedActivation {
         iid_param_index: usize,
         context_param_index: usize,

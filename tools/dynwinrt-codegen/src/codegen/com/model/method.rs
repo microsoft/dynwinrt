@@ -33,6 +33,10 @@ impl ComReturnKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::codegen::com) enum ComMethodSpecialContract {
+    FlagRequiredPointers {
+        pairs: [(ParamIndex, ParamIndex); 2],
+        mask: u32,
+    },
     RestrictedActivation {
         iid_param: ParamIndex,
         context_param: ParamIndex,

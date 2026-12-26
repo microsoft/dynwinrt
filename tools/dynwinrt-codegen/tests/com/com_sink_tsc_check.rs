@@ -36,7 +36,7 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         .arg(&winmd)
         .args([
             "--class-name",
-            "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking,Windows.Win32.System.Search.ICommandStream",
+            "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking",
             "--output",
         ])
         .arg(tmp.path())
@@ -54,7 +54,6 @@ import {
           DROPEFFECT,
           FDE_OVERWRITE_RESPONSE,
           FDE_SHAREVIOLATION_RESPONSE,
-          ICommandStream,
           IFileDialogEvents,
           IMediaSeeking,
           IWICBitmapFrameEncode,
@@ -70,21 +69,19 @@ import {
 
 declare const frame: IWICBitmapFrameEncode;
 declare const seeking: IMediaSeeking;
-declare const command: ICommandStream;
 const format: typeof IWICBitmapFrameEncode.IID = frame.setPixelFormat("6fddc324-4e03-4bfe-b185-3d77768dc90f");
 frame.setPixelFormat(format);
-const dialect: typeof format | null = command.getCommandStream(undefined)[1];
-command.getCommandStream(dialect);
-// @ts-expect-error a nullable GUID must still occupy its position
-command.getCommandStream();
+const supported: number = seeking.isFormatSupported(format.toString());
+const active: number = seeking.isUsingTimeFormat(format.toString());
+const capabilities: [number, number] = seeking.checkCapabilities(1);
 // @ts-expect-error a required mutable GUID pointer cannot be null
 frame.setPixelFormat(null);
-const positions: [bigint | null, bigint | null] = seeking.setPositions(null, 0, undefined, 0);
-seeking.setPositions(0n, 1, positions[1], 0);
+const positions: [number, bigint | null, bigint | null] = seeking.setPositions(null, 0, undefined, 0);
+seeking.setPositions(0n, 1, positions[2], 0);
 // @ts-expect-error nullable positions do not remove arguments
 seeking.setPositions(null, 0, 0);
 // @ts-expect-error a skipped position is returned as null
-const current: bigint = seeking.setPositions(null, 0, 42n, 1)[0];
+const current: bigint = seeking.setPositions(null, 0, 42n, 1)[1];
 
 new TaskbarList().release();
 new TaskbarList(4).release();
