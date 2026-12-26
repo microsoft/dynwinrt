@@ -598,11 +598,23 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
 /// Allow a trusted COM server to impersonate the caller on this proxy only.
 #[pyfunction]
 fn set_proxy_impersonation(py: Python<'_>, proxy: &Bound<'_, DynComValue>) -> PyResult<()> {
-    let (view, slot) = clone_com_receiver_detached(py, proxy, "set_proxy_impersonation()")?;
-    detach_native(py, (view, slot), |(view, _slot)| {
-        dynwinrt::com::set_proxy_impersonation(&view)
+    let (raw, pin, slot) = proxy
+        .get()
+        .pin_receiver_with_context("set_proxy_impersonation()")?;
+    detach_native(py, (RawComPtr(raw), pin, slot), |(ptr, pin, slot)| {
+        let result = (|| {
+            let view = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+            })?;
+            slot.ensure_tracked_idle_off_gil(view)?;
+            dynwinrt::com::set_proxy_impersonation(view)
+        })()
+        .map_err(DetachedComError::capture_off_gil);
+        slot.release_while_pinned();
+        drop(pin);
+        result
     })
-    .map_err(map_com_error)
+    .map_err(DetachedComError::into_py_err)
 }
 
 #[pyfunction]

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createComSupport } from '../dist/com-support-v1.mjs'
-import { DynComClsCtx, DynComVariant } from '../dist/com.js'
+import { DynComClsCtx, DynComVariant, setProxyImpersonation } from '../dist/com.js'
 
 const require = createRequire(import.meta.url)
 const native = require('../dist/index.js')
@@ -47,6 +47,31 @@ test('native caller arrays copy POD elements and trim a scalar prefix', () => {
     sink.release()
     apartment.dispose()
   }
+})
+
+test('proxy impersonation blocks apartment disposal during the preflight Release', {
+  skip: !native.createGeneratedIwbemServicesFake && 'requires test-hooks',
+}, () => {
+  const apartment = enterComApartment(1)
+  const proxy = native.createGeneratedIwbemServicesFake()
+  try {
+    let attempted = false
+    native.withTestWbemRelease(() => {
+      attempted = true
+      assert.throws(() => apartment.dispose(), /active native call/)
+    }, () => {
+      // The fixture has no IClientSecurity; the call must reach COM with a live receiver.
+      assert.throws(() => setProxyImpersonation(proxy), { hresult: -2147467262 })
+    })
+    assert.equal(attempted, true)
+    assert.equal(apartment.disposed, false)
+    proxy.cast(WinGuid.parse('00000000-0000-0000-c000-000000000046')).release()
+    assert.equal(native.generatedUnsafeComStats().currentRefCount, 1)
+  } finally {
+    proxy.release()
+    apartment.dispose()
+  }
+  assert.equal(native.generatedUnsafeComStats().currentRefCount, 0)
 })
 
 test('timed WMI Next releases owned rows on success, timeout and failure', {

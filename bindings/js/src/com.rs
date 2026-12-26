@@ -696,6 +696,7 @@ fn bind_com_result(
 /// Allow a trusted COM server to impersonate the caller on this proxy only.
 #[napi]
 pub fn set_proxy_impersonation(env: Env, proxy: &DynWinRTValue) -> napi::Result<()> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   proxy.ensure_existing_com_apartment()?;
   proxy.ensure_tracked_com_idle_in(env)?;
   let guard = ComInputGuard::pin(Some(env), &[proxy])?;

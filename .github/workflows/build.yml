@@ -1159,9 +1159,9 @@ jobs:
       - name: Test actual generated unsafe COM companion
         working-directory: bindings/js
         run: npx --no-install ava __test__/generated-unsafe-companion.e2e.ts
-      - name: Test timed WMI enumeration and owned row cleanup
+      - name: Test WMI proxy lifetime, timed enumeration and owned row cleanup
         working-directory: bindings/js
-        run: node --test --test-name-pattern="timed WMI" __test__/com-support.e2e.mjs
+        run: node --test --test-name-pattern="timed WMI|proxy impersonation" __test__/com-support.e2e.mjs
       - name: Test metadata-driven native COM one-shot completion
         working-directory: bindings/js
         run: npx --no-install ava __test__/native-completion.e2e.ts
