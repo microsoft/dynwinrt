@@ -21,6 +21,7 @@ $targets = @(
     "Windows.Win32.UI.Accessibility.IUIAutomation",
     "Windows.Win32.UI.Accessibility.IUIAutomationElement",
     "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
+    "Windows.Win32.UI.Accessibility.IUIAutomationAndCondition",
     "Windows.Win32.UI.Accessibility.IUIAutomationElementArray",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",

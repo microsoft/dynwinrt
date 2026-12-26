@@ -7400,6 +7400,45 @@ mod tests {
     }
 
     #[test]
+    fn callee_array_contracts_reject_drift_before_projection() {
+        let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+            return;
+        };
+        let index = crate::meta::load_index(&winmd).unwrap();
+        for (ns, name, slot) in [
+            ("UI.Accessibility", "IUIAutomation6", 43),
+            ("UI.Accessibility", "IUIAutomation6", 46),
+            ("UI.Accessibility", "IUIAutomationAndCondition", 4),
+            ("UI.Accessibility", "IUIAutomationOrCondition", 4),
+        ] {
+            let iface =
+                parse_com_interface_from_index(&index, &format!("Windows.Win32.{ns}"), name)
+                    .unwrap()
+                    .unwrap();
+            let raw = iface
+                .raw_methods
+                .unwrap()
+                .into_iter()
+                .find(|m| m.vtable_index == slot)
+                .unwrap();
+            let array = automation::lookup(&raw)
+                .unwrap()
+                .unwrap()
+                .callee_array
+                .unwrap();
+            let mut changed = raw.clone();
+            changed.params[array.buffer].typ.pointer_depth -= 1;
+            assert!(automation::lookup(&changed).is_err());
+            let mut changed = raw.clone();
+            changed.params[array.count].direction = RawParamDirection::In;
+            assert!(automation::lookup(&changed).is_err());
+            let mut changed = raw;
+            changed.declaring_iid = "00000000-0000-0000-c000-000000000046".into();
+            assert!(automation::lookup(&changed).is_err());
+        }
+    }
+
+    #[test]
     fn timed_enumerator_and_caller_array_evidence_reject_drift() {
         let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
             return;

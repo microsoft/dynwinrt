@@ -898,6 +898,86 @@ def test_native_caller_outputs_copy_pods_and_trim_scalar_prefix():
             assert out.to_bytes() == struct.pack("<f", 1.25)
 
 
+@pytest.mark.parametrize(("kind", "iid"), [
+    ("and", "a7d0af36-b912-45fe-9855-091ddc174aec"),
+    ("or", "8753f032-3db1-47b5-a1fc-6e34a266c712"),
+])
+def test_callee_children_transfer_once_and_release_failed_outputs(kind, iid):
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_callee_array"):
+        pytest.skip("requires test-hooks")
+    child = WinGUID.parse("352ffba8-0973-437c-a61f-f64cafd81df9")
+    method = DynComInterface.register_iunknown(kind, iid).add_method_at(
+        4, "GetChildrenAsNativeArray",
+        DynComMethodSig().add_co_task_mem_output_buffer(DynComType.interface_type(child), 1)
+        .add_out(DynComType.i32()),
+    ).method(4)
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        for mode, status, count in [
+            ("normal", 0, 2), ("empty", 0, 0), ("allocatedEmpty", 0, 0), ("hole", 0, None),
+            ("negative", 0, None), ("overflow", 0, None), ("null", 0, None), ("normal", -2147467259, None),
+        ]:
+            with native._test_callee_array(kind, status, mode) as owner:
+                if count is None:
+                    with pytest.raises(OSError):
+                        method.invoke(owner, [])
+                else:
+                    result = method.invoke(owner, [])
+                    items = result.take_com_list()
+                    try:
+                        assert len(items) == count
+                        assert result.is_released()
+                        for item in items:
+                            item.query_interface(child).release()
+                    finally:
+                        for item in items:
+                            item.release()
+            assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
+def test_callee_scalar_pod_and_layout_identity():
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_callee_array"):
+        pytest.skip("requires test-hooks")
+    other = RECT_DESCRIPTOR.replace(".RECT", ".OtherRect")
+    automation = DynComInterface.register_iunknown("IUIAutomation", "30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
+    for slot, name, kind, element in [
+        (43, "IntSafeArrayToNativeArray", "i32", DynComType.i32()),
+        (46, "SafeArrayToRectNativeArray", "f64", DynComType.native_struct(RECT_DESCRIPTOR)),
+    ]:
+        automation.add_method_at(slot, name, DynComMethodSig().add_in(DynComType.safe_array(kind))
+                                 .add_co_task_mem_output_buffer(element, 2).add_out(DynComType.i32()))
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        with (
+            native._test_callee_array("automation", 0, "normal") as owner,
+            com.DynComSafeArray.from_i32([-7, 42]) as ints,
+            com.DynComSafeArray.from_f64([-10, 20, 40, 20, 50, 60, 20, 20]) as doubles,
+        ):
+            with automation.method(43).invoke(owner, [DynComValue.from_safe_array(ints)]) as result:
+                assert result.to_bytes() == struct.pack("<ii", -7, 42)
+            with automation.method(46).invoke(owner, [DynComValue.from_safe_array(doubles)]) as result:
+                with pytest.raises(OSError, match="layout identity mismatch"):
+                    result.to_native_struct_array(other)
+                with result.to_native_struct_array(RECT_DESCRIPTOR) as rects:
+                    assert [rects[i]["left"] for i in range(len(rects))] == [-10, 50]
+            for slot, array in [(43, ints), (46, doubles)]:
+                for mode, status in [("empty", 0), ("allocatedEmpty", 0), ("negative", 0),
+                                     ("null", 0), ("normal", -2147467259)]:
+                    with native._test_callee_array("automation", status, mode) as fixture:
+                        with DynComValue.from_safe_array(array) as arg:
+                            if mode in ("empty", "allocatedEmpty"):
+                                with automation.method(slot).invoke(fixture, [arg]) as result:
+                                    assert result.to_bytes() == b""
+                            else:
+                                with pytest.raises(OSError):
+                                    automation.method(slot).invoke(fixture, [arg])
+        assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
 def test_timed_wmi_next_releases_partial_and_failed_outputs():
     from dynwinrt import dynwinrt as native
     if not hasattr(native, "_test_wbem_enumerator"):
