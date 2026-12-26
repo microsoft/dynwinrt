@@ -30,7 +30,8 @@ and lifecycle management.
 ## CLI usage
 
 ```bash
-npm install -D @microsoft/dynwinrt-codegen @microsoft/dynwinrt
+npm install @microsoft/dynwinrt
+npm install -D @microsoft/dynwinrt-codegen
 
 # A single class (auto-detects the Windows SDK winmd)
 npx dynwinrt-codegen generate \
@@ -108,7 +109,7 @@ exports produce diagnostics. Supported wrappers include managed resource
 cleanup and IOCP-backed asynchronous file I/O. Subsystem initialization remains
 explicit, with lifecycle DLLs loaded on demand.
 See the [Win32 capabilities and contract boundary](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/flat-win32-contracts.md)
-and [JavaScript samples](https://github.com/microsoft/dynwinrt/tree/main/samples/js/win32).
+and [JavaScript samples](https://github.com/microsoft/dynwinrt/blob/main/samples/js/win32/README.md).
 
 ## Platform
 
@@ -118,7 +119,8 @@ and [JavaScript samples](https://github.com/microsoft/dynwinrt/tree/main/samples
 ## Links
 
 - 📦 [`@microsoft/dynwinrt`](https://www.npmjs.com/package/@microsoft/dynwinrt) — the runtime the generated code targets
-- 🐛 [Source on GitHub](https://github.com/microsoft/dynwinrt) — issues, contributions, internal design docs
+- [Node.js runtime reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md)
+- [Project overview](https://github.com/microsoft/dynwinrt/blob/main/README.md)
 
 ## License
 
