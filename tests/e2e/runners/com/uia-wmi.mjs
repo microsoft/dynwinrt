@@ -12,6 +12,11 @@ import {
 } from '../../e2e_generated/com/automation/com/index.mjs';
 
 function inspectDesktop() {
+  // Force separate parses of RECT at registration and extraction in this isolated process.
+  const layout = { size: 4, alignment: 4, fields: [{ name: 'x', offset: 0, count: 1, type: { kind: 'i32' } }] };
+  for (let i = 0; i < 4096; ++i) {
+    DynCom.nativeStructType(JSON.stringify({ name: `Test.Pod${i}`, x86: layout, x64: layout, arm64: layout }));
+  }
   const clsid = 'ff48dba4-60ef-4201-aa87-54103eef594e';
   using scope = new DisposableStack();
   const native = own(scope, DynCom.coCreateInstance(clsid, IUIAutomation.IID));

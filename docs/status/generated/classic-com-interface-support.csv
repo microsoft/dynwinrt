@@ -5616,7 +5616,7 @@ Windows.Win32.System.TaskScheduler,INetworkSettings,9f7dea84-c30b-4245-80b6-00e9
 Windows.Win32.System.TaskScheduler,IPrincipal,d98d51e5-c9b4-496a-a9c1-18980261cf0f,true,standard_derived,
 Windows.Win32.System.TaskScheduler,IPrincipal2,248919ae-e345-4a6d-8aeb-e0d3165c904e,true,standard_derived,
 Windows.Win32.System.TaskScheduler,IProvideTaskPage,4086658a-cbbb-11cf-b604-00c04fd8d565,false,,missing_allocator
-Windows.Win32.System.TaskScheduler,IRegisteredTask,9c86f320-dee3-4dd1-b972-a303f26b061e,true,exact_registry_dependent,
+Windows.Win32.System.TaskScheduler,IRegisteredTask,9c86f320-dee3-4dd1-b972-a303f26b061e,false,,missing_allocator
 Windows.Win32.System.TaskScheduler,IRegisteredTaskCollection,86627eb4-42a7-41e4-a4d9-ac33a72f2d52,true,standard_derived,
 Windows.Win32.System.TaskScheduler,IRegistrationInfo,416d8b73-cb41-4ea1-805c-9be9a5ac4a74,false,,safe_projection_incomplete
 Windows.Win32.System.TaskScheduler,IRegistrationTrigger,4c8fec3a-c218-4e0c-b23d-629024db91a2,true,standard_derived,

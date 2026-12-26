@@ -942,12 +942,7 @@ def test_callee_scalar_pod_and_layout_identity():
 
     if not hasattr(native, "_test_callee_array"):
         pytest.skip("requires test-hooks")
-    fields = ["wYear", "wMonth", "wDayOfWeek", "wDay", "wHour", "wMinute", "wSecond", "wMilliseconds"]
-    layout = {"size": 16, "alignment": 2, "fields": [
-        {"name": name, "offset": i * 2, "count": 1, "type": {"kind": "u16"}}
-        for i, name in enumerate(fields)
-    ]}
-    time = json.dumps({"name": "Windows.Win32.Foundation.SYSTEMTIME", "x86": layout, "x64": layout, "arm64": layout})
+    other = RECT_DESCRIPTOR.replace(".RECT", ".OtherRect")
     automation = DynComInterface.register_iunknown("IUIAutomation", "30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
     for slot, name, kind, element in [
         (43, "IntSafeArrayToNativeArray", "i32", DynComType.i32()),
@@ -965,8 +960,8 @@ def test_callee_scalar_pod_and_layout_identity():
             with automation.method(43).invoke(owner, [DynComValue.from_safe_array(ints)]) as result:
                 assert result.to_bytes() == struct.pack("<ii", -7, 42)
             with automation.method(46).invoke(owner, [DynComValue.from_safe_array(doubles)]) as result:
-                with pytest.raises(OSError, match="layout identity"):
-                    result.to_native_struct_array(time)
+                with pytest.raises(OSError, match="layout identity mismatch"):
+                    result.to_native_struct_array(other)
                 with result.to_native_struct_array(RECT_DESCRIPTOR) as rects:
                     assert [rects[i]["left"] for i in range(len(rects))] == [-10, 50]
             for slot, array in [(43, ints), (46, doubles)]:
@@ -980,42 +975,6 @@ def test_callee_scalar_pod_and_layout_identity():
                             else:
                                 with pytest.raises(OSError):
                                     automation.method(slot).invoke(fixture, [arg])
-        assert dynwinrt.get_runtime_diagnostics().com.references == before
-
-
-def test_callee_generated_task_registers_inherited_dispatch_and_preserves_status(tmp_path, monkeypatch):
-    from contextlib import ExitStack
-    from dynwinrt import dynwinrt as native
-
-    codegen = os.environ.get("DYNWINRT_CODEGEN")
-    winmd = os.environ.get("DYNWINRT_WIN32_WINMD")
-    if not hasattr(native, "_test_callee_array") or not codegen or not winmd:
-        pytest.skip("requires test-hooks, codegen and Win32 metadata")
-    subprocess.run([
-        codegen, "generate", "--lang", "py", "--no-pyi", "--winmd", winmd,
-        "--class-name", "Windows.Win32.System.TaskScheduler.IRegisteredTask",
-        "--output", str(tmp_path / "generated_task"),
-    ], check=True)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    from generated_task.com import IRegisteredTask, SYSTEMTIME
-
-    with ComApartment(COINIT_MULTITHREADED):
-        before = dynwinrt.get_runtime_diagnostics().com.references
-        with SYSTEMTIME(w_year=2025) as start, SYSTEMTIME(w_year=2026) as end:
-            for status, requested in [(0, 3), (1, 2), (0, 1), (2, 2), (-2147467259, 2)]:
-                with (
-                    native._test_callee_array("task", status, "normal") as raw,
-                    com.project_as(raw, IRegisteredTask) as task,
-                ):
-                    if status < 0 or status == 2 or requested == 1:
-                        with pytest.raises(OSError):
-                            task.get_run_times(start, end, requested)
-                    else:
-                        hr, times = task.get_run_times(start, end, requested)
-                        with ExitStack() as owners:
-                            years = [owners.enter_context(run).w_year for run in times]
-                            assert hr == status
-                            assert years == [2025, 2026]
         assert dynwinrt.get_runtime_diagnostics().com.references == before
 
 

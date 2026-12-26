@@ -2327,7 +2327,7 @@ impl ComBufferValue {
         | ComBufferStorage::CallerOutput { native_layout, .. } = &self.storage
             && !native_layout
                 .as_ref()
-                .is_some_and(|layout| Arc::ptr_eq(layout, expected))
+                .is_some_and(|layout| Arc::ptr_eq(layout, expected) || layout == expected)
         {
             return Err(invalid_argument(
                 "COM native struct array layout identity mismatch",
@@ -5265,30 +5265,6 @@ impl ComCallPlan {
 
         let mut prepared_buffers = (0..self.arguments.len()).map(|_| None).collect::<Vec<_>>();
         for (parameter_index, argument) in self.arguments.iter().enumerate() {
-            if let Some(ComBufferContract {
-                element,
-                relation:
-                    ComBufferRelation::CalleeAllocated {
-                        count_param, unit, ..
-                    },
-            }) = &argument.buffer
-                && let Some(requested) = self.arguments[*count_param].input_index
-            {
-                count_bytes(count_from_value(&args[requested])?, element, *unit)?;
-                // The only requested-count plan has two borrowed SYSTEMTIME inputs.
-                let expected = element
-                    .native_layout
-                    .as_ref()
-                    .expect("validated GetRunTimes");
-                for input in &args[..2] {
-                    if !matches!(input, Value::NativeStruct(value) if Arc::ptr_eq(value.layout(), expected))
-                    {
-                        return Err(invalid_argument(
-                            "GetRunTimes SYSTEMTIME layout identity mismatch",
-                        ));
-                    }
-                }
-            }
             if !matches!(
                 argument.direction,
                 ComParameterDirection::InputBuffer | ComParameterDirection::CallerOutputBuffer
@@ -5685,13 +5661,10 @@ impl ComCallPlan {
                                     pointer_from_value(native_param_result(parameter_index)?)?;
                                 guarded_buffer_allocations.insert(parameter_index);
                                 let allocation = BufferAllocationGuard::new(ptr, *allocator);
-                                let requested =
-                                    self.arguments[*count_param].input_index.map(|i| &args[i]);
                                 Value::Buffer(allocation.decode(
                                     &contract.element,
                                     *unit,
                                     native_param_result(*count_param)?,
-                                    requested,
                                     native_values.first(),
                                 )?)
                             }
@@ -6877,8 +6850,7 @@ impl MethodSignature {
         }
 
         let direction = |index: usize| self.parameters[index].direction;
-        let exact_contract = (interface_iid == IID_IDISPATCH
-            || interface_iid == callee::REGISTERED_TASK)
+        let exact_contract = interface_iid == IID_IDISPATCH
             && method_name == "Invoke"
             && vtable_index == 6
             && self.parameters.len() == 8
@@ -7357,11 +7329,7 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
                 ComParameterDirection::CalleeAllocatedBuffer,
                 ComBufferRelation::CalleeAllocated { count_param, .. },
             ) => {
-                require_direction(
-                    parameters,
-                    *count_param,
-                    &[ComParameterDirection::Out, ComParameterDirection::InOut],
-                )?;
+                require_direction(parameters, *count_param, &[ComParameterDirection::Out])?;
             }
             _ => {
                 return Err(invalid_argument(
@@ -15863,15 +15831,6 @@ mod tests {
         assert!(success.excep_info().is_none());
         assert!(success.arg_err().is_none());
         assert_eq!(DISPATCH_INVOKE_NULL_MASK.load(Ordering::Relaxed), 0b111);
-
-        register_interface(
-            &table,
-            "Windows.Win32.System.TaskScheduler.IRegisteredTask",
-            callee::REGISTERED_TASK,
-            InterfaceBase::IUnknown,
-        )
-        .add_method_at(6, "Invoke", dispatch_invoke_signature(&table))
-        .unwrap();
 
         let not_dispatch = register_interface(
             &table,

@@ -351,7 +351,6 @@ $uiaWmiClasses = @(
     "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
     "Windows.Win32.UI.Accessibility.IUIAutomationAndCondition",
     "Windows.Win32.UI.Accessibility.IUIAutomationOrCondition",
-    "Windows.Win32.System.TaskScheduler.IRegisteredTask",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",
     "Windows.Win32.System.Wmi.IWbemLocator",

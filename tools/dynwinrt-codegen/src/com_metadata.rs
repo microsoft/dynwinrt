@@ -7410,7 +7410,6 @@ mod tests {
             ("UI.Accessibility", "IUIAutomation6", 46),
             ("UI.Accessibility", "IUIAutomationAndCondition", 4),
             ("UI.Accessibility", "IUIAutomationOrCondition", 4),
-            ("System.TaskScheduler", "IRegisteredTask", 24),
         ] {
             let iface =
                 parse_com_interface_from_index(&index, &format!("Windows.Win32.{ns}"), name)

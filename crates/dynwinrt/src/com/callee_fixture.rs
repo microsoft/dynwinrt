@@ -8,20 +8,14 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use windows::Win32::{
-    Foundation::{
-        E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HWND, POINT, RECT, SYSTEMTIME, VARIANT_BOOL,
-    },
+    Foundation::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HWND, POINT, RECT},
     System::{
-        Com::{
-            CoTaskMemAlloc, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch_Impl, ITypeInfo,
-            SAFEARRAY,
-        },
-        TaskScheduler::*,
+        Com::{CoTaskMemAlloc, SAFEARRAY},
         Variant::VARIANT,
     },
     UI::Accessibility::*,
 };
-use windows_core::{BOOL, BSTR, Error, GUID, HRESULT, IUnknown, PCWSTR, Ref, Result};
+use windows_core::{BOOL, BSTR, Error, HRESULT, IUnknown, Ref, Result};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -61,7 +55,6 @@ pub fn create(kind: &str, status: i32, mode: &str) -> Result<(IUnknown, Arc<Atom
         "and" => IUIAutomationAndCondition::from(And(fixture)).into(),
         "or" => IUIAutomationOrCondition::from(Or(fixture)).into(),
         "automation" => IUIAutomation::from(Automation(fixture)).into(),
-        "task" => IRegisteredTask::from(Task(fixture)).into(),
         _ => return Err(E_INVALIDARG.into()),
     };
     Ok((object, live))
@@ -105,7 +98,6 @@ impl Fixture {
         if self.status.0 == 0 {
             Ok(result)
         } else {
-            // The windows-rs thunk preserves nonzero success codes on this path.
             Err(Error::from_hresult(self.status))
         }
     }
@@ -171,58 +163,6 @@ macro_rules! unused_slots {
     };
 }
 
-#[windows_core::implement(IRegisteredTask)]
-struct Task(Fixture);
-
-impl IDispatch_Impl for Task_Impl {
-    unused_slots! {
-        GetTypeInfoCount() -> u32;
-        GetTypeInfo(u32, u32) -> ITypeInfo;
-        GetIDsOfNames(*const GUID, *const PCWSTR, u32, u32, *mut i32) -> ();
-        Invoke(i32, *const GUID, u32, DISPATCH_FLAGS, *const DISPPARAMS, *mut VARIANT, *mut EXCEPINFO, *mut u32) -> ();
-    }
-}
-
-impl IRegisteredTask_Impl for Task_Impl {
-    fn GetRunTimes(
-        &self,
-        start: *const SYSTEMTIME,
-        end: *const SYSTEMTIME,
-        count: *mut u32,
-        out: *mut *mut SYSTEMTIME,
-    ) -> Result<()> {
-        if start.is_null() || end.is_null() || count.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let (start, end, requested) = unsafe { (start.read(), end.read(), count.read()) };
-        if start.wYear != 2025 || end.wYear != 2026 || !matches!(requested, 1..=3) {
-            return Err(E_INVALIDARG.into());
-        }
-        let actual = self.0.write(out, vec![start, end])?;
-        unsafe { count.write(actual as u32) };
-        self.0.finish(())
-    }
-    unused_slots! {
-        Name() -> BSTR;
-        Path() -> BSTR;
-        State() -> TASK_STATE;
-        Enabled() -> VARIANT_BOOL;
-        SetEnabled(VARIANT_BOOL) -> ();
-        Run(&VARIANT) -> IRunningTask;
-        RunEx(&VARIANT, i32, i32, &BSTR) -> IRunningTask;
-        GetInstances(i32) -> IRunningTaskCollection;
-        LastRunTime() -> f64;
-        LastTaskResult() -> i32;
-        NumberOfMissedRuns() -> i32;
-        NextRunTime() -> f64;
-        Definition() -> ITaskDefinition;
-        Xml() -> BSTR;
-        GetSecurityDescriptor(i32) -> BSTR;
-        SetSecurityDescriptor(&BSTR, i32) -> ();
-        Stop(i32) -> ();
-    }
-}
-
 #[windows_core::implement(IUIAutomation)]
 struct Automation(Fixture);
 
@@ -230,12 +170,12 @@ struct Automation(Fixture);
 mod tests {
     use super::*;
     use crate::{
-        MetadataTable, WinRTValue,
+        MetadataTable,
         com::{
             BufferAllocator, BufferCountUnit, InterfaceBase, MethodSignature, NativeStructField,
-            NativeStructFieldType, NativeStructLayout, NativeStructScalar, NativeStructValue,
-            SafeArrayBound, SafeArrayElementType, SafeArrayElementValue, SafeArrayValue, Type,
-            Value, register_interface,
+            NativeStructFieldType, NativeStructLayout, NativeStructScalar, SafeArrayBound,
+            SafeArrayElementType, SafeArrayElementValue, SafeArrayValue, Type, Value,
+            register_interface,
         },
         native_call::co_task_mem_test_frees,
         result,
@@ -360,102 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn callee_run_times_preserve_status_and_bound_returned_count() {
-        let table = MetadataTable::new();
-        let time = layout(
-            "SYSTEMTIME",
-            NativeStructScalar::U16,
-            &[
-                "wYear",
-                "wMonth",
-                "wDayOfWeek",
-                "wDay",
-                "wHour",
-                "wMinute",
-                "wSecond",
-                "wMilliseconds",
-            ],
-        );
-        let signature = |output| {
-            callee(
-                MethodSignature::new(&table)
-                    .add_in(Type::native_struct_pointer(time.clone()))
-                    .add_in(Type::native_struct_pointer(time.clone()))
-                    .add_in_out(Type::winrt(table.u32_type())),
-                Type::native_struct(output),
-                2,
-            )
-            .preserve_hresult()
-        };
-        let register = |sig| {
-            register_interface(
-                &table,
-                "IRegisteredTask",
-                IRegisteredTask::IID,
-                InterfaceBase::IUnknown,
-            )
-            .add_method_at(24, "GetRunTimes", sig)
-        };
-        assert!(register(signature(Arc::new((*time).clone()))).is_err());
-        assert!(register(signature(time.clone()).returns_hresult()).is_err());
-        let method = register(signature(time.clone()))
-            .unwrap()
-            .method(24)
-            .unwrap();
-        let input = |year: u16| {
-            let mut bytes = vec![0; 16];
-            bytes[..2].copy_from_slice(&year.to_ne_bytes());
-            Value::NativeStruct(NativeStructValue::new(time.clone(), bytes).unwrap())
-        };
-        let (object, _) = create("task", 0, "normal").unwrap();
-        let wrong_layout = Value::NativeStruct(
-            NativeStructValue::new(Arc::new((*time).clone()), vec![0; 16]).unwrap(),
-        );
-        for (first, request) in [(wrong_layout, 2), (input(2025), u32::MAX)] {
-            let mut dispatched = false;
-            let result = unsafe {
-                method.invoke_values_with_output_kinds_tracked(
-                    object.as_raw(),
-                    &[first, input(2026), Value::WinRt(WinRTValue::U32(request))],
-                    || dispatched = true,
-                )
-            };
-            assert!(result.is_err());
-            assert!(!dispatched);
-        }
-        for (status, request) in [(0, 3), (1, 2), (0, 1), (2, 2), (E_FAIL.0, 2)] {
-            let (object, _) = create("task", status, "normal").unwrap();
-            let before = co_task_mem_test_frees();
-            let result = unsafe {
-                method.invoke_values_with_output_kinds(
-                    object.as_raw(),
-                    &[
-                        input(2025),
-                        input(2026),
-                        Value::WinRt(WinRTValue::U32(request)),
-                    ],
-                )
-            };
-            assert_eq!(co_task_mem_test_frees() - before, 1);
-            if request < 2 || !matches!(status, 0 | 1) {
-                assert!(result.is_err());
-                continue;
-            }
-            let result = result.unwrap();
-            assert_eq!(result.len(), 2);
-            assert!(
-                matches!(&result[0].0, Value::WinRt(WinRTValue::HResult(hr)) if hr.0 == status)
-            );
-            let Value::Buffer(buffer) = &result[1].0 else {
-                panic!()
-            };
-            buffer.validate_native_array_layout(&time).unwrap();
-            assert_eq!(buffer.count(), 2);
-            assert_eq!(&buffer.bytes().unwrap()[16..18], &2026u16.to_ne_bytes());
-        }
-    }
-
-    #[test]
     fn callee_uia_copies_signed_scalars_and_preserves_rect_identity() {
         let table = MetadataTable::new();
         let rect = layout(
@@ -543,11 +387,21 @@ mod tests {
                     assert_eq!(bytes, [(-7i32).to_ne_bytes(), 42i32.to_ne_bytes()].concat());
                 } else {
                     buffer.validate_native_array_layout(&rect).unwrap();
-                    assert!(
-                        buffer
-                            .validate_native_array_layout(&Arc::new((*rect).clone()))
-                            .is_err()
+                    let uncached = Arc::new((*rect).clone());
+                    assert!(!Arc::ptr_eq(&uncached, &rect));
+                    buffer.validate_native_array_layout(&uncached).unwrap();
+                    let other = layout(
+                        "OtherRect",
+                        NativeStructScalar::I32,
+                        &["left", "top", "right", "bottom"],
                     );
+                    assert!(buffer.validate_native_array_layout(&other).is_err());
+                    let reordered = layout(
+                        "RECT",
+                        NativeStructScalar::I32,
+                        &["top", "left", "right", "bottom"],
+                    );
+                    assert!(buffer.validate_native_array_layout(&reordered).is_err());
                     assert_eq!(&bytes[28..], &80i32.to_ne_bytes());
                 }
             }

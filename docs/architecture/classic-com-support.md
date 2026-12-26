@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,700 complete safe
-> interface projections out of 7,929 eligible interfaces (71.89%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,699 complete safe
+> interface projections out of 7,929 eligible interfaces (71.88%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,700 / 7,929** complete safe census.
+**5,699 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -1275,14 +1275,13 @@ covers the by-value POINT and RECT layouts and the counted conversions that
 complete `IUIAutomation` through `IUIAutomation6`.
 
 For audited callee arrays the COM plan initializes the pointer and output count
-to null and zero, except that `GetRunTimes` takes a requested count and returns
-the actual prefix with its status. Reject negative, oversized or over-request
-counts and nonempty null ranges before reading elements. A non-null allocation
+to null and zero. Reject negative or oversized counts and nonempty null
+ranges before reading elements. A non-null allocation
 is freed even on failure or invalid count. Only a valid count authorizes
 scanning UIA child pointers: release the entire initialized range on failure,
 including slots after a null entry. Successful callers own each returned
-wrapper independently. Native POD conversions require the registered layout's
-identity, not merely an equal byte size.
+wrapper independently. Native POD conversions require the same nominal name,
+size, alignment and field definitions, even when the layout cache is full.
 
 ## Complete-interface census after safe dynamic-IID generalization
 
@@ -1765,13 +1764,13 @@ DirectShow success-status contracts cover six interfaces including inherited
 declarations. Rejecting unproven indirect interface inputs and counted text
 without storage bounds withdraws 36, bringing the census to 5,688.
 The caller-array audit adds six and withdraws nine. The Automation caller-storage
-audit adds five complete interfaces and the callee-array audit adds ten, bringing the census to
-**5,700 / 7,929 = 71.888006%**. The result remains above the
+audit adds five complete interfaces and the callee-array audit adds nine, bringing the census to
+**5,699 / 7,929 = 71.875394%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,700, or coverage
+if the denominator changes, complete generation drops below 5,699, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot

@@ -685,9 +685,6 @@ fn map_param(
             (false, BufferElementOwnership::Plain, RawParamDirection::Out) => {
                 CalleeRange::PlainArray
             }
-            (false, BufferElementOwnership::Plain, RawParamDirection::InOut) => {
-                CalleeRange::RequestedArray
-            }
             _ => {
                 return Err(ModelError::InvalidContract(
                     "incompatible callee array range".into(),

@@ -4,8 +4,8 @@
 import { DynComPropVariant, DynComSafeArray, projectAs } from "../../../bindings/js/dist/com.js";
 import type { DynWinRtValue } from "../../../bindings/js/dist/winrt.js";
 import {
-  IRegisteredTask, IUIAutomation, IUIAutomationAndCondition, IUIAutomationCondition, IUIAutomationElement,
-  IUIAutomationOrCondition, RECT, SYSTEMTIME,
+  IUIAutomation, IUIAutomationAndCondition, IUIAutomationCondition, IUIAutomationElement,
+  IUIAutomationOrCondition, RECT,
 } from "../e2e_generated/com/automation/com/index.js";
 import { IShellItem2, PROPERTYKEY } from "../e2e_generated/com/shell/com/index.js";
 
@@ -29,12 +29,9 @@ function checkAutomation(automation: IUIAutomation, input: DynComSafeArray, hand
   return { root, children, ids, bounds };
 }
 
-function checkCounts(task: IRegisteredTask, start: SYSTEMTIME, end: SYSTEMTIME, condition: IUIAutomationOrCondition) {
-  const runs: [number, SYSTEMTIME[]] = task.getRunTimes(start, end, 2);
-  // @ts-expect-error The requested count is an input, not a hidden Out parameter.
-  task.getRunTimes(start, end);
+function checkDisjunction(condition: IUIAutomationOrCondition) {
   const children: IUIAutomationCondition[] = condition.getChildrenAsNativeArray();
-  return { runs, children };
+  return children;
 }
 
 function checkShellItem(raw: DynWinRtValue, key: PROPERTYKEY) {

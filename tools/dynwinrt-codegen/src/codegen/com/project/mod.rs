@@ -832,11 +832,9 @@ fn project_method(
             interop_target.map(|(_, _, target_iid)| target_iid.as_str()),
         ),
     };
-    let is_idispatch_invoke =
-        crate::com_metadata::automation::inherited_dispatch_invoke(raw, target)?
-            || (target.namespace == "Windows.Win32.System.Com"
-                && target.name == "IDispatch"
-                && method.name() == "Invoke");
+    let is_idispatch_invoke = target.namespace == "Windows.Win32.System.Com"
+        && target.name == "IDispatch"
+        && method.name() == "Invoke";
 
     let string_buffer = project_string_buffer(semantic, method)?;
     let typed_buffers = project_typed_buffers(semantic, method)?;
@@ -1116,7 +1114,7 @@ fn project_method(
                 TypedBufferRelation::CalleeAllocated {
                     count_param_index, ..
                 } if index == count_param_index => {
-                    surface_input = direction == ComParamDirection::InOut;
+                    surface_input = false;
                     surface_result = false;
                 }
                 TypedBufferRelation::Input { .. } | TypedBufferRelation::CalleeAllocated { .. } => {
@@ -1451,7 +1449,7 @@ fn project_method(
                             interface: project_buffer_interface_ref(semantic, method, index)?,
                         }
                     } else if matches!(contract.count(), Some(CountRelation::CalleeAllocated {
-                        range: CalleeRange::PlainArray | CalleeRange::RequestedArray, ..
+                        range: CalleeRange::PlainArray, ..
                     })) || matches!(kind, ProjectedComMethodKind::CallerOutputArray { buffer_param_index, .. } if buffer_param_index == index)
                         || shared_counts.iter().any(|group| match group {
                         SharedCountPlan::StringInputScalarOutput {
@@ -2842,7 +2840,7 @@ fn project_typed_buffers(
                     CountRelation::InputCount { .. }
                         | CountRelation::EnumeratorNext { .. }
                         | CountRelation::CalleeAllocated {
-                            range: CalleeRange::PlainArray | CalleeRange::RequestedArray,
+                            range: CalleeRange::PlainArray,
                             ..
                         }
                         | CountRelation::CallerCapacity {

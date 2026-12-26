@@ -65,12 +65,6 @@ const SHELL2: Declaration = Declaration {
     iid: "7e9fb0d3-919f-4307-ab2e-9b1860310c93",
     ..SHELL
 };
-const TASK: Declaration = Declaration {
-    namespace: "Windows.Win32.System.TaskScheduler",
-    name: "IRegisteredTask",
-    iid: "9c86f320-dee3-4dd1-b972-a303f26b061e",
-    header: "taskschd",
-};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CalleeArray {
@@ -211,7 +205,6 @@ const DECLARATIONS: &[(Declaration, usize)] = &[
     ),
     (SHELL, 7),
     (SHELL2, 20),
-    (TASK, 24),
 ];
 
 fn contracts(
@@ -260,30 +253,6 @@ pub(crate) fn audited_target(raw: &RawComMethod, namespace: &str, name: &str, ii
             && iid.eq_ignore_ascii_case(&raw.declaring_iid);
     };
     namespace == target.namespace && iid.eq_ignore_ascii_case(target.iid)
-}
-
-pub(crate) fn inherited_dispatch_invoke(
-    raw: &RawComMethod,
-    target: &super::InterfaceMeta,
-) -> Result<bool, String> {
-    if (raw.vtable_index != 6 && raw.metadata_name != "Invoke")
-        || !((target.namespace == TASK.namespace && target.name == TASK.name)
-            || target.iid.eq_ignore_ascii_case(TASK.iid))
-    {
-        return Ok(false);
-    }
-    // A drifted Invoke must not fall back to unconditional output cells.
-    if target.namespace != TASK.namespace
-        || target.name != TASK.name
-        || !target.iid.eq_ignore_ascii_case(TASK.iid)
-        || raw_method_fingerprint(raw)
-            != "6EE2940B2EA4E632C182E595119E0E45A6C92656470779AA93BFCBCC0CF0844C"
-    {
-        return Err(
-            "IRegisteredTask requires the exact inherited IDispatch::Invoke contract".into(),
-        );
-    }
-    Ok(true)
 }
 
 pub(crate) fn lookup(raw: &RawComMethod) -> Result<Option<Contract>, String> {
@@ -459,44 +428,6 @@ fn contract(decl: Declaration, slot: usize) -> Option<(&'static str, Contract)> 
                 "Update",
                 "1C407E85A9B85D0A434C8532AF528056B00AA7F6E2302A0727991AFF1B7C9BDC",
                 "ShObjIdl_core.h marks the borrowed bind context [unique].",
-            )
-        }
-        ("IRegisteredTask", 13) => {
-            plan.nullable_inputs = &[3];
-            (
-                "RunEx",
-                "987FE092595C7528EA031043D76BFF67F3913A0E19BD8664E3A93A6CD004F84A",
-                "A null user BSTR selects the session user. Always request the initially null running-task cell.",
-            )
-        }
-        ("IRegisteredTask", 14) => {
-            plan.reserved_zero = Some(0);
-            (
-                "GetInstances",
-                "6786803380980AE3AD68739795026F8DF335D391F0ADBEFCFE844F97CA6D17BC",
-                "The flags argument is reserved and must be zero.",
-            )
-        }
-        ("IRegisteredTask", 23) => {
-            plan.reserved_zero = Some(0);
-            plan.preserve_status = true;
-            (
-                "Stop",
-                "D1AE541A24DFA8B5F50970243F77FBBAB54834F91E7C036CC2A08D46E40C880F",
-                "Flags must be zero; S_FALSE means the instances could not be stopped.",
-            )
-        }
-        ("IRegisteredTask", 24) => {
-            plan.callee_array = Some(CalleeArray {
-                buffer: 3,
-                count: 2,
-                release_elements: false,
-            });
-            plan.preserve_status = true;
-            (
-                "GetRunTimes",
-                "D5203A2674784A0F34D4C26FEA39F8AB3BB232928F3DD8FBC908E0E91D20DF00",
-                "pCount requests and receives the run count; S_OK and S_FALSE return that many SYSTEMTIMEs for CoTaskMemFree.",
             )
         }
         ("IWbemClassObject", 4) => {

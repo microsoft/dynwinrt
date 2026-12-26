@@ -4,6 +4,7 @@
 """Live desktop UI Automation and local WMI query."""
 
 from contextlib import ExitStack
+import json
 import re
 
 from _helpers import setup_generated_imports
@@ -11,7 +12,7 @@ from _helpers import setup_generated_imports
 setup_generated_imports()
 from dynwinrt import get_runtime_diagnostics
 from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, DynComSafeArray, project_as, set_proxy_impersonation
-from dynwinrt.com.abi import co_create_instance
+from dynwinrt.com.abi import DynComType, co_create_instance
 from com import (
     IEnumWbemClassObject, IUIAutomation, IUIAutomationAndCondition, IUIAutomationCondition, IUIAutomationElement,
     IWbemClassObject, IWbemServices, RECT, TreeScope,
@@ -20,6 +21,10 @@ from com import (
 
 
 def inspect_desktop() -> None:
+    # Force separate parses of RECT at registration and extraction in this isolated process.
+    layout = {"size": 4, "alignment": 4, "fields": [{"name": "x", "offset": 0, "count": 1, "type": {"kind": "i32"}}]}
+    for i in range(4096):
+        DynComType.native_struct(json.dumps({"name": f"Test.Pod{i}", "x86": layout, "x64": layout, "arm64": layout}))
     clsid = "ff48dba4-60ef-4201-aa87-54103eef594e"
     with (
         co_create_instance(clsid, IUIAutomation.IID) as native,

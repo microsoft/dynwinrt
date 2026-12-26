@@ -94,13 +94,10 @@ test('CoTaskMem children transfer each reference once and roll back holes and fa
 test('CoTaskMem scalar and POD copies retain exact layouts', {
   skip: !native.createTestCalleeArray && 'requires test-hooks',
 }, () => {
-  const descriptor = (name, fields, kind, alignment) => {
-    const layout = { size: 16, alignment, fields: fields.map((name, i) =>
-      ({ name, offset: i * alignment, count: 1, type: { kind } })) }
-    return JSON.stringify({ name: `Windows.Win32.Foundation.${name}`, x86: layout, x64: layout, arm64: layout })
-  }
-  const rect = descriptor('RECT', ['left', 'top', 'right', 'bottom'], 'i32', 4)
-  const time = descriptor('SYSTEMTIME', ['wYear', 'wMonth', 'wDayOfWeek', 'wDay', 'wHour', 'wMinute', 'wSecond', 'wMilliseconds'], 'u16', 2)
+  const layout = { size: 16, alignment: 4, fields: ['left', 'top', 'right', 'bottom'].map((name, i) =>
+    ({ name, offset: i * 4, count: 1, type: { kind: 'i32' } })) }
+  const rect = JSON.stringify({ name: 'Windows.Win32.Foundation.RECT', x86: layout, x64: layout, arm64: layout })
+  const other = rect.replace('.RECT', '.OtherRect')
   const signature = (kind, element) => new DynComMethodSig().addIn(DynCom.safeArrayType(kind))
     .addCoTaskMemOutputBuffer(element, 2, false).addOut(DynCom.i32Type())
   const automation = DynCom.registerIUnknownInterface('IUIAutomation', WinGuid.parse('30cbe57d-d9d0-452a-ab13-7ac5ac4825ee'))
@@ -116,7 +113,7 @@ test('CoTaskMem scalar and POD copies retain exact layouts', {
   try {
     assert.deepEqual(DynCom.takeI32Array(automation.method(43).invoke(owner, [intArg])), [-7, 42])
     const result = automation.method(46).invoke(owner, [rectArg])
-    assert.throws(() => DynCom.takeNativeStructArray(result, time), /layout identity/)
+    assert.throws(() => DynCom.takeNativeStructArray(result, other), /layout identity mismatch/)
     const rects = DynCom.takeNativeStructArray(result, rect)
     try {
       assert.deepEqual(rects.map(item => item.getField('left')), [-10, 50])
@@ -140,52 +137,6 @@ test('CoTaskMem scalar and POD copies retain exact layouts', {
     }
   } finally {
     for (const value of [owner, intArg, rectArg, ints, doubles]) value.release()
-    apartment.dispose()
-  }
-  assert.equal(getRuntimeDiagnostics().com.references, before)
-})
-
-test('CoTaskMem generated IRegisteredTask registers inherited Invoke and preserves GetRunTimes status', {
-  skip: (!native.createTestCalleeArray || !process.env.DYNWINRT_CODEGEN || !process.env.DYNWINRT_WIN32_WINMD)
-    && 'requires test-hooks, codegen and Win32 metadata',
-}, (t) => {
-  const output = mkdtempSync(join(tmpdir(), 'dynwinrt-task-'))
-  t.after(() => rmSync(output, { recursive: true, force: true }))
-  execFileSync(process.env.DYNWINRT_CODEGEN, [
-    'generate', '--winmd', process.env.DYNWINRT_WIN32_WINMD,
-    '--class-name', 'Windows.Win32.System.TaskScheduler.IRegisteredTask',
-    '--import-name', require.resolve('../dist/com.js').replaceAll('\\', '/'), '--output', output,
-  ])
-  const { IRegisteredTask, SYSTEMTIME } = require(join(output, 'com'))
-  const apartment = enterComApartment(1)
-  const before = getRuntimeDiagnostics().com.references
-  const start = new SYSTEMTIME({ wYear: 2025 })
-  const end = new SYSTEMTIME({ wYear: 2026 })
-  try {
-    for (const [status, requested] of [[0, 3], [1, 2], [0, 1], [2, 2], [-2147467259, 2]]) {
-      const raw = native.createTestCalleeArray('task', status, 'normal')
-      const task = IRegisteredTask._fromNative(raw)
-      try {
-        const call = () => task.getRunTimes(start, end, requested)
-        if (status < 0 || status === 2 || requested === 1) {
-          assert.throws(call)
-        } else {
-          const [hr, runs] = call()
-          try {
-            assert.equal(hr, status)
-            assert.deepEqual(runs.map(run => run.wYear), [2025, 2026])
-          } finally {
-            runs.forEach(item => item.release())
-          }
-        }
-      } finally {
-        task.release()
-        raw.release()
-      }
-    }
-  } finally {
-    start.release()
-    end.release()
     apartment.dispose()
   }
   assert.equal(getRuntimeDiagnostics().com.references, before)

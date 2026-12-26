@@ -47,7 +47,6 @@ pub(in crate::codegen::com) enum CalleeRange {
     Buffer,
     PlainArray,
     InterfaceArray,
-    RequestedArray,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

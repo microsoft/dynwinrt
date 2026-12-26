@@ -1,37 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Outbound CoTaskMem arrays with element ownership or a requested/actual count.
+//! Outbound CoTaskMem arrays with plain or owned interface elements.
 
 use super::*;
 
 const CONDITION: GUID = GUID::from_u128(0x352ffba8_0973_437c_a61f_f64cafd81df9);
 const AND_CONDITION: GUID = GUID::from_u128(0xa7d0af36_b912_45fe_9855_091ddc174aec);
 const OR_CONDITION: GUID = GUID::from_u128(0x8753f032_3db1_47b5_a1fc_6e34a266c712);
-pub(super) const REGISTERED_TASK: GUID = GUID::from_u128(0x9c86f320_dee3_4dd1_b972_a303f26b061e);
-
-fn system_time(layout: &NativeStructLayout) -> bool {
-    const FIELDS: [&str; 8] = [
-        "wYear",
-        "wMonth",
-        "wDayOfWeek",
-        "wDay",
-        "wHour",
-        "wMinute",
-        "wSecond",
-        "wMilliseconds",
-    ];
-    layout.name() == "Windows.Win32.Foundation.SYSTEMTIME"
-        && layout.size() == 16
-        && layout.alignment() == 2
-        && layout.fields.len() == FIELDS.len()
-        && layout.fields.iter().enumerate().all(|(i, field)| {
-            field.name() == FIELDS[i]
-                && field.offset == 2 * i
-                && field.count == 1
-                && field.typ == NativeStructFieldType::Scalar(NativeStructScalar::U16)
-        })
-}
 
 impl MethodSignature {
     pub(super) fn validate_callee_registration(
@@ -43,7 +19,7 @@ impl MethodSignature {
         for param in &self.parameters {
             let Some(ComBufferContract {
                 element,
-                relation: ComBufferRelation::CalleeAllocated { count_param, .. },
+                relation: ComBufferRelation::CalleeAllocated { .. },
             }) = &param.buffer
             else {
                 continue;
@@ -54,16 +30,6 @@ impl MethodSignature {
             {
                 return Err(invalid_argument(
                     "callee interface arrays require the exact UI Automation children declaration",
-                ));
-            }
-            let run_times = iid == REGISTERED_TASK && slot == 24;
-            let requested = self
-                .parameters
-                .get(*count_param)
-                .is_some_and(|p| p.direction == ComParameterDirection::InOut);
-            if requested != run_times || (run_times && name != "GetRunTimes") {
-                return Err(invalid_argument(
-                    "callee InOut counts require IRegisteredTask::GetRunTimes",
                 ));
             }
         }
@@ -104,28 +70,6 @@ impl MethodSignature {
                 }
                 return Ok(true);
             }
-            if count.direction == ComParameterDirection::InOut {
-                if index != 3
-                    || *count_param != 2
-                    || self.parameters.len() != 4
-                    || !matches!(self.return_plan, ComReturnPlan::SemanticHResult)
-                    || *unit != BufferCountUnit::Elements
-                    || count.nullable
-                    || !matches!(&count.typ.abi, ParameterType::WinRT(t) if matches!(t.kind(), TypeKind::U32))
-                    || !element.native_layout.as_ref().is_some_and(|layout| {
-                        system_time(layout)
-                            && self.parameters[..2].iter().all(|p| {
-                                p.direction == ComParameterDirection::In
-                                    && !p.nullable
-                                    && matches!(&p.typ.abi, ParameterType::NativeStructPointer { layout: input, nullable: false } if Arc::ptr_eq(input, layout))
-                            })
-                    })
-                {
-                    return Err(invalid_argument(
-                        "callee InOut counts require the exact SYSTEMTIME GetRunTimes ABI and semantic HRESULT",
-                    ));
-                }
-            }
         }
         Ok(false)
     }
@@ -137,7 +81,6 @@ impl BufferAllocationGuard {
         element: &BufferElementPlan,
         unit: BufferCountUnit,
         count: &Value,
-        requested: Option<&Value>,
         direct: Option<&Value>,
     ) -> result::Result<ComBufferValue> {
         let hr = match direct {
@@ -151,16 +94,6 @@ impl BufferAllocationGuard {
             .map(com_error_from_hresult);
         let validated = (|| {
             let count = count_from_value(count)?;
-            if let Some(requested) = requested {
-                if !matches!(hr, Some(HRESULT(0 | 1))) {
-                    return Err(invalid_argument("unexpected GetRunTimes success HRESULT"));
-                }
-                if count > count_from_value(requested)? {
-                    return Err(invalid_argument(
-                        "callee array count exceeds requested count",
-                    ));
-                }
-            }
             let bytes = count_bytes(count, element, unit)?;
             if bytes > 0 && self.ptr.is_null() {
                 return Err(invalid_argument(

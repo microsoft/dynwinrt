@@ -71,7 +71,6 @@ from com import (
     IMFMediaBuffer,
     IPersistFile,
     IPropertyStore,
-    IRegisteredTask,
     ISequentialStream,
     IShellItem2,
     IShellLinkW,
@@ -94,7 +93,6 @@ from com import (
     RECTArray,
     SHOW_WINDOW_CMD,
     STREAM_SEEK,
-    SYSTEMTIME,
     TBPFLAG,
     THUMBBUTTON,
     TaskbarList,
@@ -136,9 +134,7 @@ def check_automation(automation: IUIAutomation, array: DynComSafeArray, handler:
     automation.int_safe_array_to_native_array([1, 2])  # type: ignore[arg-type]
 
 
-def check_callee_counts(task: IRegisteredTask, start: SYSTEMTIME, end: SYSTEMTIME, condition: IUIAutomationOrCondition) -> None:
-    assert_type(task.get_run_times(start, end, 2), tuple[int, list[SYSTEMTIME]])
-    task.get_run_times(start, end)  # type: ignore[call-arg]
+def check_disjunction(condition: IUIAutomationOrCondition) -> None:
     assert_type(condition.get_children_as_native_array(), list[IUIAutomationCondition])
 
 

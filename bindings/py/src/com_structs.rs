@@ -236,9 +236,6 @@ fn cached_native_struct_layout(raw: &str) -> PyResult<Arc<dynwinrt::com::NativeS
         .map_err(|err| PyValueError::new_err(format!("Invalid native descriptor JSON: {err}")))?;
     let layout = dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)?;
     if let Ok(mut guard) = cache.lock() {
-        if let Some(existing) = guard.get(raw) {
-            return Ok(Arc::clone(existing));
-        }
         if guard.len() < MAX_CACHED_POD_LAYOUTS {
             guard.insert(raw.to_owned(), Arc::clone(&layout));
         }
@@ -295,8 +292,8 @@ pub(crate) fn parse_native_struct_descriptor(
         let layout = cached_native_struct_layout(raw)?;
         return Ok((raw.to_owned(), layout));
     }
-    let (canonical, _) = descriptor_to_json(descriptor)?;
-    let layout = cached_native_struct_layout(&canonical)?;
+    let (canonical, root) = descriptor_to_json(descriptor)?;
+    let layout = dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)?;
     Ok((canonical, layout))
 }
 

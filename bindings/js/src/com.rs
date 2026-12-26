@@ -1712,9 +1712,6 @@ pub(super) fn native_struct_layout(
   let parsed = dynwinrt::com::raw::parse_native_struct_descriptor(descriptor)
     .map_err(|error| napi::Error::from_reason(error.into_message()))?;
   if let Ok(mut guard) = cache.lock() {
-    if let Some(layout) = guard.get(descriptor) {
-      return Ok(Arc::clone(layout));
-    }
     if guard.len() < MAX_CACHED_POD_LAYOUTS {
       guard.insert(descriptor.to_owned(), Arc::clone(&parsed));
     }

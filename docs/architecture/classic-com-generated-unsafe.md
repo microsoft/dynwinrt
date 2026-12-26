@@ -852,11 +852,11 @@ Stage 2 is implemented:
 - a raw pointer is never substituted for missing ownership.
 
 For official 71.0.14-preview metadata after the callee-array audit,
-**1,425 of 1,429** x64 manual-contract interfaces have at
-least one portable executable generated high-level method. **1,424** have an
+**1,426 of 1,430** x64 manual-contract interfaces have at
+least one portable executable generated high-level method. **1,425** have an
 executable manual method, one retains only metadata-complete methods, and four
 have no portable executable method because every candidate is blocked on
-another generated target. There are **6,044** portable executable manual
+another generated target. There are **6,045** portable executable manual
 methods, **0** remaining portable manual-classified methods omitted, and
 **1,161** cross-target runtime-blocked methods still omitted (verified by
 `official_stage2_coverage_is_exact`, with zero `unmodeledManualContract` /

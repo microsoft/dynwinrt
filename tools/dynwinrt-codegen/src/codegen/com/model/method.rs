@@ -295,7 +295,7 @@ impl ComMethodContract {
                             Some(
                                 CountRelation::InputCount { .. }
                                     | CountRelation::EnumeratorNext { .. }
-                                    | CountRelation::CalleeAllocated { range: CalleeRange::PlainArray | CalleeRange::RequestedArray, .. }
+                                    | CountRelation::CalleeAllocated { range: CalleeRange::PlainArray, .. }
                                     | CountRelation::CallerCapacity { sizing: BufferSizing::CallerArray, .. }
                             )
                         )
@@ -724,19 +724,11 @@ fn validate_relationship_directions(params: &[ComParamContract]) -> Result<(), M
                     }
                 }
             }
-            Some(CountRelation::CalleeAllocated {
-                count_param, range, ..
-            }) => {
-                let expected = match range {
-                    CalleeRange::RequestedArray => super::contract::Direction::InOut,
-                    CalleeRange::Buffer | CalleeRange::PlainArray | CalleeRange::InterfaceArray => {
-                        super::contract::Direction::Out
-                    }
-                };
-                if params[count_param.index()].direction() != expected {
-                    return Err(ModelError::InvalidContract(format!(
-                        "callee-allocated count must be {expected:?}"
-                    )));
+            Some(CountRelation::CalleeAllocated { count_param, .. }) => {
+                if params[count_param.index()].direction() != super::contract::Direction::Out {
+                    return Err(ModelError::InvalidContract(
+                        "callee-allocated count must be Out".into(),
+                    ));
                 }
             }
             Some(CountRelation::CallerCapacity {
@@ -1628,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn callee_allocated_counts_only_accept_inout_for_requested_arrays() {
+    fn callee_allocated_counts_require_out() {
         let buffer_type = TypeId::from_index(0).unwrap();
         let count_type = TypeId::from_index(1).unwrap();
         let make_method = |range, count_direction| {
@@ -1663,8 +1655,6 @@ mod tests {
             assert!(make_method(range, Direction::In).is_err());
             assert!(make_method(range, Direction::InOut).is_err());
         }
-        assert!(make_method(CalleeRange::RequestedArray, Direction::InOut).is_ok());
-        assert!(make_method(CalleeRange::RequestedArray, Direction::Out).is_err());
     }
 
     #[test]

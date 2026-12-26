@@ -495,7 +495,7 @@ locations, including:
 - exact fail-closed hazards such as `GetPrivateData`.
 
 Any further migration or promotion is complete only when generated safe snapshots, the
-5,700/7,929 safe census, generated unsafe manifests, and all live tests agree
+5,699/7,929 safe census, generated unsafe manifests, and all live tests agree
 with the exact evidence dependencies.
 
 ## User contracts
@@ -544,7 +544,7 @@ ownership inference to any unrelated pointer output.
 also requires a count relationship and an element cleanup policy. Those
 contracts are pinned together in `com_automation_contracts.rs`, not inferred
 from the allocator or pointer depth. Inherited contracts retain the original
-declaring IID and slot, including `IDispatch::Invoke` on `IRegisteredTask`.
+declaring IID and slot, including `IShellItem::Compare` on `IShellItem2`.
 
 PR1 completes `IMMDevice` (IID
 `d666063f-1587-4e43-81f1-b948e807363f`) with two exact `com.ownership.v1`
@@ -603,17 +603,17 @@ The safe-complete evidence census is:
 | Evidence class | Safe interfaces |
 | --- | ---: |
 | `standard_derived` | 5,305 |
-| `exact_registry_dependent` | 395 |
-| **Total** | **5,700** |
+| `exact_registry_dependent` | 394 |
+| **Total** | **5,699** |
 
-The registry contains **591 declared entries**, all 591 match the pinned
-metadata, and 506 distinct entries are consumed by complete safe plans. These plans have
-887 entry/interface dependencies and 484 family/interface dependencies.
-Per-interface dependency-set totals also include 5,975 metadata-attribute
-dependencies and 26,159 COM-standard-rule dependencies.
+The registry contains **587 declared entries**, all 587 match the pinned
+metadata, and 502 distinct entries are consumed by complete safe plans. These plans have
+882 entry/interface dependencies and 479 family/interface dependencies.
+Per-interface dependency-set totals also include 5,973 metadata-attribute
+dependencies and 26,153 COM-standard-rule dependencies.
 
 The [Automation selectors](../../tools/dynwinrt-codegen/src/com_automation_contracts.rs)
-pin 43 declarations: 21 for caller storage and 22 for the
+pin 39 declarations: 21 for caller storage and 18 for the
 [callee-array audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#callee-allocated-output-audit),
 including nullable inputs and semantic HRESULTs on inherited slots.
 The [caller-storage audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#automation-caller-storage-audit)
@@ -648,17 +648,17 @@ normal methods; they do not supply missing ABI, ownership, or lifetime facts.
 | Exact contract kind | Safe-interface dependencies |
 | --- | ---: |
 | `ownership` | 185 |
-| `parameter-direction` | 59 |
+| `parameter-direction` | 58 |
 | `bounded-two-call` | 16 |
 | `conditional-output` | 10 |
 | `flag-selected-buffer` | 3 |
-| `null-input` | 55 |
+| `null-input` | 54 |
 | `safearray` | 339 |
 | `enumerator-next` | 76 |
 | `borrowed-handle` | 54 |
-| `counted-buffer` | 39 |
-| `semantic-hresult` | 27 |
-| `compound-dispatch` | 2 |
+| `counted-buffer` | 38 |
+| `semantic-hresult` | 26 |
+| `compound-dispatch` | 1 |
 | `borrowed-storage` | 15 |
 | `contextual-effect` | 7 |
 
@@ -670,14 +670,14 @@ Family rollups deliberately count each interface once per family:
 | `windows.borrowed-hwnd-output.v1` | 22 | 18 | 45 |
 | `com.enumerator-next-exception.v1` | 75 | 75 | 76 |
 | `com.sequential-stream-buffer.v1` | 2 | 2 | 7 |
-| `buffers.counted-buffer.v1` | 15 | 14 | 17 |
+| `buffers.counted-buffer.v1` | 14 | 13 | 16 |
 | `buffers.bounded-two-call.v1` | 2 | 2 | 16 |
 | `com.ownership.v1` | 170 | 119 | 125 |
-| `com.parameter-direction.v1` | 14 | 14 | 24 |
+| `com.parameter-direction.v1` | 13 | 13 | 23 |
 | `com.reserved-null-input.v1` | 2 | 2 | 1 |
-| `com.nullable-input.v1` | 21 | 21 | 14 |
-| `com.semantic-hresult.v1` | 16 | 16 | 12 |
-| `automation.idispatch-invoke.v1` | 1 | 1 | 2 |
+| `com.nullable-input.v1` | 20 | 20 | 13 |
+| `com.semantic-hresult.v1` | 15 | 15 | 11 |
+| `automation.idispatch-invoke.v1` | 1 | 1 | 1 |
 | `graphics.private-data-hazard.v1` | 7 | 0 | 0 |
 | `shell.flag-selected-string.v1` | 1 | 1 | 3 |
 | `wmi.conditional-output.v1` | 7 | 7 | 1 |
@@ -701,16 +701,16 @@ Universal rule dependencies are:
 | COM standard rule ID | Safe-interface dependencies |
 | --- | ---: |
 | `com.activation.output-plus-one.v1` | 978 |
-| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,232 |
+| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,231 |
 | `com.automation.bstr-replacement.v1` | 99 |
 | `com.enumerator-next.generic.v1` | 18 |
 | `com.handle.borrowed-no-cleanup.v1` | 45 |
-| `com.hresult.failure.v1` | 5,580 |
+| `com.hresult.failure.v1` | 5,579 |
 | `com.interface.input-borrow.v1` | 1,887 |
-| `com.interface.typed-output-plus-one.v1` | 3,480 |
-| `com.iunknown.identity-refcount.v1` | 5,700 |
-| `com.query-interface.output-plus-one.v1` | 5,700 |
-| `com.standard-cleanup.matching-allocator.v1` | 1,440 |
+| `com.interface.typed-output-plus-one.v1` | 3,479 |
+| `com.iunknown.identity-refcount.v1` | 5,699 |
+| `com.query-interface.output-plus-one.v1` | 5,699 |
+| `com.standard-cleanup.matching-allocator.v1` | 1,439 |
 
 These are dependency counts: an inherited contract can be consumed by several
 interfaces, and one interface can consume several IDs or kinds. They are not
@@ -748,9 +748,9 @@ The seven grouped files contain 494 records: 470 exact entries and 24
 COM-standard enumerator declarations. The exact subset includes the original
 seven WMI conditional-output and 150 output-ownership entries plus the 309
 migrated exact entries, two WIC direction records and two additional enumerators.
-Of the other 121 registered exact entries, 26
+Of the other 117 registered exact entries, 26
 borrowed-copy/context entries live in the native-independent packaged
-`dynwinrt-com-contracts` JSON registry, and 95 are code-defined, including
+`dynwinrt-com-contracts` JSON registry, and 91 are code-defined, including
 the six caller-array selectors and TAPI `Skip` success-status contract.
 All entries use the same selector-derived `entryId`, typed `familyId`,
 selector/fingerprint/citation catalog, and pinned-metadata validation path.

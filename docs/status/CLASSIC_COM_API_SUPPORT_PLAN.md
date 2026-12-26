@@ -32,20 +32,20 @@ B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 | Result                                               | Interfaces | Percentage |
 | ---------------------------------------------------- | ---------: | ---------: |
 | Externally addressable Classic COM interfaces        |      7,929 |       100% |
-| Complete safe generation                             |      5,700 |     71.89% |
-| Rejected because at least one contract is incomplete |      2,229 |     28.11% |
+| Complete safe generation                             |      5,699 |     71.88% |
+| Rejected because at least one contract is incomplete |      2,230 |     28.12% |
 
 The denominator contains addressable COM interface identities, not flat Win32
 DLL exports. A complete interface means that its full inherited vtable can be
 generated without guessing ABI, layout, count relationships, ownership, or
 cleanup.
 
-The 5,700 figure is semantic codegen coverage, not a claim that every interface
+The 5,699 figure is semantic codegen coverage, not a claim that every interface
 has a dedicated live Windows test or can be activated on every machine.
 
 ### Callee-allocated output audit
 
-Ten interfaces become complete (5,690 → 5,700), with no withdrawals. The
+Nine interfaces become complete (5,690 → 5,699), with no withdrawals. The
 following are absolute slots in SDK 10.0.26100 and the pinned WinMD, including
 inherited declarations. All start with `IUnknown` (0–2). Unless noted, inputs
 are required and borrowed for the call, outputs use fresh initialized cells,
@@ -62,7 +62,13 @@ Allocated out pointers follow the [COM task allocator rules](https://learn.micro
 | `IUIAutomation2`–[IUIAutomation6](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomation6) | 58–63: BOOL focus and DWORD timeout get/put pairs. 64–69 and 77–78: text edit, changes, notification and active text position handler pairs with nullable cache on add. [66](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation4-addchangeseventhandler) borrows `int*` change types with a signed count and a resolved handler IID; this does not project the handler's own vtable. 70–72: create an owned group or add/remove a borrowed group on an element. 73–76: recovery and coalescing enum get/put pairs. |
 | [IUIAutomationAndCondition](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationandcondition-getchildrenasnativearray) and [IUIAutomationOrCondition](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationorcondition-getchildrenasnativearray) | The condition base adds no slots. 3: signed child count. 4: `IUIAutomationCondition***` plus `int*` count; transfer each initialized +1 reference, then `CoTaskMemFree` the table. 5: owned `SAFEARRAY(UNKNOWN)` of conditions, not a task allocation. |
 | `ShObjIdl_core.h` [IShellItem](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-ishellitem) and [IShellItem2](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-ishellitem2) | 3: nullable bind context, borrowed handler GUID and REFIID, owned selected interface. 4: owned parent. 5: task-allocated display name. 6–7: preserve `S_FALSE` with partial attributes or nonzero comparison. 8–11: owned REFIID-selected `void**` outputs; 9 requires a creation object, 10 borrows `cKeys` PROPERTYKEYs, 11 borrows a key. 12: nullable bind context. 13–20: borrow REFPROPERTYKEY and return PROPVARIANT, GUID, FILETIME, signed integer, [task-allocated PWSTR](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellitem2-getstring), unsigned 32/64-bit integer or BOOL. |
-| `oaidl.h` [IDispatch](https://learn.microsoft.com/windows/win32/api/oaidl/nn-oaidl-idispatch) → `taskschd.h` [IRegisteredTask](https://learn.microsoft.com/windows/win32/api/taskschd/nn-taskschd-iregisteredtask) | 3–4: type info count and owned type info. 5: borrowed OLE names and caller DISPID array share `cNames`. 6: exact `Invoke` plan with DISPPARAMS, optional result, EXCEPINFO and argument error. 7–11: name/path BSTRs, state enum and 16-bit VARIANT_BOOL get/put. 12–13: by-value VARIANT and initially null running-task cell (always requested, may remain null); `RunEx` also takes flags, session ID and nullable user BSTR. 14: zero flags and owned instance collection. 15–18: DATE, LONG result, LONG missed count and DATE. 19–22: owned definition, XML/security BSTRs, borrowed security BSTR plus flags. 23: zero flags; `S_FALSE` means unable to stop instances. [24](https://learn.microsoft.com/windows/win32/api/taskschd/nf-taskschd-iregisteredtask-getruntimes): two borrowed SYSTEMTIME pointers, requested/actual DWORD and task-allocated SYSTEMTIME array. Both `S_OK` and `S_FALSE` publish the returned prefix; the latter signals additional runs. |
+
+`IRegisteredTask` remains **safe-incomplete**. [GetRunTimes](https://learn.microsoft.com/windows/win32/api/taskschd/nf-taskschd-iregisteredtask-getruntimes)
+uses an InOut count: zero can request all runs, not a zero-length result.
+`SCHED_S_TASK_NOT_SCHEDULED` and `SCHED_S_TASK_NO_MORE_RUNS` can indicate
+empty results. `get_LastRunTime` and `get_NextRunTime` can return sentinel
+DATEs with `SCHED_S_TASK_HAS_NOT_RUN` or `SCHED_S_TASK_NO_MORE_RUNS`.
+The output-only count contract does not model these status-dependent results.
 
 Regenerate callers using these interfaces from the safe package instead of
 `*Unsafe`. `IShellItem.getAttributes` and `compare` (Python: `get_attributes`
@@ -459,21 +465,21 @@ interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 Stage 1 of the
 [Classic COM contract evidence registry](../architecture/classic-com-contract-evidence-registry.md)
-classifies all 5,700 safe-complete interfaces exactly once:
+classifies all 5,699 safe-complete interfaces exactly once:
 
 | Evidence class | Interfaces |
 | --- | ---: |
 | `standard_derived` | 5,305 |
-| `exact_registry_dependent` | 395 |
+| `exact_registry_dependent` | 394 |
 
-The registry declares 591 selector-specific entries; all 591 match pinned
-metadata, 506 distinct entries are consumed by complete safe plans, which contain 887
-entry/interface plus 484 family/interface dependencies. They also consume
-5,975 metadata-attribute and 26,159 universal COM-rule dependency sets.
+The registry declares 587 selector-specific entries; all 587 match pinned
+metadata, 502 distinct entries are consumed by complete safe plans, which contain 882
+entry/interface plus 479 family/interface dependencies. They also consume
+5,973 metadata-attribute and 26,153 universal COM-rule dependency sets.
 Entry/interface dependencies by kind are SAFEARRAY 339, enumerator-next 76,
-borrowed-handle 54, ownership 185, parameter-direction 59, bounded-two-call 16,
-counted-buffer 39, conditional-output 10, flag-selected-buffer 3, null-input 55,
-semantic-HRESULT 27, compound-dispatch 2, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
+borrowed-handle 54, ownership 185, parameter-direction 58, bounded-two-call 16,
+counted-buffer 38, conditional-output 10, flag-selected-buffer 3, null-input 54,
+semantic-HRESULT 26, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
 per-family rollups, and per-interface entry IDs are retained in the summary
 and interface CSV.
 These are dependency counts, not net contribution; no ablation claim is made.
@@ -534,18 +540,18 @@ allocator, or ownership declaration can corrupt memory or crash the process.
 For `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview
 (`Windows.Win32.winmd` SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`),
-the safe census is 5,700 of 7,929 interfaces. The separate outbound raw census
-classifies the 2,229 safe-incomplete interfaces as:
+the safe census is 5,699 of 7,929 interfaces. The separate outbound raw census
+classifies the 2,230 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               411 |           1,429 |             389 |
-| i686   |               410 |           1,406 |             413 |
-| ARM64  |               411 |           1,429 |             389 |
+| x64    |               411 |           1,430 |             389 |
+| i686   |               410 |           1,407 |             413 |
+| ARM64  |               411 |           1,430 |             389 |
 
-Including safe-complete interfaces, x64 and ARM64 have 6,111
-metadata-complete, 1,429 manual, and 389 blocked interfaces. i686 has 6,110
-metadata-complete, 1,406 manual, and 413 blocked interfaces.
+Including safe-complete interfaces, x64 and ARM64 have 6,110
+metadata-complete, 1,430 manual, and 389 blocked interfaces. i686 has 6,109
+metadata-complete, 1,407 manual, and 413 blocked interfaces.
 
 Wave 8's classifier fix for 1-field Win32 handle structs (preventing spurious
 `nested_pointer_lifetime` flags) moved 5 safe-incomplete interfaces from
@@ -570,7 +576,7 @@ External pointer/callback requirements affect 1,089 x64/ARM64 interfaces and
 1,090 i686 interfaces; 6,804 require external acquisition and all 7,929 retain
 the current-apartment rule.
 
-For all 5,700 safe-complete interfaces, cleanup is derived from the validated
+For all 5,699 safe-complete interfaces, cleanup is derived from the validated
 projected result conversions rather than the raw analyzer. Pure values,
 borrowed handles, caller buffers, and plain arrays are `none_required`.
 Managed COM/dynamic-IID adoption, BSTR, HSTRING, CoTaskMem, VARIANT,
@@ -635,7 +641,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,700 / 7,929`).
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,699 / 7,929`).
 - Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
 - Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
@@ -655,7 +661,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
 > metadata for both JavaScript/TypeScript and Python. With Win32Metadata
-> 71.0.14-preview, 5,700 of 7,929 addressable COM interfaces pass complete safe
+> 71.0.14-preview, 5,699 of 7,929 addressable COM interfaces pass complete safe
 > generation. Safe symbols never fall back to an unsafe implementation;
 > ordinary generation may instead emit an explicitly named `*Unsafe` outbound
 > companion under `generated/com/unsafe/` with required explicit ownership,
