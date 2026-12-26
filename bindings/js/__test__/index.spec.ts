@@ -276,6 +276,7 @@ test('package facades exactly partition native exports', (t) => {
     'initializeCom',
     'coUninitialize',
     'enterComApartment',
+    'setProxyImpersonation',
     'getErrorInfo',
   ])
   const expectedWinrt = [

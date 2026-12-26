@@ -595,6 +595,28 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
 // Activation & IErrorInfo helpers
 // ======================================================================
 
+/// Allow a trusted COM server to impersonate the caller on this proxy only.
+#[pyfunction]
+fn set_proxy_impersonation(py: Python<'_>, proxy: &Bound<'_, DynComValue>) -> PyResult<()> {
+    let (raw, pin, slot) = proxy
+        .get()
+        .pin_receiver_with_context("set_proxy_impersonation()")?;
+    detach_native(py, (RawComPtr(raw), pin, slot), |(ptr, pin, slot)| {
+        let result = (|| {
+            let view = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+            })?;
+            slot.ensure_tracked_idle_off_gil(view)?;
+            dynwinrt::com::set_proxy_impersonation(view)
+        })()
+        .map_err(DetachedComError::capture_off_gil);
+        slot.release_while_pinned();
+        drop(pin);
+        result
+    })
+    .map_err(DetachedComError::into_py_err)
+}
+
 #[pyfunction]
 #[pyo3(signature = (clsid, iid, clsctx = ClsCtxArg::INPROC_SERVER))]
 fn co_create_instance(
@@ -1944,6 +1966,14 @@ impl DynComMethodSig {
         next.native = next.native.preserve_hresult();
         next.return_meta = SigReturnMeta::SemanticHResult;
         next
+    }
+
+    fn outputs_on_success(&self, empty_status: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let status = i32::try_from(parse_usize(empty_status, "empty_status")?)
+            .map_err(|_| PyValueError::new_err("empty_status must fit a signed HRESULT"))?;
+        let mut next = self.clone();
+        next.native = next.native.outputs_on_success(status);
+        Ok(next)
     }
 
     #[pyo3(signature = (vtable_index = StrictUsizeArg::ENUMERATOR_NEXT_SLOT))]
@@ -4657,6 +4687,7 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(initialize_com, &m)?)?;
     m.add_function(wrap_pyfunction!(uninitialize_com, &m)?)?;
     m.add_function(wrap_pyfunction!(co_create_instance, &m)?)?;
+    m.add_function(wrap_pyfunction!(set_proxy_impersonation, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_class_object, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_malloc, &m)?)?;
     m.add_function(wrap_pyfunction!(get_running_object_table, &m)?)?;

@@ -225,7 +225,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
     const oleCacheBase = join(output, 'com', 'windows', 'win32', 'system', 'ole', 'IOleCache')
     const oleCache2Base = join(output, 'com', 'windows', 'win32', 'system', 'ole', 'IOleCache2')
     const wbemCallResultBase = join(output, 'com', 'windows', 'win32', 'system', 'wmi', 'IWbemCallResult')
-    const wbemClassObjectBase = join(output, 'com', 'unsafe', 'windows', 'win32', 'system', 'wmi', 'IWbemClassObjectUnsafe')
+    const wbemClassObjectBase = join(output, 'com', 'windows', 'win32', 'system', 'wmi', 'IWbemClassObject')
     const thumbnailBase = join(output, 'com', 'windows', 'win32', 'ui', 'shell', 'IThumbnailProvider')
     const audioBase = join(output, 'com', 'windows', 'win32', 'media', 'audio', 'IAudioClient')
     const mmDeviceBase = join(output, 'com', 'windows', 'win32', 'media', 'audio', 'IMMDevice')
@@ -290,7 +290,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         "  assert.equal(typeof oleCache.IOleCache, 'function')",
         "  assert.equal(typeof oleCache2.IOleCache2, 'function')",
         "  assert.equal(typeof wbemCallResult.IWbemCallResult, 'function')",
-        "  assert.equal(typeof wbemClassObject.IWbemClassObjectUnsafe, 'function')",
+        "  assert.equal(typeof wbemClassObject.IWbemClassObject, 'function')",
         "  assert.equal(typeof thumbnail.IThumbnailProvider, 'function')",
         "  assert.equal(typeof audio.IAudioClient, 'function')",
         "  assert.equal(typeof mmDevice.IMMDevice, 'function')",
@@ -316,7 +316,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '  assert.equal(cjsBarrel.UnsafeOwnedPointer, UnsafeOwnedPointer)',
         '  assert.equal(cjsBarrel.UnsafeOwnedHandle, UnsafeOwnedHandle)',
         '  assert.equal(cjsBarrel.UnsafeInterfaceReplacementResult, UnsafeInterfaceReplacementResult)',
-        '  assert.equal(cjsBarrel.IWbemClassObjectUnsafe, wbemClassObject.IWbemClassObjectUnsafe)',
+        '  assert.equal(safeBarrel.IWbemClassObject, wbemClassObject.IWbemClassObject)',
         "  for (const legacy of ['UnsafePointee', 'UnsafeCountedBuffer', 'UnsafeRawCall', 'UnsafePointerOutput', 'UnsafeHandleOutput', 'UnsafeInterfaceReplacement']) {",
         '    assert.equal(legacy in cjsBarrel, false)',
         '    assert.equal(legacy in esmBarrel, false)',
@@ -333,7 +333,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '  assert.equal(esmOleCache.IOleCache, oleCache.IOleCache)',
         '  assert.equal(esmOleCache2.IOleCache2, oleCache2.IOleCache2)',
         '  assert.equal(esmWbemCallResult.IWbemCallResult, wbemCallResult.IWbemCallResult)',
-        '  assert.equal(esmWbemClassObject.IWbemClassObjectUnsafe, wbemClassObject.IWbemClassObjectUnsafe)',
+        '  assert.equal(esmWbemClassObject.IWbemClassObject, wbemClassObject.IWbemClassObject)',
         '  assert.equal(esmThumbnail.IThumbnailProvider, thumbnail.IThumbnailProvider)',
         '  assert.equal(esmSafeBarrel.IWbemServices, wbem.IWbemServices)',
         '  assert.equal(esmSafeBarrel.IMMDevice, mmDevice.IMMDevice)',
@@ -400,14 +400,14 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '    assert.equal(readStats().openNamespaceCalls, 4)',
         '    setConditionalMode(0)',
         "    const object = wrapper.getObject('root', { mode: 'sync' })",
-        '    const classObject = wbemClassObject.IWbemClassObjectUnsafe.from(object)',
+        '    const classObject = wbemClassObject.IWbemClassObject._fromNative(object)',
         '    classObject.endEnumeration()',
         "    wrapper.putClass(object, { mode: 'sync' })",
         "    wrapper.deleteClass('Class', { mode: 'sync' })",
         "    wrapper.putInstance(object, { mode: 'sync' })",
         "    wrapper.deleteInstance('root', { mode: 'sync' })",
         "    const methodOutput = wrapper.execMethod('root', 'Method', object, { mode: 'sync' })",
-        '    const methodClassObject = wbemClassObject.IWbemClassObjectUnsafe.from(methodOutput)',
+        '    const methodClassObject = wbemClassObject.IWbemClassObject._fromNative(methodOutput)',
         '    methodClassObject.endEnumeration()',
         '    methodClassObject.release()',
         '    methodOutput.release()',

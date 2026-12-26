@@ -32,7 +32,7 @@ The interpreter can be supplied first or with `-Python`; it defaults to `python`
 | Sample | What to expect |
 | --- | --- |
 | [uia](uia_inspector.py) | The desktop and up to five child elements, with names, class names, process IDs and window handles. Window titles may contain private information. |
-| [wmi](wmi_system_info.py) | Two local `ROOT\CIMV2` query results: Windows caption and build, then the first processor's name and core count. Requires access to the Windows Management Instrumentation service. |
+| [wmi](wmi_system_info.py) | Two local `ROOT\CIMV2` query results: Windows caption and version, then the first processor's name and core count. Requires access to the Windows Management Instrumentation service. |
 | [shell](shell_shortcut.py) | A temporary `.lnk` pointing to Python. A fresh `ShellLink` checks the path, description and `System.AppUserModel.ID` before the temporary directory is removed. |
 
 ## Where the ABI matters
@@ -41,9 +41,10 @@ The interpreter can be supplied first or with `-Python`; it defaults to `python`
 interface. The inspector uses `IUIAutomationUnsafe` for the factory calls
 and the safe `IUIAutomationElement` projection for the properties.
 [com_helpers.py](com_helpers.py) adopts each transferred interface once.
-It also supplies native NULL credentials for `ConnectServer`, sets impersonation
-only on the local services proxy, and gives `Next` space for exactly one row.
-`GetObjectText` returns a BSTR that the runtime copies and frees. The `with`
-blocks release all COM references before the apartment closes.
+
+The WMI sample uses generated interfaces throughout. It passes `None` credentials
+to `connect_server` and calls `set_proxy_impersonation` only on the trusted local
+services proxy. `row.get` and `row.next` return owned variants; `with` releases
+each one. `(0x40005,)` ends property enumeration without a value.
 
 See also the [JavaScript versions](../../js/com/README.md).

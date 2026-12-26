@@ -240,13 +240,17 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
         ),
         (
             "Windows.Win32.Graphics.Imaging",
-            &["IWICBitmapFrameEncode", "IWICPalette"][..],
+            &["IWICBitmapFrameEncode", "IWICPalette", "IWICMetadataWriter"][..],
         ),
         (
             "Windows.Win32.Graphics.Direct2D",
             &["ID2D1SvgStrokeDashArray"][..],
         ),
         ("Windows.Win32.System.Wmi", &["IEnumWbemClassObject"][..]),
+        (
+            "Windows.Win32.System.Com.StructuredStorage",
+            &["IPropertyBag"][..],
+        ),
         ("Windows.Win32.Devices.Tapi", &["IEnumAddress"][..]),
         ("Windows.Win32.Media.DirectShow", &["IMediaSeeking"][..]),
     ];
@@ -407,7 +411,7 @@ from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
     ID2D1SvgStrokeDashArray, D2D1_SVG_LENGTH, IWICPalette,
-    IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress,
+    IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress, IWICMetadataWriter, IPropertyBag,
     IClassFactory,
     IDataTransferManagerInterop,
     IEnumString,
@@ -452,11 +456,24 @@ def check_positive(
     palette: IWICPalette,
     rows: IEnumWbemClassObject,
     addresses: IEnumAddress,
+    writer: IWICMetadataWriter,
+    bag: IPropertyBag,
 ) -> None:
     lengths: list[D2D1_SVG_LENGTH] = dashes.get_dashes_at_slot_9(3, 0)
     floats: list[float] = dashes.get_dashes_at_slot_10(3, 0)
     colors: list[int] = palette.get_colors(4)
     batch: tuple[int, list[IWbemClassObject]] = rows.next(-1, 2)
+    row = batch[1][0]
+    row.put("Caption", 0, None, 0)
+    bag.write("Caption", row.get("Caption", 0)[0])
+    row.put("Caption", 0, bag.read("Caption", None), 0)
+    result = row.next(0)
+    if len(result) == 5:
+        result[2].release()
+    different: int = row.inherits_from("Base")
+    schema, prop_id, value = writer.get_value_by_index(0)
+    writer.set_value(None, prop_id, writer.get_value(schema, prop_id))
+    _ = different, value
     contacts: list[ITAddress] = addresses.next(2)
     skipped: int = addresses.skip(1)
     _ = lengths, floats, colors, batch, contacts, skipped
@@ -562,6 +579,7 @@ def check_negative(
     palette: IWICPalette,
 ) -> None:
     rows.next(1)  # type: ignore[call-arg]
+    rows.next(-1, 1)[1][0].get("Caption", 0, None)  # type: ignore[call-arg]
     palette.get_colors(b"external")  # type: ignore[arg-type]
     frame.set_pixel_format(None)  # type: ignore[arg-type]
     seeking.set_positions(None, 0, 0)  # type: ignore[call-arg]
@@ -602,6 +620,7 @@ def check_negative(
     palette: IWICPalette,
 ) -> None:
     rows.next(1)  # pyright: ignore[reportCallIssue]
+    rows.next(-1, 1)[1][0].get("Caption", 0, None)  # pyright: ignore[reportCallIssue]
     palette.get_colors(b"external")  # pyright: ignore[reportArgumentType]
     frame.set_pixel_format(None)  # pyright: ignore[reportArgumentType]
     seeking.set_positions(None, 0, 0)  # pyright: ignore[reportCallIssue]
@@ -3038,8 +3057,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5685);
-    assert_eq!(py_json["incomplete_interfaces"], 2244);
+    assert_eq!(py_json["complete_interfaces"], 5690);
+    assert_eq!(py_json["incomplete_interfaces"], 2239);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3059,7 +3078,7 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5685);
+    assert_eq!(js_json["complete_interfaces"], 5690);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
@@ -3085,8 +3104,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5685);
-    assert_eq!(summary["safe_incomplete"], 2244);
+    assert_eq!(summary["safe_complete"], 5690);
+    assert_eq!(summary["safe_incomplete"], 2239);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3095,10 +3114,10 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5685);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5306);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 379);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 446);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5690);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5305);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 385);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 469);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();

@@ -569,9 +569,13 @@ pub(super) struct ProjectedInterfaceRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProjectedComMethodKind {
+    Automation {
+        reserved_zero: Option<usize>,
+        empty_status: Option<i32>,
+    },
     Normal,
     FlagRequiredPointers {
-        pairs: [(usize, usize); 2],
+        checks: [(usize, usize, Option<u32>); 2],
         mask: u32,
     },
     RestrictedActivation {

@@ -39,7 +39,8 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
             concat!(
                 "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking,",
                 "Windows.Win32.Graphics.Direct2D.ID2D1SvgStrokeDashArray,Windows.Win32.Graphics.Imaging.IWICPalette,",
-                "Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.Devices.Tapi.IEnumAddress"
+                "Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.Devices.Tapi.IEnumAddress,",
+                "Windows.Win32.Graphics.Imaging.IWICMetadataWriter,Windows.Win32.System.Com.StructuredStorage.IPropertyBag"
             ),
             "--output",
         ])
@@ -62,7 +63,7 @@ import {
           IMediaSeeking,
           IWICBitmapFrameEncode,
           ID2D1SvgStrokeDashArray, D2D1_SVG_LENGTH, IWICPalette,
-          IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress,
+          IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress, IWICMetadataWriter, IPropertyBag,
           MODIFIERKEYS_FLAGS,
 } from "./index.js";
 import type { IFileDialogEventsImplementation } from "./windows/win32/ui/shell/IFileDialogEvents.js";
@@ -82,6 +83,28 @@ const lengths: D2D1_SVG_LENGTH[] = dashes.getDashesAtSlot9(3, 0);
 const floats: number[] = dashes.getDashesAtSlot10(3, 0);
 const colors: number[] = palette.getColors(4);
 const batch: [number, IWbemClassObject[]] = rows.next(-1, 2);
+const row = batch[1][0];
+const [caption, cim, flavor] = row.get("Caption", 0);
+row.put("Caption", 0, null, 0);
+row.getNames(null, 0, null).release();
+const next = row.next(0);
+if (next[0] === 0) next[2].release();
+else {
+  // @ts-expect-error exhaustion has no name or variant
+  next[2].release();
+}
+const different: number = row.inheritsFrom("Base");
+declare const writer: IWICMetadataWriter;
+const [schema, id, value] = writer.getValueByIndex(0);
+writer.setValue(null, id, writer.getValue(schema, id));
+// @ts-expect-error WIC requires PROPVARIANT, not VARIANT
+writer.setValue(null, id, caption);
+declare const bag: IPropertyBag;
+bag.write("Caption", bag.read("Caption", null));
+// @ts-expect-error property identifiers are required
+writer.getValue(null, null);
+// @ts-expect-error native-type Read does not accept caller-owned replacement storage
+bag.read("Caption", caption, null);
 const items: ITAddress[] = addresses.next(2);
 const skipped: number = addresses.skip(1);
 // @ts-expect-error WMI requires both timeout and count

@@ -13,6 +13,8 @@ pub use crate::contract_registry::ExactFamilyId as RawExactFamilyId;
 use crate::contract_registry::adapters;
 use crate::types::TypeMeta;
 
+#[path = "com_automation_contracts.rs"]
+pub(crate) mod automation;
 #[path = "com_borrowed_metadata.rs"]
 pub mod borrowed;
 #[path = "com_completion_metadata.rs"]
@@ -2036,6 +2038,10 @@ pub(crate) fn collect_evidence_dependencies(
         if let Some(contract) = caller_array_contract(method) {
             dependencies.consume_raw_evidence(&contract.evidence(method));
         }
+        let automation = automation::lookup(method).ok().flatten();
+        if let Some(contract) = automation {
+            dependencies.consume_raw_evidence(&contract.evidence(method));
+        }
         if let Some(contract) = &method.exact_contract {
             dependencies.add_exact(
                 contract.entry_id(),
@@ -2084,7 +2090,16 @@ pub(crate) fn collect_evidence_dependencies(
                 dependencies.consume_raw_evidence(evidence);
             }
             if let Some(free_with) = &parameter.free_with {
-                dependencies.consume_raw_evidence(&free_with.evidence);
+                if automation.is_some_and(|plan| plan.outputs.contains(&parameter_index))
+                    && matches!(
+                        free_with.evidence,
+                        RawEvidence::ComStandard(ComStandardRule::BstrReplacement)
+                    )
+                {
+                    dependencies.add_standard(ComStandardRule::BstrOutputOwnershipCleanup);
+                } else {
+                    dependencies.consume_raw_evidence(&free_with.evidence);
+                }
                 dependencies.add_standard(ComStandardRule::MatchingStandardCleanup);
             }
             if let Some(safe_array) = &parameter.safe_array_evidence {
@@ -2178,6 +2193,12 @@ pub(crate) fn collect_exact_registry_entries(
             })
         };
 
+        if let Some(contract) = automation::lookup(method)?
+            && let Some(mut entry) = record(&contract.evidence(method), None)
+        {
+            entry.source_fingerprint = contract.fingerprint.into();
+            entries.push(entry);
+        }
         if let Some(contract) = caller_array_contract(method) {
             entries.extend(record(
                 &contract.evidence(method),

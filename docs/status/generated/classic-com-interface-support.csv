@@ -1226,9 +1226,9 @@ Windows.Win32.Graphics.Imaging,IWICMetadataBlockWriter,08fb9676-b444-41e8-8dbe-6
 Windows.Win32.Graphics.Imaging,IWICMetadataHandlerInfo,aba958bf-c672-44d1-8d61-ce6df2e682c2,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Imaging,IWICMetadataQueryReader,30989668-e1c9-4597-b395-458eedb808df,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Imaging,IWICMetadataQueryWriter,a721791a-0def-4d06-bd91-2118bf1db10b,false,,safe_projection_incomplete
-Windows.Win32.Graphics.Imaging,IWICMetadataReader,9204fe99-d8fc-4fd5-a001-9536b067a899,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Imaging,IWICMetadataReader,9204fe99-d8fc-4fd5-a001-9536b067a899,true,exact_registry_dependent,
 Windows.Win32.Graphics.Imaging,IWICMetadataReaderInfo,eebf1f5b-07c1-4447-a3ab-22acaf78a804,false,,nested_pointer_lifetime
-Windows.Win32.Graphics.Imaging,IWICMetadataWriter,f7836e16-3be0-470b-86bb-160d0aecd7de,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Imaging,IWICMetadataWriter,f7836e16-3be0-470b-86bb-160d0aecd7de,true,exact_registry_dependent,
 Windows.Win32.Graphics.Imaging,IWICMetadataWriterInfo,b22e3fba-3925-4323-b5c1-9ebfc430f236,false,,nested_pointer_lifetime
 Windows.Win32.Graphics.Imaging,IWICPalette,00000040-a8f2-4877-ba0a-fd2b6645fb94,true,exact_registry_dependent,
 Windows.Win32.Graphics.Imaging,IWICPersistStream,00675040-6908-45f8-86a3-49c7dfd6d9ad,true,standard_derived,
@@ -4234,7 +4234,7 @@ Windows.Win32.System.Com.StructuredStorage,IFillLockBytes,99caf010-415e-11cf-881
 Windows.Win32.System.Com.StructuredStorage,ILayoutStorage,0e6d4d90-6738-11cf-9608-00aa00680db4,true,standard_derived,
 Windows.Win32.System.Com.StructuredStorage,ILockBytes,0000000a-0000-0000-c000-000000000046,false,,external_pointee_storage
 Windows.Win32.System.Com.StructuredStorage,IPersistStorage,0000010a-0000-0000-c000-000000000046,true,standard_derived,
-Windows.Win32.System.Com.StructuredStorage,IPropertyBag,55272a00-42cb-11ce-8135-00aa004bb851,false,,safe_projection_incomplete
+Windows.Win32.System.Com.StructuredStorage,IPropertyBag,55272a00-42cb-11ce-8135-00aa004bb851,true,exact_registry_dependent,
 Windows.Win32.System.Com.StructuredStorage,IPropertyBag2,22f55882-280b-11d0-a8a9-00a0c90c2004,false,,safe_projection_incomplete
 Windows.Win32.System.Com.StructuredStorage,IPropertySetStorage,0000013a-0000-0000-c000-000000000046,true,standard_derived,
 Windows.Win32.System.Com.StructuredStorage,IPropertyStorage,00000138-0000-0000-c000-000000000046,false,,external_pointee_storage
@@ -5976,7 +5976,7 @@ Windows.Win32.System.Wmi,IWbemAddressResolution,f7ce2e12-8c90-11d1-9e7b-00c04fc3
 Windows.Win32.System.Wmi,IWbemBackupRestore,c49e32c7-bc8b-11d2-85d4-00105a1f8304,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemBackupRestoreEx,a359dec5-e813-4834-8a2a-ba7f1d777d76,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemCallResult,44aca675-e8fc-11d0-a07c-00c04fb68820,true,standard_derived,
-Windows.Win32.System.Wmi,IWbemClassObject,dc12a681-737f-11cf-884d-00aa004b2e24,false,,safe_projection_incomplete
+Windows.Win32.System.Wmi,IWbemClassObject,dc12a681-737f-11cf-884d-00aa004b2e24,true,exact_registry_dependent,
 Windows.Win32.System.Wmi,IWbemClientConnectionTransport,a889c72a-fcc1-4a9e-af61-ed071333fb5b,false,,missing_allocator
 Windows.Win32.System.Wmi,IWbemClientTransport,f7ce2e11-8c90-11d1-9e7b-00c04fc324a8,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemConfigureRefresher,49353c92-516b-11d1-aea6-00c04fb68820,true,standard_derived,
@@ -5993,7 +5993,7 @@ Windows.Win32.System.Wmi,IWbemEventSink,3ae0080a-7e3a-4366-bf89-0feedc931659,tru
 Windows.Win32.System.Wmi,IWbemHiPerfEnum,2705c288-79ae-11d2-b348-00105a1f8177,false,,safe_projection_incomplete
 Windows.Win32.System.Wmi,IWbemHiPerfProvider,49353c93-516b-11d1-aea6-00c04fb68820,false,,safe_projection_incomplete
 Windows.Win32.System.Wmi,IWbemLevel1Login,f309ad18-d86a-11d0-a075-00c04fb68820,true,standard_derived,
-Windows.Win32.System.Wmi,IWbemLocator,dc12a687-737f-11cf-884d-00aa004b2e24,true,standard_derived,
+Windows.Win32.System.Wmi,IWbemLocator,dc12a687-737f-11cf-884d-00aa004b2e24,true,exact_registry_dependent,
 Windows.Win32.System.Wmi,IWbemObjectAccess,49353c9a-516b-11d1-aea6-00c04fb68820,false,,safe_projection_incomplete
 Windows.Win32.System.Wmi,IWbemObjectSink,7c857801-7381-11cf-884d-00aa004b2e24,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemObjectSinkEx,e7d35cfa-348b-485e-b524-252725d697ca,true,standard_derived,
@@ -6004,7 +6004,7 @@ Windows.Win32.System.Wmi,IWbemPropertyProvider,ce61e841-65bc-11d0-b6bd-00aa00324
 Windows.Win32.System.Wmi,IWbemProviderIdentity,631f7d97-d993-11d2-b339-00105a1f4aaf,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemProviderInit,1be41572-91dd-11d1-aeb2-00c04fb68820,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemProviderInitSink,1be41571-91dd-11d1-aeb2-00c04fb68820,true,standard_derived,
-Windows.Win32.System.Wmi,IWbemQualifierSet,dc12a680-737f-11cf-884d-00aa004b2e24,false,,safe_projection_incomplete
+Windows.Win32.System.Wmi,IWbemQualifierSet,dc12a680-737f-11cf-884d-00aa004b2e24,true,exact_registry_dependent,
 Windows.Win32.System.Wmi,IWbemQuery,81166f58-dd98-11d3-a120-00105a1f515a,false,,external_pointee_storage
 Windows.Win32.System.Wmi,IWbemRefresher,49353c99-516b-11d1-aea6-00c04fb68820,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemServices,9556dc99-828c-11cf-a37e-00aa003240c7,true,exact_registry_dependent,

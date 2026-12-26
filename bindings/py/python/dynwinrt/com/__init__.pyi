@@ -134,6 +134,7 @@ __all__ = [
     "uninitialize_com",
     "activate_audio_interface_async",
     "project_as",
+    "set_proxy_impersonation",
     "to_capsule",
     "from_capsule",
     "from_winrt",
@@ -1004,6 +1005,7 @@ def activate_audio_interface_async(
     interface_iid: _GuidLike,
 ) -> asyncio.Future[DynComValue]: ...
 def project_as(value: object, interface_cls: type[_T]) -> _T: ...
+def set_proxy_impersonation(proxy: DynComValue) -> None: ...
 def to_capsule(value: object, name: str = ...) -> _CapsuleType: ...
 def from_capsule(
     capsule: _CapsuleType,

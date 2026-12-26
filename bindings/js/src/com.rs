@@ -693,6 +693,20 @@ fn bind_com_result(
   Ok(value)
 }
 
+/// Allow a trusted COM server to impersonate the caller on this proxy only.
+#[napi]
+pub fn set_proxy_impersonation(env: Env, proxy: &DynWinRTValue) -> napi::Result<()> {
+  let _call = crate::initialization::NativeCallGuard::enter();
+  proxy.ensure_existing_com_apartment()?;
+  proxy.ensure_tracked_com_idle_in(env)?;
+  let guard = ComInputGuard::pin(Some(env), &[proxy])?;
+  let view = proxy
+    .winrt_as_object()
+    .ok_or_else(|| napi::Error::from_reason("Expected a live COM proxy"))?;
+  guard.check(Some(env))?;
+  dynwinrt::com::set_proxy_impersonation(&view).map_err(|error| com_error_in(env, error))
+}
+
 fn co_create_instance_impl(
   env: Option<Env>,
   clsid: String,
@@ -2098,6 +2112,12 @@ impl DynComMethodSig {
   #[napi]
   pub fn preserve_hresult(&self) -> Self {
     Self(self.0.clone().preserve_hresult())
+  }
+
+  #[napi]
+  pub fn outputs_on_success(&self, empty_status: f64) -> napi::Result<Self> {
+    let status = crate::js_numbers::js_i32(empty_status, "emptyStatus")?;
+    Ok(Self(self.0.clone().outputs_on_success(status)))
   }
 
   #[napi]

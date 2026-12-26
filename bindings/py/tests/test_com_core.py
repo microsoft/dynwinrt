@@ -1894,6 +1894,62 @@ def test_custom_named_capsule_retains_context_until_dealloc():
     _run_in_thread(worker)
 
 
+def test_proxy_impersonation_pins_apartment_during_client_security_query():
+    def worker() -> None:
+        iunknown = uuid.UUID(IID_IUNKNOWN).bytes_le
+        client_security = uuid.UUID("0000013D-0000-0000-C000-000000000046").bytes_le
+        refs = 1
+        close_errors: list[str] = []
+        query_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )
+        ref_fn = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+
+        class VTable(ctypes.Structure):
+            _fields_ = [("QueryInterface", query_fn), ("AddRef", ref_fn), ("Release", ref_fn)]
+
+        def query(this: int, iid: int, out: Any) -> int:
+            requested = ctypes.string_at(iid, 16)
+            if requested == iunknown:
+                out[0] = this
+                add_ref(this)
+                return 0
+            out[0] = None
+            if requested == client_security:
+                try:
+                    apartment.close()
+                except RuntimeError as exc:
+                    close_errors.append(str(exc))
+            return E_NOINTERFACE
+
+        def add_ref(this: int) -> int:
+            nonlocal refs
+            refs += 1
+            return refs
+
+        def release(this: int) -> int:
+            nonlocal refs
+            refs -= 1
+            return refs
+
+        vtable = VTable(query_fn(query), ref_fn(add_ref), ref_fn(release))
+        obj = ctypes.pointer(vtable)
+        with ComApartment(COINIT_APARTMENTTHREADED) as apartment:
+            with com_unsafe.borrow_com_pointer(ctypes.addressof(obj), IID_IUNKNOWN) as proxy:
+                with pytest.raises(OSError) as failure:
+                    com.set_proxy_impersonation(proxy)
+                assert failure.value.winerror == E_NOINTERFACE
+                assert len(close_errors) == 1
+                assert "in flight" in close_errors[0]
+                assert apartment.is_active
+                with proxy.query_interface(IID_IUNKNOWN) as view:
+                    assert not view.is_null()
+        assert refs == 1
+        assert not apartment.is_active
+
+    _run_in_thread(worker)
+
+
 def test_com_apartment_reentrant_close_fails_closed_immediately():
     def worker() -> None:
         reentrant_errors: list[BaseException] = []

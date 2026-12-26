@@ -6,7 +6,7 @@ use std::{
   sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
 
-use napi::bindgen_prelude::BigInt;
+use napi::bindgen_prelude::{BigInt, Function};
 use napi_derive::napi;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::{
@@ -234,7 +234,34 @@ unsafe fn release_owner(owner: *mut GeneratedIWbemServicesFake) -> u32 {
   count
 }
 
+thread_local! {
+  static ON_SERVICES_RELEASE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[napi]
+pub fn with_test_wbem_release(
+  on_release: Function<'static, (), ()>,
+  run: Function<'_, (), ()>,
+) -> napi::Result<()> {
+  // Keep the local N-API handle strictly within this synchronous call, even on unwind.
+  struct Reset;
+  impl Drop for Reset {
+    fn drop(&mut self) {
+      ON_SERVICES_RELEASE.take();
+    }
+  }
+  let _reset = Reset;
+  let result = std::rc::Rc::new(std::cell::Cell::new(Ok(())));
+  let captured = result.clone();
+  ON_SERVICES_RELEASE.set(Some(Box::new(move || captured.set(on_release.call(())))));
+  run.call(())?;
+  result.replace(Ok(()))
+}
+
 unsafe extern "system" fn services_release(this: *mut c_void) -> u32 {
+  if let Some(hook) = ON_SERVICES_RELEASE.take() {
+    hook();
+  }
   unsafe { release_owner(this.cast()) }
 }
 

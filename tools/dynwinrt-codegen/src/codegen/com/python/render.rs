@@ -1823,6 +1823,7 @@ fn render_interface_py(
                 emit_restricted_activation_py(&mut methods_body, method, &slots);
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
             | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::CallerOutputArray { .. }
@@ -2606,6 +2607,13 @@ pub(super) fn build_method_sig_py(method: &ProjectedComMethod) -> String {
         ComReturnConvention::Direct(typ) => parts.push(format!(".direct({})", abi_type_py(typ))),
     }
 
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        parts.push(format!(".outputs_on_success({status})"));
+    }
     if let ProjectedComMethodKind::CanonicalFormatEtc {
         input_param_index,
         output_param_index,
@@ -2773,12 +2781,25 @@ fn emit_method_py_named(
     };
     out.push_str(&sig);
     emit_docstring_py(out, doc);
-    if let ProjectedComMethodKind::FlagRequiredPointers { pairs, mask } = method.kind {
+    if let ProjectedComMethodKind::Automation {
+        reserved_zero: Some(index),
+        ..
+    } = method.kind
+    {
         out.push_str("        from operator import index as _index\n");
-        for (pointer, flags) in pairs {
+        let flags = &names[index];
+        out.push_str(&format!("        {flags} = _index({flags})\n        if {flags} != 0:\n            raise ValueError('{flags} must be zero')\n"));
+    }
+    if let ProjectedComMethodKind::FlagRequiredPointers { checks, mask } = method.kind {
+        out.push_str("        from operator import index as _index\n");
+        for (i, (pointer, flags, expected)) in checks.into_iter().enumerate() {
+            if i == 0 || flags != checks[0].1 {
+                out.push_str(&format!("        {0} = _index({0})\n", names[flags]));
+            }
             let (value, flags) = (&names[pointer], &names[flags]);
+            let test = expected.map_or_else(String::new, |bits| format!(" == {bits}"));
             out.push_str(&format!(
-                "        {flags} = _index({flags})\n        if {value} is None and ({flags} & {mask}):\n            raise ValueError('{flags} requires {value}')\n"
+                "        if {value} is None and ({flags} & {mask}){test}:\n            raise ValueError('{flags} requires {value}')\n"
             ));
         }
     }
@@ -3458,6 +3479,16 @@ fn emit_invocation_and_results(
                     unwrap_method_result_py(method, result, &format!("_r[{index}]"), self_identity)
                 })
                 .collect::<Vec<_>>();
+            if let ProjectedComMethodKind::Automation {
+                empty_status: Some(status),
+                ..
+            } = method.kind
+            {
+                out.push_str(&format!(
+                    "        if {} == {status}:\n            return ({status},)\n",
+                    values[0]
+                ));
+            }
             out.push_str(&format!("        return ({})\n", values.join(", ")));
         }
     }

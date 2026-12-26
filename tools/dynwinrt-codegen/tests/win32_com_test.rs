@@ -335,8 +335,31 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
         RawNativeType::Named { namespace, name, .. }
             if namespace == "Windows.Win32.System.Variant" && name == "VARIANT"
     ));
-    let error = com::generate_com_interface_files(&property_bag, &win32_winmd()).unwrap_err();
-    assert!(error.contains("Automation BYREF/InOut"), "{error}");
+    let bag = com::generate_com_interface_files(&property_bag, &win32_winmd()).unwrap();
+    assert!(
+        bag.js
+            .contains(".addOut(DynCom.variantType()).addNullableIn(")
+    );
+    assert!(
+        bag.dts
+            .contains("pErrorLog: DynWinRtValue | null): DynComVariant")
+    );
+    for drift in 0..5 {
+        let mut changed = property_bag.clone();
+        let read = &mut changed.raw_methods.as_mut().unwrap()[0];
+        match drift {
+            0 => read.params[1].direction = RawParamDirection::Out,
+            1 => read.params[1].typ.pointer_depth = 2,
+            2 => read.params[1].const_attribute = true,
+            3 => read.vtable_index = 7,
+            _ => read.declaring_iid = "00000000-0000-0000-c000-000000000046".into(),
+        }
+        let error = com::generate_com_interface_files(&changed, &win32_winmd()).unwrap_err();
+        assert!(
+            error.contains("requires exact contract evidence"),
+            "{error}"
+        );
+    }
 
     let property_store = com_metadata::parse_com_interface(
         &win32_winmd(),
@@ -3786,8 +3809,9 @@ fn real_owning_counted_arrays_project_natural_inputs_and_outputs() {
         wrapper.1
     );
     assert!(
-        !wrapper.1.contains(".addMethodAt("),
-        "an incomplete dependency must remain an opaque nominal wrapper:\n{}",
+        wrapper.1.contains(".addMethodAt(4, 'Get'")
+            && wrapper.1.contains(".outputsOnSuccess(262149)"),
+        "the complete WMI dependency must provide safe property access and enumeration:\n{}",
         wrapper.1
     );
 }
@@ -7935,12 +7959,12 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
     }
 
     assert_eq!(
-        safe_complete, 5_685,
+        safe_complete, 5_690,
         "safe-complete baseline must not regress"
     );
-    assert_eq!(incomplete_total, 2_244);
-    assert_eq!(non_blocked_incomplete, 1_855);
-    assert_eq!(raw_metadata_complete_x64, 418);
+    assert_eq!(incomplete_total, 2_239);
+    assert_eq!(non_blocked_incomplete, 1_850);
+    assert_eq!(raw_metadata_complete_x64, 413);
     assert_eq!(raw_manual_contract_x64, 1_437);
     assert_eq!(raw_runtime_blocked_x64, 389);
     assert_eq!(

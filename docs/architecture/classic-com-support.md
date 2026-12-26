@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,685 complete safe
-> interface projections out of 7,929 eligible interfaces (71.70%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,690 complete safe
+> interface projections out of 7,929 eligible interfaces (71.76%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,685 / 7,929** complete safe census.
+**5,690 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -716,7 +716,7 @@ The implemented Automation subset now provides:
 - dedicated `EXCEPINFO` output storage with exact BSTR cleanup and one-shot
   deferred-fill handling;
 - dedicated COM-only JavaScript wrappers and range-checked conversions; and
-- fail-closed BYREF/InOut, unknown VARTYPE, and unsupported nested ownership.
+- fail-closed BYREF, unproven InOut, unknown VARTYPE, and unsupported nested ownership.
 
 Complete inherited `IDispatch` now projects from real metadata.
 `GetIDsOfNames` retains its natural shared-count array surface, and `Invoke`
@@ -744,9 +744,22 @@ outputs. Expanding payload tags adds no interfaces. Rejecting the optional
 `InvokeEx.pvarRes` output removes `IDispatchEx`, `IIE70DispatchEx` and
 `IIE80DispatchEx` from complete safe generation, leaving **5,718 / 7,929**
 (delta **-3**). `IWbemContext`, `IXMLDOMDocument`, `ITaskService`
-and `ITaskFolder` are complete. `IWbemClassObject.Get` still has InOut
-metadata and `IRegisteredTask` still fails complete projection; neither is
-promoted by scalar support.
+and `ITaskFolder` are complete. Scalar support alone does not establish
+replacement or output contracts.
+
+The [Automation slot audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#automation-caller-storage-audit)
+distinguishes optional WMI outputs from caller-initialized InOut values.
+`IWbemClassObject` and `IWbemQualifierSet` request every output cell. Their
+`next` calls and `nextMethod` / `next_method` return `[0, ...outputs]` or
+`[0x40005]` (tuples in Python). The COM planner preserves the HRESULT and
+discards owned cells without decoding them on exhaustion or failure. Unknown
+positive statuses are rejected. This plan is outbound only.
+
+`IPropertyBag.Read` and the WIC metadata getters use private, independently
+initialized `VT_EMPTY` cells. They return managed values, not borrowed views
+or replacements for caller objects. Type coercion through a nonempty input
+and arbitrary InOut mutation remain unsupported. A nullable input passes an
+actual null pointer, distinct from a pointer to `VT_EMPTY` or `VT_NULL`.
 
 ### 6. SAFEARRAY
 
@@ -1741,14 +1754,14 @@ evidence of initialized storage. Two WIC direction contracts and four
 DirectShow success-status contracts cover six interfaces including inherited
 declarations. Rejecting unproven indirect interface inputs and counted text
 without storage bounds withdraws 36, bringing the census to 5,688.
-The caller-array audit adds six complete interfaces and withdraws nine
-without a proven initialized range, bringing the census to
-**5,685 / 7,929 = 71.698827%**. The result remains above the
+The Automation caller-storage audit adds five complete interfaces after
+the caller-array audit, bringing the census to
+**5,690 / 7,929 = 71.761887%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,685, or coverage
+if the denominator changes, complete generation drops below 5,690, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot

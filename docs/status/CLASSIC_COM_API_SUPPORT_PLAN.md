@@ -32,16 +32,45 @@ B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 | Result                                               | Interfaces | Percentage |
 | ---------------------------------------------------- | ---------: | ---------: |
 | Externally addressable Classic COM interfaces        |      7,929 |       100% |
-| Complete safe generation                             |      5,685 |     71.70% |
-| Rejected because at least one contract is incomplete |      2,244 |     28.30% |
+| Complete safe generation                             |      5,690 |     71.76% |
+| Rejected because at least one contract is incomplete |      2,239 |     28.24% |
 
 The denominator contains addressable COM interface identities, not flat Win32
 DLL exports. A complete interface means that its full inherited vtable can be
 generated without guessing ABI, layout, count relationships, ownership, or
 cleanup.
 
-The 5,685 figure is semantic codegen coverage, not a claim that every interface
+The 5,690 figure is semantic codegen coverage, not a claim that every interface
 has a dedicated live Windows test or can be activated on every machine.
+
+### Automation caller-storage audit
+
+Five interfaces become complete (5,685 → 5,690), with no withdrawals.
+The table covers every slot after `IUnknown` against SDK 10.0.26100 and
+the pinned WinMD. Ordinary HRESULT failures throw; typed interface outputs
+own a reference when non-null. The generated API always requests the
+documented optional output cells, never caller-provided mutable storage.
+
+| Declaration | Audited slots and contracts |
+| --- | --- |
+| `wbemcli.h` [IWbemClassObject](https://learn.microsoft.com/windows/win32/api/wbemcli/nn-wbemcli-iwbemclassobject) | 3, 11, 12, 14–15, 25: qualifier sets, clone and spawn return owned interfaces. 4: `Get` returns a fresh VARIANT, CIM type and flavor. 5: `Put` borrows a VARIANT or passes NULL; specify a nonzero CIM type only to create a null class property, never for an instance. 6: `Delete` preserves `WBEM_S_RESET_TO_DEFAULT`. 7: `GetNames` returns an owned BSTR SAFEARRAY; truth filters require a qualifier name and identity also requires a value. 8–10 and 22–24: begin/next/end for properties and methods. 13, 17, 26: text and origins receive owned BSTRs. 16 and 18 preserve comparison and ancestry success codes. 19–21: get both signature cells (possibly null), borrow nullable signatures for put, delete by name. |
+| `wbemcli.h` [IWbemQualifierSet](https://learn.microsoft.com/windows/win32/api/wbemcli/nn-wbemcli-iwbemqualifierset) | 3–6: get a fresh VARIANT and flavor, put a required borrowed value, delete by name, get owned BSTR SAFEARRAY. 7–9: begin/next/end with owned name, VARIANT and flavor. |
+| `oaidl.h` [IPropertyBag](https://learn.microsoft.com/windows/win32/api/oaidl/nf-oaidl-ipropertybag-read) | 3: request the native type using an initialized `VT_EMPTY` VARIANT and nullable `IErrorLog`. 4: write a required borrowed VARIANT. Both require the property name. |
+| `wincodecsdk.h` [IWICMetadataReader](https://learn.microsoft.com/windows/win32/api/wincodecsdk/nn-wincodecsdk-iwicmetadatareader) and [IWICMetadataWriter](https://learn.microsoft.com/windows/win32/api/wincodecsdk/nn-wincodecsdk-iwicmetadatawriter) | 3–5 and 8: format GUID, owned handler, count, owned enumerator. 6–7: independent empty PROPVARIANT cells for schema/id/value by index or value by key. 9–12: set/remove by key or index. Schema inputs are nullable, key and value inputs required and borrowed. Writer inherits the reader's exact slots. |
+
+Only `S_OK` publishes a WMI enumeration item. `WBEM_S_NO_MORE_DATA`
+returns just the status. `SysFreeString`, `VariantClear`, `PropVariantClear`,
+`SafeArrayDestroy` and `Release` follow the slot, including rollback.
+`IWbemLocator::ConnectServer` now accepts null credentials, locale, authority
+and context. Set proxy impersonation only on a trusted service connection.
+
+`IWbemObjectAccess` stays incomplete: slots 28–29 require byte-count and
+initialized-range evidence. The inherited `IDispatch` plan cannot describe
+`IDispatchEx::InvokeEx` result/exception validity, and `GetNextDispID`
+needs `S_FALSE` handling. Unverified derived interfaces do not inherit a
+complete-interface audit.
+
+### Caller-array audit
 
 The caller-array audit adds **6** complete projections and withdraws **9**
 (5,688 → 5,685). The following checks cover all inherited and declared slots
@@ -404,21 +433,21 @@ interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 Stage 1 of the
 [Classic COM contract evidence registry](../architecture/classic-com-contract-evidence-registry.md)
-classifies all 5,685 safe-complete interfaces exactly once:
+classifies all 5,690 safe-complete interfaces exactly once:
 
 | Evidence class | Interfaces |
 | --- | ---: |
-| `standard_derived` | 5,306 |
-| `exact_registry_dependent` | 379 |
+| `standard_derived` | 5,305 |
+| `exact_registry_dependent` | 385 |
 
-The registry declares 547 selector-specific entries; all 547 match pinned
-metadata, 446 distinct entries are consumed by complete safe plans, which contain 719
-entry/interface plus 439 family/interface dependencies. They also consume
-5,958 metadata-attribute and 26,071 universal COM-rule dependency sets.
-Entry/interface dependencies by kind are SAFEARRAY 263, enumerator-next 76,
-borrowed-handle 54, ownership 183, parameter-direction 48, bounded-two-call 16,
-counted-buffer 23, conditional-output 10, flag-selected-buffer 3, null-input 4,
-semantic-HRESULT 16, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
+The registry declares 568 selector-specific entries; all 568 match pinned
+metadata, 469 distinct entries are consumed by complete safe plans, which contain 744
+entry/interface plus 451 family/interface dependencies. They also consume
+5,963 metadata-attribute and 26,096 universal COM-rule dependency sets.
+Entry/interface dependencies by kind are SAFEARRAY 265, enumerator-next 76,
+borrowed-handle 54, ownership 183, parameter-direction 58, bounded-two-call 16,
+counted-buffer 23, conditional-output 10, flag-selected-buffer 3, null-input 11,
+semantic-HRESULT 22, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
 per-family rollups, and per-interface entry IDs are retained in the summary
 and interface CSV.
 These are dependency counts, not net contribution; no ablation claim is made.
@@ -479,14 +508,14 @@ allocator, or ownership declaration can corrupt memory or crash the process.
 For `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview
 (`Windows.Win32.winmd` SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`),
-the safe census is 5,685 of 7,929 interfaces. The separate outbound raw census
-classifies the 2,244 safe-incomplete interfaces as:
+the safe census is 5,690 of 7,929 interfaces. The separate outbound raw census
+classifies the 2,239 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               418 |           1,437 |             389 |
-| i686   |               417 |           1,414 |             413 |
-| ARM64  |               418 |           1,437 |             389 |
+| x64    |               413 |           1,437 |             389 |
+| i686   |               412 |           1,414 |             413 |
+| ARM64  |               413 |           1,437 |             389 |
 
 Including safe-complete interfaces, x64 and ARM64 have 6,103
 metadata-complete, 1,437 manual, and 389 blocked interfaces. i686 has 6,102
@@ -515,7 +544,7 @@ External pointer/callback requirements affect 1,089 x64/ARM64 interfaces and
 1,090 i686 interfaces; 6,804 require external acquisition and all 7,929 retain
 the current-apartment rule.
 
-For all 5,685 safe-complete interfaces, cleanup is derived from the validated
+For all 5,690 safe-complete interfaces, cleanup is derived from the validated
 projected result conversions rather than the raw analyzer. Pure values,
 borrowed handles, caller buffers, and plain arrays are `none_required`.
 Managed COM/dynamic-IID adoption, BSTR, HSTRING, CoTaskMem, VARIANT,
@@ -580,7 +609,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,685 / 7,929`).
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,690 / 7,929`).
 - Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
 - Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
@@ -600,7 +629,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
 > metadata for both JavaScript/TypeScript and Python. With Win32Metadata
-> 71.0.14-preview, 5,685 of 7,929 addressable COM interfaces pass complete safe
+> 71.0.14-preview, 5,690 of 7,929 addressable COM interfaces pass complete safe
 > generation. Safe symbols never fall back to an unsafe implementation;
 > ordinary generation may instead emit an explicitly named `*Unsafe` outbound
 > companion under `generated/com/unsafe/` with required explicit ownership,

@@ -3,15 +3,15 @@
 
 import assert from 'node:assert/strict';
 import { watchDiagnostics } from '../runtime_diagnostics.cjs';
-import { enterComApartment, projectAs } from '../../../../bindings/js/dist/com.js';
+import { enterComApartment, projectAs, setProxyImpersonation } from '../../../../bindings/js/dist/com.js';
 import * as runtime from '../../../../bindings/js/dist/com-unsafe.js';
-import { connectLocal, firstRow, interfaceOutput, own } from '../../../../samples/js/com/com-helpers.mjs';
+import { interfaceOutput, own } from '../../../../samples/js/com/com-helpers.mjs';
 import {
-  CLSID_WbemContext, CLSID_WbemLocator, IUIAutomationCondition, IUIAutomationElement,
-  IEnumWbemClassObject, IWbemContext, IWbemServices, TreeScope, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
+  CLSID_WbemLocator, IUIAutomationCondition, IUIAutomationElement,
+  IEnumWbemClassObject, IWbemClassObject, IWbemServices, TreeScope, WbemContext, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
 } from '../../e2e_generated/com/automation/com/index.mjs';
 import {
-  IClientSecurityUnsafe, IUIAutomationUnsafe,
+  IUIAutomationUnsafe,
 } from '../../e2e_generated/com/automation/com/unsafe/index.mjs';
 
 function inspectDesktop() {
@@ -43,18 +43,42 @@ function inspectDesktop() {
 function queryOperatingSystem() {
   assert.equal(CLSID_WbemLocator.toLowerCase(), '4590f811-1d3a-11d0-891f-00aa004b2e24');
   using locator = new WbemLocator();
-  using services = connectLocal(runtime, locator, IWbemServices, IClientSecurityUnsafe);
   using scope = new DisposableStack();
-  const context = own(scope, runtime.DynCom.coCreateInstance(CLSID_WbemContext, IWbemContext.IID));
+  const connection = own(scope, locator.connectServer('ROOT\\CIMV2', null, null, null, 0, null, null));
+  setProxyImpersonation(connection);
+  using services = projectAs(connection, IWbemServices);
+  using context = new WbemContext();
   const flags = Flags.WBEM_FLAG_FORWARD_ONLY | Flags.WBEM_FLAG_RETURN_IMMEDIATELY;
-  const query = 'SELECT Caption, BuildNumber FROM Win32_OperatingSystem';
-  const result = own(scope, services.execQuery('WQL', query, flags, context));
+  const query = 'SELECT Caption, Version FROM Win32_OperatingSystem';
+  const result = own(scope, services.execQuery('WQL', query, flags, own(scope, context.clone())));
   using rows = projectAs(result, IEnumWbemClassObject);
-  const text = firstRow(runtime, rows);
+  const [status, items] = rows.next(5000, 1);
+  using row = items[0];
+  assert.equal(status, 0);
+  assert.ok(row instanceof IWbemClassObject);
+  using caption = row.get('Caption', 0)[0];
+  using version = row.get('Version', 0)[0];
+  assert.match(caption.toStringValue(), /\S/);
+  assert.match(version.toStringValue(), /^\d+\.\d+/);
+  const properties = new Map();
+  row.beginEnumeration(0);
+  try {
+    for (;;) {
+      const entry = row.next(0);
+      if (entry[0] === 0x40005) {
+        assert.deepEqual(entry, [0x40005]);
+        break;
+      }
+      using value = entry[2];
+      assert.equal(entry[0], 0);
+      if (entry[1] === 'Caption' || entry[1] === 'Version') properties.set(entry[1], value.toStringValue());
+    }
+  } finally {
+    row.endEnumeration();
+  }
+  assert.equal(properties.get('Caption'), caption.toStringValue());
+  assert.equal(properties.get('Version'), version.toStringValue());
   assert.deepEqual(rows.next(5000, 2), [1, []]);
-  assert.match(text, /instance of Win32_OperatingSystem/i);
-  assert.match(text, /Caption\s*=\s*"[^"]+"/i);
-  assert.match(text, /BuildNumber\s*=\s*"\d+"/i);
   console.log('WMI operating system row OK');
 }
 

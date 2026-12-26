@@ -434,17 +434,15 @@ pub(super) fn wrap_param_arg_py(param: &ProjectedComParam, variable: &str) -> St
             ),
         },
         ComType::Bstr => format!("DynComValue.from_bstr({variable})"),
-        ComType::AudioFormat => {
+        ComType::AudioFormat | ComType::Variant | ComType::PropVariant => {
             format!("(DynComValue.null_value() if {variable} is None else {wrapped})")
         }
         ComType::HString
         | ComType::ExactNullPointer
         | ComType::NativePod { .. }
         | ComType::NativeUnionPointer { .. }
-        | ComType::Variant
         | ComType::VariantByValue
         | ComType::SafeArray { .. }
-        | ComType::PropVariant
         | ComType::DispatchParams
         | ComType::ExcepInfo
         | ComType::StatStg

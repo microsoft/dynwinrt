@@ -495,7 +495,7 @@ locations, including:
 - exact fail-closed hazards such as `GetPrivateData`.
 
 Any further migration or promotion is complete only when generated safe snapshots, the
-5,685/7,929 safe census, generated unsafe manifests, and all live tests agree
+5,690/7,929 safe census, generated unsafe manifests, and all live tests agree
 with the exact evidence dependencies.
 
 ## User contracts
@@ -595,15 +595,22 @@ The safe-complete evidence census is:
 
 | Evidence class | Safe interfaces |
 | --- | ---: |
-| `standard_derived` | 5,306 |
-| `exact_registry_dependent` | 379 |
-| **Total** | **5,685** |
+| `standard_derived` | 5,305 |
+| `exact_registry_dependent` | 385 |
+| **Total** | **5,690** |
 
-The registry contains **547 declared entries**, all 547 match the pinned
-metadata, and 446 distinct entries are consumed by complete safe plans. These plans have
-719 entry/interface dependencies and 439 family/interface dependencies.
-Per-interface dependency-set totals also include 5,958 metadata-attribute
-dependencies and 26,071 COM-standard-rule dependencies.
+The registry contains **568 declared entries**, all 568 match the pinned
+metadata, and 469 distinct entries are consumed by complete safe plans. These plans have
+744 entry/interface dependencies and 451 family/interface dependencies.
+Per-interface dependency-set totals also include 5,963 metadata-attribute
+dependencies and 26,096 COM-standard-rule dependencies.
+
+The [Automation selectors](../../tools/dynwinrt-codegen/src/com_automation_contracts.rs)
+pin 21 declarations. The [slot audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#automation-caller-storage-audit)
+distinguishes pure WMI outputs from initialized `VT_EMPTY` storage and
+records the successful statuses that publish outputs. The five newly complete
+interfaces also consume two existing SAFEARRAY entries. `IWbemLocator` was
+already complete and now consumes exact evidence for nullable inputs.
 
 Six exact counted-buffer selectors prove the initialized range for five
 Direct2D copy slots and `IWICPalette::GetColors`. The latter links a separate
@@ -631,16 +638,16 @@ normal methods; they do not supply missing ABI, ownership, or lifetime facts.
 | Exact contract kind | Safe-interface dependencies |
 | --- | ---: |
 | `ownership` | 183 |
-| `parameter-direction` | 48 |
+| `parameter-direction` | 58 |
 | `bounded-two-call` | 16 |
 | `conditional-output` | 10 |
 | `flag-selected-buffer` | 3 |
-| `null-input` | 4 |
-| `safearray` | 263 |
+| `null-input` | 11 |
+| `safearray` | 265 |
 | `enumerator-next` | 76 |
 | `borrowed-handle` | 54 |
 | `counted-buffer` | 23 |
-| `semantic-hresult` | 16 |
+| `semantic-hresult` | 22 |
 | `compound-dispatch` | 1 |
 | `borrowed-storage` | 15 |
 | `contextual-effect` | 7 |
@@ -649,17 +656,17 @@ Family rollups deliberately count each interface once per family:
 
 | Exact family ID | Registered entries | Safe-used entries | Family/interface dependencies |
 | --- | ---: | ---: | ---: |
-| `automation.safearray.v1` | 209 | 181 | 121 |
+| `automation.safearray.v1` | 209 | 183 | 123 |
 | `windows.borrowed-hwnd-output.v1` | 22 | 18 | 45 |
 | `com.enumerator-next-exception.v1` | 75 | 75 | 76 |
 | `com.sequential-stream-buffer.v1` | 2 | 2 | 7 |
 | `buffers.counted-buffer.v1` | 9 | 8 | 7 |
 | `buffers.bounded-two-call.v1` | 2 | 2 | 16 |
 | `com.ownership.v1` | 169 | 118 | 124 |
-| `com.parameter-direction.v1` | 5 | 5 | 18 |
+| `com.parameter-direction.v1` | 13 | 13 | 23 |
 | `com.reserved-null-input.v1` | 2 | 2 | 1 |
-| `com.nullable-input.v1` | 2 | 2 | 2 |
-| `com.semantic-hresult.v1` | 7 | 7 | 7 |
+| `com.nullable-input.v1` | 9 | 9 | 5 |
+| `com.semantic-hresult.v1` | 13 | 13 | 9 |
 | `automation.idispatch-invoke.v1` | 1 | 1 | 1 |
 | `graphics.private-data-hazard.v1` | 7 | 0 | 0 |
 | `shell.flag-selected-string.v1` | 1 | 1 | 3 |
@@ -683,17 +690,17 @@ Universal rule dependencies are:
 
 | COM standard rule ID | Safe-interface dependencies |
 | --- | ---: |
-| `com.activation.output-plus-one.v1` | 976 |
-| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,223 |
+| `com.activation.output-plus-one.v1` | 977 |
+| `com.automation.bstr-output-owned-sysfreestring.v1` | 1,225 |
 | `com.automation.bstr-replacement.v1` | 99 |
 | `com.enumerator-next.generic.v1` | 18 |
 | `com.handle.borrowed-no-cleanup.v1` | 45 |
-| `com.hresult.failure.v1` | 5,565 |
-| `com.interface.input-borrow.v1` | 1,878 |
-| `com.interface.typed-output-plus-one.v1` | 3,467 |
-| `com.iunknown.identity-refcount.v1` | 5,685 |
-| `com.query-interface.output-plus-one.v1` | 5,685 |
-| `com.standard-cleanup.matching-allocator.v1` | 1,430 |
+| `com.hresult.failure.v1` | 5,570 |
+| `com.interface.input-borrow.v1` | 1,880 |
+| `com.interface.typed-output-plus-one.v1` | 3,470 |
+| `com.iunknown.identity-refcount.v1` | 5,690 |
+| `com.query-interface.output-plus-one.v1` | 5,690 |
+| `com.standard-cleanup.matching-allocator.v1` | 1,432 |
 
 These are dependency counts: an inherited contract can be consumed by several
 interfaces, and one interface can consume several IDs or kinds. They are not

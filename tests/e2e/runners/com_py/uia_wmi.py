@@ -11,16 +11,16 @@ from _helpers import setup_generated_imports
 
 setup_generated_imports()
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "samples" / "python" / "com"))
-from com_helpers import connect_local, first_row, interface_output
+from com_helpers import interface_output
 from dynwinrt import get_runtime_diagnostics
-from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, project_as
+from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, project_as, set_proxy_impersonation
 from dynwinrt.com.abi import co_create_instance
 from com import (
-    IEnumWbemClassObject, IUIAutomationCondition, IUIAutomationElement, IWbemServices, TreeScope,
+    IEnumWbemClassObject, IUIAutomationCondition, IUIAutomationElement, IWbemClassObject, IWbemServices, TreeScope,
     WbemContext, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
 )
 from com.unsafe import (
-    IClientSecurityUnsafe, IUIAutomationUnsafe,
+    IUIAutomationUnsafe,
 )
 
 
@@ -52,19 +52,43 @@ def inspect_desktop() -> None:
 def query_operating_system() -> None:
     assert WbemLocator.CLSID.to_string().lower() == "4590f811-1d3a-11d0-891f-00aa004b2e24"
     flags = Flags.WBEM_FLAG_FORWARD_ONLY | Flags.WBEM_FLAG_RETURN_IMMEDIATELY
-    query = "SELECT Caption, BuildNumber FROM Win32_OperatingSystem"
+    query = "SELECT Caption, Version FROM Win32_OperatingSystem"
     with (
         WbemLocator() as locator,
-        connect_local(locator, IWbemServices, IClientSecurityUnsafe) as services,
+        locator.connect_server(r"ROOT\CIMV2", None, None, None, 0, None, None) as connection,
+    ):
+        set_proxy_impersonation(connection)
+        query_properties(connection, query, flags)
+
+
+def query_properties(connection, query, flags):
+    with (
+        project_as(connection, IWbemServices) as services,
         WbemContext() as context,
         services.exec_query("WQL", query, flags, context) as result,
         project_as(result, IEnumWbemClassObject) as rows,
     ):
-        text = first_row(rows)
+        status, items = rows.next(5000, 1)
+        with items[0] as row, row.get("Caption", 0)[0] as caption, row.get("Version", 0)[0] as version:
+            assert status == 0 and isinstance(row, IWbemClassObject)
+            assert caption.to_py().strip()
+            assert re.match(r"^\d+\.\d+", version.to_py())
+            properties = {}
+            row.begin_enumeration(0)
+            try:
+                while True:
+                    entry = row.next(0)
+                    if entry[0] == 0x40005:
+                        assert entry == (0x40005,)
+                        break
+                    with entry[2] as value:
+                        assert entry[0] == 0
+                        if entry[1] in ("Caption", "Version"):
+                            properties[entry[1]] = value.to_py()
+            finally:
+                row.end_enumeration()
+            assert properties == {"Caption": caption.to_py(), "Version": version.to_py()}
         assert rows.next(5000, 2) == (1, [])
-        assert re.search(r"instance of Win32_OperatingSystem", text, re.I)
-        assert re.search(r'Caption\s*=\s*"[^"]+"', text, re.I)
-        assert re.search(r'BuildNumber\s*=\s*"\d+"', text, re.I)
         print("WMI operating system row OK")
 
 
