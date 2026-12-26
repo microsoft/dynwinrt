@@ -346,8 +346,11 @@ if ("com" -in $Lang -or "win32" -in $Lang) {
 $uiaWmiClasses = @(
     # CUIAutomation has no projected default interface. Activate it by CLSID.
     "Windows.Win32.UI.Accessibility.IUIAutomation",
+    "Windows.Win32.UI.Accessibility.IUIAutomation6",
     "Windows.Win32.UI.Accessibility.IUIAutomationElement",
     "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
+    "Windows.Win32.UI.Accessibility.IUIAutomationAndCondition",
+    "Windows.Win32.UI.Accessibility.IUIAutomationOrCondition",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",
     "Windows.Win32.System.Wmi.IWbemLocator",
@@ -364,7 +367,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.UI.Shell `
-        --class-name "TaskbarList,IShellLinkW,IDataTransferManagerInterop,FileOperation,FileOpenDialog,IFileDialogEvents" `
+        --class-name "TaskbarList,IShellLinkW,IShellItem2,IDataTransferManagerInterop,FileOperation,FileOpenDialog,IFileDialogEvents" `
         --output $comShellDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Shell generation failed"; exit 1 }
@@ -544,9 +547,10 @@ $win32Namespaces = @(
 )
 $win32Classes = $win32Namespaces | ForEach-Object { "$_.Apis" }
 
-# The ROT runners need only CreateItemMoniker from the flat COM exports.
+# The COM runners acquire monikers and Shell items through generated Win32 factories.
+$comFactoryClasses = @("Windows.Win32.System.Com.Apis", "Windows.Win32.UI.Shell.Apis")
 if ("win32" -in $Lang -or "com" -in $Lang) {
-    $jsClasses = if ("win32" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
+    $jsClasses = if ("win32" -in $Lang) { $win32Classes } else { $comFactoryClasses }
     Write-Host "`n--- Generate contract-driven flat Win32 (JS) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -557,7 +561,7 @@ if ("win32" -in $Lang -or "com" -in $Lang) {
 }
 
 if ("win32-py" -in $Lang -or "com-py" -in $Lang) {
-    $pyClasses = if ("win32-py" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
+    $pyClasses = if ("win32-py" -in $Lang) { $win32Classes } else { $comFactoryClasses }
     Write-Host "`n--- Generate contract-driven flat Win32 (Python) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -649,6 +653,14 @@ if ("com" -in $Lang) {
         Write-Error "Safe generated JS COM files must import /com or /com/abi and never /com/unsafe"
         exit 1
     }
+
+    Write-Host "`n--- Classic COM TypeScript static type check ---" -ForegroundColor Yellow
+    $comTypecheck = Invoke-StrictTypeScriptTypecheck `
+        -Root $root `
+        -WorkingDir $e2eDir `
+        -ConfigFileName "tsconfig.com.json" `
+        -Include @("../typecheck/ts_com_generated_api.ts")
+    if (-not $comTypecheck.Ok) { Write-Error $comTypecheck.Error; exit 1 }
 
     Write-Host "`n--- Classic COM E2E ---" -ForegroundColor Yellow
     $comRunners = @(

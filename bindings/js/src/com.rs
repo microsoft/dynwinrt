@@ -8540,6 +8540,11 @@ impl DynCom {
     descriptor: String,
   ) -> napi::Result<Vec<DynComNativeStruct>> {
     let layout = native_struct_layout(&descriptor)?;
+    value
+      .inspect_com_buffer("Value is not an owned COM array result", |buffer| {
+        buffer.validate_native_array_layout(&layout)
+      })?
+      .map_err(|error| com_error_in(env, error))?;
     Ok(
       take_array_bytes(Some(env), value, layout.size())?
         .chunks_exact(layout.size())

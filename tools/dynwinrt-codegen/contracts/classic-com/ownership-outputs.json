@@ -2,6 +2,70 @@
   "schemaVersion": 2,
   "contracts": [
     {
+      "entryId": "com.ownership.entry.windows-win32-ui-shell.ishellitem2.7e9fb0d3919f4307ab2e9b1860310c93.getstring.slot-17.param-1-ppsz.v1",
+      "familyId": "com.ownership.v1",
+      "kind": "ownership",
+      "reason": "IShellItem2::GetString returns an allocated LPWSTR through ppsz; the COM out-parameter rule requires CoTaskMemFree.",
+      "selector": {
+        "interface": {
+          "namespace": "Windows.Win32.UI.Shell",
+          "name": "IShellItem2",
+          "iid": "7e9fb0d3-919f-4307-ab2e-9b1860310c93"
+        },
+        "declaringIid": "7e9fb0d3-919f-4307-ab2e-9b1860310c93",
+        "method": "GetString",
+        "absoluteSlot": 17,
+        "parameterCount": 2,
+        "parameters": [
+          {
+            "index": 0,
+            "name": "key",
+            "nativeType": "Windows.Win32.Foundation.PROPERTYKEY",
+            "pointerDepth": 1,
+            "direction": "in",
+            "optional": false,
+            "constness": "mutable",
+            "constAttribute": true
+          },
+          {
+            "index": 1,
+            "name": "ppsz",
+            "nativeType": "Windows.Win32.Foundation.PWSTR",
+            "pointerDepth": 1,
+            "direction": "out",
+            "optional": false,
+            "constness": "mutable",
+            "constAttribute": false
+          }
+        ],
+        "sourceFingerprint": "613A39542589F4D81781AB31C5A6F8F6714642D3824BD95A4183078431594706"
+      },
+      "contract": {
+        "parameterIndex": 1,
+        "ownership": "cotaskmem-owned",
+        "cleanup": "CoTaskMemFree"
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellitem2-getstring",
+          "file": null
+        },
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/com/memory-management-rules",
+          "file": null
+        }
+      ],
+      "validatedMetadata": [
+        {
+          "package": "Microsoft.Windows.SDK.Win32Metadata",
+          "version": "71.0.14-preview",
+          "sha256": "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D"
+        }
+      ]
+    },
+    {
       "entryId": "com.ownership.entry.windows-win32-media-audio.immdevice.d666063f15874e4381f1b948e807363f.getid.slot-5.param-0-ppstrid.v1",
       "familyId": "com.ownership.v1",
       "kind": "ownership",

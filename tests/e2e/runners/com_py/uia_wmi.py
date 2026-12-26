@@ -3,34 +3,35 @@
 
 """Live desktop UI Automation and local WMI query."""
 
-from pathlib import Path
+from contextlib import ExitStack
+import json
 import re
-import sys
 
 from _helpers import setup_generated_imports
 
 setup_generated_imports()
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "samples" / "python" / "com"))
-from com_helpers import interface_output
 from dynwinrt import get_runtime_diagnostics
-from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, project_as, set_proxy_impersonation
-from dynwinrt.com.abi import co_create_instance
+from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, DynComSafeArray, project_as, set_proxy_impersonation
+from dynwinrt.com.abi import DynComType, co_create_instance
 from com import (
-    IEnumWbemClassObject, IUIAutomationCondition, IUIAutomationElement, IWbemClassObject, IWbemServices, TreeScope,
+    IEnumWbemClassObject, IUIAutomation, IUIAutomationAndCondition, IUIAutomationCondition, IUIAutomationElement,
+    IWbemClassObject, IWbemServices, RECT, TreeScope,
     WbemContext, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
-)
-from com.unsafe import (
-    IUIAutomationUnsafe,
 )
 
 
 def inspect_desktop() -> None:
+    # Force separate parses of RECT at registration and extraction in this isolated process.
+    layout = {"size": 4, "alignment": 4, "fields": [{"name": "x", "offset": 0, "count": 1, "type": {"kind": "i32"}}]}
+    for i in range(4096):
+        DynComType.native_struct(json.dumps({"name": f"Test.Pod{i}", "x86": layout, "x64": layout, "arm64": layout}))
     clsid = "ff48dba4-60ef-4201-aa87-54103eef594e"
     with (
-        co_create_instance(clsid, IUIAutomationUnsafe.IID) as native,
-        IUIAutomationUnsafe.from_value(native) as automation,
-        interface_output(automation.get_root_element, IUIAutomationElement.IID) as root_value,
+        co_create_instance(clsid, IUIAutomation.IID) as native,
+        project_as(native, IUIAutomation) as automation,
+        automation.get_root_element() as root_value,
         project_as(root_value, IUIAutomationElement) as root,
+        ExitStack() as owners,
     ):
         assert root.get_current_name().strip()
         assert root.get_current_class_name().strip()
@@ -40,12 +41,29 @@ def inspect_desktop() -> None:
         assert root.get_current_native_window_handle()
         assert root.get_current_process_id() > 0
         with (
-            interface_output(automation.create_true_condition, IUIAutomationCondition.IID) as condition,
-            root.find_first(TreeScope.TreeScope_Children, condition) as result,
+            automation.create_true_condition() as condition,
+            automation.create_and_condition(condition, condition) as combined,
+            project_as(combined, IUIAutomationAndCondition) as conjunction,
         ):
-            if not result.is_null():
-                with project_as(result, IUIAutomationElement) as child:
-                    assert child.get_current_control_type() > 0
+            children = [owners.enter_context(child) for child in conjunction.get_children_as_native_array()]
+            with root.find_first(TreeScope.TreeScope_Children, combined) as result:
+                if not result.is_null():
+                    with project_as(result, IUIAutomationElement) as element:
+                        assert element.get_current_control_type() > 0
+        # Each returned reference must remain usable after releasing the parent and its inputs.
+        assert len(children) == 2
+        for child in children:
+            assert isinstance(child, IUIAutomationCondition)
+            with project_as(child, IUIAutomationCondition) as view:
+                assert isinstance(view, IUIAutomationCondition)
+        with DynComSafeArray.from_i32([-7, 0, 42]) as ints:
+            assert automation.int_safe_array_to_native_array(ints) == [-7, 0, 42]
+        with DynComSafeArray.from_f64([0, 0, 30, 40, 0, 0, 50, 60]) as coords:
+            rects = [owners.enter_context(rect) for rect in automation.safe_array_to_rect_native_array(coords)]
+            assert all(isinstance(rect, RECT) for rect in rects)
+            assert [(r.left, r.top, r.right, r.bottom) for r in rects] == [(0, 0, 30, 40), (0, 0, 50, 60)]
+            with automation.rect_to_variant(rects[0]) as variant, automation.variant_to_rect(variant) as copy:
+                assert (copy.left, copy.top, copy.right, copy.bottom) == (0, 0, 30, 40)
         print(f"UI Automation desktop OK (control type {control_type})")
 
 
@@ -93,8 +111,9 @@ def query_properties(connection, query, flags):
 
 
 with ComApartment(COINIT_MULTITHREADED):
-    inspect_desktop()
     before = get_runtime_diagnostics().com
+    inspect_desktop()
+    assert get_runtime_diagnostics().com == before
     try:
         query_operating_system()
     except OSError as error:

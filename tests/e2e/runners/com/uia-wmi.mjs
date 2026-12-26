@@ -3,24 +3,25 @@
 
 import assert from 'node:assert/strict';
 import { watchDiagnostics } from '../runtime_diagnostics.cjs';
-import { enterComApartment, projectAs, setProxyImpersonation } from '../../../../bindings/js/dist/com.js';
-import * as runtime from '../../../../bindings/js/dist/com-unsafe.js';
-import { interfaceOutput, own } from '../../../../samples/js/com/com-helpers.mjs';
+import { DynComSafeArray, enterComApartment, projectAs, setProxyImpersonation } from '../../../../bindings/js/dist/com.js';
+import { DynCom } from '../../../../bindings/js/dist/com-abi.js';
+import { own } from '../../../../samples/js/com/com-helpers.mjs';
 import {
-  CLSID_WbemLocator, IUIAutomationCondition, IUIAutomationElement,
+  CLSID_WbemLocator, IUIAutomation, IUIAutomationAndCondition, IUIAutomationCondition, IUIAutomationElement, RECT,
   IEnumWbemClassObject, IWbemClassObject, IWbemServices, TreeScope, WbemContext, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
 } from '../../e2e_generated/com/automation/com/index.mjs';
-import {
-  IUIAutomationUnsafe,
-} from '../../e2e_generated/com/automation/com/unsafe/index.mjs';
 
 function inspectDesktop() {
+  // Force separate parses of RECT at registration and extraction in this isolated process.
+  const layout = { size: 4, alignment: 4, fields: [{ name: 'x', offset: 0, count: 1, type: { kind: 'i32' } }] };
+  for (let i = 0; i < 4096; ++i) {
+    DynCom.nativeStructType(JSON.stringify({ name: `Test.Pod${i}`, x86: layout, x64: layout, arm64: layout }));
+  }
   const clsid = 'ff48dba4-60ef-4201-aa87-54103eef594e';
   using scope = new DisposableStack();
-  const native = own(scope, runtime.DynCom.coCreateInstance(clsid, IUIAutomationUnsafe.iid));
-  using automation = IUIAutomationUnsafe.from(native);
-  const rootValue = own(scope, interfaceOutput(runtime, slot => automation.getRootElement(slot), IUIAutomationElement.IID));
-  using root = projectAs(rootValue, IUIAutomationElement);
+  const native = own(scope, DynCom.coCreateInstance(clsid, IUIAutomation.IID));
+  using automation = projectAs(native, IUIAutomation);
+  using root = projectAs(own(scope, automation.getRootElement()), IUIAutomationElement);
   assert.match(root.get_CurrentName(), /\S/);
   assert.match(root.get_CurrentClassName(), /\S/);
   // The desktop provider can expose a Window or a Pane (e.g. Windows 11).
@@ -31,12 +32,34 @@ function inspectDesktop() {
   assert.notEqual(hwnd, 0n);
   assert.ok(root.get_CurrentProcessId() > 0);
 
-  const condition = own(scope, interfaceOutput(runtime, slot => automation.createTrueCondition(slot), IUIAutomationCondition.IID));
-  const result = own(scope, root.findFirst(TreeScope.TreeScope_Children, condition));
-  if (!result.isNull()) {
-    using child = projectAs(result, IUIAutomationElement);
-    assert.ok(child.get_CurrentControlType() > 0);
+  let children;
+  {
+    using inputs = new DisposableStack();
+    const condition = own(inputs, automation.createTrueCondition());
+    const combined = own(inputs, automation.createAndCondition(condition, condition));
+    using filter = projectAs(combined, IUIAutomationAndCondition);
+    children = filter.getChildrenAsNativeArray().map(child => scope.use(child));
+    const result = own(inputs, root.findFirst(TreeScope.TreeScope_Children, combined));
+    if (!result.isNull()) {
+      using child = projectAs(result, IUIAutomationElement);
+      assert.ok(child.get_CurrentControlType() > 0);
+    }
   }
+  // Each returned reference must remain usable after releasing the parent and its inputs.
+  assert.equal(children.length, 2);
+  for (const child of children) {
+    assert.ok(child instanceof IUIAutomationCondition);
+    using view = projectAs(child, IUIAutomationCondition);
+  }
+  using ints = DynComSafeArray.i32([-7, 0, 42]);
+  assert.deepEqual(automation.intSafeArrayToNativeArray(ints), [-7, 0, 42]);
+  using coords = DynComSafeArray.f64([0, 0, 30, 40, 0, 0, 50, 60]);
+  const rects = automation.safeArrayToRectNativeArray(coords).map(rect => scope.use(rect));
+  assert.ok(rects.every(rect => rect instanceof RECT));
+  assert.deepEqual(rects.map(r => [r.left, r.top, r.right, r.bottom]), [[0, 0, 30, 40], [0, 0, 50, 60]]);
+  using variant = automation.rectToVariant(rects[0]);
+  using copy = automation.variantToRect(variant);
+  assert.deepEqual([copy.left, copy.top, copy.right, copy.bottom], [0, 0, 30, 40]);
   console.log(`UI Automation desktop OK (control type ${type})`);
 }
 
