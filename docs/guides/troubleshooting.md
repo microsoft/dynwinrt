@@ -407,14 +407,14 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
   - **Node SEA:** Place `dynwinrt.win32-<arch>-msvc.node` beside the `.exe`,
     not in the working directory or embedded assets. Match `process.arch` and
     bundle the runtime JavaScript into each Worker (see
-    [Node Single Executable Applications](../../bindings/js/README.md#node-single-executable-applications-sea)).
+    [Node Single Executable Applications](node/runtime-reference.md#node-single-executable-applications-sea)).
   - **Electron / JS bundlers:** Unpack native binaries via
     `asarUnpack: ["**/*.node", "**/_native/**/*.dll"]` and externalize
     `/^@microsoft\/dynwinrt(?:\/.*)?$/` (see
-    [Electron ASAR and bundler compatibility](../../bindings/js/README.md#electron-asar-and-bundler-compatibility)).
+    [Electron ASAR and bundler compatibility](node/runtime-reference.md#electron-asar-and-bundler-compatibility)).
   - **PyInstaller:** Use the built-in `pyinstaller40` hook entry points shipped
     with `dynwinrt` and generated Python packages (see
-    [PyInstaller and frozen applications](../../bindings/py/README.md#pyinstaller-and-frozen-applications)).
+    [PyInstaller and frozen applications](python/runtime-reference.md#pyinstaller-and-frozen-applications)).
 
 ---
 
@@ -495,7 +495,7 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
 
 - [Flat Win32 JavaScript samples](../../samples/js/win32/README.md)
 - [Flat Win32 and Classic COM Python sample](../../samples/python/win32/README.md)
-- [JavaScript runtime guide](../../bindings/js/README.md)
-- [Python runtime guide](../../bindings/py/README.md)
+- [JavaScript runtime guide](node/runtime-reference.md)
+- [Python runtime guide](python/runtime-reference.md)
 - [Classic COM usage guide](windows/classic-com-usage.md)
 - [Flat Win32 contract architecture](../architecture/flat-win32-contracts.md)

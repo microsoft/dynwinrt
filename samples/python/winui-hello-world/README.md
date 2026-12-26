@@ -48,7 +48,7 @@ threads that outlive the UI apartment. This does not replace the sample's
 event unsubscription, projected object release, or balanced `RoApartment`.
 The DLL and its module-level static state are not unloaded when the window
 closes; in-process WinUI module unloading/hot replacement is not supported.
-See [Python WinUI lifetime policy](../../../bindings/py/README.md#experimental-winui-support).
+See [Python WinUI lifetime policy](../../../docs/guides/python/runtime-reference.md#experimental-winui-support).
 
 After generation, install the generated project into the same interpreter used
 to run the sample: `python -m pip install -e .\generated` (use that interpreter's

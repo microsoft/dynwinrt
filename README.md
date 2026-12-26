@@ -167,7 +167,7 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 | --- | --- |
 | Compare performance and package sizes | [Runtime](docs/benchmarks/BENCHMARK_ANALYSIS.md), [Code generation](docs/benchmarks/CODEGEN_BENCHMARKS.md) |
 | Generate typed bindings | [CLI reference](tools/dynwinrt-codegen/README.md), [JavaScript/TypeScript](tools/dynwinrt-codegen/npm/README.md), [Python](tools/dynwinrt-codegen/python/README.md) |
-| Use the runtime and manage object lifetimes | [JavaScript](bindings/js/README.md), [Python](bindings/py/README.md) |
+| Use the runtime and manage object lifetimes | [JavaScript](docs/guides/node/runtime-reference.md), [Python](docs/guides/python/runtime-reference.md) |
 | Implement WinRT interfaces in JavaScript or Python | [Interface implementations](docs/guides/windows/winrt-interface-implementations.md) |
 | Use Classic COM APIs | [Usage guide](docs/guides/windows/classic-com-usage.md) |
 | Use flat Win32 APIs | [Capabilities and contract boundaries](docs/architecture/flat-win32-contracts.md) |

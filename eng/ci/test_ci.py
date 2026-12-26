@@ -3,6 +3,7 @@
 
 import base64
 import copy
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -760,6 +761,30 @@ class WorkflowTests(unittest.TestCase):
         pyright_run = py_codegen_steps[pyright_index]["run"]
         self.assertIn('"DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV', pyright_run)
         self.assertIn('"DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV', pyright_run)
+
+    def test_coverage_pr_paths_exclude_markdown_but_keep_code_and_workflow(self):
+        coverage = yaml.safe_load(
+            (ROOT / ".github/workflows/coverage.yml").read_text(encoding="utf-8")
+        )
+        triggers = coverage.get("on", coverage.get(True))
+        patterns = triggers["pull_request"]["paths"]
+        for path, expected in (
+            ("bindings/js/README.md", False),
+            ("bindings/py/README.md", False),
+            ("tools/dynwinrt-codegen/python/README.MD", False),
+            ("tests/e2e/guide.mD", False),
+            ("bindings/js/src/lib.rs", True),
+            ("bindings/py/src/lib.rs", True),
+            ("tools/dynwinrt-codegen/src/main.rs", True),
+            (".github/workflows/coverage.yml", True),
+        ):
+            with self.subTest(path=path):
+                # Actions uses the last matching include or exclude for each path.
+                included = False
+                for pattern in patterns:
+                    if fnmatchcase(path, pattern.removeprefix("!")):
+                        included = not pattern.startswith("!")
+                self.assertEqual(included, expected)
 
     def test_coverage_workflow_parallel_collectors_and_gate_contract(self):
         coverage = yaml.safe_load(

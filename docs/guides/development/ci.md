@@ -102,9 +102,11 @@ explicitly expected heavy-job skips; no package artifact is created. Pushes
 to `main` and version tags always use full validation. The workflow is not
 hidden behind a top-level path filter.
 
-This policy selects jobs in `Build` only. The independent Coverage and Python
-release workflows retain their own path filters and can still run for matching
-Markdown paths.
+This policy selects jobs in `Build` only. `Mixed-language coverage` separately
+excludes `.md` files (case-insensitive) from its pull request path filter.
+A change to any other watched file, including `coverage.yml` itself, still
+triggers coverage. Pushes to `main` and manual coverage runs are unchanged.
+The Python release workflow can still run for matching Markdown paths.
 
 ## Using a prebuilt generator locally
 
