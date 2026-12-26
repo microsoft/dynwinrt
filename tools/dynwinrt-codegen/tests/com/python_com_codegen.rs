@@ -3057,8 +3057,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5690);
-    assert_eq!(py_json["incomplete_interfaces"], 2239);
+    assert_eq!(py_json["complete_interfaces"], 5700);
+    assert_eq!(py_json["incomplete_interfaces"], 2229);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3078,7 +3078,7 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5690);
+    assert_eq!(js_json["complete_interfaces"], 5700);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
@@ -3104,8 +3104,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5690);
-    assert_eq!(summary["safe_incomplete"], 2239);
+    assert_eq!(summary["safe_complete"], 5700);
+    assert_eq!(summary["safe_incomplete"], 2229);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3114,10 +3114,10 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5690);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5700);
     assert_eq!(summary["safeEvidence"]["standardDerived"], 5305);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 385);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 469);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 395);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 506);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();

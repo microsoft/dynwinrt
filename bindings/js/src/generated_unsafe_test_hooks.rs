@@ -816,6 +816,17 @@ pub struct GeneratedUnsafeComStats {
 }
 
 #[napi]
+pub fn create_test_callee_array(
+  kind: String,
+  status: i32,
+  mode: String,
+) -> napi::Result<DynWinRTValue> {
+  let (object, _) = dynwinrt::com::callee_fixture::create(&kind, status, &mode)
+    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  crate::com::apartment_bound_com_object(object)
+}
+
+#[napi]
 pub fn create_test_wbem_enumerator(status: i32, fetched: u32) -> napi::Result<DynWinRTValue> {
   crate::com::apartment_bound_com_object(dynwinrt::com::wbem_fixture::create(status, fetched).0)
 }

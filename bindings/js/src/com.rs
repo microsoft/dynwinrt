@@ -1712,6 +1712,9 @@ pub(super) fn native_struct_layout(
   let parsed = dynwinrt::com::raw::parse_native_struct_descriptor(descriptor)
     .map_err(|error| napi::Error::from_reason(error.into_message()))?;
   if let Ok(mut guard) = cache.lock() {
+    if let Some(layout) = guard.get(descriptor) {
+      return Ok(Arc::clone(layout));
+    }
     if guard.len() < MAX_CACHED_POD_LAYOUTS {
       guard.insert(descriptor.to_owned(), Arc::clone(&parsed));
     }
@@ -8540,6 +8543,11 @@ impl DynCom {
     descriptor: String,
   ) -> napi::Result<Vec<DynComNativeStruct>> {
     let layout = native_struct_layout(&descriptor)?;
+    value
+      .inspect_com_buffer("Value is not an owned COM array result", |buffer| {
+        buffer.validate_native_array_layout(&layout)
+      })?
+      .map_err(|error| com_error_in(env, error))?;
     Ok(
       take_array_bytes(Some(env), value, layout.size())?
         .chunks_exact(layout.size())

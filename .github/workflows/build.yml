@@ -408,7 +408,7 @@ jobs:
           if ($result.eligible_interfaces -ne 7929) {
             throw "Classic COM census denominator changed: $($result.eligible_interfaces)"
           }
-          if ($result.complete_interfaces -lt 5690) {
+          if ($result.complete_interfaces -lt 5700) {
             throw "Classic COM complete coverage regressed: $($result.complete_interfaces)"
           }
           if ($result.coverage_percent -lt 70.0) {
@@ -425,19 +425,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = Get-Content (Join-Path $output 'classic-com-capability-summary.json') -Raw |
             ConvertFrom-Json
-          if ($result.eligible_interfaces -ne 7929 -or $result.safe_complete -ne 5690) {
+          if ($result.eligible_interfaces -ne 7929 -or $result.safe_complete -ne 5700) {
             throw "Classic COM safe totals changed in capability census"
           }
           $support = Import-Csv (Join-Path $output 'classic-com-interface-support.csv')
           if (
             @($support).Count -ne 7929 -or
-            @($support | Where-Object { $_.safe_complete -eq 'true' }).Count -ne 5690 -or
-            @($support | Where-Object { $_.safe_complete -eq 'false' }).Count -ne 2239
+            @($support | Where-Object { $_.safe_complete -eq 'true' }).Count -ne 5700 -or
+            @($support | Where-Object { $_.safe_complete -eq 'false' }).Count -ne 2229
           ) {
             throw "Classic COM compact interface support index changed"
           }
           foreach ($name in @('IWbemContext', 'IXMLDOMDocument', 'ITaskService', 'ITaskFolder',
-              'IWbemClassObject', 'IWbemQualifierSet', 'IPropertyBag', 'IWICMetadataReader', 'IWICMetadataWriter')) {
+              'IWbemClassObject', 'IWbemQualifierSet', 'IPropertyBag', 'IWICMetadataReader', 'IWICMetadataWriter',
+              'IUIAutomation', 'IUIAutomation2', 'IUIAutomation3', 'IUIAutomation4', 'IUIAutomation5', 'IUIAutomation6',
+              'IUIAutomationAndCondition', 'IUIAutomationOrCondition', 'IShellItem2', 'IRegisteredTask')) {
             $automation = @($support | Where-Object { $_.name -eq $name })
             if ($automation.Count -ne 1 -or $automation[0].safe_complete -ne 'true') {
               throw "Classic COM Automation support regressed for $name"
@@ -450,9 +452,9 @@ jobs:
             }
           }
           $expected = @{
-            x64 = @(413, 1437, 389)
-            i686 = @(412, 1414, 413)
-            arm64 = @(413, 1437, 389)
+            x64 = @(411, 1429, 389)
+            i686 = @(410, 1406, 413)
+            arm64 = @(411, 1429, 389)
           }
           foreach ($target in @('x64', 'i686', 'arm64')) {
             $counts = $result.targets.$target
@@ -465,24 +467,24 @@ jobs:
             }
           }
           if (
-            $result.safeEvidence.safeComplete -ne 5690 -or
+            $result.safeEvidence.safeComplete -ne 5700 -or
             $result.safeEvidence.standardDerived -ne 5305 -or
-            $result.safeEvidence.exactRegistryDependent -ne 385 -or
-            $result.safeEvidence.metadataFactOccurrences -ne 5963 -or
-            $result.safeEvidence.comStandardFactOccurrences -ne 26096 -or
-            $result.safeEvidence.registeredExactEntries -ne 568 -or
-            $result.safeEvidence.metadataMatchedExactEntries -ne 568 -or
-            $result.safeEvidence.safeConsumedExactEntries -ne 469 -or
-            $result.safeEvidence.exactEntryInterfaceDependencies -ne 744 -or
-            $result.safeEvidence.exactFamilyInterfaceDependencies -ne 451
+            $result.safeEvidence.exactRegistryDependent -ne 395 -or
+            $result.safeEvidence.metadataFactOccurrences -ne 5975 -or
+            $result.safeEvidence.comStandardFactOccurrences -ne 26159 -or
+            $result.safeEvidence.registeredExactEntries -ne 591 -or
+            $result.safeEvidence.metadataMatchedExactEntries -ne 591 -or
+            $result.safeEvidence.safeConsumedExactEntries -ne 506 -or
+            $result.safeEvidence.exactEntryInterfaceDependencies -ne 887 -or
+            $result.safeEvidence.exactFamilyInterfaceDependencies -ne 484
           ) {
             throw "Classic COM safe evidence dependency census changed"
           }
           $statuses = @($result.safeEvidence.exactEntryStatus.psobject.Properties.Value)
           if (
             @($statuses | Where-Object { -not $_.registered -or -not $_.metadataMatched }).Count -ne 0 -or
-            @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' }).Count -ne 169 -or
-            @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' -and $_.safeConsumed }).Count -ne 118 -or
+            @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' }).Count -ne 170 -or
+            @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' -and $_.safeConsumed }).Count -ne 119 -or
             @($statuses | Where-Object { $_.familyId -eq 'windows.borrowed-hwnd-output.v1' }).Count -ne 22 -or
             @($statuses | Where-Object { $_.familyId -eq 'com.enumerator-next-exception.v1' }).Count -ne 75 -or
             @($statuses | Where-Object { $_.familyId -eq 'audio.conditional-output.v1' }).Count -ne 1 -or
@@ -1159,9 +1161,9 @@ jobs:
       - name: Test actual generated unsafe COM companion
         working-directory: bindings/js
         run: npx --no-install ava __test__/generated-unsafe-companion.e2e.ts
-      - name: Test WMI proxy lifetime, timed enumeration and owned row cleanup
+      - name: Test WMI proxy lifetime, timed enumeration and CoTaskMem array cleanup
         working-directory: bindings/js
-        run: node --test --test-name-pattern="timed WMI|proxy impersonation" __test__/com-support.e2e.mjs
+        run: node --test --test-name-pattern="timed WMI|proxy impersonation|CoTaskMem" __test__/com-support.e2e.mjs
       - name: Test metadata-driven native COM one-shot completion
         working-directory: bindings/js
         run: npx --no-install ava __test__/native-completion.e2e.ts

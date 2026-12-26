@@ -2202,6 +2202,14 @@ pub struct DynComValue {
 
 #[cfg(feature = "test-hooks")]
 #[pyfunction]
+pub(crate) fn _test_callee_array(kind: &str, status: i32, mode: &str) -> PyResult<DynComValue> {
+    let (object, _) = dynwinrt::com::callee_fixture::create(kind, status, mode)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    DynComValue::from_com_object(object)
+}
+
+#[cfg(feature = "test-hooks")]
+#[pyfunction]
 pub(crate) fn _test_wbem_enumerator(status: i32, fetched: u32) -> PyResult<DynComValue> {
     DynComValue::from_com_object(dynwinrt::com::wbem_fixture::create(status, fetched).0)
 }
@@ -4157,6 +4165,8 @@ impl DynComValue {
         }
         match state.value_ref() {
             Some(dynwinrt::com::Value::Buffer(buf)) => {
+                buf.validate_native_array_layout(&layout)
+                    .map_err(map_com_error)?;
                 let bytes = buf.copy_bytes().map_err(map_com_error)?;
                 DynComNativeStructArray::from_layout_and_bytes(layout, canonical, &bytes)
             }

@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,690 complete safe
-> interface projections out of 7,929 eligible interfaces (71.76%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,700 complete safe
+> interface projections out of 7,929 eligible interfaces (71.89%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,690 / 7,929** complete safe census.
+**5,700 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -1114,7 +1114,7 @@ the separate [Win32 contract layer](flat-win32-contracts.md).
 | Caller-owned typed output buffers | Supported for validated plain elements | Capacity is derived from supplied backing storage; separate or in/out actual lengths trim the returned `Buffer` to the initialized range. |
 | Generated fixed-capacity byte output | Supported only for registered documented shapes | `IMFAttributes::GetBlob(guidKey, capacity)` allocates exclusive storage in the runtime; capacity is bounded to the projected Buffer limit and native counts remain hidden. |
 | Exact two-call sizing | Supported only for registered documented shapes | Generated wrappers start with the documented null/zero query and retry at most twice. Continued size races fail explicitly. |
-| Callee-allocated typed buffers | Supported for plain elements with known CoTaskMem ownership | The runtime copies the exact count, calls `CoTaskMemFree` once, and returns an owned Node `Buffer`. |
+| Callee-allocated typed buffers | Supported with exact CoTaskMem ownership and count contracts | Ordinary byte buffers remain buffers. Audited integer and POD arrays are copied into typed results; UIA child arrays transfer each owned reference before freeing the outer table. |
 | Callee-allocated `PWSTR` / `PSTR` outputs | Supported | Generated code decodes and frees `CoTaskMem` storage. |
 | By-value `[in] BSTR` | Supported | Generated JavaScript accepts `string` (or `null` only for metadata-proven optional input). The runtime creates a uniquely owned call-local `SysAllocStringLen` allocation, preserving embedded NUL and exact UTF-16 length; the callee only borrows it. |
 | Scalar `[out] BSTR*` | Supported | Generated code converts the BSTR and releases it with `SysFreeString`. |
@@ -1269,10 +1269,20 @@ IUIAutomation.createPropertyCondition(
 `IAccessible` (IID `618736e0-3c3d-11cf-810c-00aa00389b71`) now generates
 completely, including `accSelect` at slot 21.
 `IUIAutomation::CreatePropertyCondition` (IID
-`30cbe57d-d9d0-452a-ab13-7ac5ac4825ee`) projects in isolation at slot 23;
-the complete interface now passes its exact runtime-ID SAFEARRAY methods and
-stops later at `ElementFromPoint.pt` because `POINT` has not reached the
-validated native-layout projection.
+`30cbe57d-d9d0-452a-ab13-7ac5ac4825ee`) projects at slot 23.
+The [full-vtable audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#callee-allocated-output-audit)
+covers the by-value POINT and RECT layouts and the counted conversions that
+complete `IUIAutomation` through `IUIAutomation6`.
+
+For audited callee arrays the COM plan initializes the pointer and output count
+to null and zero, except that `GetRunTimes` takes a requested count and returns
+the actual prefix with its status. Reject negative, oversized or over-request
+counts and nonempty null ranges before reading elements. A non-null allocation
+is freed even on failure or invalid count. Only a valid count authorizes
+scanning UIA child pointers: release the entire initialized range on failure,
+including slots after a null entry. Successful callers own each returned
+wrapper independently. Native POD conversions require the registered layout's
+identity, not merely an equal byte size.
 
 ## Complete-interface census after safe dynamic-IID generalization
 
@@ -1754,14 +1764,14 @@ evidence of initialized storage. Two WIC direction contracts and four
 DirectShow success-status contracts cover six interfaces including inherited
 declarations. Rejecting unproven indirect interface inputs and counted text
 without storage bounds withdraws 36, bringing the census to 5,688.
-The Automation caller-storage audit adds five complete interfaces after
-the caller-array audit, bringing the census to
-**5,690 / 7,929 = 71.761887%**. The result remains above the
+The caller-array audit adds six and withdraws nine. The Automation caller-storage
+audit adds five complete interfaces and the callee-array audit adds ten, bringing the census to
+**5,700 / 7,929 = 71.888006%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,690, or coverage
+if the denominator changes, complete generation drops below 5,700, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot

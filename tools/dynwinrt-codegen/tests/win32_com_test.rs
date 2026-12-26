@@ -649,10 +649,33 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         "createPropertyCondition(propertyId: UIA_PROPERTY_ID, value: DynComVariant): DynWinRtValue;"
     ));
 
-    let error = com::generate_com_interface_files(&automation, &win32_winmd())
-        .expect_err("complete IUIAutomation must retain its next fail-closed blocker");
-    assert!(error.contains("ElementFromPoint parameter `pt`"), "{error}");
-    assert!(error.contains("native layout projection"), "{error}");
+    let full = com::generate_complete_com_interface_files(&automation, &win32_winmd()).unwrap();
+    assert!(
+        full.js
+            .contains(".addIn(DynCom.nativeStructType(_nativeLayout_POINT))")
+    );
+    assert!(
+        full.js
+            .contains(".addIn(DynCom.nativeStructType(_nativeLayout_RECT))")
+    );
+    assert!(
+        full.dts
+            .contains("intSafeArrayToNativeArray(intArray: DynComSafeArray): number[]")
+    );
+    assert!(
+        full.dts
+            .contains("safeArrayToRectNativeArray(rects: DynComSafeArray): RECT[]")
+    );
+    let py = com::generate_complete_py_com_interface_files(&automation, &win32_winmd()).unwrap();
+    assert!(
+        py.py
+            .contains(".add_co_task_mem_output_buffer(DynComType.i32(), 2, count_in_bytes=False)")
+    );
+    assert!(
+        py.pyi.contains(
+            "safe_array_to_rect_native_array(self, rects: DynComSafeArray) -> list[RECT]"
+        )
+    );
 
     let mut optional = isolated_automation.clone();
     optional.raw_methods.as_mut().unwrap()[0]
@@ -703,6 +726,61 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         .expect("existing VARIANT pointer input must remain supported");
     assert!(output.js.contains(".addIn(DynCom.variantType())"));
     assert!(!output.js.contains("variantByValueType"));
+}
+
+#[test]
+fn audited_callee_arrays_lower_to_owned_lists_and_preserve_requested_counts() {
+    if !win32_available() {
+        return;
+    }
+    let winmd = win32_winmd();
+    for name in ["IUIAutomationAndCondition", "IUIAutomationOrCondition"] {
+        let meta =
+            com_metadata::parse_com_interface(&winmd, "Windows.Win32.UI.Accessibility", name)
+                .unwrap()
+                .unwrap();
+        let js = com::generate_complete_com_interface_files(&meta, &winmd).unwrap();
+        let py = com::generate_complete_py_com_interface_files(&meta, &winmd).unwrap();
+        assert!(
+            js.dts
+                .contains("getChildrenAsNativeArray(): IUIAutomationCondition[];")
+        );
+        assert!(js.js.contains("DynCom.takeComArray(_out)"));
+        assert!(
+            py.pyi
+                .contains("get_children_as_native_array(self) -> list[IUIAutomationCondition]")
+        );
+        assert!(
+            py.py
+                .contains("wrap_com_list(_get_IUIAutomationCondition(), _out)")
+        );
+    }
+    let mut task = com_metadata::parse_com_interface(
+        &winmd,
+        "Windows.Win32.System.TaskScheduler",
+        "IRegisteredTask",
+    )
+    .unwrap()
+    .unwrap();
+    let js = com::generate_complete_com_interface_files(&task, &winmd).unwrap();
+    let py = com::generate_complete_py_com_interface_files(&task, &winmd).unwrap();
+    assert!(js.dts.contains("pCount: number): [number, SYSTEMTIME[]]"));
+    assert!(js.js.contains(".addInOut(DynCom.u32Type()).addCoTaskMemOutputBuffer(DynCom.nativeStructType(_nativeLayout_SYSTEMTIME), 2, false).preserveHresult()"));
+    assert!(
+        py.pyi
+            .contains("p_count: SupportsIndex) -> tuple[int, list[SYSTEMTIME]]")
+    );
+    assert!(py.py.contains("return (_r[0].to_hresult(), unpack_native_struct_list(_r[1], NATIVE_LAYOUT_SYSTEMTIME, SYSTEMTIME))"));
+    let invoke = task
+        .raw_methods
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m.metadata_name == "Invoke")
+        .unwrap();
+    invoke.params[5].optional = false;
+    assert!(com::generate_complete_com_interface_files(&task, &winmd).is_err());
+    assert!(com::generate_complete_py_com_interface_files(&task, &winmd).is_err());
 }
 
 #[test]
@@ -7959,13 +8037,13 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
     }
 
     assert_eq!(
-        safe_complete, 5_690,
+        safe_complete, 5_700,
         "safe-complete baseline must not regress"
     );
-    assert_eq!(incomplete_total, 2_239);
-    assert_eq!(non_blocked_incomplete, 1_850);
-    assert_eq!(raw_metadata_complete_x64, 413);
-    assert_eq!(raw_manual_contract_x64, 1_437);
+    assert_eq!(incomplete_total, 2_229);
+    assert_eq!(non_blocked_incomplete, 1_840);
+    assert_eq!(raw_metadata_complete_x64, 411);
+    assert_eq!(raw_manual_contract_x64, 1_429);
     assert_eq!(raw_runtime_blocked_x64, 389);
     assert_eq!(
         raw_fallback_params,

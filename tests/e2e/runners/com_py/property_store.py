@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
+import sys
 from uuid import UUID
 
 from _helpers import make_capsule, setup_generated_imports
@@ -35,8 +37,10 @@ def _create_memory_property_store(iid_str: str) -> object:
 
 
 def main() -> None:
-    setup_generated_imports()
+    args = setup_generated_imports()
+    sys.path.insert(0, str(Path(args.generated).resolve().parent / "win32_py"))
 
+    from dynwinrt import get_runtime_diagnostics
     from dynwinrt.com import (
         COINIT_APARTMENTTHREADED,
         ComApartment,
@@ -45,9 +49,41 @@ def main() -> None:
         project_as,
     )
     from dynwinrt.com.abi import co_create_instance
-    from com import IPropertyStore, PROPERTYKEY, create_propertykey
+    from com import IPropertyStore, IShellItem2, PROPERTYKEY, PROPERTYKEYArray, SFGAO_FLAGS, create_propertykey
+    from win32.windows.win32.ui.shell import sh_create_item_from_parsing_name
 
     with ComApartment(COINIT_APARTMENTTHREADED):
+        before = get_runtime_diagnostics().com
+        path = Path(__file__).resolve()
+        call = sh_create_item_from_parsing_name(str(path), None)
+        assert call.shell_item is not None, call.status
+        with (
+            call.shell_item as raw,
+            project_as(raw, IShellItem2) as item,
+            PROPERTYKEY(fmtid="41cf5ae0-f75a-4806-bd87-59c7d9248eb9", pid=100) as file_name_key,
+            PROPERTYKEY(fmtid="b725f130-47ef-101a-a5f1-02608c9eebac", pid=12) as size_key,
+        ):
+            assert call.status == 0
+            assert item.get_string(file_name_key) == path.name
+            assert item.get_u_int64(size_key) == path.stat().st_size
+            assert item.compare(raw, 0) == (0, 0)
+            mask = SFGAO_FLAGS.SFGAO_FILESYSTEM | SFGAO_FLAGS.SFGAO_FOLDER
+            hr, attributes = item.get_attributes(mask)
+            assert hr == 1  # S_FALSE: this file is not a folder.
+            assert attributes & mask == SFGAO_FLAGS.SFGAO_FILESYSTEM
+            with PROPERTYKEYArray(2) as keys:
+                keys[0], keys[1] = file_name_key, size_key
+                with (
+                    item.get_property_store_for_keys(keys, 0, IPropertyStore.IID) as store_value,
+                    project_as(store_value, IPropertyStore) as selected,
+                    selected.get_value(file_name_key) as selected_name,
+                ):
+                    assert selected_name.to_str() == path.name
+            with item.get_property(file_name_key) as file_name:
+                assert file_name.vartype == VT_LPWSTR
+                assert file_name.to_str() == path.name
+        assert get_runtime_diagnostics().com == before
+
         # 1. InMemoryPropertyStore via stock propsys!PSCreateMemoryPropertyStore
         cap = _create_memory_property_store(IPropertyStore.IID.to_string())
         with from_capsule(cap, name="propsys.IPropertyStore", adopt=True) as mem_raw:

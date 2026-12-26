@@ -19,6 +19,7 @@ from dynwinrt.com import (
     DynComFormatEtc,
     DynComOwnedHandle,
     DynComPropVariant,
+    DynComSafeArray,
     DynComSinkHandle,
     DynComStatStg,
     DynComStgMedium,
@@ -70,12 +71,19 @@ from com import (
     IMFMediaBuffer,
     IPersistFile,
     IPropertyStore,
+    IRegisteredTask,
     ISequentialStream,
+    IShellItem2,
     IShellLinkW,
     IStream,
     ISystemMediaTransportControlsInterop,
     ITaskbarList3,
     ITaskbarList4,
+    IUIAutomation,
+    IUIAutomationAndCondition,
+    IUIAutomationCondition,
+    IUIAutomationElement,
+    IUIAutomationOrCondition,
     IWICBitmap,
     IWICImagingFactory,
     IWICStream,
@@ -86,6 +94,7 @@ from com import (
     RECTArray,
     SHOW_WINDOW_CMD,
     STREAM_SEEK,
+    SYSTEMTIME,
     TBPFLAG,
     THUMBBUTTON,
     TaskbarList,
@@ -101,13 +110,44 @@ from com import (
 )
 from com.unsafe import (
     ID3DX11FFTUnsafe,
-    IShellItem2Unsafe,
     IWICBitmapEncoderUnsafe,
     IWICBitmapLockUnsafe,
     InterfaceReplacement,
     UnsafeInterfaceReplacementResult,
-    UnsafeOwnedPointer,
 )
+
+
+def check_automation(automation: IUIAutomation, array: DynComSafeArray, handler: DynComValue) -> None:
+    with (
+        automation.get_root_element() as raw_root,
+        project_as(raw_root, IUIAutomationElement) as root,
+        automation.create_true_condition() as condition,
+        automation.create_and_condition(condition, condition) as combined,
+        project_as(combined, IUIAutomationAndCondition) as child_filter,
+    ):
+        assert_type(root, IUIAutomationElement)
+        assert_type(condition, DynComValue)
+        automation.add_focus_changed_event_handler(None, handler)
+        automation.get_root_element_build_cache(None)  # type: ignore[arg-type]
+        assert_type(child_filter.get_children_as_native_array(), list[IUIAutomationCondition])
+        child_filter.get_children_as_native_array(2)  # type: ignore[call-arg]
+    assert_type(automation.int_safe_array_to_native_array(array), list[int])
+    assert_type(automation.safe_array_to_rect_native_array(array), list[RECT])
+    automation.int_safe_array_to_native_array([1, 2])  # type: ignore[arg-type]
+
+
+def check_callee_counts(task: IRegisteredTask, start: SYSTEMTIME, end: SYSTEMTIME, condition: IUIAutomationOrCondition) -> None:
+    assert_type(task.get_run_times(start, end, 2), tuple[int, list[SYSTEMTIME]])
+    task.get_run_times(start, end)  # type: ignore[call-arg]
+    assert_type(condition.get_children_as_native_array(), list[IUIAutomationCondition])
+
+
+def check_shell_item(raw: DynComValue, key: PROPERTYKEY) -> None:
+    with project_as(raw, IShellItem2) as item:
+        assert_type(item.get_string(key), str)
+        assert_type(item.get_u_int64(key), int)
+        assert_type(item.get_property(key), DynComPropVariant)
+        item.get_string("System.FileName")  # type: ignore[arg-type]
 
 
 def check_taskbar_and_dialogs(hwnd: HWND) -> None:
@@ -367,7 +407,6 @@ async def check_phase3_sinks_borrowed_and_completion(
 
 def check_wave8_pod_handles_and_unsafe(
     raw_lock: DynComValue,
-    raw_shell_item2: DynComValue,
     raw_encoder: DynComValue,
     raw_stream: DynComValue,
     raw_fft: DynComValue,
@@ -403,24 +442,6 @@ def check_wave8_pod_handles_and_unsafe(
         with DynComRawMemory.allocate(4, 4) as cb_mem:
             borrowed = lock_unsafe.get_data_pointer(cb_mem, ownership="borrowed")
             assert_type(borrowed, DynComRawPointer)
-
-    # IShellItem2::GetString returns a CoTaskMem-allocated PWSTR; GetPropertyStore returns COM +1.
-    with (
-        IShellItem2Unsafe.from_value(raw_shell_item2) as item2_unsafe,
-        DynComRawMemory.allocate(20, 4) as pkey_mem,
-        DynComRawMemory.allocate(16, 4) as iid_mem,
-    ):
-        owned_str = item2_unsafe.get_string(pkey_mem, ownership="co_task_mem")
-        assert_type(owned_str, UnsafeOwnedPointer)
-        owned_str.release()
-        prop_store = item2_unsafe.get_property_store(
-            0,
-            iid_mem,
-            ownership="com",
-            as_type=IPropertyStore,
-        )
-        assert_type(prop_store, IPropertyStore)
-        prop_store.release()
 
     # IWICBitmapEncoderUnsafe metadata-complete outbound methods.
     with (

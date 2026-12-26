@@ -851,12 +851,12 @@ Stage 2 is implemented:
   allowed ownership/cleanup modes, and known target pointee layouts; and
 - a raw pointer is never substituted for missing ownership.
 
-For official 71.0.14-preview metadata (after Wave 8's 1-field handle-struct
-classifier fix and the InOut audit), **1,433 of 1,437** x64 manual-contract interfaces have at
-least one portable executable generated high-level method. **1,432** have an
+For official 71.0.14-preview metadata after the callee-array audit,
+**1,425 of 1,429** x64 manual-contract interfaces have at
+least one portable executable generated high-level method. **1,424** have an
 executable manual method, one retains only metadata-complete methods, and four
 have no portable executable method because every candidate is blocked on
-another generated target. There are **6,063** portable executable manual
+another generated target. There are **6,044** portable executable manual
 methods, **0** remaining portable manual-classified methods omitted, and
 **1,161** cross-target runtime-blocked methods still omitted (verified by
 `official_stage2_coverage_is_exact`, with zero `unmodeledManualContract` /

@@ -1975,6 +1975,7 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;
             m.add_class::<super::winui_test_hooks::TestSlowCancelOpProbe>()?;
             m.add_class::<super::winui_test_hooks::TestComposablePanelFixture>()?;
+            m.add_function(wrap_pyfunction!(super::com_value::_test_callee_array, m)?)?;
             m.add_function(wrap_pyfunction!(
                 super::com_value::_test_wbem_enumerator,
                 m

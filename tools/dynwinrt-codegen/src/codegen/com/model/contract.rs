@@ -42,6 +42,14 @@ pub(in crate::codegen::com) enum BufferSizing {
     TwoCall { max_retries: u8 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::codegen::com) enum CalleeRange {
+    Buffer,
+    PlainArray,
+    InterfaceArray,
+    RequestedArray,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::codegen::com) enum CountRelation {
     InputCount {
@@ -63,6 +71,7 @@ pub(in crate::codegen::com) enum CountRelation {
     CalleeAllocated {
         count_param: ParamIndex,
         unit: CountUnit,
+        range: CalleeRange,
     },
 }
 

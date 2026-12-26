@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runCodegen } from '../scripts/run-codegen.mjs'
 
-test.serial('generated IUIAutomation unsafe companion parses and registers without native calls', (t) => {
+test.serial('generated safe IUIAutomation uses verified by-value layouts in CJS and ESM', (t) => {
   const winmd = process.env.DYNWINRT_WIN32_WINMD
   t.truthy(winmd, 'DYNWINRT_WIN32_WINMD is required')
   const packageRoot = resolve(process.cwd())
@@ -32,7 +32,7 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     )
     t.is(generation.status, 0, generation.stderr)
 
-    const modulePath = join(output, 'com', 'unsafe', 'windows', 'win32', 'ui', 'accessibility', 'IUIAutomationUnsafe.js')
+    const modulePath = join(output, 'com', 'windows', 'win32', 'ui', 'accessibility', 'IUIAutomation.js')
     const syntax = spawnSync(process.execPath, ['--check', modulePath], { encoding: 'utf8', windowsHide: true })
     t.is(syntax.status, 0, syntax.stderr)
 
@@ -41,16 +41,12 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     symlinkSync(packageRoot, join(packageScope, 'dynwinrt'), 'junction')
     const assertions = [
       "const assert = require('node:assert/strict')",
-      "const { readFileSync } = require('node:fs')",
       "const { DynComRawStructLayout } = require('@microsoft/dynwinrt/com/unsafe/raw')",
-      "assert.equal(typeof IUIAutomationUnsafe, 'function')",
-      'assert.equal(IUIAutomationUnsafe.prototype.rectToVariant.length, 2)',
-      'assert.equal(IUIAutomationUnsafe.prototype.variantToRect.length, 2)',
-      "assert.equal(typeof IUIAutomationUnsafe.prototype.elementFromPoint, 'function')",
-      "assert.deepEqual(Object.keys(IUIAutomationUnsafe.support.methods[0].targets).sort(), ['arm64', 'i686', 'x64'])",
-      `const source = readFileSync(${JSON.stringify(modulePath)}, 'utf8')`,
-      'const descriptors = [...source.matchAll(/^const _layout\\d+ = DynComRawStructLayout.fromDescriptor\\((.+)\\);$/gm)].map(match => JSON.parse(JSON.parse(match[1])))',
-      'assert.ok(descriptors.length > 0)',
+      "assert.equal(typeof IUIAutomation, 'function')",
+      'assert.equal(IUIAutomation.prototype.rectToVariant.length, 1)',
+      'assert.equal(IUIAutomation.prototype.variantToRect.length, 1)',
+      "assert.equal(typeof IUIAutomation.prototype.elementFromPoint, 'function')",
+      "const descriptors = ['POINT', 'RECT'].map(name => JSON.parse(require(`./com/windows/win32/foundation/${name}.js`)[`_nativeLayout_${name}`]))",
       'for (const descriptor of descriptors) {',
       "  assert.deepEqual(Object.keys(descriptor).sort(), ['arm64', 'name', 'x64', 'x86'])",
       '  assert.ok(DynComRawStructLayout.fromDescriptor(JSON.stringify(descriptor)).byValueType())',
@@ -65,11 +61,11 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
       "console.log('uia-import-ok')",
     ].join('\n')
     for (const [mode, load] of [
-      ['commonjs', `const { IUIAutomationUnsafe } = require(${JSON.stringify(modulePath)})`],
+      ['commonjs', `const { IUIAutomation } = require(${JSON.stringify(modulePath)})`],
       [
         'module',
         "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\n" +
-          `import { IUIAutomationUnsafe } from ${JSON.stringify(pathToFileURL(join(output, 'com', 'unsafe', 'index.mjs')).href)}`,
+          `import { IUIAutomation } from ${JSON.stringify(pathToFileURL(join(output, 'com', 'index.mjs')).href)}`,
       ],
     ]) {
       const execution = spawnSync(process.execPath, [`--input-type=${mode}`, '--eval', `${load}\n${assertions}`], {
@@ -85,15 +81,14 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     writeFileSync(
       consumer,
       [
-        `import type { IUIAutomationUnsafe } from './com/unsafe/windows/win32/ui/accessibility/IUIAutomationUnsafe.js'`,
-        `import type { DynWinRtValue, DynComRawMemory } from '@microsoft/dynwinrt/com/unsafe'`,
-        'declare const automation: IUIAutomationUnsafe',
-        'declare const value: DynWinRtValue',
-        'declare const storage: DynComRawMemory',
-        'automation.rectToVariant(value, storage)',
-        'automation.variantToRect(value, storage)',
-        'automation.elementFromPoint(value, storage)',
-        'automation.dispose()',
+        `import type { IUIAutomation, POINT, RECT } from './com/index.js'`,
+        'declare const automation: IUIAutomation',
+        'declare const point: POINT, rect: RECT',
+        'const result: RECT = automation.variantToRect(automation.rectToVariant(rect))',
+        'automation.elementFromPoint(point)',
+        '// @ts-expect-error POINT is not RECT',
+        'automation.rectToVariant(point)',
+        'automation.release()',
       ].join('\n'),
     )
     const tsc = spawnSync(

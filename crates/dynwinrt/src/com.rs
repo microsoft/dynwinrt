@@ -37,6 +37,9 @@ pub(crate) mod automation;
 #[path = "com_borrowed.rs"]
 #[doc(hidden)]
 pub mod borrowed;
+mod callee;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod callee_fixture;
 #[path = "com_completion.rs"]
 #[doc(hidden)]
 pub mod completion;
@@ -1985,6 +1988,7 @@ enum ComBufferStorage {
     Owned {
         bytes: Vec<u8>,
         count: usize,
+        native_layout: Option<Arc<NativeStructLayout>>,
     },
     OwnedCom {
         values: Vec<WinRTValue>,
@@ -2067,9 +2071,14 @@ impl Clone for ComBufferStorage {
                 native_layout: native_layout.clone(),
                 element_kind: *element_kind,
             },
-            Self::Owned { bytes, count } => Self::Owned {
+            Self::Owned {
+                bytes,
+                count,
+                native_layout,
+            } => Self::Owned {
                 bytes: bytes.clone(),
                 count: *count,
+                native_layout: native_layout.clone(),
             },
             Self::OwnedCom { values } => Self::OwnedCom {
                 values: values.clone(),
@@ -2293,9 +2302,38 @@ impl ComBufferValue {
     }
 
     fn owned(bytes: Vec<u8>, count: usize) -> Self {
+        Self::owned_array(bytes, count, None)
+    }
+
+    fn owned_array(
+        bytes: Vec<u8>,
+        count: usize,
+        native_layout: Option<Arc<NativeStructLayout>>,
+    ) -> Self {
         Self {
-            storage: ComBufferStorage::Owned { bytes, count },
+            storage: ComBufferStorage::Owned {
+                bytes,
+                count,
+                native_layout,
+            },
         }
+    }
+
+    pub fn validate_native_array_layout(
+        &self,
+        expected: &Arc<NativeStructLayout>,
+    ) -> result::Result<()> {
+        if let ComBufferStorage::Owned { native_layout, .. }
+        | ComBufferStorage::CallerOutput { native_layout, .. } = &self.storage
+            && !native_layout
+                .as_ref()
+                .is_some_and(|layout| Arc::ptr_eq(layout, expected))
+        {
+            return Err(invalid_argument(
+                "COM native struct array layout identity mismatch",
+            ));
+        }
+        Ok(())
     }
 
     pub fn from_owned_bytes(bytes: Vec<u8>, count: usize) -> Self {
@@ -3866,7 +3904,9 @@ impl CallbackMethodPlan {
                                 },
                                 BufferElementKind::Plain
                             )
-                        ))
+                        )
+                        && !(parameter.direction == ComParameterDirection::CalleeAllocatedBuffer
+                            && buffer.element.native_layout.is_some()))
                     .then_some((
                         crate::native_callback::CallbackAbiType::Pointer,
                         libffi::middle::Type::pointer(),
@@ -4283,9 +4323,10 @@ impl CallbackMethodPlan {
                 } else {
                     unsafe { std::slice::from_raw_parts(pointer, byte_len) }.to_vec()
                 };
-                values.push(Value::Buffer(ComBufferValue::owned(
+                values.push(Value::Buffer(ComBufferValue::owned_array(
                     bytes,
                     byte_len / buffer.element.size,
+                    buffer.element.native_layout.clone(),
                 )));
                 continue;
             }
@@ -4820,6 +4861,7 @@ struct ComCallPlan {
     arguments: Vec<ComArgumentPlan>,
     results: Vec<ComResultPlan>,
     return_plan: ComReturnPlan,
+    preserve_callee_failure: bool,
 }
 
 impl ComCallPlan {
@@ -4827,6 +4869,7 @@ impl ComCallPlan {
         native: NativeMethod,
         parameters: Vec<ComParameterSpec>,
         return_plan: ComReturnPlan,
+        preserve_callee_failure: bool,
     ) -> Self {
         let mut buffer_roles = vec![Vec::new(); parameters.len()];
         for (buffer_param, parameter) in parameters.iter().enumerate() {
@@ -5025,6 +5068,7 @@ impl ComCallPlan {
             arguments,
             results,
             return_plan,
+            preserve_callee_failure,
         };
         plan.assert_invariants();
         plan
@@ -5221,6 +5265,30 @@ impl ComCallPlan {
 
         let mut prepared_buffers = (0..self.arguments.len()).map(|_| None).collect::<Vec<_>>();
         for (parameter_index, argument) in self.arguments.iter().enumerate() {
+            if let Some(ComBufferContract {
+                element,
+                relation:
+                    ComBufferRelation::CalleeAllocated {
+                        count_param, unit, ..
+                    },
+            }) = &argument.buffer
+                && let Some(requested) = self.arguments[*count_param].input_index
+            {
+                count_bytes(count_from_value(&args[requested])?, element, *unit)?;
+                // The only requested-count plan has two borrowed SYSTEMTIME inputs.
+                let expected = element
+                    .native_layout
+                    .as_ref()
+                    .expect("validated GetRunTimes");
+                for input in &args[..2] {
+                    if !matches!(input, Value::NativeStruct(value) if Arc::ptr_eq(value.layout(), expected))
+                    {
+                        return Err(invalid_argument(
+                            "GetRunTimes SYSTEMTIME layout identity mismatch",
+                        ));
+                    }
+                }
+            }
             if !matches!(
                 argument.direction,
                 ComParameterDirection::InputBuffer | ComParameterDirection::CallerOutputBuffer
@@ -5386,12 +5454,15 @@ impl ComCallPlan {
             }
         };
 
-        let direct_offset = usize::from(matches!(
-            self.return_plan,
-            ComReturnPlan::SemanticHResult
-                | ComReturnPlan::EnumeratorNextHResult
-                | ComReturnPlan::Direct(_)
-        ));
+        let direct_offset = usize::from(
+            self.preserve_callee_failure
+                || matches!(
+                    self.return_plan,
+                    ComReturnPlan::SemanticHResult
+                        | ComReturnPlan::EnumeratorNextHResult
+                        | ComReturnPlan::Direct(_)
+                ),
+        );
         let enumerator_hresult = matches!(self.return_plan, ComReturnPlan::EnumeratorNextHResult)
             .then(|| match native_values.first() {
                 Some(Value::WinRt(WinRTValue::HResult(value))) => Ok(*value),
@@ -5499,7 +5570,11 @@ impl ComCallPlan {
                                                 .to_vec()
                                         }
                                     };
-                                    Value::Buffer(ComBufferValue::owned(bytes, actual))
+                                    Value::Buffer(ComBufferValue::owned_array(
+                                        bytes,
+                                        actual,
+                                        contract.element.native_layout.clone(),
+                                    ))
                                 }
                             }
                             ComBufferRelation::EnumeratorNext { fetched_param, .. } => {
@@ -5583,7 +5658,11 @@ impl ComCallPlan {
                                                     .to_vec()
                                             }
                                         };
-                                        Value::Buffer(ComBufferValue::owned(bytes, actual))
+                                        Value::Buffer(ComBufferValue::owned_array(
+                                            bytes,
+                                            actual,
+                                            contract.element.native_layout.clone(),
+                                        ))
                                     }
                                     BufferElementCleanup::ComRelease
                                     | BufferElementCleanup::BstrFree
@@ -5605,22 +5684,16 @@ impl ComCallPlan {
                                 let ptr =
                                     pointer_from_value(native_param_result(parameter_index)?)?;
                                 guarded_buffer_allocations.insert(parameter_index);
-                                let mut allocation = BufferAllocationGuard::new(ptr, *allocator);
-                                let count = count_from_value(native_param_result(*count_param)?)?;
-                                let bytes = count_bytes(count, &contract.element, *unit)?;
-                                if bytes > 0 && ptr.is_null() {
-                                    return Err(invalid_argument(
-                                        "callee returned a null buffer with a non-zero count",
-                                    ));
-                                }
-                                let copied = if bytes == 0 {
-                                    Vec::new()
-                                } else {
-                                    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), bytes) }
-                                        .to_vec()
-                                };
-                                allocation.free();
-                                Value::Buffer(ComBufferValue::owned(copied, count))
+                                let allocation = BufferAllocationGuard::new(ptr, *allocator);
+                                let requested =
+                                    self.arguments[*count_param].input_index.map(|i| &args[i]);
+                                Value::Buffer(allocation.decode(
+                                    &contract.element,
+                                    *unit,
+                                    native_param_result(*count_param)?,
+                                    requested,
+                                    native_values.first(),
+                                )?)
                             }
                             ComBufferRelation::Input { .. } => {
                                 return Err(invalid_argument(
@@ -5985,7 +6058,11 @@ impl PreparedBuffer<'_> {
         fetched: usize,
         capacity: usize,
     ) -> result::Result<Vec<WinRTValue>> {
-        let mut values = Vec::with_capacity(fetched);
+        let mut values = Vec::new();
+        if values.try_reserve_exact(fetched).is_err() {
+            self.cleanup_slots(element, 0, capacity);
+            return Err(invalid_argument("COM interface array allocation failed"));
+        }
         for index in 0..fetched {
             let slot = unsafe { self.ptr.add(index * element.size).cast::<*mut c_void>() };
             let value = unsafe { slot.read() };
@@ -6403,7 +6480,7 @@ impl BufferAllocationGuard {
         }
         match self.allocator {
             BufferAllocator::CoTaskMem => unsafe {
-                windows::Win32::System::Com::CoTaskMemFree(Some(self.ptr));
+                OutputCleanup::CoTaskMemFree.cleanup(self.ptr);
             },
         }
         self.ptr = std::ptr::null_mut();
@@ -6736,6 +6813,7 @@ impl MethodSignature {
         method_name: &str,
         vtable_index: usize,
     ) -> result::Result<()> {
+        self.validate_callee_registration(interface_iid, method_name, vtable_index)?;
         if let Some(effect) = self.context_effect {
             borrowed::validate_effect_signature(
                 self,
@@ -6799,7 +6877,8 @@ impl MethodSignature {
         }
 
         let direction = |index: usize| self.parameters[index].direction;
-        let exact_contract = interface_iid == IID_IDISPATCH
+        let exact_contract = (interface_iid == IID_IDISPATCH
+            || interface_iid == callee::REGISTERED_TASK)
             && method_name == "Invoke"
             && vtable_index == 6
             && self.parameters.len() == 8
@@ -6854,6 +6933,7 @@ impl MethodSignature {
         }
         validate_automation_contracts(&self.parameters, &self.return_plan)?;
         validate_in_out_ownership(&self.parameters)?;
+        let preserve_callee_failure = self.validate_callee_arrays()?;
         validate_buffer_contracts(&self.parameters)?;
         if let Some(status) = self.empty_status
             && (status <= 0
@@ -6945,6 +7025,8 @@ impl MethodSignature {
             })
             .collect();
         let native_return = match &self.return_plan {
+            // The count is needed to release initialized +1 slots even on failure.
+            ComReturnPlan::HResult if preserve_callee_failure => MethodReturn::PreservedHResult,
             ComReturnPlan::HResult => MethodReturn::HResult,
             ComReturnPlan::SemanticHResult => match self.empty_status {
                 Some(empty_status) => MethodReturn::OutputsOnSuccess { empty_status },
@@ -6967,7 +7049,12 @@ impl MethodSignature {
                 .map(|contract| (contract.input_param_index, contract.output_param_index)),
         );
         Ok(RegisteredMethod {
-            plan: ComCallPlan::new(native, self.parameters, self.return_plan),
+            plan: ComCallPlan::new(
+                native,
+                self.parameters,
+                self.return_plan,
+                preserve_callee_failure,
+            ),
             callback_plan,
             context_effect: self.context_effect,
             context_hresult_plan,
@@ -7140,6 +7227,12 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
                 ) | (
                     ComParameterDirection::CallerOutputBuffer,
                     ComBufferRelation::EnumeratorNext { .. }
+                ) | (
+                    ComParameterDirection::CalleeAllocatedBuffer,
+                    ComBufferRelation::CalleeAllocated {
+                        unit: BufferCountUnit::Elements,
+                        ..
+                    }
                 )
             );
             if !supported {
@@ -7264,7 +7357,11 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
                 ComParameterDirection::CalleeAllocatedBuffer,
                 ComBufferRelation::CalleeAllocated { count_param, .. },
             ) => {
-                require_direction(parameters, *count_param, &[ComParameterDirection::Out])?;
+                require_direction(
+                    parameters,
+                    *count_param,
+                    &[ComParameterDirection::Out, ComParameterDirection::InOut],
+                )?;
             }
             _ => {
                 return Err(invalid_argument(
@@ -15766,6 +15863,15 @@ mod tests {
         assert!(success.excep_info().is_none());
         assert!(success.arg_err().is_none());
         assert_eq!(DISPATCH_INVOKE_NULL_MASK.load(Ordering::Relaxed), 0b111);
+
+        register_interface(
+            &table,
+            "Windows.Win32.System.TaskScheduler.IRegisteredTask",
+            callee::REGISTERED_TASK,
+            InterfaceBase::IUnknown,
+        )
+        .add_method_at(6, "Invoke", dispatch_invoke_signature(&table))
+        .unwrap();
 
         let not_dispatch = register_interface(
             &table,
