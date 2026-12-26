@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
@@ -10,6 +11,7 @@ import { readBitmapBgra, selectBitmap } from "../../../../bindings/js/dist/win32
 import * as gdi from "../../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import * as plus from "../../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
 
+using diagnostics = watchDiagnostics("win32");
 const SRCCOPY = 0x00cc0020;
 // {557CF406-1A04-11D3-9A73-0000F81EF32E} in native GUID layout.
 const pngEncoder = Buffer.from("06f47c55041ad3119a730000f81ef32e", "hex");

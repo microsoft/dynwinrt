@@ -2,12 +2,14 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as runtime from "../../../../bindings/js/dist/win32.js";
 import * as winrt from "../../../../bindings/js/dist/winrt.js";
 
+using diagnostics = watchDiagnostics("win32");
 const option = process.argv.indexOf("--generated");
 assert(option >= 0 && process.argv[option + 1], "--generated is required");
 const generated = resolve(process.argv[option + 1]);

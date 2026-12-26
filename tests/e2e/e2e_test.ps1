@@ -200,7 +200,8 @@ function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @()
 }
 
 function Invoke-PythonRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
-    return Invoke-ProcessRunner $pythonExe $runnerPath $runnerArguments $timeoutSeconds
+    $arguments = @($runnerPath) + $runnerArguments
+    return Invoke-ProcessRunner $pythonExe (Join-Path $runnersDir "runtime_diagnostics.py") $arguments $timeoutSeconds
 }
 
 # --------------------------------------------------------------------------

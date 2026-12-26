@@ -3,14 +3,16 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { DynCom } from "../../../../bindings/js/dist/com-unsafe.js";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
+import { enterComApartment } from "../../../../bindings/js/dist/com.js";
 import {
   createPOINTL,
   IDropTarget,
 } from "../../e2e_generated/com/shell/com/windows/win32/system/ole/IDropTarget.js";
 import { IFileDialogEvents } from "../../e2e_generated/com/shell/com/windows/win32/ui/shell/IFileDialogEvents.js";
 
-DynCom.initialize(0);
+using diagnostics = watchDiagnostics("com");
+using apartment = enterComApartment(0);
 
 const calls = [];
 const handlers = {
