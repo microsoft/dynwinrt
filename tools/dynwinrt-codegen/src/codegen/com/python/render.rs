@@ -1825,7 +1825,7 @@ fn render_interface_py(
             ProjectedComMethodKind::Normal
             | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
-            | ProjectedComMethodKind::OwningCallerOutput { .. }
+            | ProjectedComMethodKind::CallerOutputArray { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
@@ -2845,12 +2845,12 @@ fn emit_method_py_named(
         emit_string_buffer_method_body(out, method, plan, &inputs, &names, slots, self_identity);
         return;
     }
-    if let ProjectedComMethodKind::OwningCallerOutput {
+    if let ProjectedComMethodKind::CallerOutputArray {
         buffer_param_index,
         capacity_param_index,
     } = method.kind
     {
-        emit_owning_caller_output_method_body(
+        emit_caller_output_array_method_body(
             out,
             method,
             buffer_param_index,
@@ -3208,7 +3208,7 @@ fn emit_string_buffer_method_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_owning_caller_output_method_body(
+fn emit_caller_output_array_method_body(
     out: &mut String,
     method: &ProjectedComMethod,
     buffer_param_index: usize,
@@ -3222,11 +3222,11 @@ fn emit_owning_caller_output_method_body(
         .typed_buffers
         .iter()
         .find(|plan| plan.buffer_param_index == buffer_param_index)
-        .expect("owning caller-output buffer plan");
+        .expect("caller-output buffer plan");
     let capacity_surface = inputs
         .iter()
         .position(|(index, _)| *index == capacity_param_index)
-        .expect("owning caller-output capacity is visible");
+        .expect("caller-output capacity is visible");
     let capacity_name = &names[capacity_surface];
     out.push_str(&format!(
         "        _capacity = normalize_non_negative_count({capacity_name}, '{capacity_name}')\n"
@@ -3846,6 +3846,7 @@ fn emit_enumerator_next_method_py(
     let method = &py_method.semantic;
     let ProjectedComMethodKind::EnumeratorNext {
         buffer_param_index,
+        timed,
         fetched_param_index,
         fetched_optional_for_single,
         ..
@@ -3863,8 +3864,13 @@ fn emit_enumerator_next_method_py(
         .iter()
         .find(|result| result.source == ResultSource::Param(*buffer_param_index))
         .expect("EnumeratorNext values result");
+    let prefix = if *timed {
+        "timeout: SupportsIndex, "
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "\n    def {}(self, count: SupportsIndex) -> Any:\n",
+        "\n    def {}(self, {prefix}count: SupportsIndex) -> Any:\n",
         py_method.py_name
     ));
     emit_docstring_py(out, &py_method.doc);
@@ -3874,6 +3880,9 @@ fn emit_enumerator_next_method_py(
         abi_type_py(&plan.element)
     ));
     let mut args = vec!["_values".to_string()];
+    if *timed {
+        args.insert(0, "DynComValue.from_i32(timeout)".into());
+    }
     if *fetched_optional_for_single {
         assert_eq!(
             method.params[*fetched_param_index].direction,
@@ -3886,10 +3895,12 @@ fn emit_enumerator_next_method_py(
         slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
-    out.push_str(&format!(
-        "        return {}\n",
-        unwrap_method_result_py(method, result, "_out[1]", self_identity)
-    ));
+    let items = unwrap_method_result_py(method, result, "_out[1]", self_identity);
+    if *timed {
+        out.push_str(&format!("        return _out[0].to_hresult(), {items}\n"));
+    } else {
+        out.push_str(&format!("        return {items}\n"));
+    }
 }
 
 fn emit_flag_selected_string_method_py(

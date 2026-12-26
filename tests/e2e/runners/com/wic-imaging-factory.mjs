@@ -9,6 +9,7 @@ import {
   IID_IWICImagingFactory,
   IWICBitmapFrameEncode,
   IWICImagingFactory,
+  IWICPalette,
   IWICStream,
 } from '../../e2e_generated/com/wic/com/index.mjs';
 import { IWICBitmapEncoderUnsafe } from '../../e2e_generated/com/wic/com/unsafe/index.mjs';
@@ -28,6 +29,11 @@ function encodePixel() {
   const own = value => refs.adopt(value, ref => ref.release());
   const rawFactory = own(DynCom.coCreateInstance(CLSID_WIC_IMAGING_FACTORY, IID_IWICImagingFactory));
   using factory = projectAs(rawFactory, IWICImagingFactory);
+  using palette = projectAs(own(factory.createPalette()), IWICPalette);
+  palette.initializePredefined(2, false); // WICBitmapPaletteTypeFixedBW
+  assert.deepEqual(palette.getColors(4), [0xff000000, 0xffffffff]);
+  assert.throws(() => palette.getColors(-1), RangeError);
+  assert.throws(() => palette.getColors(0x100000000));
   const stream = own(factory.createStream());
   assert.equal(stream.isNull(), false);
   // Keep the writable backing bytes alive until the stream and encoder are released.

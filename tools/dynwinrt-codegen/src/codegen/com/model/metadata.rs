@@ -776,6 +776,29 @@ fn map_param(
             array.two_call,
             array.projected_capacity,
         );
+        if let CountRelation::CallerCapacity {
+            actual_length_param,
+            unit: CountUnit::Elements,
+            sizing,
+            ..
+        } = &mut relation
+            && *sizing == BufferSizing::SingleCall
+            && count_direction == RawParamDirection::In
+            && element_ownership == BufferElementOwnership::Plain
+            && raw.typ.pointer_depth == 1
+            && !raw.optional
+            && raw.free_with.is_none()
+            && !matches!(raw.typ.native_type, RawNativeType::Void)
+        {
+            if let Some(contract) = crate::com_metadata::caller_array_contract(raw_method)
+                && contract.buffer == param_index
+            {
+                *actual_length_param = contract.actual.map(ParamIndex::new);
+                *sizing = BufferSizing::CallerArray;
+            } else if actual_length_param.is_some() && raw_method.semantic_hresult.is_none() {
+                *sizing = BufferSizing::CallerArray;
+            }
+        }
         if let Some(enumerator) = &raw_method.enumerator_next
             && param_index == enumerator.values_param_index
         {
@@ -4097,6 +4120,71 @@ mod tests {
             Some(crate::com_metadata::RawEvidence::ExactRegistry { ref citation, .. })
                 if citation.contains("ipersistfile-getcurfile")
         ));
+    }
+
+    #[test]
+    fn caller_array_requires_a_proven_initialized_prefix() {
+        let mut values = raw_void_output("values", 1);
+        values.native_array = Some(crate::com_metadata::RawArrayRelation {
+            count_param_index: Some(1),
+            count_const: None,
+            actual_length_param_index: Some(2),
+            unit: RawCountUnit::Elements,
+            two_call: false,
+            projected_capacity: false,
+            constness: None,
+            evidence: vec![],
+        });
+        let mut capacity = raw_void_output("capacity", 0);
+        capacity.typ.native_type = RawNativeType::U32;
+        capacity.direction = RawParamDirection::In;
+        let mut actual = raw_void_output("actual", 1);
+        actual.typ.native_type = RawNativeType::U32;
+        let mut method = raw_dynamic_method(vec![values, capacity, actual]);
+        let project = |raw: &RawComMethod| {
+            map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &raw.params[0],
+                raw,
+                false,
+            )
+        };
+        for typ in [
+            RawNativeType::U8,
+            RawNativeType::F32,
+            raw_guid_param("id", 1).typ.native_type,
+        ] {
+            method.params[0].typ.native_type = typ;
+            assert!(matches!(
+                project(&method).unwrap().count(),
+                Some(CountRelation::CallerCapacity {
+                    sizing: BufferSizing::CallerArray,
+                    actual_length_param: Some(_),
+                    ..
+                })
+            ));
+        }
+        method.params[0]
+            .native_array
+            .as_mut()
+            .unwrap()
+            .actual_length_param_index = None;
+        assert!(matches!(
+            project(&method).unwrap().count(),
+            Some(CountRelation::CallerCapacity {
+                sizing: BufferSizing::SingleCall,
+                ..
+            })
+        ));
+        method.params[0]
+            .native_array
+            .as_mut()
+            .unwrap()
+            .count_param_index = None;
+        assert!(project(&method).is_err());
     }
 
     #[test]

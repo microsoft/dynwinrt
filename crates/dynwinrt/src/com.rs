@@ -45,6 +45,8 @@ pub mod completion;
 mod gdi_cleanup_tests;
 #[path = "com_raw.rs"]
 pub mod raw;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod wbem_fixture;
 pub use automation::{
     DispatchParamsValue, ExcepInfoValue, PropVariantData, PropVariantType, PropVariantValue,
     PropVariantVector, PropVariantVectorType, SafeArrayBound, SafeArrayElementType,
@@ -1977,7 +1979,7 @@ enum ComBufferStorage {
         blocks: Arc<Mutex<Vec<AlignedBufferBlock>>>,
         byte_len: usize,
         source_element_size: usize,
-        native_layout_name: Option<String>,
+        native_layout: Option<Arc<NativeStructLayout>>,
         element_kind: BufferElementKind,
     },
     Owned {
@@ -2056,13 +2058,13 @@ impl Clone for ComBufferStorage {
                 blocks,
                 byte_len,
                 source_element_size,
-                native_layout_name,
+                native_layout,
                 element_kind,
             } => Self::CallerOutput {
                 blocks: Arc::clone(blocks),
                 byte_len: *byte_len,
                 source_element_size: *source_element_size,
-                native_layout_name: native_layout_name.clone(),
+                native_layout: native_layout.clone(),
                 element_kind: *element_kind,
             },
             Self::Owned { bytes, count } => Self::Owned {
@@ -2273,15 +2275,18 @@ impl ComBufferValue {
     fn caller_output_with_plan(element: BufferElementPlan, count: usize) -> result::Result<Self> {
         let byte_len = count_bytes(count, &element, BufferCountUnit::Elements)?;
         let block_count = byte_len.div_ceil(size_of::<AlignedBufferBlock>());
+        // The padded allocation can exceed isize::MAX even when byte_len fits.
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(block_count)
+            .map_err(|_| invalid_argument("aligned caller output buffer allocation failed"))?;
+        blocks.resize(block_count, AlignedBufferBlock { _bytes: [0; 16] });
         Ok(Self {
             storage: ComBufferStorage::CallerOutput {
-                blocks: Arc::new(Mutex::new(vec![
-                    AlignedBufferBlock { _bytes: [0; 16] };
-                    block_count
-                ])),
+                blocks: Arc::new(Mutex::new(blocks)),
                 byte_len,
                 source_element_size: element.size,
-                native_layout_name: element.native_layout_name,
+                native_layout: element.native_layout,
                 element_kind: element.kind,
             },
         })
@@ -2592,7 +2597,7 @@ struct BufferElementPlan {
     size: usize,
     alignment: usize,
     cleanup: BufferElementCleanup,
-    native_layout_name: Option<String>,
+    native_layout: Option<Arc<NativeStructLayout>>,
     kind: BufferElementKind,
     callback_safe: bool,
 }
@@ -2638,7 +2643,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::ComRelease,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::ComInterface(iid),
                     callback_safe: true,
                 });
@@ -2648,7 +2653,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::CoTaskMemFree,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::CoTaskMemWideString,
                     callback_safe: true,
                 });
@@ -2665,7 +2670,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::BstrFree,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::Bstr,
                     callback_safe: true,
                 });
@@ -2675,7 +2680,7 @@ impl BufferElementPlan {
                     size: crate::com::automation::variant_size(),
                     alignment: crate::com::automation::variant_alignment(),
                     cleanup: BufferElementCleanup::VariantClear,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::Variant,
                     callback_safe: true,
                 });
@@ -2708,8 +2713,8 @@ impl BufferElementPlan {
             size,
             alignment,
             cleanup: BufferElementCleanup::None,
-            native_layout_name: match &typ.abi {
-                ParameterType::NativeStruct(layout) => Some(layout.name().to_string()),
+            native_layout: match &typ.abi {
+                ParameterType::NativeStruct(layout) => Some(layout.clone()),
                 _ => None,
             },
             kind: BufferElementKind::Plain,
@@ -2722,7 +2727,7 @@ impl BufferElementPlan {
             size: size_of::<*mut c_void>(),
             alignment: align_of::<*mut c_void>(),
             cleanup: BufferElementCleanup::None,
-            native_layout_name: None,
+            native_layout: None,
             kind: BufferElementKind::StringPointer(encoding),
             callback_safe: true,
         }
@@ -5495,6 +5500,18 @@ impl ComCallPlan {
                                     BufferCountUnit::Elements,
                                 )?;
                                 let fetched_argument = &self.arguments[*fetched_param];
+                                // The timed form is validated against the WMI IID and slot at registration.
+                                if *fetched_param == 3
+                                    && !matches!(
+                                        enumerator_hresult.expect("preserved HRESULT").0,
+                                        0 | 1 | 0x40004
+                                    )
+                                {
+                                    buffer.cleanup_slots(&contract.element, 0, capacity);
+                                    return Err(invalid_argument(
+                                        "unexpected WMI Next success HRESULT",
+                                    ));
+                                }
                                 let fetched_requested = fetched_argument.direction
                                     != ComParameterDirection::OptionalOut
                                     || matches!(
@@ -6071,9 +6088,14 @@ fn prepare_borrowed_buffer<'a>(
             blocks,
             byte_len,
             source_element_size,
-            native_layout_name,
+            native_layout,
             element_kind,
         } => {
+            if native_layout != &element.native_layout {
+                return Err(invalid_argument(
+                    "COM native struct buffer element layout identity mismatch",
+                ));
+            }
             let mut guard = blocks.try_lock().map_err(|error| match error {
                 TryLockError::WouldBlock => invalid_argument(
                     "caller-output COM storage cannot be aliased or used concurrently",
@@ -6090,7 +6112,7 @@ fn prepare_borrowed_buffer<'a>(
                 *source_element_size,
                 false,
                 true,
-                native_layout_name.as_deref(),
+                native_layout.as_deref().map(NativeStructLayout::name),
                 None,
                 Some(*element_kind),
             )
@@ -6191,7 +6213,12 @@ fn prepare_borrowed_buffer<'a>(
             element.size, source_element_size
         )));
     }
-    if native_layout_name != element.native_layout_name.as_deref() {
+    if native_layout_name
+        != element
+            .native_layout
+            .as_deref()
+            .map(NativeStructLayout::name)
+    {
         return Err(invalid_argument(
             "COM native struct buffer element layout identity mismatch",
         ));
@@ -6699,33 +6726,46 @@ impl MethodSignature {
         }
         const IID_IDISPATCH: GUID = GUID::from_u128(0x00020400_0000_0000_c000_000000000046);
         if matches!(self.return_plan, ComReturnPlan::EnumeratorNextHResult) {
+            const WBEM_ENUM: GUID = GUID::from_u128(0x027947e1_d731_11ce_a357_000000000001);
+            const WBEM_OBJECT: GUID = GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24);
+            let timed = interface_iid == WBEM_ENUM;
+            let offset = usize::from(timed);
             let exact_contract = interface_iid != GUID::zeroed()
                 && method_name == "Next"
                 && self.enumerator_next_vtable_index == Some(vtable_index)
-                && self.parameters.len() == 3
-                && self.parameters[0].direction == ComParameterDirection::In
-                && self.parameters[1].direction == ComParameterDirection::CallerOutputBuffer
+                && self.parameters.len() == offset + 3
+                && (!timed
+                    || (vtable_index == 4
+                        && self.parameters[0].direction == ComParameterDirection::In
+                        && matches!(&self.parameters[0].typ.abi, ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::I32))
+                        && self.parameters[2].buffer.as_ref().is_some_and(|b| {
+                            b.element.kind == BufferElementKind::ComInterface(WBEM_OBJECT)
+                        })
+                        && self.parameters[3].direction == ComParameterDirection::Out))
+                && self.parameters[offset].direction == ComParameterDirection::In
+                && self.parameters[offset + 1].direction
+                    == ComParameterDirection::CallerOutputBuffer
                 && matches!(
-                    self.parameters[2].direction,
+                    self.parameters[offset + 2].direction,
                     ComParameterDirection::Out | ComParameterDirection::OptionalOut
                 )
                 && matches!(
-                    &self.parameters[0].typ.abi,
+                    &self.parameters[offset].typ.abi,
                     ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::U32)
                 )
                 && matches!(
-                    &self.parameters[2].typ.abi,
+                    &self.parameters[offset + 2].typ.abi,
                     ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::U32)
                 )
                 && matches!(
-                    self.parameters[1]
+                    self.parameters[offset + 1]
                         .buffer
                         .as_ref()
                         .map(|contract| &contract.relation),
                     Some(ComBufferRelation::EnumeratorNext {
-                        capacity_param: 0,
-                        fetched_param: 2,
-                    })
+                        capacity_param,
+                        fetched_param,
+                    }) if *capacity_param == offset && *fetched_param == offset + 2
                 );
             return exact_contract.then_some(()).ok_or_else(|| {
                 invalid_argument(
@@ -7189,6 +7229,20 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
     for (count_index, buffers) in related.iter().enumerate() {
         if buffers.len() > 1 {
             validate_shared_count_group(parameters, count_index, buffers)?;
+        } else if let [buffer_index] = buffers.as_slice()
+            && let Some(contract) = &parameters[*buffer_index].buffer
+            && contract.element.cleanup != BufferElementCleanup::None
+            && matches!(
+                contract.relation,
+                ComBufferRelation::CallerCapacity {
+                    actual_length_param: None,
+                    ..
+                }
+            )
+        {
+            return Err(invalid_argument(
+                "independent owning COM output arrays require an actual-length output",
+            ));
         }
     }
     Ok(())
@@ -13306,6 +13360,158 @@ mod tests {
     }
 
     #[test]
+    fn caller_output_rejects_size_that_overflows_after_alignment() {
+        let table = MetadataTable::new();
+        let element = Type::winrt(table.u32_type());
+        let count = isize::MAX as usize / size_of::<u32>();
+        assert!(ComBufferValue::caller_output(&element, count).is_err());
+    }
+
+    #[test]
+    fn caller_scalar_output_rejects_oversized_actual_length() {
+        unsafe extern "system" fn fill(
+            _this: *mut c_void,
+            capacity: u32,
+            values: *mut f32,
+            actual: *mut u32,
+        ) -> HRESULT {
+            unsafe {
+                values.write(1.25);
+                actual.write(capacity + 1);
+            }
+            HRESULT(0)
+        }
+        let table = MetadataTable::new();
+        let scalar = Type::winrt(table.f32_type());
+        let signature = MethodSignature::new(&table)
+            .add_in(Type::winrt(table.u32_type()))
+            .add_caller_output_buffer(scalar.clone(), 0, Some(2), BufferCountUnit::Elements, false)
+            .unwrap()
+            .add_out(Type::winrt(table.u32_type()));
+        let storage = Value::Buffer(ComBufferValue::caller_output(&scalar, 2).unwrap());
+        let error = invoke_test_buffer(fill as *mut c_void, signature, &[storage]).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("actual length 3 exceeds capacity 2")
+        );
+    }
+
+    #[test]
+    fn caller_pod_output_uses_exact_zeroed_layout_and_initialized_prefix() {
+        unsafe extern "system" fn fill(
+            _this: *mut c_void,
+            values: *mut TestPod,
+            capacity: u32,
+            actual: *mut u32,
+        ) -> HRESULT {
+            if capacity != 2 || unsafe { (*values.add(1)).first } != 0 {
+                return HRESULT(0x80070057u32 as i32);
+            }
+            unsafe {
+                values.write(TestPod {
+                    first: 42,
+                    second: 7,
+                    tag: 9,
+                });
+                (*values.add(1)).first = 99;
+                actual.write(1);
+            }
+            HRESULT(0)
+        }
+        let table = MetadataTable::new();
+        let pod = Type::native_struct(test_pod_layout("Pair"));
+        let signature = MethodSignature::new(&table)
+            .add_caller_output_buffer(pod.clone(), 1, Some(2), BufferCountUnit::Elements, false)
+            .unwrap()
+            .add_in(Type::winrt(table.u32_type()))
+            .add_out(Type::winrt(table.u32_type()));
+        assert!(ComBufferValue::caller_output(&pod, usize::MAX).is_err());
+        let storage = Value::Buffer(ComBufferValue::caller_output(&pod, 2).unwrap());
+        for _ in 0..2 {
+            let values = invoke_test_buffer(
+                fill as *mut c_void,
+                signature.clone(),
+                std::slice::from_ref(&storage),
+            )
+            .unwrap();
+            let Value::Buffer(result) = &values[0] else {
+                panic!("missing POD array")
+            };
+            assert_eq!(result.count(), 1);
+            assert_eq!(result.bytes().unwrap(), &[42, 0, 0, 0, 7, 0, 9, 0]);
+        }
+        let mut different = (*test_pod_layout("Pair")).clone();
+        different.fields[0].name = "other".into();
+        let wrong =
+            ComBufferValue::caller_output(&Type::native_struct(Arc::new(different)), 2).unwrap();
+        assert!(
+            invoke_test_buffer(fill as *mut c_void, signature, &[Value::Buffer(wrong)])
+                .unwrap_err()
+                .message()
+                .contains("layout identity")
+        );
+    }
+
+    #[test]
+    fn timed_next_preserves_success_status_and_cleans_written_slots() {
+        use super::wbem_fixture;
+        let table = MetadataTable::new();
+        let element =
+            Type::winrt(table.interface(GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24)));
+        let sig = MethodSignature::new(&table)
+            .add_in(Type::winrt(table.i32_type()))
+            .add_in(Type::winrt(table.u32_type()))
+            .add_enumerator_next_buffer(element.clone(), 1, 3)
+            .unwrap()
+            .add_out(Type::winrt(table.u32_type()))
+            .preserve_enumerator_next_hresult_at(4);
+        let interface = register_interface(
+            &table,
+            "IEnumWbemClassObject",
+            GUID::from_u128(0x027947e1_d731_11ce_a357_000000000001),
+            InterfaceBase::IUnknown,
+        )
+        .add_method_at(4, "Next", sig)
+        .unwrap();
+        for (hr, count) in [
+            (0, 2),
+            (1, 1),
+            (0x40004, 1),
+            (0x40004, 0),
+            (1, 3),
+            (2, 1),
+            (0x80004005u32 as i32, 1),
+        ] {
+            let (call, live) = wbem_fixture::create(hr, count);
+            let result = unsafe {
+                interface
+                    .method(4)
+                    .unwrap()
+                    .invoke_values_with_output_kinds(
+                        windows_core::Interface::as_raw(&call),
+                        &[
+                            Value::WinRt(WinRTValue::I32(-1)),
+                            Value::Buffer(ComBufferValue::enumerator_output(&element, 2).unwrap()),
+                        ],
+                    )
+            };
+            if count > 2 || hr < 0 || hr == 2 {
+                assert!(result.is_err());
+            } else {
+                let values = result.unwrap();
+                assert!(
+                    matches!(&values[0].0, Value::WinRt(WinRTValue::HResult(status)) if status.0 == hr)
+                );
+                assert!(
+                    matches!(&values[1].0, Value::Buffer(items) if items.count() == count as usize)
+                );
+            }
+            assert_eq!(live.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn enumerator_next_interface_cleanup_is_bounded_and_exactly_once() {
         ENUMERATOR_NEXT_CALLS.store(0, Ordering::Relaxed);
         let table = MetadataTable::new();
@@ -13645,12 +13851,17 @@ mod tests {
             .add_in(Type::winrt(table.u32_type()))
             .add_enumerator_next_buffer(Type::variant(), 0, 2)
             .unwrap();
-        MethodSignature::new(&table)
-            .add_caller_output_buffer(Type::bstr(), 1, None, BufferCountUnit::Elements, false)
-            .unwrap()
-            .add_in(Type::winrt(table.u32_type()))
-            .build(0)
-            .unwrap();
+        for element in [
+            Type::bstr(),
+            Type::variant(),
+            Type::winrt(table.interface(GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24))),
+        ] {
+            let unlinked = MethodSignature::new(&table)
+                .add_caller_output_buffer(element, 1, None, BufferCountUnit::Elements, false)
+                .unwrap()
+                .add_in(Type::winrt(table.u32_type()));
+            assert!(unlinked.build(0).is_err());
+        }
         MethodSignature::new(&table)
             .add_in(Type::winrt(table.u32_type()))
             .add_enumerator_next_buffer(Type::co_task_mem_wide_string(), 0, 2)

@@ -287,12 +287,13 @@ impl ComMethodContract {
                             Some(
                                 CountRelation::InputCount { .. }
                                     | CountRelation::EnumeratorNext { .. }
+                                    | CountRelation::CallerCapacity { sizing: BufferSizing::CallerArray, .. }
                             )
                         )
                     {
                         return Err(ModelError::Unsupported(
                             super::diagnostics::UnsupportedReason::Other(
-                                "native struct counted buffers currently support input contracts only"
+                                "native struct counted buffers require an input or proven initialized output range"
                                     .into(),
                             ),
                         ));
@@ -327,7 +328,16 @@ impl ComMethodContract {
                                 ));
                             }
                         }
-                        CountRelation::CallerCapacity { .. } => {
+                        CountRelation::CallerCapacity { capacity_param, sizing, unit, .. } => {
+                            if *sizing == BufferSizing::CallerArray
+                                && (*unit != super::contract::CountUnit::Elements
+                                    || *element_ownership != BufferElementOwnership::Plain
+                                    || !matches!(self.return_kind, ComReturnKind::HResult | ComReturnKind::Void)
+                                    || self.params[capacity_param.index()].direction() != super::contract::Direction::In
+                                    || self.params[capacity_param.index()].optional())
+                            {
+                                return Err(ModelError::InvalidContract("caller arrays require plain elements, explicit input capacity and exact success semantics".into()));
+                            }
                             if pointer_depth.get() != 1 || *constness != Constness::Mutable {
                                 return Err(ModelError::InvalidContract(
                                     "caller-owned output buffers require an authoritative mutable T* contract"
@@ -639,12 +649,20 @@ impl ComMethodContract {
         else {
             unreachable!()
         };
+        let offset = capacity_param.index();
+        let timed = offset == 1
+            && self.params[0].direction() == super::contract::Direction::In
+            && matches!(
+                model.types().get(self.params[0].abi_type())?.abi(),
+                ComAbiType::Scalar(ScalarType::I32)
+            )
+            && !fetched_optional_for_single;
         if self.return_kind != ComReturnKind::EnumeratorNextHResult
             || self.name != "Next"
-            || self.params.len() != 3
-            || values_index != 1
-            || capacity_param.index() != 0
-            || fetched_param.index() != 2
+            || (offset != 0 && !timed)
+            || self.params.len() != offset + 3
+            || values_index != offset + 1
+            || fetched_param.index() != offset + 2
             || values.direction() != super::contract::Direction::Out
         {
             return Err(ModelError::InvalidContract(

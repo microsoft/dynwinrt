@@ -511,6 +511,7 @@ pub(super) enum BufferCountUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypedBufferSizing {
     SingleCall,
+    CallerArray,
     FixedCapacity,
     TwoCall { max_retries: u8 },
 }
@@ -600,12 +601,13 @@ pub(super) enum ProjectedComMethodKind {
     },
     EnumeratorNext {
         buffer_param_index: usize,
+        timed: bool,
         capacity_param_index: usize,
         fetched_param_index: usize,
         fetched_optional_for_single: bool,
         interface: Option<ProjectedInterfaceRef>,
     },
-    OwningCallerOutput {
+    CallerOutputArray {
         buffer_param_index: usize,
         capacity_param_index: usize,
     },

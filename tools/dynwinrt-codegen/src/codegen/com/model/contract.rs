@@ -37,6 +37,7 @@ pub(in crate::codegen::com) enum CountUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::codegen::com) enum BufferSizing {
     SingleCall,
+    CallerArray,
     FixedCapacity,
     TwoCall { max_retries: u8 },
 }

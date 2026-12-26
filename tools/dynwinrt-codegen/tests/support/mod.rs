@@ -1061,6 +1061,18 @@ export declare class WinGuid {
 export interface DynComImplementation {
   readonly [dynComImplementationBrand]: never;
 }
+export declare class DynComDispatchParams {
+  private constructor();
+  private readonly __dynComDispatchParamsBrand: never;
+}
+export declare class DynComExcepInfo {
+  private constructor();
+  private readonly __dynComExcepInfoBrand: never;
+}
+export declare class DynComVariant {
+  private constructor();
+  private readonly __dynComVariantBrand: never;
+}
 export declare class DynWinRtValue {
   private constructor();
   private readonly __dynWinRtValueBrand: never;

@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { enterComApartment } from '@microsoft/dynwinrt/com';
+import { enterComApartment, projectAs } from '@microsoft/dynwinrt/com';
 import * as runtime from '@microsoft/dynwinrt/com/unsafe';
-import { CLSID_WbemContext, IWbemContext, IWbemServices, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags } from './generated/com/index.mjs';
-import { IClientSecurityUnsafe, IEnumWbemClassObjectUnsafe, IWbemClassObjectUnsafe } from './generated/com/unsafe/index.mjs';
+import { CLSID_WbemContext, IEnumWbemClassObject, IWbemContext, IWbemServices, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags } from './generated/com/index.mjs';
+import { IClientSecurityUnsafe } from './generated/com/unsafe/index.mjs';
 import { connectLocal, firstRow, own } from './com-helpers.mjs';
 
 using apartment = enterComApartment(1);
@@ -19,6 +19,6 @@ for (const query of [
 ]) {
   using scope = new DisposableStack();
   const result = own(scope, services.execQuery('WQL', query, flags, context));
-  using rows = IEnumWbemClassObjectUnsafe.from(result);
-  console.log(firstRow(runtime, rows, IWbemClassObjectUnsafe));
+  using rows = projectAs(result, IEnumWbemClassObject);
+  console.log(firstRow(runtime, rows));
 }

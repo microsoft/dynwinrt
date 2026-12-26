@@ -189,6 +189,8 @@ pub(crate) enum EnumeratorElementKind {
 pub(crate) enum EnumeratorHresult {
     #[serde(rename = "s-ok-s-false")]
     SOkSFalse,
+    #[serde(rename = "wbem-next")]
+    WbemNext,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq)]
@@ -459,10 +461,31 @@ impl FamilySemantics for EnumeratorSemantics {
 
     fn validate(&self, entry: &EnumeratorContract) -> Result<(), String> {
         let selector = &entry.selector;
+        let offset = match self.hresult {
+            EnumeratorHresult::SOkSFalse => 0,
+            EnumeratorHresult::WbemNext => {
+                if selector.interface.namespace != "Windows.Win32.System.Wmi"
+                    || selector.interface.name != "IEnumWbemClassObject"
+                    || selector.declaring_iid != "027947e1-d731-11ce-a357-000000000001"
+                    || selector.absolute_slot != 4
+                    || self.evidence_source != EnumeratorEvidenceSource::ExactRegistry
+                    || self.element.iid.as_deref() != Some("dc12a681-737f-11cf-884d-00aa004b2e24")
+                    || self.fetched_optional_for_single
+                    || !selector.parameters.first().is_some_and(|p| {
+                        p.native_type == "i32"
+                            && p.direction == "in"
+                            && !p.optional
+                            && p.pointer_depth == 0
+                    })
+                {
+                    return Err(unsupported(entry));
+                }
+                1
+            }
+        };
         if selector.method != "Next"
-            || selector.parameter_count != 3
-            || (self.capacity_parameter_index, self.values_parameter_index, self.fetched_parameter_index) != (0, 1, 2)
-            || self.hresult != EnumeratorHresult::SOkSFalse
+            || selector.parameter_count != offset + 3
+            || (self.capacity_parameter_index, self.values_parameter_index, self.fetched_parameter_index) != (offset, offset + 1, offset + 2)
             || !selector.raw_method_shape().ends_with(
                 ")->Windows.Win32.Foundation.HRESULT[Struct]/ptr0/Unspecified/underlying=i32/ptr0/Unspecified:semantic_hresult:enumerator_next",
             )
@@ -475,7 +498,7 @@ impl FamilySemantics for EnumeratorSemantics {
         if let Some(iid) = &self.element.iid {
             validate_guid(iid, &entry.entry_id)?;
         }
-        let [capacity, values, fetched] = selector.parameters.as_slice() else {
+        let Some([capacity, values, fetched]) = selector.parameters.get(offset..) else {
             return Err(unsupported(entry));
         };
         if capacity.native_type != "u32"
