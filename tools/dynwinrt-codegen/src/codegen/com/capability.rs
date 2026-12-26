@@ -5011,6 +5011,11 @@ mod tests {
             ("IRTCEnumBuddies", "initialized [in, out] storage"),
             ("IDVB_BAT", "indirect interface input"),
             ("IXmlWriter", "counted character input"),
+            // Both rectangle mappings require the receiver's GetInputCount().
+            ("ID2D1Transform", "MapOutputRectToInputRects"),
+            ("ID2D1ComputeTransform", "MapOutputRectToInputRects"),
+            ("ID2D1DrawTransform", "MapOutputRectToInputRects"),
+            ("ID2D1SourceTransform", "MapOutputRectToInputRects"),
             ("ICOMLBArguments", "GetCLSID.pCLSID"),
             ("IDirectMusic", "GetMasterClock.pguidClock"),
             ("IDirectMusic8", "GetMasterClock.pguidClock"),
@@ -5048,11 +5053,11 @@ mod tests {
                 if name.starts_with("IWIC") { 1 } else { 4 }
             );
         }
-        assert_eq!(report.summary.safe_complete, 5_689);
-        assert_eq!(report.summary.safe_incomplete, 2_240);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_689);
+        assert_eq!(report.summary.safe_complete, 5_685);
+        assert_eq!(report.summary.safe_incomplete, 2_244);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_685);
         assert_eq!(report.summary.safe_evidence.standard_derived, 5_306);
-        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 383);
+        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 379);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
                 + report.summary.safe_evidence.exact_registry_dependent,
@@ -5060,34 +5065,34 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            5_966
+            5_958
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_086
+            26_071
         );
-        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 548);
+        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 547);
         assert_eq!(
             report.summary.safe_evidence.metadata_matched_exact_entries,
-            548
+            547
         );
         assert_eq!(
             report.summary.safe_evidence.safe_consumed_exact_entries,
-            447
+            446
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_entry_interface_dependencies,
-            723
+            719
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_family_interface_dependencies,
-            443
+            439
         );
         assert_eq!(
             report.summary.safe_evidence.by_contract_kind,
@@ -5098,7 +5103,7 @@ mod tests {
                 ("compound-dispatch".into(), 1),
                 ("conditional-output".into(), 10),
                 ("contextual-effect".into(), 7),
-                ("counted-buffer".into(), 27),
+                ("counted-buffer".into(), 23),
                 ("enumerator-next".into(), 76),
                 ("flag-selected-buffer".into(), 3),
                 ("null-input".into(), 4),
@@ -5132,7 +5137,7 @@ mod tests {
             report.summary.safe_evidence.by_family_id["automation.idispatch-invoke.v1"],
             1
         );
-        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 447);
+        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 446);
         assert!(
             report
                 .summary
@@ -5177,7 +5182,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.safe_consumed)
                 .count(),
-            447
+            446
         );
         let status = &report.summary.safe_evidence.exact_entry_status;
         assert_eq!(
@@ -5379,7 +5384,7 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    414 - usize::from(target == CensusTarget::I686),
+                    418 - usize::from(target == CensusTarget::I686),
                     1_437 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )

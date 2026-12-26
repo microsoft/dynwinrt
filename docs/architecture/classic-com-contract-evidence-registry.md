@@ -495,7 +495,7 @@ locations, including:
 - exact fail-closed hazards such as `GetPrivateData`.
 
 Any further migration or promotion is complete only when generated safe snapshots, the
-5,689/7,929 safe census, generated unsafe manifests, and all live tests agree
+5,685/7,929 safe census, generated unsafe manifests, and all live tests agree
 with the exact evidence dependencies.
 
 ## User contracts
@@ -596,16 +596,16 @@ The safe-complete evidence census is:
 | Evidence class | Safe interfaces |
 | --- | ---: |
 | `standard_derived` | 5,306 |
-| `exact_registry_dependent` | 383 |
-| **Total** | **5,689** |
+| `exact_registry_dependent` | 379 |
+| **Total** | **5,685** |
 
-The registry contains **548 declared entries**, all 548 match the pinned
-metadata, and 447 distinct entries are consumed by complete safe plans. These plans have
-723 entry/interface dependencies and 443 family/interface dependencies.
-Per-interface dependency-set totals also include 5,966 metadata-attribute
-dependencies and 26,086 COM-standard-rule dependencies.
+The registry contains **547 declared entries**, all 547 match the pinned
+metadata, and 446 distinct entries are consumed by complete safe plans. These plans have
+719 entry/interface dependencies and 439 family/interface dependencies.
+Per-interface dependency-set totals also include 5,958 metadata-attribute
+dependencies and 26,071 COM-standard-rule dependencies.
 
-Seven exact counted-buffer selectors prove the initialized range for six
+Six exact counted-buffer selectors prove the initialized range for five
 Direct2D copy slots and `IWICPalette::GetColors`. The latter links a separate
 actual count. Two `Next` selectors cover TAPI `IEnumAddress` and timed WMI
 enumeration. Only the WMI selector allows a leading `LONG` timeout, requires
@@ -639,7 +639,7 @@ normal methods; they do not supply missing ABI, ownership, or lifetime facts.
 | `safearray` | 263 |
 | `enumerator-next` | 76 |
 | `borrowed-handle` | 54 |
-| `counted-buffer` | 27 |
+| `counted-buffer` | 23 |
 | `semantic-hresult` | 16 |
 | `compound-dispatch` | 1 |
 | `borrowed-storage` | 15 |
@@ -653,7 +653,7 @@ Family rollups deliberately count each interface once per family:
 | `windows.borrowed-hwnd-output.v1` | 22 | 18 | 45 |
 | `com.enumerator-next-exception.v1` | 75 | 75 | 76 |
 | `com.sequential-stream-buffer.v1` | 2 | 2 | 7 |
-| `buffers.counted-buffer.v1` | 10 | 9 | 11 |
+| `buffers.counted-buffer.v1` | 9 | 8 | 7 |
 | `buffers.bounded-two-call.v1` | 2 | 2 | 16 |
 | `com.ownership.v1` | 169 | 118 | 124 |
 | `com.parameter-direction.v1` | 5 | 5 | 18 |
@@ -688,11 +688,11 @@ Universal rule dependencies are:
 | `com.automation.bstr-replacement.v1` | 99 |
 | `com.enumerator-next.generic.v1` | 18 |
 | `com.handle.borrowed-no-cleanup.v1` | 45 |
-| `com.hresult.failure.v1` | 5,569 |
-| `com.interface.input-borrow.v1` | 1,881 |
+| `com.hresult.failure.v1` | 5,565 |
+| `com.interface.input-borrow.v1` | 1,878 |
 | `com.interface.typed-output-plus-one.v1` | 3,467 |
-| `com.iunknown.identity-refcount.v1` | 5,689 |
-| `com.query-interface.output-plus-one.v1` | 5,689 |
+| `com.iunknown.identity-refcount.v1` | 5,685 |
+| `com.query-interface.output-plus-one.v1` | 5,685 |
 | `com.standard-cleanup.matching-allocator.v1` | 1,430 |
 
 These are dependency counts: an inherited contract can be consumed by several
@@ -731,11 +731,10 @@ The seven grouped files contain 493 records: 469 exact entries and 24
 COM-standard enumerator declarations. The exact subset includes the original
 seven WMI conditional-output and 149 output-ownership entries plus the 309
 migrated exact entries, two WIC direction records and two additional enumerators.
-Of the other 79 registered
-exact entries, 26
+Of the other 78 registered exact entries, 26
 borrowed-copy/context entries live in the native-independent packaged
-`dynwinrt-com-contracts` JSON registry, and 53 are code-defined, including
-the seven caller-array selectors and TAPI `Skip` success-status contract.
+`dynwinrt-com-contracts` JSON registry, and 52 are code-defined, including
+the six caller-array selectors and TAPI `Skip` success-status contract.
 All entries use the same selector-derived `entryId`, typed `familyId`,
 selector/fingerprint/citation catalog, and pinned-metadata validation path.
 

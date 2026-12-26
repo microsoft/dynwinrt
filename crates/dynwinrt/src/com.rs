@@ -2275,12 +2275,15 @@ impl ComBufferValue {
     fn caller_output_with_plan(element: BufferElementPlan, count: usize) -> result::Result<Self> {
         let byte_len = count_bytes(count, &element, BufferCountUnit::Elements)?;
         let block_count = byte_len.div_ceil(size_of::<AlignedBufferBlock>());
+        // The padded allocation can exceed isize::MAX even when byte_len fits.
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(block_count)
+            .map_err(|_| invalid_argument("aligned caller output buffer allocation failed"))?;
+        blocks.resize(block_count, AlignedBufferBlock { _bytes: [0; 16] });
         Ok(Self {
             storage: ComBufferStorage::CallerOutput {
-                blocks: Arc::new(Mutex::new(vec![
-                    AlignedBufferBlock { _bytes: [0; 16] };
-                    block_count
-                ])),
+                blocks: Arc::new(Mutex::new(blocks)),
                 byte_len,
                 source_element_size: element.size,
                 native_layout: element.native_layout,
@@ -13354,6 +13357,14 @@ mod tests {
 
         assert!(error.message().contains("Native struct type mismatch"));
         assert!(!dispatched.get());
+    }
+
+    #[test]
+    fn caller_output_rejects_size_that_overflows_after_alignment() {
+        let table = MetadataTable::new();
+        let element = Type::winrt(table.u32_type());
+        let count = isize::MAX as usize / size_of::<u32>();
+        assert!(ComBufferValue::caller_output(&element, count).is_err());
     }
 
     #[test]

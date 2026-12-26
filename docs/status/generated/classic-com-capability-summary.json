@@ -80,19 +80,19 @@
   "parsed_interface_identities": 7944,
   "eligible_interfaces": 7929,
   "not_addressable": 15,
-  "safe_complete": 5689,
-  "safe_incomplete": 2240,
+  "safe_complete": 5685,
+  "safe_incomplete": 2244,
   "safeEvidence": {
-    "safeComplete": 5689,
+    "safeComplete": 5685,
     "standardDerived": 5306,
-    "exactRegistryDependent": 383,
-    "metadataFactOccurrences": 5966,
-    "comStandardFactOccurrences": 26086,
-    "registeredExactEntries": 548,
-    "metadataMatchedExactEntries": 548,
-    "safeConsumedExactEntries": 447,
-    "exactEntryInterfaceDependencies": 723,
-    "exactFamilyInterfaceDependencies": 443,
+    "exactRegistryDependent": 379,
+    "metadataFactOccurrences": 5958,
+    "comStandardFactOccurrences": 26071,
+    "registeredExactEntries": 547,
+    "metadataMatchedExactEntries": 547,
+    "safeConsumedExactEntries": 446,
+    "exactEntryInterfaceDependencies": 719,
+    "exactFamilyInterfaceDependencies": 439,
     "byContractKind": {
       "borrowed-handle": 54,
       "borrowed-storage": 15,
@@ -100,7 +100,7 @@
       "compound-dispatch": 1,
       "conditional-output": 10,
       "contextual-effect": 7,
-      "counted-buffer": 27,
+      "counted-buffer": 23,
       "enumerator-next": 76,
       "flag-selected-buffer": 3,
       "null-input": 4,
@@ -316,7 +316,6 @@
       "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgpointcollection.9dbe4c0d35724dd998255530813bb712.getpoints.slot-8.param-0-points.v1": 1,
       "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgstrokedasharray.f1c0ca5292a34f00b4cef35691efd9d9.getdashes.slot-10.param-0-dashes.v1": 1,
       "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgstrokedasharray.f1c0ca5292a34f00b4cef35691efd9d9.getdashes.slot-9.param-0-dashes.v1": 1,
-      "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1transform.ef1a287d342a4f768fdbda0d6ea9f92b.mapoutputrecttoinputrects.slot-4.param-1-inputrects.v1": 4,
       "buffers.counted-buffer.entry.windows-win32-graphics-imaging.iwicpalette.00000040a8f24877ba0afd2b6645fb94.getcolors.slot-9.param-1-pcolors.v1": 1,
       "buffers.counted-buffer.entry.windows-win32-storage-imapi.idiscrecorder.85ac9776ca884cf2894e09598c078a41.init.slot-3.param-0-pbyuniqueid.v1": 1,
       "buffers.counted-buffer.entry.windows-win32-storage-packaging-opc.iopcsignaturecustomobject.5d77a19e62c144e7becd45da5ae51a56.getxml.slot-3.param-0-xmlmarkup.v1": 1,
@@ -565,7 +564,7 @@
       "automation.safearray.v1": 121,
       "buffers.borrowed-copy.v1": 4,
       "buffers.bounded-two-call.v1": 16,
-      "buffers.counted-buffer.v1": 11,
+      "buffers.counted-buffer.v1": 7,
       "com.enumerator-next-exception.v1": 76,
       "com.nullable-input.v1": 2,
       "com.ownership.v1": 124,
@@ -579,9 +578,9 @@
     },
     "byMetadataAttribute": {
       "CanReturnMultipleSuccessValuesAttribute": 47,
-      "ConstAttribute": 3332,
+      "ConstAttribute": 3328,
       "FreeWithAttribute": 3,
-      "NativeArrayInfoAttribute": 2584
+      "NativeArrayInfoAttribute": 2580
     },
     "byStandardRuleId": {
       "com.activation.output-plus-one.v1": 976,
@@ -589,11 +588,11 @@
       "com.automation.bstr-replacement.v1": 99,
       "com.enumerator-next.generic.v1": 18,
       "com.handle.borrowed-no-cleanup.v1": 45,
-      "com.hresult.failure.v1": 5569,
-      "com.interface.input-borrow.v1": 1881,
+      "com.hresult.failure.v1": 5565,
+      "com.interface.input-borrow.v1": 1878,
       "com.interface.typed-output-plus-one.v1": 3467,
-      "com.iunknown.identity-refcount.v1": 5689,
-      "com.query-interface.output-plus-one.v1": 5689,
+      "com.iunknown.identity-refcount.v1": 5685,
+      "com.query-interface.output-plus-one.v1": 5685,
       "com.standard-cleanup.matching-allocator.v1": 1430
     },
     "exactEntryStatus": {
@@ -5633,27 +5632,6 @@
         "metadataMatched": true,
         "safeConsumed": true,
         "interfaceDependencies": 1
-      },
-      "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1transform.ef1a287d342a4f768fdbda0d6ea9f92b.mapoutputrecttoinputrects.slot-4.param-1-inputrects.v1": {
-        "familyId": "buffers.counted-buffer.v1",
-        "contractKind": "counted-buffer",
-        "selector": {
-          "namespace": "Windows.Win32.Graphics.Direct2D",
-          "interface": "ID2D1Transform",
-          "iid": "ef1a287d-342a-4f76-8fdb-da0d6ea9f92b",
-          "method": "MapOutputRectToInputRects",
-          "slot": 4,
-          "parameter": [
-            1,
-            "inputRects"
-          ]
-        },
-        "sourceFingerprint": "51E3A94E53D056317FA381B7CEA0FCF299C39B25BD731621A7E8E4CAB4D4677E",
-        "citation": "https://learn.microsoft.com/windows/win32/api/d2d1effectauthor/nf-d2d1effectauthor-id2d1transform-mapoutputrecttoinputrects",
-        "registered": true,
-        "metadataMatched": true,
-        "safeConsumed": true,
-        "interfaceDependencies": 4
       },
       "buffers.counted-buffer.entry.windows-win32-graphics-imaging.iwicpalette.00000040a8f24877ba0afd2b6645fb94.getcolors.slot-9.param-1-pcolors.v1": {
         "familyId": "buffers.counted-buffer.v1",
@@ -11687,7 +11665,7 @@
       "raw_metadata_complete": 6103,
       "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 414,
+      "safe_incomplete_raw_metadata_complete": 418,
       "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     },
@@ -11695,7 +11673,7 @@
       "raw_metadata_complete": 6102,
       "raw_manual_contract": 1414,
       "raw_runtime_blocked": 413,
-      "safe_incomplete_raw_metadata_complete": 413,
+      "safe_incomplete_raw_metadata_complete": 417,
       "safe_incomplete_raw_manual_contract": 1414,
       "safe_incomplete_raw_runtime_blocked": 413
     },
@@ -11703,7 +11681,7 @@
       "raw_metadata_complete": 6103,
       "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 414,
+      "safe_incomplete_raw_metadata_complete": 418,
       "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     }

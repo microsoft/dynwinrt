@@ -32,19 +32,19 @@ B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 | Result                                               | Interfaces | Percentage |
 | ---------------------------------------------------- | ---------: | ---------: |
 | Externally addressable Classic COM interfaces        |      7,929 |       100% |
-| Complete safe generation                             |      5,689 |     71.75% |
-| Rejected because at least one contract is incomplete |      2,240 |     28.25% |
+| Complete safe generation                             |      5,685 |     71.70% |
+| Rejected because at least one contract is incomplete |      2,244 |     28.30% |
 
 The denominator contains addressable COM interface identities, not flat Win32
 DLL exports. A complete interface means that its full inherited vtable can be
 generated without guessing ABI, layout, count relationships, ownership, or
 cleanup.
 
-The 5,689 figure is semantic codegen coverage, not a claim that every interface
+The 5,685 figure is semantic codegen coverage, not a claim that every interface
 has a dedicated live Windows test or can be activated on every machine.
 
-The caller-array audit adds **10** complete projections and withdraws **9**
-(5,688 → 5,689). The following checks cover all inherited and declared slots
+The caller-array audit adds **6** complete projections and withdraws **9**
+(5,688 → 5,685). The following checks cover all inherited and declared slots
 after `IUnknown` against Windows SDK 10.0.26100. `IWICPalette` was already
 complete but now uses exact evidence: `getColors(capacity)` / `get_colors(capacity)`
 returns only the `pcActualColors` prefix, not caller-provided storage.
@@ -53,9 +53,15 @@ returns only the `pcActualColors` prefix, not caller-provided storage.
 | --- | --- |
 | `d2d1.h`, `d2d1_1.h` | `ID2D1GradientStopCollection` (3–7) and `ID2D1GradientStopCollection1` (through 12): owned factory output, direct count and enum getters, two void copy methods with documented zero-filled excess stops. |
 | `d2d1svg.h` | `ID2D1SvgPointCollection` (3–9) and `ID2D1SvgStrokeDashArray` (3–11): inherited factory, possibly null element and owned clone; scalar removal/count, counted updates and exact-range reads. MSVC calls against the SDK confirm `D2D1_SVG_LENGTH` at update/read slots 7/9 and `FLOAT` at 8/10, in reverse order within each C++ overload group. |
-| `d2d1effectauthor.h` | `ID2D1Transform` (3–6): direct input count, counted output rectangles, two input arrays sharing a count, by-value invalid rectangle and single rectangle outputs. `ID2D1ComputeTransform`, `ID2D1DrawTransform` and `ID2D1SourceTransform` add borrowed info inputs, respectively threadgroup dimensions, no other slot, or `Draw` with borrowed bitmap, input rectangle and by-value origin. |
 | `wbemcli.h` | `IEnumWbemClassObject` (3–7): reset, [timed Next](https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-ienumwbemclassobject-next) with mandatory fetched count and owned rows, async sink input, owned clone, timed skip. `Next`, `NextAsync` and `Skip` preserve successful HRESULTs. |
 | `tapi3if.h` | `IEnumAddress` (3–6): [Next](https://learn.microsoft.com/windows/win32/api/tapi3if/nf-tapi3if-ienumaddress-next) transfers fetched address references; optional fetched storage may be omitted for one item only. Reset and owned clone use ordinary HRESULTs; [Skip](https://learn.microsoft.com/windows/win32/api/tapi3if/nf-tapi3if-ienumaddress-skip) preserves `S_FALSE`. |
+
+`ID2D1Transform`, `ID2D1ComputeTransform`, `ID2D1DrawTransform` and
+`ID2D1SourceTransform` remain incomplete. Direct2D guarantees that the count in
+[MapOutputRectToInputRects](https://learn.microsoft.com/windows/win32/api/d2d1effectauthor/nf-d2d1effectauthor-id2d1transform-mapoutputrecttoinputrects)
+and [MapInputRectsToOutputRect](https://learn.microsoft.com/windows/win32/api/d2d1effectauthor/nf-d2d1effectauthor-id2d1transform-mapinputrectstooutputrect)
+matches the transform's `GetInputCount()`. A caller-supplied capacity cannot
+enforce that requirement.
 
 An input capacity alone does not establish the initialized range of an
 owning output array. `IMDSPEnumDevice`, `IMDSPEnumStorage`, `IWMDMEnumDevice`,
@@ -398,20 +404,20 @@ interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 Stage 1 of the
 [Classic COM contract evidence registry](../architecture/classic-com-contract-evidence-registry.md)
-classifies all 5,689 safe-complete interfaces exactly once:
+classifies all 5,685 safe-complete interfaces exactly once:
 
 | Evidence class | Interfaces |
 | --- | ---: |
 | `standard_derived` | 5,306 |
-| `exact_registry_dependent` | 383 |
+| `exact_registry_dependent` | 379 |
 
-The registry declares 548 selector-specific entries; all 548 match pinned
-metadata, 447 distinct entries are consumed by complete safe plans, which contain 723
-entry/interface plus 443 family/interface dependencies. They also consume
-5,966 metadata-attribute and 26,086 universal COM-rule dependency sets.
+The registry declares 547 selector-specific entries; all 547 match pinned
+metadata, 446 distinct entries are consumed by complete safe plans, which contain 719
+entry/interface plus 439 family/interface dependencies. They also consume
+5,958 metadata-attribute and 26,071 universal COM-rule dependency sets.
 Entry/interface dependencies by kind are SAFEARRAY 263, enumerator-next 76,
 borrowed-handle 54, ownership 183, parameter-direction 48, bounded-two-call 16,
-counted-buffer 27, conditional-output 10, flag-selected-buffer 3, null-input 4,
+counted-buffer 23, conditional-output 10, flag-selected-buffer 3, null-input 4,
 semantic-HRESULT 16, compound-dispatch 1, borrowed-storage 15, and contextual-effect 7. Complete per-entry status,
 per-family rollups, and per-interface entry IDs are retained in the summary
 and interface CSV.
@@ -473,14 +479,14 @@ allocator, or ownership declaration can corrupt memory or crash the process.
 For `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview
 (`Windows.Win32.winmd` SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`),
-the safe census is 5,689 of 7,929 interfaces. The separate outbound raw census
-classifies the 2,240 safe-incomplete interfaces as:
+the safe census is 5,685 of 7,929 interfaces. The separate outbound raw census
+classifies the 2,244 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               414 |           1,437 |             389 |
-| i686   |               413 |           1,414 |             413 |
-| ARM64  |               414 |           1,437 |             389 |
+| x64    |               418 |           1,437 |             389 |
+| i686   |               417 |           1,414 |             413 |
+| ARM64  |               418 |           1,437 |             389 |
 
 Including safe-complete interfaces, x64 and ARM64 have 6,103
 metadata-complete, 1,437 manual, and 389 blocked interfaces. i686 has 6,102
@@ -509,7 +515,7 @@ External pointer/callback requirements affect 1,089 x64/ARM64 interfaces and
 1,090 i686 interfaces; 6,804 require external acquisition and all 7,929 retain
 the current-apartment rule.
 
-For all 5,689 safe-complete interfaces, cleanup is derived from the validated
+For all 5,685 safe-complete interfaces, cleanup is derived from the validated
 projected result conversions rather than the raw analyzer. Pure values,
 borrowed handles, caller buffers, and plain arrays are `none_required`.
 Managed COM/dynamic-IID adoption, BSTR, HSTRING, CoTaskMem, VARIANT,
@@ -574,7 +580,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,689 / 7,929`).
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,685 / 7,929`).
 - Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
 - Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
@@ -594,7 +600,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
 > metadata for both JavaScript/TypeScript and Python. With Win32Metadata
-> 71.0.14-preview, 5,689 of 7,929 addressable COM interfaces pass complete safe
+> 71.0.14-preview, 5,685 of 7,929 addressable COM interfaces pass complete safe
 > generation. Safe symbols never fall back to an unsafe implementation;
 > ordinary generation may instead emit an explicitly named `*Unsafe` outbound
 > companion under `generated/com/unsafe/` with required explicit ownership,

@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,689 complete safe
-> interface projections out of 7,929 eligible interfaces (71.75%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,685 complete safe
+> interface projections out of 7,929 eligible interfaces (71.70%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,689 / 7,929** complete safe census.
+**5,685 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -1575,8 +1575,9 @@ with a timeout. Standard `next(count)` still returns just the items.
 For non-owning element outputs, `NativeArrayInfo` binds an explicit input
 capacity but does not prove a full write. A linked actual length bounds the
 returned array (for example, `IWICPalette::GetColors`). Without one, only
-fingerprinted exact-fill operations such as Direct2D gradient-stop, SVG and
-rectangle getters use the capacity as the result length. Both hosts allocate
+fingerprinted exact-fill operations such as Direct2D gradient-stop and SVG
+getters use the capacity as the result length. Counts that must match the
+receiver's `GetInputCount()` are not caller capacities. Both hosts allocate
 checked, zeroed, aligned storage and return copied elements, never a borrowed
 native view. See the [SDK audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md).
 
@@ -1739,13 +1740,15 @@ raw-metadata-complete interfaces into the safe set, bringing that census to
 evidence of initialized storage. Two WIC direction contracts and four
 DirectShow success-status contracts cover six interfaces including inherited
 declarations. Rejecting unproven indirect interface inputs and counted text
-without storage bounds withdraws 36, bringing the census to
-**5,689 / 7,929 = 71.749275%**. The result remains above the
+without storage bounds withdraws 36, bringing the census to 5,688.
+The caller-array audit adds six complete interfaces and withdraws nine
+without a proven initialized range, bringing the census to
+**5,685 / 7,929 = 71.698827%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,689, or coverage
+if the denominator changes, complete generation drops below 5,685, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot

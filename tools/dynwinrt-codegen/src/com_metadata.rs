@@ -1969,11 +1969,6 @@ pub(crate) fn caller_array_contract(raw: &RawComMethod) -> Option<CallerArrayCon
             None,
             "https://learn.microsoft.com/windows/win32/api/d2d1svg/nn-d2d1svg-id2d1svgstrokedasharray",
         ),
-        "51E3A94E53D056317FA381B7CEA0FCF299C39B25BD731621A7E8E4CAB4D4677E" => (
-            1,
-            None,
-            "https://learn.microsoft.com/windows/win32/api/d2d1effectauthor/nf-d2d1effectauthor-id2d1transform-mapoutputrecttoinputrects",
-        ),
         "24E395FDDAF687469DDA8C99CD69B46401B3871D3F41E93645AE39E5FFC47AFB" => (
             1,
             Some(2),
@@ -4480,9 +4475,6 @@ pub(crate) fn validate_migrated_source_shape(raw: &RawComMethod) -> Result<(), S
         "ID2D1SvgPointCollection" => raw.vtable_index == 8 || raw.metadata_name == "GetPoints",
         "ID2D1SvgStrokeDashArray" => {
             matches!(raw.vtable_index, 9 | 10) || raw.metadata_name == "GetDashes"
-        }
-        "ID2D1Transform" => {
-            raw.vtable_index == 4 || raw.metadata_name == "MapOutputRectToInputRects"
         }
         "IWICPalette" => raw.vtable_index == 9 || raw.metadata_name == "GetColors",
         _ => false,

@@ -561,7 +561,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1CommandSink3,18079135-4cf3-4868-bc8e-06067e
 Windows.Win32.Graphics.Direct2D,ID2D1CommandSink4,c78a6519-40d6-4218-b2de-beeeb744bb3e,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1CommandSink5,7047dd26-b1e7-44a7-959a-8349e2144fa8,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1ComputeInfo,5598b14b-9fd7-48b7-9bdb-8f0964eb38bc,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1ComputeTransform,0d85573c-01e3-4f7d-bfd9-0d60608bf3c3,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1ComputeTransform,0d85573c-01e3-4f7d-bfd9-0d60608bf3c3,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Direct2D,ID2D1ConcreteTransform,1a799d8a-69f7-4e4c-9fed-437ccc6684cc,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1DCRenderTarget,1c51bc64-de61-46fd-9899-63a5d8f03950,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1Device,47dd575d-ac05-4cdd-8049-9b02cd16f44c,true,standard_derived,
@@ -581,7 +581,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext5,7836d248-68cc-4df6-b9e8-de99
 Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext6,985f7e37-4ed0-4a19-98a3-15b0edfde306,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext7,ec891cf7-9b69-4851-9def-4e0915771e62,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DrawInfo,693ce632-7f2f-45de-93fe-18d88b37aa21,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1DrawTransform,36bfdcb6-9739-435d-a30d-a653beff6a6f,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1DrawTransform,36bfdcb6-9739-435d-a30d-a653beff6a6f,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Direct2D,ID2D1DrawingStateBlock,28506e39-ebf6-46a1-bb47-fd85565ab957,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DrawingStateBlock1,689f1f85-c72e-4e33-8f19-85754efd5ace,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1Effect,28211a43-7d89-476f-8181-2d6159b220ad,true,standard_derived,
@@ -636,7 +636,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1Resource,2cd90691-12e2-11dc-9fed-001143a055
 Windows.Win32.Graphics.Direct2D,ID2D1ResourceTexture,688d15c3-02b0-438d-b13a-d1b44c32c39a,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1RoundedRectangleGeometry,2cd906a3-12e2-11dc-9fed-001143a055f9,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1SolidColorBrush,2cd906a9-12e2-11dc-9fed-001143a055f9,false,,incomplete_pointee_layout_for_storage
-Windows.Win32.Graphics.Direct2D,ID2D1SourceTransform,db1800dd-0c34-4cf9-be90-31cc0a5653e1,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1SourceTransform,db1800dd-0c34-4cf9-be90-31cc0a5653e1,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Direct2D,ID2D1SpriteBatch,4dc583bf-3a10-438a-8722-e9765224f1f1,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1StrokeStyle,2cd9069d-12e2-11dc-9fed-001143a055f9,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1StrokeStyle1,10a72a66-e91c-43f4-993f-ddf4b82b0b4a,true,standard_derived,
@@ -649,7 +649,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1SvgPathData,c095e4f4-bb98-43d6-9745-4d1b84e
 Windows.Win32.Graphics.Direct2D,ID2D1SvgPointCollection,9dbe4c0d-3572-4dd9-9825-5530813bb712,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1SvgStrokeDashArray,f1c0ca52-92a3-4f00-b4ce-f35691efd9d9,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1TessellationSink,2cd906c1-12e2-11dc-9fed-001143a055f9,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1Transform,ef1a287d-342a-4f76-8fdb-da0d6ea9f92b,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1Transform,ef1a287d-342a-4f76-8fdb-da0d6ea9f92b,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Direct2D,ID2D1TransformGraph,13d29038-c3e6-4034-9081-13b53a417992,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1TransformNode,b2efe1e7-729f-4102-949f-505fa21bf666,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1TransformedGeometry,2cd906bb-12e2-11dc-9fed-001143a055f9,false,,incomplete_pointee_layout_for_storage
