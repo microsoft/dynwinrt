@@ -414,7 +414,12 @@ impl ParameterType {
                 | Self::NativeStructPointer { .. }
                 | Self::NativeUnion(_)
                 | Self::StgMedium
-        ) || matches!(
+        ) || self.is_in_out_scalar()
+            || self.is_struct()
+    }
+
+    pub(crate) fn is_in_out_scalar(&self) -> bool {
+        matches!(
             self,
             Self::WinRT(typ)
                 if matches!(
@@ -433,7 +438,7 @@ impl ParameterType {
                         | TypeKind::F64
                         | TypeKind::HResult
                         | TypeKind::Enum(_)
-                        | TypeKind::Struct(_)
+                        | TypeKind::Guid
                 )
         )
     }
@@ -635,7 +640,9 @@ pub enum ParamKind {
     /// Optional output pointer. The logical input is a Boolean request flag;
     /// the native ABI receives either stable output storage or null.
     OptionalOut,
-    InOut,
+    InOut {
+        nullable: bool,
+    },
     /// FillArray: caller allocates buffer, callee fills it.
     /// ABI expands to 2 params: (u32 capacity, T* items).
     OutFillArray,
@@ -660,19 +667,26 @@ impl Parameter {
     pub fn is_input(&self) -> bool {
         matches!(
             self.kind,
-            ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut
+            ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut { .. }
         )
     }
 
     pub fn is_out(&self) -> bool {
         matches!(
             self.kind,
-            ParamKind::Out | ParamKind::OptionalOut | ParamKind::InOut | ParamKind::OutFillArray
+            ParamKind::Out
+                | ParamKind::OptionalOut
+                | ParamKind::InOut { .. }
+                | ParamKind::OutFillArray
         )
     }
 
     pub fn is_in_out(&self) -> bool {
-        self.kind == ParamKind::InOut
+        matches!(self.kind, ParamKind::InOut { .. })
+    }
+
+    pub(crate) fn is_nullable_in_out(&self) -> bool {
+        matches!(self.kind, ParamKind::InOut { nullable: true })
     }
 
     pub fn is_optional_out(&self) -> bool {
@@ -810,13 +824,14 @@ impl AbiMethodSignature {
     #[cfg(test)]
     pub(crate) fn add_in_out_type(self, typ: ParameterType) -> Self {
         let cleanup = typ.default_output_cleanup();
-        self.add_in_out_type_with_cleanup(typ, cleanup)
+        self.add_in_out_type_with_cleanup(typ, cleanup, false)
     }
 
     pub(crate) fn add_in_out_type_with_cleanup(
         mut self,
         typ: ParameterType,
         output_cleanup: OutputCleanup,
+        nullable: bool,
     ) -> Self {
         assert!(
             typ.supports_in_out(),
@@ -826,7 +841,7 @@ impl AbiMethodSignature {
         self.input_count += 1;
         let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
-            kind: ParamKind::InOut,
+            kind: ParamKind::InOut { nullable },
             fill_count_output: None,
             typ,
             expected_iid,
@@ -1235,7 +1250,9 @@ pub(crate) fn lower_completed_method(
             }
             ParamKind::Out => signature.add_out_type_with_cleanup(typ, cleanup),
             ParamKind::OptionalOut => signature.add_optional_out_type_with_cleanup(typ, cleanup),
-            ParamKind::InOut => signature.add_in_out_type_with_cleanup(typ, cleanup),
+            ParamKind::InOut { nullable } => {
+                signature.add_in_out_type_with_cleanup(typ, cleanup, nullable)
+            }
             ParamKind::OutFillArray => {
                 assert_eq!(cleanup, OutputCleanup::None);
                 signature.add_out_fill_type(typ)
@@ -2829,6 +2846,9 @@ impl Method {
             }
             let input_index = parameter.input_index.expect("input parameter index");
             let value = args.get_value(input_index);
+            if parameter.is_nullable_in_out() && matches!(value, WinRTValue::Null) {
+                continue;
+            }
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
@@ -3627,6 +3647,9 @@ impl Method {
                     "COM-local value passed to a scalar or pointer parameter",
                 ));
             };
+            if parameter.is_nullable_in_out() && matches!(value, WinRTValue::Null) {
+                continue;
+            }
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?

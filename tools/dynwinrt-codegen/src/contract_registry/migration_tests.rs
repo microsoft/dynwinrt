@@ -68,11 +68,11 @@ fn five_families_preserve_record_counts_and_evidence_tiers() {
     let registry = load_registry().unwrap();
     assert_eq!(registry.safe_arrays.len(), 209);
     assert_eq!(registry.null_inputs.len(), 2);
-    assert_eq!(registry.parameter_directions.len(), 3);
+    assert_eq!(registry.parameter_directions.len(), 5);
     assert_eq!(registry.borrowed_handles.len(), 22);
     assert_eq!(registry.enumerators.len(), 97);
-    assert_eq!(registry.exact_entry_ids().len(), 465);
-    assert_eq!(statically_declared_exact_entry_ids().unwrap().len(), 532);
+    assert_eq!(registry.exact_entry_ids().len(), 467);
+    assert_eq!(statically_declared_exact_entry_ids().unwrap().len(), 538);
     let generic = registry
         .enumerators
         .iter()

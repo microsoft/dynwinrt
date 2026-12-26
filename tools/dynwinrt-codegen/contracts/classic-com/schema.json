@@ -347,7 +347,7 @@
       "required": ["parameterIndex", "direction"],
       "properties": {
         "parameterIndex": { "type": "integer", "minimum": 0 },
-        "direction": { "const": "out" }
+        "direction": { "enum": ["out", "inout"] }
       }
     },
     "borrowedHandle": {

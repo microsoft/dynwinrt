@@ -3368,12 +3368,12 @@ impl ComParameterDirection {
         )
     }
 
-    const fn native_kind(self) -> ParamKind {
+    const fn native_kind(self, nullable: bool) -> ParamKind {
         match self {
             Self::In | Self::InputBuffer | Self::CallerOutputBuffer => ParamKind::In,
             Self::Out | Self::CalleeAllocatedBuffer => ParamKind::Out,
             Self::OptionalOut => ParamKind::OptionalOut,
-            Self::InOut => ParamKind::InOut,
+            Self::InOut => ParamKind::InOut { nullable },
             Self::OutFill => ParamKind::OutFillArray,
         }
     }
@@ -3869,7 +3869,7 @@ impl CallbackMethodPlan {
                         ))
                     }
                     ComParameterDirection::InOut
-                        if Self::supports_callback_inout(&parameter.typ) =>
+                        if !parameter.nullable && Self::supports_callback_inout(&parameter.typ) =>
                     {
                         Some((
                             crate::native_callback::CallbackAbiType::Pointer,
@@ -4926,12 +4926,12 @@ impl ComCallPlan {
             if has_logical_input {
                 input_index += 1;
             }
-            let native_kind = direction.native_kind();
+            let native_kind = direction.native_kind(parameter.nullable);
             let has_native_output = matches!(
                 native_kind,
                 ParamKind::Out
                     | ParamKind::OptionalOut
-                    | ParamKind::InOut
+                    | ParamKind::InOut { .. }
                     | ParamKind::OutFillArray
             );
             let parameter_output_index = has_native_output.then_some(output_index);
@@ -5027,10 +5027,10 @@ impl ComCallPlan {
                 expected_input += 1;
             }
             let has_native_output = matches!(
-                argument.direction.native_kind(),
+                argument.direction.native_kind(argument.nullable),
                 ParamKind::Out
                     | ParamKind::OptionalOut
-                    | ParamKind::InOut
+                    | ParamKind::InOut { .. }
                     | ParamKind::OutFillArray
             );
             assert_eq!(
@@ -5268,8 +5268,8 @@ impl ComCallPlan {
         let mut native_args = Vec::new();
         for (parameter_index, argument) in self.arguments.iter().enumerate() {
             if !matches!(
-                argument.direction.native_kind(),
-                ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut
+                argument.direction.native_kind(argument.nullable),
+                ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut { .. }
             ) {
                 continue;
             }
@@ -6854,7 +6854,7 @@ impl MethodSignature {
                     | ComParameterDirection::CallerOutputBuffer => OutputCleanup::None,
                 };
                 (
-                    parameter.direction.native_kind(),
+                    parameter.direction.native_kind(parameter.nullable),
                     parameter.typ.abi.clone(),
                     cleanup,
                 )
@@ -6890,6 +6890,15 @@ impl MethodSignature {
 
 fn validate_in_out_ownership(parameters: &[ComParameterSpec]) -> result::Result<()> {
     for parameter in parameters {
+        if parameter.direction == ComParameterDirection::InOut
+            && parameter.nullable
+            && !parameter.typ.abi.is_in_out_scalar()
+            && !parameter.typ.abi.is_nullable_native_struct_pointer()
+        {
+            return Err(invalid_argument(
+                "nullable COM InOut requires a non-owning scalar, GUID, or nullable native struct pointer",
+            ));
+        }
         if parameter.direction == ComParameterDirection::InOut
             && !parameter.typ.abi.is_bstr()
             && parameter.typ.output_cleanup() != OutputCleanup::None
@@ -12360,6 +12369,100 @@ mod tests {
             .expect("valid native POD signature")
             .plan
             .invoke_values((&mut object as *mut FakeComObject).cast(), args)
+    }
+
+    #[test]
+    fn guid_and_nullable_scalar_in_out_preserve_storage_and_positions() {
+        const INPUT: GUID = GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
+        const OUTPUT: GUID = GUID::from_u128(0xfedcba98_7654_3210_fedc_ba9876543210);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn update(
+            _: *mut c_void,
+            required: *mut GUID,
+            position: *mut i64,
+            flags: u32,
+            optional: *mut GUID,
+        ) -> HRESULT {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            if required.is_null()
+                || unsafe { *required } != INPUT
+                || position.is_null() != (flags & 1 == 0)
+                || optional.is_null() != (flags & 2 == 0)
+            {
+                return HRESULT(0x80070057u32 as i32);
+            }
+            unsafe {
+                *required = OUTPUT;
+                if let Some(position) = position.as_mut() {
+                    *position += 7;
+                }
+                if let Some(guid) = optional.as_mut() {
+                    if *guid != OUTPUT {
+                        return HRESULT(0x80070057u32 as i32);
+                    }
+                    *guid = INPUT;
+                }
+            }
+            HRESULT(0)
+        }
+
+        let table = MetadataTable::new();
+        let signature = MethodSignature::new(&table)
+            .add_in_out(Type::winrt(table.guid_type()))
+            .add_nullable_in_out(Type::winrt(table.i64_type()))
+            .add_in(Type::winrt(table.u32_type()))
+            .add_nullable_in_out(Type::winrt(table.guid_type()));
+        for flags in 0..4 {
+            let args = [
+                WinRTValue::Guid(INPUT),
+                if flags & 1 == 0 {
+                    WinRTValue::Null
+                } else {
+                    WinRTValue::I64(0)
+                },
+                WinRTValue::U32(flags),
+                if flags & 2 == 0 {
+                    WinRTValue::Null
+                } else {
+                    WinRTValue::Guid(OUTPUT)
+                },
+            ]
+            .map(Value::WinRt);
+            let values = invoke_test_pod(update as *mut c_void, signature.clone(), &args).unwrap();
+            assert_eq!(values.len(), 3);
+            assert!(matches!(&values[0], Value::WinRt(WinRTValue::Guid(g)) if *g == OUTPUT));
+            assert!(matches!(
+                (&values[1], flags & 1),
+                (Value::WinRt(WinRTValue::Null), 0) | (Value::WinRt(WinRTValue::I64(7)), 1)
+            ));
+            assert!(match &values[2] {
+                Value::WinRt(WinRTValue::Null) => flags & 2 == 0,
+                Value::WinRt(WinRTValue::Guid(g)) => flags & 2 != 0 && *g == INPUT,
+                _ => false,
+            });
+        }
+        let args = [
+            WinRTValue::Null,
+            WinRTValue::Null,
+            WinRTValue::U32(0),
+            WinRTValue::Null,
+        ]
+        .map(Value::WinRt);
+        assert!(invoke_test_pod(update as *mut c_void, signature, &args).is_err());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+        for typ in [
+            Type::bstr(),
+            Type::nullable_bstr(),
+            Type::pointer(),
+            Type::variant(),
+        ] {
+            assert!(
+                MethodSignature::new(&table)
+                    .add_nullable_in_out(typ)
+                    .build(3)
+                    .is_err()
+            );
+        }
     }
 
     static LAST_STG_MEDIUM_HANDLE: AtomicUsize = AtomicUsize::new(0);

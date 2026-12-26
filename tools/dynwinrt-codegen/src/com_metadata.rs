@@ -1823,9 +1823,15 @@ fn parse_methods(
         );
         apply_safe_array_evidence(&mut raw);
         apply_exact_parameter_direction_overrides(&mut compatibility, &mut raw);
-        apply_exact_out_parameter_contracts(&mut compatibility, &mut raw);
+        apply_exact_direction_contracts(&mut compatibility, &mut raw);
         apply_exact_output_ownership_contracts(&mut compatibility, &mut raw);
         apply_exact_null_input_contracts(&mut raw);
+        if let Some(contract) = seeking_status_contract(&raw)
+            && raw_method_fingerprint(&raw) == contract.fingerprint
+        {
+            raw.semantic_hresult = Some(contract.evidence(&raw));
+            compatibility.preserve_hresult = true;
+        }
         methods.push(compatibility);
         raw_methods.push(raw);
     }
@@ -2070,7 +2076,12 @@ pub(crate) fn collect_exact_registry_entries(
         };
 
         if let Some(evidence) = &method.semantic_hresult {
-            entries.extend(record(evidence, None));
+            if let Some(mut entry) = record(evidence, None) {
+                if let Some(contract) = seeking_status_contract(method) {
+                    entry.source_fingerprint = contract.fingerprint.into();
+                }
+                entries.push(entry);
+            }
         }
         if let Some(enumerator) = &method.enumerator_next {
             entries.extend(record(&enumerator.evidence, None));
@@ -2437,10 +2448,7 @@ fn apply_exact_output_ownership_contracts(
     attached
 }
 
-fn apply_exact_out_parameter_contracts(
-    compatibility: &mut MethodMeta,
-    raw: &mut RawComMethod,
-) -> bool {
+fn apply_exact_direction_contracts(compatibility: &mut MethodMeta, raw: &mut RawComMethod) -> bool {
     let mut source_fingerprint: Option<String> = None;
     let mut attached = false;
     for entry in adapters::parameter_direction::entries() {
@@ -2469,8 +2477,10 @@ fn apply_exact_out_parameter_contracts(
         {
             continue;
         }
-        raw.params[entry.parameter_index].direction = RawParamDirection::Out;
-        compatibility.params[entry.parameter_index].direction = ParamDirection::Out;
+        if entry.direction == crate::contract_registry::OutputDirection::Out {
+            raw.params[entry.parameter_index].direction = RawParamDirection::Out;
+            compatibility.params[entry.parameter_index].direction = ParamDirection::Out;
+        }
         raw.exact_parameter_direction_contracts
             .push(RawExactParameterDirectionContract {
                 parameter_index: entry.parameter_index,
@@ -3578,6 +3588,22 @@ fn raw_hresult(typ: &RawComType) -> bool {
 }
 
 pub(crate) fn validate_required_exact_contract_presence(raw: &RawComMethod) -> Result<(), String> {
+    for entry in adapters::parameter_direction::entries() {
+        if entry.direction == crate::contract_registry::OutputDirection::InOut
+            && ((raw.declaring_namespace == entry.declaring_namespace
+                && raw.declaring_interface == entry.declaring_interface)
+                || raw.declaring_iid.eq_ignore_ascii_case(entry.declaring_iid))
+            && (raw.metadata_name == entry.method_name || raw.vtable_index == entry.vtable_index)
+            && (raw_method_fingerprint(raw) != entry.source_fingerprint
+                || !raw.exact_parameter_direction_contracts.iter().any(|contract| {
+                    contract.parameter_index == entry.parameter_index
+                        && contract.source_fingerprint == entry.source_fingerprint
+                        && matches!(&contract.evidence, RawEvidence::ExactRegistry { entry_id, .. } if entry_id == &entry.entry_id())
+                }))
+        {
+            return Err(format!("{}.{} requires exact contract evidence for its mutable GUID", raw.declaring_interface, raw.metadata_name));
+        }
+    }
     let required = registered_exact_method_contract(
         &raw.declaring_namespace,
         &raw.declaring_interface,
@@ -4537,6 +4563,106 @@ fn known_free_with(
         direction,
     )
     .map(|free_with| free_with.function)
+}
+
+struct SeekingStatusContract {
+    slot: usize,
+    method: &'static str,
+    fingerprint: &'static str,
+    reason: &'static str,
+}
+
+impl SeekingStatusContract {
+    fn evidence(&self, raw: &RawComMethod) -> RawEvidence {
+        use crate::contract_registry::{ContractKind, ExactFamilyId, exact_method_entry_id};
+        RawEvidence::exact_registry(
+            exact_method_entry_id(
+                ExactFamilyId::SemanticHresult,
+                &raw.declaring_namespace,
+                &raw.declaring_interface,
+                &raw.declaring_iid,
+                self.method,
+                self.slot,
+            ),
+            ExactFamilyId::SemanticHresult,
+            ContractKind::SemanticHresult,
+            self.reason,
+            format!(
+                "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-{}",
+                self.method.to_ascii_lowercase()
+            ),
+        )
+    }
+}
+
+// Pre-override fingerprints from Microsoft.Windows.SDK.Win32Metadata 71.0.14-preview
+// (OFFICIAL_METADATA_SHA256). Match the declaration, including inherited slots.
+const SEEKING_STATUS_CONTRACTS: &[SeekingStatusContract] = &[
+    SeekingStatusContract {
+        slot: 4,
+        method: "CheckCapabilities",
+        fingerprint: "F3C3371B1BDE69824F29CF3BCD3B1297BD3F3E0349EF024ADFEAB2E8BDE2930E",
+        reason: "S_FALSE means the updated mask contains only some requested capabilities.",
+    },
+    SeekingStatusContract {
+        slot: 5,
+        method: "IsFormatSupported",
+        fingerprint: "CA089FB81A1D24EB8217A68DB952C97505DE51D9E64C78B64AA02A1D6C396421",
+        reason: "S_FALSE means the requested time format is unsupported.",
+    },
+    SeekingStatusContract {
+        slot: 8,
+        method: "IsUsingTimeFormat",
+        fingerprint: "D05719962DDE10016FF4B83018960E812DEEC1A12F63598AE4B2E7232B1A4B74",
+        reason: "S_FALSE means the requested time format is not current.",
+    },
+    SeekingStatusContract {
+        slot: 14,
+        method: "SetPositions",
+        fingerprint: "4DCAEAAB17995CE715A6B64D7071CAA1779D8811610C8F6D61149C9BDD40DA4F",
+        reason: "S_FALSE means neither position changed. Each initialized time slot is optional only for NoPositioning without ReturnTime.",
+    },
+];
+const SEEKING_IID: &str = "36b73880-c2c8-11cf-8b46-00805f6cef60";
+
+fn seeking_declaration(raw: &RawComMethod) -> bool {
+    raw.declaring_namespace == "Windows.Win32.Media.DirectShow"
+        && raw.declaring_interface == "IMediaSeeking"
+}
+
+fn seeking_status_contract(raw: &RawComMethod) -> Option<&'static SeekingStatusContract> {
+    if !seeking_declaration(raw) || !raw.declaring_iid.eq_ignore_ascii_case(SEEKING_IID) {
+        return None;
+    }
+    SEEKING_STATUS_CONTRACTS
+        .iter()
+        .find(|entry| entry.slot == raw.vtable_index && entry.method == raw.metadata_name)
+}
+
+pub(crate) fn validate_seeking_status(raw: &RawComMethod) -> Result<bool, String> {
+    let Some(contract) = seeking_status_contract(raw) else {
+        if (seeking_declaration(raw) || raw.declaring_iid.eq_ignore_ascii_case(SEEKING_IID))
+            && SEEKING_STATUS_CONTRACTS
+                .iter()
+                .any(|entry| entry.slot == raw.vtable_index || entry.method == raw.metadata_name)
+        {
+            return Err(format!(
+                "{} no longer matches exact contract evidence for its success HRESULT",
+                raw.metadata_name
+            ));
+        }
+        return Ok(false);
+    };
+    let mut source = raw.clone();
+    if source.semantic_hresult.take() != Some(contract.evidence(raw))
+        || raw_method_fingerprint(&source) != contract.fingerprint
+    {
+        return Err(format!(
+            "{} requires exact contract evidence for its success HRESULT",
+            raw.metadata_name
+        ));
+    }
+    Ok(contract.method == "SetPositions")
 }
 
 fn known_semantic_hresult_override(

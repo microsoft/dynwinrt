@@ -14,6 +14,7 @@ import {
   IID_IClassFactory,
   IID_IErrorInfo,
   IMalloc,
+  IMediaSeeking,
   IRunningObjectTable,
   ROT_FLAGS,
 } from '../../e2e_generated/com/infrastructure/com/index.mjs';
@@ -36,6 +37,15 @@ function projectOwned(value, type) {
   } finally {
     value.release();
   }
+}
+
+{
+  const filterGraph = 'e436ebb3-524f-11ce-9f53-0020af0ba770';
+  using seeking = projectOwned(DynCom.coCreateInstance(filterGraph, IMediaSeeking.IID), IMediaSeeking);
+  assert.equal(seeking.isUsingTimeFormat('7b785574-8c82-11cf-bc0c-00aa00ac74f6'), 0); // TIME_FORMAT_MEDIA_TIME
+  assert.equal(seeking.isUsingTimeFormat('00000000-0000-0000-0000-000000000000'), 1);
+  assert.throws(() => seeking.setPositions(null, 1, 0n, 0), /requires pCurrent/);
+  assert.throws(() => seeking.setPositions(0n, 0, undefined, 8), /requires pStop/);
 }
 
 {

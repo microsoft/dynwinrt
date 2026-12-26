@@ -61,6 +61,40 @@ fn assert_selector(raw: &RawComMethod, selector: &ContractSelector) {
 }
 
 #[test]
+fn inherited_seeking_status_requires_the_exact_declaring_method() {
+    let Some(index) = configured_index() else {
+        return;
+    };
+    let interface = parse_com_interface_from_index(
+        &index,
+        "Windows.Win32.Media.DirectShow.Tv",
+        "IStreamBufferMediaSeeking2",
+    )
+    .unwrap()
+    .unwrap();
+    let methods = interface.raw_methods.unwrap();
+    for contract in SEEKING_STATUS_CONTRACTS {
+        let raw = methods
+            .iter()
+            .find(|m| m.vtable_index == contract.slot)
+            .unwrap();
+        assert_eq!(validate_seeking_status(raw).unwrap(), contract.slot == 14);
+        for change in 0..6 {
+            let mut drift = raw.clone();
+            match change {
+                0 => drift.declaring_iid.push('0'),
+                1 => drift.declaring_namespace.push('X'),
+                2 => drift.metadata_name.push('X'),
+                3 => drift.vtable_index += 1,
+                4 => drift.params[0].optional = !drift.params[0].optional,
+                _ => drift.semantic_hresult = None,
+            }
+            assert!(validate_seeking_status(&drift).is_err());
+        }
+    }
+}
+
+#[test]
 fn all_migrated_records_match_pinned_metadata_and_keep_exact_provenance() {
     let Some(index) = configured_index() else {
         return;
@@ -103,7 +137,10 @@ fn all_migrated_records_match_pinned_metadata_and_keep_exact_provenance() {
         let mut raw = declared_method(&index, &entry.selector);
         assert_eq!(
             raw.params[entry.contract.parameter_index].direction,
-            RawParamDirection::Out
+            match entry.contract.direction {
+                contract_registry::OutputDirection::Out => RawParamDirection::Out,
+                contract_registry::OutputDirection::InOut => RawParamDirection::InOut,
+            }
         );
         assert!(raw.exact_parameter_direction_contracts.iter().any(|contract| {
             matches!(&contract.evidence, RawEvidence::ExactRegistry { entry_id, .. } if entry_id == &entry.entry_id)
@@ -132,7 +169,7 @@ fn all_migrated_records_match_pinned_metadata_and_keep_exact_provenance() {
         }
         matched += 1;
     }
-    assert_eq!(matched, 333);
+    assert_eq!(matched, 335);
 }
 
 #[test]
@@ -260,7 +297,7 @@ fn migrated_null_and_direction_overrides_fail_closed_on_source_drift() {
         for parameter_index in 0..source.params.len() {
             let mut drifted = source.clone();
             drifted.params[parameter_index].name.push_str("Drift");
-            assert!(!apply_exact_out_parameter_contracts(
+            assert!(!apply_exact_direction_contracts(
                 &mut compatibility.clone(),
                 &mut drifted
             ));

@@ -80,19 +80,19 @@
   "parsed_interface_identities": 7944,
   "eligible_interfaces": 7929,
   "not_addressable": 15,
-  "safe_complete": 5718,
-  "safe_incomplete": 2211,
+  "safe_complete": 5688,
+  "safe_incomplete": 2241,
   "safeEvidence": {
-    "safeComplete": 5718,
-    "standardDerived": 5352,
-    "exactRegistryDependent": 366,
-    "metadataFactOccurrences": 6006,
-    "comStandardFactOccurrences": 26226,
-    "registeredExactEntries": 532,
-    "metadataMatchedExactEntries": 532,
-    "safeConsumedExactEntries": 431,
-    "exactEntryInterfaceDependencies": 694,
-    "exactFamilyInterfaceDependencies": 425,
+    "safeComplete": 5688,
+    "standardDerived": 5316,
+    "exactRegistryDependent": 372,
+    "metadataFactOccurrences": 5959,
+    "comStandardFactOccurrences": 26089,
+    "registeredExactEntries": 538,
+    "metadataMatchedExactEntries": 538,
+    "safeConsumedExactEntries": 437,
+    "exactEntryInterfaceDependencies": 709,
+    "exactFamilyInterfaceDependencies": 431,
     "byContractKind": {
       "borrowed-handle": 54,
       "borrowed-storage": 15,
@@ -105,9 +105,9 @@
       "flag-selected-buffer": 3,
       "null-input": 4,
       "ownership": 183,
-      "parameter-direction": 45,
+      "parameter-direction": 48,
       "safearray": 263,
-      "semantic-hresult": 3
+      "semantic-hresult": 15
     },
     "byEntryId": {
       "audio.conditional-output.entry.windows-win32-media-audio.iaudioclient.1cb9ad4cdbfa4c32b178c2f568a703b2.isformatsupported.slot-7.v1": 3,
@@ -506,11 +506,17 @@
       "com.ownership.entry.windows-win32-ui-shell.isyncmgrsynciteminfo.e7fd9502be0c446490a12b5277031232.getcomment.slot-4.param-0-ppszcomment.v1": 1,
       "com.ownership.entry.windows-win32-ui-shell.isyncmgrsynciteminfo.e7fd9502be0c446490a12b5277031232.gettypelabel.slot-3.param-0-ppsztypelabel.v1": 1,
       "com.ownership.entry.windows-win32-ui-shell.ithumbnailprovider.e357fccda9954576b01f234630154e96.getthumbnail.slot-3.param-1-phbmp.v1": 1,
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapframeencode.00000105a8f24877ba0afd2b6645fb94.setpixelformat.slot-6.param-0-ppixelformat.v1": 1,
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapsourcetransform.3b16811b6a434ec9b7133d5a0c13b940.getclosestpixelformat.slot-5.param-0-pguiddstformat.v1": 2,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitem.slot-3.param-1-pvalue.v1": 15,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitembyindex.slot-31.param-2-pvalue.v1": 15,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getstring.slot-12.param-3-pcchlength.v1": 15,
       "com.reserved-null-input.entry.windows-win32-system-com-structuredstorage.istorage.0000000b00000000c000000000000046.enumelements.slot-11.param-1-reserved2.v1": 1,
       "com.reserved-null-input.entry.windows-win32-system-com-structuredstorage.istorage.0000000b00000000c000000000000046.openstream.slot-4.param-1-reserved1.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.checkcapabilities.slot-4.v1": 3,
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isformatsupported.slot-5.v1": 3,
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isusingtimeformat.slot-8.v1": 3,
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.setpositions.slot-14.v1": 3,
       "com.semantic-hresult.entry.windows-win32-system-com.idataobject.0000010e00000000c000000000000046.getcanonicalformatetc.slot-6.v1": 1,
       "com.semantic-hresult.entry.windows-win32-system-com.ipersistfile.0000010b00000000c000000000000046.getcurfile.slot-8.v1": 2,
       "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.read.slot-3.param-0-pv.v1": 7,
@@ -553,9 +559,9 @@
       "com.enumerator-next-exception.v1": 74,
       "com.nullable-input.v1": 2,
       "com.ownership.v1": 124,
-      "com.parameter-direction.v1": 15,
+      "com.parameter-direction.v1": 18,
       "com.reserved-null-input.v1": 1,
-      "com.semantic-hresult.v1": 3,
+      "com.semantic-hresult.v1": 6,
       "com.sequential-stream-buffer.v1": 7,
       "shell.flag-selected-string.v1": 3,
       "windows.borrowed-hwnd-output.v1": 45,
@@ -563,22 +569,22 @@
     },
     "byMetadataAttribute": {
       "CanReturnMultipleSuccessValuesAttribute": 46,
-      "ConstAttribute": 3348,
+      "ConstAttribute": 3327,
       "FreeWithAttribute": 3,
-      "NativeArrayInfoAttribute": 2609
+      "NativeArrayInfoAttribute": 2583
     },
     "byStandardRuleId": {
       "com.activation.output-plus-one.v1": 976,
-      "com.automation.bstr-output-owned-sysfreestring.v1": 1228,
+      "com.automation.bstr-output-owned-sysfreestring.v1": 1224,
       "com.automation.bstr-replacement.v1": 99,
-      "com.enumerator-next.generic.v1": 25,
+      "com.enumerator-next.generic.v1": 18,
       "com.handle.borrowed-no-cleanup.v1": 45,
-      "com.hresult.failure.v1": 5600,
-      "com.interface.input-borrow.v1": 1905,
-      "com.interface.typed-output-plus-one.v1": 3477,
-      "com.iunknown.identity-refcount.v1": 5718,
-      "com.query-interface.output-plus-one.v1": 5718,
-      "com.standard-cleanup.matching-allocator.v1": 1435
+      "com.hresult.failure.v1": 5570,
+      "com.interface.input-borrow.v1": 1880,
+      "com.interface.typed-output-plus-one.v1": 3470,
+      "com.iunknown.identity-refcount.v1": 5688,
+      "com.query-interface.output-plus-one.v1": 5688,
+      "com.standard-cleanup.matching-allocator.v1": 1431
     },
     "exactEntryStatus": {
       "audio.conditional-output.entry.windows-win32-media-audio.iaudioclient.1cb9ad4cdbfa4c32b178c2f568a703b2.isformatsupported.slot-7.v1": {
@@ -10433,6 +10439,48 @@
         "safeConsumed": true,
         "interfaceDependencies": 1
       },
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapframeencode.00000105a8f24877ba0afd2b6645fb94.setpixelformat.slot-6.param-0-ppixelformat.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICBitmapFrameEncode",
+          "iid": "00000105-a8f2-4877-ba0a-fd2b6645fb94",
+          "method": "SetPixelFormat",
+          "slot": 6,
+          "parameter": [
+            0,
+            "pPixelFormat"
+          ]
+        },
+        "sourceFingerprint": "5C7081E3B52847697BC9F664930F8F68FB9CB187AC3F33C20D7A0B59090B6A64",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapframeencode-setpixelformat",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapsourcetransform.3b16811b6a434ec9b7133d5a0c13b940.getclosestpixelformat.slot-5.param-0-pguiddstformat.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICBitmapSourceTransform",
+          "iid": "3b16811b-6a43-4ec9-b713-3d5a0c13b940",
+          "method": "GetClosestPixelFormat",
+          "slot": 5,
+          "parameter": [
+            0,
+            "pguidDstFormat"
+          ]
+        },
+        "sourceFingerprint": "42F35012B2DE43283F09620CA9027D85918BAF1E9D09300CA9AF9B6B7DC9171F",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapsourcetransform-getclosestpixelformat",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 2
+      },
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitem.slot-3.param-1-pvalue.v1": {
         "familyId": "com.parameter-direction.v1",
         "contractKind": "parameter-direction",
@@ -10537,6 +10585,78 @@
         "metadataMatched": true,
         "safeConsumed": true,
         "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.checkcapabilities.slot-4.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.Media.DirectShow",
+          "interface": "IMediaSeeking",
+          "iid": "36b73880-c2c8-11cf-8b46-00805f6cef60",
+          "method": "CheckCapabilities",
+          "slot": 4,
+          "parameter": null
+        },
+        "sourceFingerprint": "F3C3371B1BDE69824F29CF3BCD3B1297BD3F3E0349EF024ADFEAB2E8BDE2930E",
+        "citation": "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-checkcapabilities",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 3
+      },
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isformatsupported.slot-5.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.Media.DirectShow",
+          "interface": "IMediaSeeking",
+          "iid": "36b73880-c2c8-11cf-8b46-00805f6cef60",
+          "method": "IsFormatSupported",
+          "slot": 5,
+          "parameter": null
+        },
+        "sourceFingerprint": "CA089FB81A1D24EB8217A68DB952C97505DE51D9E64C78B64AA02A1D6C396421",
+        "citation": "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-isformatsupported",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 3
+      },
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isusingtimeformat.slot-8.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.Media.DirectShow",
+          "interface": "IMediaSeeking",
+          "iid": "36b73880-c2c8-11cf-8b46-00805f6cef60",
+          "method": "IsUsingTimeFormat",
+          "slot": 8,
+          "parameter": null
+        },
+        "sourceFingerprint": "D05719962DDE10016FF4B83018960E812DEEC1A12F63598AE4B2E7232B1A4B74",
+        "citation": "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-isusingtimeformat",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 3
+      },
+      "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.setpositions.slot-14.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.Media.DirectShow",
+          "interface": "IMediaSeeking",
+          "iid": "36b73880-c2c8-11cf-8b46-00805f6cef60",
+          "method": "SetPositions",
+          "slot": 14,
+          "parameter": null
+        },
+        "sourceFingerprint": "4DCAEAAB17995CE715A6B64D7071CAA1779D8811610C8F6D61149C9BDD40DA4F",
+        "citation": "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-setpositions",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 3
       },
       "com.semantic-hresult.entry.windows-win32-system-com.idataobject.0000010e00000000c000000000000046.getcanonicalformatetc.slot-6.v1": {
         "familyId": "com.semantic-hresult.v1",
@@ -11353,27 +11473,27 @@
   },
   "targets": {
     "arm64": {
-      "raw_metadata_complete": 6114,
-      "raw_manual_contract": 1426,
+      "raw_metadata_complete": 6103,
+      "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 396,
-      "safe_incomplete_raw_manual_contract": 1426,
+      "safe_incomplete_raw_metadata_complete": 415,
+      "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     },
     "i686": {
-      "raw_metadata_complete": 6113,
-      "raw_manual_contract": 1403,
+      "raw_metadata_complete": 6102,
+      "raw_manual_contract": 1414,
       "raw_runtime_blocked": 413,
-      "safe_incomplete_raw_metadata_complete": 395,
-      "safe_incomplete_raw_manual_contract": 1403,
+      "safe_incomplete_raw_metadata_complete": 414,
+      "safe_incomplete_raw_manual_contract": 1414,
       "safe_incomplete_raw_runtime_blocked": 413
     },
     "x64": {
-      "raw_metadata_complete": 6114,
-      "raw_manual_contract": 1426,
+      "raw_metadata_complete": 6103,
+      "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 396,
-      "safe_incomplete_raw_manual_contract": 1426,
+      "safe_incomplete_raw_metadata_complete": 415,
+      "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     }
   },
@@ -11420,12 +11540,12 @@
   },
   "manual_reason_counts": {
     "arm64": {
-      "external_pointee_storage": 971,
-      "missing_allocator": 1040,
+      "external_pointee_storage": 981,
+      "missing_allocator": 1041,
       "missing_count_relation": 83,
       "missing_handle_ownership": 211,
       "missing_interface_replacement_contract": 42,
-      "missing_output_ownership": 1040,
+      "missing_output_ownership": 1041,
       "nested_pointer_lifetime": 401,
       "opaque_pointee_contract": 289,
       "pointee_missing_layout": 404,
@@ -11437,12 +11557,12 @@
       "variant_safearray_element_contract": 2
     },
     "i686": {
-      "external_pointee_storage": 972,
-      "missing_allocator": 1040,
+      "external_pointee_storage": 982,
+      "missing_allocator": 1041,
       "missing_count_relation": 83,
       "missing_handle_ownership": 211,
       "missing_interface_replacement_contract": 42,
-      "missing_output_ownership": 1040,
+      "missing_output_ownership": 1041,
       "nested_pointer_lifetime": 375,
       "opaque_pointee_contract": 289,
       "pointee_missing_layout": 391,
@@ -11454,12 +11574,12 @@
       "variant_safearray_element_contract": 2
     },
     "x64": {
-      "external_pointee_storage": 971,
-      "missing_allocator": 1040,
+      "external_pointee_storage": 981,
+      "missing_allocator": 1041,
       "missing_count_relation": 83,
       "missing_handle_ownership": 211,
       "missing_interface_replacement_contract": 42,
-      "missing_output_ownership": 1040,
+      "missing_output_ownership": 1041,
       "nested_pointer_lifetime": 401,
       "opaque_pointee_contract": 289,
       "pointee_missing_layout": 404,
@@ -11474,27 +11594,27 @@
   "lifecycle_flag_counts": {
     "arm64": {
       "cleanup_known_external": 0,
-      "cleanup_none_required": 2237,
-      "cleanup_standard_supported": 4534,
-      "cleanup_unknown": 1158,
+      "cleanup_none_required": 2240,
+      "cleanup_standard_supported": 4530,
+      "cleanup_unknown": 1159,
       "requires_current_apartment": 7929,
       "requires_external_acquisition": 6804,
       "requires_external_pointer_or_callback": 1089
     },
     "i686": {
       "cleanup_known_external": 0,
-      "cleanup_none_required": 2237,
-      "cleanup_standard_supported": 4534,
-      "cleanup_unknown": 1158,
+      "cleanup_none_required": 2240,
+      "cleanup_standard_supported": 4530,
+      "cleanup_unknown": 1159,
       "requires_current_apartment": 7929,
       "requires_external_acquisition": 6804,
       "requires_external_pointer_or_callback": 1090
     },
     "x64": {
       "cleanup_known_external": 0,
-      "cleanup_none_required": 2237,
-      "cleanup_standard_supported": 4534,
-      "cleanup_unknown": 1158,
+      "cleanup_none_required": 2240,
+      "cleanup_standard_supported": 4530,
+      "cleanup_unknown": 1159,
       "requires_current_apartment": 7929,
       "requires_external_acquisition": 6804,
       "requires_external_pointer_or_callback": 1089
