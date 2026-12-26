@@ -15,6 +15,15 @@ Run `.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32,win32-py` for its JS and
 Python E2E suites with `DYNWINRT_WIN32_WINMD` pointing to the pinned Win32
 metadata.
 
+## Published package documentation
+
+Keep npm and PyPI runtime and codegen READMEs concise (roughly 150–250 lines).
+Use absolute `https://github.com/microsoft/dynwinrt/blob/main/...` repository
+links. Put detailed contracts, matrices and migrations in the
+[Node.js](docs/guides/node/runtime-reference.md) or
+[Python](docs/guides/python/runtime-reference.md) runtime reference or a topic
+guide under `docs/guides/`, then link to it from the package page.
+
 ## Repository Structure
 
 ```

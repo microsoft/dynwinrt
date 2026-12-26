@@ -30,4 +30,4 @@ This is a concurrent TaskGroup adapter for notifications that allow deferred
 work, not a WinUI pump, cross-thread COM bridge, or deferral implementation.
 Keep native lifetimes outside the event scope. A custom eager task factory can
 start a handler during the native callback; no completion ordering or
-backpressure policy is provided. See the [runtime contract](../../../bindings/py/README.md#async-notification-handlers).
+backpressure policy is provided. See the [runtime contract](../../../docs/guides/python/runtime-reference.md#async-notification-handlers).

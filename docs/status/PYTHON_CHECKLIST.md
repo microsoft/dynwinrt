@@ -230,7 +230,7 @@ of a dynamic projection.
 - [x] Expose writable zero-copy byte views for `IBuffer` (`Length`) and
       `IMemoryBuffer` / `IMemoryBufferReference` (`Capacity`) through
       `memoryview()` on projections and `DynWinRTValue.as_memoryview()` on
-      raw values. See [buffer lifetimes](../../bindings/py/README.md#python-native-values).
+      raw values. See [buffer lifetimes](../guides/python/runtime-reference.md#buffers-and-memory-views).
 - [x] [Benchmark representative APIs](../../benchmarks/py/bench_vs_pywinrt.py)
       against static and dynamic PyWinRT and publish the
       [comparison](../benchmarks/BENCHMARK_ANALYSIS.md).

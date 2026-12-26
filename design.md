@@ -115,7 +115,7 @@ TypeScript interface as demonstrated below,
 thus with the minimum runtime provided by `@microsoft/dynwinrt`,
 all WinRT APIs can be specified and invoked dynamically using the target language.
 
-> Illustrative sketch only — the runtime API surface actually shipped is `DynWinRtType` / `DynWinRtValue` / `DynWinRtMethodHandle`, described in `bindings/js/README.md`. The `WinRT.Interface({...})` shape below is design-language pseudocode kept for historical continuity with the original Lazy-WinRT prototype.
+> Illustrative sketch only — the runtime API surface actually shipped is `DynWinRtType` / `DynWinRtValue` / `DynWinRtMethodHandle`, described in `docs/guides/node/runtime-reference.md`. The `WinRT.Interface({...})` shape below is design-language pseudocode kept for historical continuity with the original Lazy-WinRT prototype.
 
 ```ts
 import { WinRT } from "@microsoft/dynwinrt";

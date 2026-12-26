@@ -43,6 +43,21 @@
   generated imports, fixtures, packaging and job filters even if Git reports
   no conflicting files. Do not merge or publish branches to test this.
 
+## Will the package README work on npm or PyPI?
+
+- Treat `bindings/js/README.md`, `bindings/py/README.md` and
+  `tools/dynwinrt-codegen/{npm,python}/README.md` as package landing pages.
+  Aim for roughly 150–250 lines, not a minimum. Keep installation, a runnable
+  quick start, entry points, support and links easy to find.
+- Flag deep reference sections, API matrices, edge cases and migrations added
+  to these pages. Link to the [Node.js](../../../../docs/guides/node/runtime-reference.md)
+  or [Python](../../../../docs/guides/python/runtime-reference.md) runtime reference
+  or a focused guide under `docs/` instead.
+- Flag relative repository links: `../` and `./` resolve against the registry,
+  not the checkout. Require `https://github.com/microsoft/dynwinrt/blob/main/...`
+  file URLs. Check each path and heading anchor, including inbound links when
+  moving a section.
+
 ## Is the artifact the one users install?
 
 - Trace versions from Cargo through PEP 440 wheel names, `METADATA` and
