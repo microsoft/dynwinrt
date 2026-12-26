@@ -852,6 +852,7 @@ fn project_method(
         };
         kind = ProjectedComMethodKind::EnumeratorNext {
             buffer_param_index: plan.buffer_param_index,
+            timed: capacity_param_index == 1,
             capacity_param_index,
             fetched_param_index,
             fetched_optional_for_single,
@@ -863,17 +864,18 @@ fn project_method(
             context()
         ));
     } else {
-        let owning_outputs = typed_buffers
+        let caller_arrays = typed_buffers
             .iter()
-            .filter(|plan| {
-                matches!(
-                    plan.relation,
-                    TypedBufferRelation::CallerOutput {
-                        sizing: TypedBufferSizing::SingleCall,
-                        ..
-                    }
-                ) && is_owning_array_output_element(&plan.element)
-                    && !shared_counts.iter().any(|group| {
+            .filter(|plan| match plan.relation {
+                TypedBufferRelation::CallerOutput {
+                    sizing: TypedBufferSizing::CallerArray,
+                    ..
+                } => true,
+                TypedBufferRelation::CallerOutput {
+                    sizing: TypedBufferSizing::SingleCall,
+                    ..
+                } if is_owning_array_output_element(&plan.element) => {
+                    !shared_counts.iter().any(|group| {
                         matches!(
                             group,
                             SharedCountPlan::Parallel {
@@ -882,32 +884,41 @@ fn project_method(
                             } if output_param_indices.contains(&plan.buffer_param_index)
                         )
                     })
+                }
+                _ => false,
             })
             .collect::<Vec<_>>();
-        if let [plan] = owning_outputs.as_slice() {
+        if let [plan] = caller_arrays.as_slice() {
             let TypedBufferRelation::CallerOutput {
                 capacity_param_index,
+                actual_length_param_index,
                 ..
             } = plan.relation
             else {
                 unreachable!()
             };
-            kind = ProjectedComMethodKind::OwningCallerOutput {
+            if is_owning_array_output_element(&plan.element) && actual_length_param_index.is_none()
+            {
+                return Err(format!(
+                    "{}: caller-output arrays require a proven initialized count",
+                    context()
+                ));
+            }
+            kind = ProjectedComMethodKind::CallerOutputArray {
                 buffer_param_index: plan.buffer_param_index,
                 capacity_param_index,
             };
-        } else if owning_outputs.len() > 1 {
+        } else if caller_arrays.len() > 1 {
             return Err(format!(
-                "{}: multiple owning caller-output arrays require an explicit compound projection",
+                "{}: multiple caller-output arrays require an explicit compound projection",
                 context()
             ));
         }
     }
-    if matches!(kind, ProjectedComMethodKind::OwningCallerOutput { .. })
-        && !shared_counts.is_empty()
+    if matches!(kind, ProjectedComMethodKind::CallerOutputArray { .. }) && !shared_counts.is_empty()
     {
         return Err(format!(
-            "{}: owning caller-output arrays cannot be combined with independent shared buffer groups",
+            "{}: caller-output arrays cannot be combined with independent shared buffer groups",
             context()
         ));
     }
@@ -1032,23 +1043,23 @@ fn project_method(
                         surface_input = sizing == TypedBufferSizing::FixedCapacity
                             || matches!(
                                 kind,
-                                ProjectedComMethodKind::OwningCallerOutput {
-                                    capacity_param_index: owning_capacity,
+                                ProjectedComMethodKind::CallerOutputArray {
+                                    capacity_param_index: array_capacity,
                                     ..
-                                } if owning_capacity == index
+                                } if array_capacity == index
                             );
                         surface_result = false;
                     }
                     if actual_length_param_index == Some(index) {
-                        let owning_capacity_actual = capacity_param_index == index
+                        let array_capacity_actual = capacity_param_index == index
                             && matches!(
                                 kind,
-                                ProjectedComMethodKind::OwningCallerOutput {
-                                    capacity_param_index: owning_capacity,
+                                ProjectedComMethodKind::CallerOutputArray {
+                                    capacity_param_index: array_capacity,
                                     ..
-                                } if owning_capacity == index
+                                } if array_capacity == index
                             );
-                        if !owning_capacity_actual {
+                        if !array_capacity_actual {
                             surface_input = false;
                         }
                         surface_result = false;
@@ -1094,7 +1105,7 @@ fn project_method(
         }
         if matches!(
             kind,
-            ProjectedComMethodKind::OwningCallerOutput {
+            ProjectedComMethodKind::CallerOutputArray {
                 buffer_param_index,
                 ..
             } if buffer_param_index == index
@@ -1181,7 +1192,7 @@ fn project_method(
             params[capacity_param_index].name = "capacity".into();
         }
     }
-    if let ProjectedComMethodKind::OwningCallerOutput {
+    if let ProjectedComMethodKind::CallerOutputArray {
         capacity_param_index,
         ..
     } = kind
@@ -1347,9 +1358,11 @@ fn project_method(
     }
 
     let mut results = Vec::new();
-    if !matches!(kind, ProjectedComMethodKind::EnumeratorNext { .. })
-        && let ComReturnConvention::SemanticHResult | ComReturnConvention::Direct(_) =
-            &return_convention
+    if !matches!(
+        kind,
+        ProjectedComMethodKind::EnumeratorNext { timed: false, .. }
+    ) && let ComReturnConvention::SemanticHResult | ComReturnConvention::Direct(_) =
+        &return_convention
     {
         let typ = match &return_convention {
             ComReturnConvention::SemanticHResult => ComType::HResult,
@@ -1404,7 +1417,8 @@ fn project_method(
                         ResultConversion::OwningArray {
                             interface: project_buffer_interface_ref(semantic, method, index)?,
                         }
-                    } else if shared_counts.iter().any(|group| match group {
+                    } else if matches!(kind, ProjectedComMethodKind::CallerOutputArray { buffer_param_index, .. } if buffer_param_index == index)
+                        || shared_counts.iter().any(|group| match group {
                         SharedCountPlan::StringInputScalarOutput {
                             scalar_output_param_index,
                             ..
@@ -2789,11 +2803,18 @@ fn project_typed_buffers(
         if matches!(element, ComType::NativePod { .. })
             && !matches!(
                 param.count(),
-                Some(CountRelation::InputCount { .. } | CountRelation::EnumeratorNext { .. })
+                Some(
+                    CountRelation::InputCount { .. }
+                        | CountRelation::EnumeratorNext { .. }
+                        | CountRelation::CallerCapacity {
+                            sizing: BufferSizing::CallerArray,
+                            ..
+                        }
+                )
             )
         {
             return Err(format!(
-                "{}: native struct counted buffer `{}` currently supports input contracts only",
+                "{}: native struct counted buffer `{}` has no proven output range",
                 method.name(),
                 param.name()
             ));
@@ -2826,6 +2847,7 @@ fn project_typed_buffers(
             } => {
                 let sizing = match sizing {
                     BufferSizing::SingleCall => TypedBufferSizing::SingleCall,
+                    BufferSizing::CallerArray => TypedBufferSizing::CallerArray,
                     BufferSizing::FixedCapacity => TypedBufferSizing::FixedCapacity,
                     BufferSizing::TwoCall { max_retries } => {
                         if *unit != CountUnit::Bytes

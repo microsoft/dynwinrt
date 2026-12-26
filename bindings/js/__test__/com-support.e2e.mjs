@@ -12,6 +12,75 @@ import { createComSupport } from '../dist/com-support-v1.mjs'
 import { DynComClsCtx } from '../dist/com.js'
 
 const require = createRequire(import.meta.url)
+const native = require('../dist/index.js')
+const { DynCom, DynComMethodSig, WinGuid, enterComApartment } = require('../dist/com-abi.js')
+const { getRuntimeDiagnostics } = require('../dist/winrt.js')
+
+test('native caller arrays copy POD elements and trim a scalar prefix', () => {
+  const layout = { size: 8, alignment: 4, fields: ['x', 'y'].map((name, i) =>
+    ({ name, offset: i * 4, count: 1, type: { kind: 'i32' } })) }
+  const descriptor = JSON.stringify({ name: 'Test.Point', x86: layout, x64: layout, arm64: layout })
+  const pod = DynCom.nativeStructType(descriptor)
+  const iid = WinGuid.parse('5ff461d8-205d-4976-9080-10aef5aeb75a')
+  const iface = DynCom.registerIUnknownInterface('Test.IOutput', iid)
+    .addMethodAt(3, 'Points', new DynComMethodSig().addCallerOutputBuffer(pod, 1, undefined, false, false).addIn(DynCom.u32Type()))
+    .addMethodAt(4, 'Floats', new DynComMethodSig().addCallerOutputBuffer(DynCom.f32Type(), 1, 2, false, false)
+      .addIn(DynCom.u32Type()).addOut(DynCom.u32Type()))
+  assert.throws(() => DynCom.callerOutputArray(pod, -1n))
+  assert.throws(() => DynCom.callerOutputArray(pod, 1n << 63n))
+  const apartment = enterComApartment(1)
+  const sink = DynCom.createIUnknownSink(iface, (slot, capacity) => {
+    assert.equal(capacity.toNumber(), 2)
+    const values = slot === 3 ? new Int32Array([10, 20, -30, 40]) : new Float32Array([1.25])
+    return [0, DynCom.buffer(values)]
+  })
+  try {
+    const points = DynCom.takeNativeStructArray(iface.method(3).invoke(sink, [DynCom.callerOutputArray(pod, 2n)]), descriptor)
+    try {
+      assert.deepEqual(points.map(p => [p.getField('x'), p.getField('y')]), [[10, 20], [-30, 40]])
+    } finally {
+      points.forEach(p => p.release())
+    }
+    const values = iface.method(4).invoke(sink, [DynCom.callerOutputArray(DynCom.f32Type(), 2n)])
+    assert.deepEqual(DynCom.takeF32Array(values), [1.25])
+  } finally {
+    sink.release()
+    apartment.dispose()
+  }
+})
+
+test('timed WMI Next releases owned rows on success, timeout and failure', {
+  skip: !native.createTestWbemEnumerator && 'requires test-hooks',
+}, () => {
+  const apartment = enterComApartment(1)
+  const row = DynCom.interfaceType(WinGuid.parse('dc12a681-737f-11cf-884d-00aa004b2e24'))
+  const next = DynCom.registerIUnknownInterface('IEnumWbemClassObject', WinGuid.parse('027947e1-d731-11ce-a357-000000000001'))
+    .addMethodAt(4, 'Next', new DynComMethodSig().addIn(DynCom.i32Type()).addIn(DynCom.u32Type())
+      .addEnumeratorNextBuffer(row, 1, 3).addOut(DynCom.u32Type()).preserveEnumeratorNextHresultAt(4)).method(4)
+  const before = getRuntimeDiagnostics().com.references
+  try {
+    for (const [status, fetched] of [[0, 2], [1, 1], [0x40004, 1], [1, 3], [-2147467259, 1]]) {
+      const rows = native.createTestWbemEnumerator(status, fetched)
+      try {
+        const call = () => next.invokeAll(rows, [DynCom.i32(-1), DynCom.enumeratorOutputArray(row, 2n)])
+        if (status < 0 || fetched > 2) {
+          assert.throws(call)
+        } else {
+          const [hr, batch] = call()
+          assert.equal(DynCom.toNumber(hr), status)
+          const items = DynCom.takeComArray(batch)
+          assert.equal(items.length, fetched)
+          items.forEach(item => item.release())
+        }
+      } finally {
+        rows.release()
+      }
+      assert.equal(getRuntimeDiagnostics().com.references, before)
+    }
+  } finally {
+    apartment.dispose()
+  }
+})
 
 test('COM support preserves two-argument activation and forwards explicit CLSCTX masks', () => {
   const calls = []

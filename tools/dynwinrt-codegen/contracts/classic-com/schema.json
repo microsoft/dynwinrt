@@ -370,12 +370,12 @@
         "element", "fetchedOptionalForSingle", "hresult", "evidenceSource"
       ],
       "properties": {
-        "capacityParameterIndex": { "const": 0 },
-        "valuesParameterIndex": { "const": 1 },
-        "fetchedParameterIndex": { "const": 2 },
+        "capacityParameterIndex": { "enum": [0, 1] },
+        "valuesParameterIndex": { "enum": [1, 2] },
+        "fetchedParameterIndex": { "enum": [2, 3] },
         "element": { "$ref": "#/$defs/enumeratorElement" },
         "fetchedOptionalForSingle": { "type": "boolean" },
-        "hresult": { "const": "s-ok-s-false" },
+        "hresult": { "enum": ["s-ok-s-false", "wbem-next"] },
         "evidenceSource": { "enum": ["com-standard", "exact-registry"] }
       }
     },

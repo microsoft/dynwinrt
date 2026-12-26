@@ -873,6 +873,56 @@ def test_istream_counted_read_write_and_ierrorinfo_on_failing_method():
 # ======================================================================
 
 
+def test_native_caller_outputs_copy_pods_and_trim_scalar_prefix():
+    pod = DynComType.native_struct(POINT_DESCRIPTOR)
+    iface = DynComInterface.register_iunknown("Test.IOutput", "5ff461d8-205d-4976-9080-10aef5aeb75a")
+    iface.add_method_at(3, "Points", DynComMethodSig().add_caller_output_buffer(pod, 1).add_in(DynComType.u32()))
+    iface.add_method_at(4, "Floats", DynComMethodSig().add_caller_output_buffer(
+        DynComType.f32(), 1, 2
+    ).add_in(DynComType.u32()).add_out(DynComType.u32()))
+    for count in (-1, 1 << 63):
+        with pytest.raises((ValueError, OverflowError, OSError)):
+            DynComValue.from_caller_output_buffer(pod, count)
+
+    def fill(slot, capacity):
+        assert capacity.to_int() == 2
+        data = struct.pack("<iiii", 10, 20, -30, 40) if slot == 3 else struct.pack("<f", 1.25)
+        return S_OK, DynComValue.from_input_buffer(data)
+
+    with ComApartment(COINIT_MULTITHREADED), com_abi.create_sink_handle(iface, fill) as sink:
+        with iface.method(3).invoke(sink.value, [DynComValue.from_caller_output_buffer(pod, 2)]) as out:
+            with out.to_native_struct_array(POINT_DESCRIPTOR) as points:
+                assert [(points[i]["x"], points[i]["y"]) for i in range(len(points))] == [(10, 20), (-30, 40)]
+        with iface.method(4).invoke(sink.value, [DynComValue.from_caller_output_buffer(DynComType.f32(), 2)]) as out:
+            assert out.to_bytes() == struct.pack("<f", 1.25)
+
+
+def test_timed_wmi_next_releases_partial_and_failed_outputs():
+    from dynwinrt import dynwinrt as native
+    if not hasattr(native, "_test_wbem_enumerator"):
+        pytest.skip("requires test-hooks")
+    row = DynComType.interface_type(WinGUID.parse("dc12a681-737f-11cf-884d-00aa004b2e24"))
+    iface = DynComInterface.register_iunknown("IEnumWbemClassObject", "027947e1-d731-11ce-a357-000000000001")
+    iface.add_method_at(4, "Next", DynComMethodSig().add_in(DynComType.i32()).add_in(DynComType.u32())
+                        .add_enumerator_next_buffer(row, 1, 3).add_out(DynComType.u32()).enumerator_next_hresult(4))
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        for status, fetched in [(0, 2), (1, 1), (0x40004, 1), (1, 3), (-2147467259, 1)]:
+            with native._test_wbem_enumerator(status, fetched) as rows:
+                args = [DynComValue.from_i32(-1), DynComValue.from_enumerator_output_buffer(row, 2)]
+                if status < 0 or fetched > 2:
+                    with pytest.raises((ValueError, OSError)):
+                        iface.method(4).invoke_all(rows, args)
+                else:
+                    hr, batch = iface.method(4).invoke_all(rows, args)
+                    assert hr.to_hresult() == status
+                    items = batch.take_com_list()
+                    assert len(items) == fetched
+                    for item in items:
+                        item.release()
+            assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
 def test_live_ienumstring_next_and_bstr_hstring_embedded_nul():
     def worker() -> None:
         # Stock-Windows CLSID_ACListISF (Shell AutoComplete Namespace) implements

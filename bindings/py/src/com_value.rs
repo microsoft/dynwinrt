@@ -2200,6 +2200,12 @@ pub struct DynComValue {
     pub(crate) inner: Arc<ComValueInner>,
 }
 
+#[cfg(feature = "test-hooks")]
+#[pyfunction]
+pub(crate) fn _test_wbem_enumerator(status: i32, fetched: u32) -> PyResult<DynComValue> {
+    DynComValue::from_com_object(dynwinrt::com::wbem_fixture::create(status, fetched).0)
+}
+
 impl DynComValue {
     pub(crate) fn new_scalar(value: dynwinrt::com::Value, kind: ComValueKind) -> Self {
         Self {

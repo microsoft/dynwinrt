@@ -7953,6 +7953,180 @@
           "version": "71.0.14-preview"
         }
       ]
+    },
+    {
+      "contract": {
+        "capacityParameterIndex": 0,
+        "element": {
+          "iid": "b1efc386-9355-11d0-835c-00aa003ccabd",
+          "kind": "interface",
+          "name": "ITAddress",
+          "namespace": "Windows.Win32.Devices.Tapi"
+        },
+        "evidenceSource": "exact-registry",
+        "fetchedOptionalForSingle": true,
+        "fetchedParameterIndex": 2,
+        "hresult": "s-ok-s-false",
+        "valuesParameterIndex": 1
+      },
+      "entryId": "com.enumerator-next-exception.entry.windows-win32-devices-tapi.ienumaddress.1666fca1936311d0835c00aa003ccabd.next.slot-3.v1",
+      "evidence": [
+        {
+          "file": null,
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/tapi3if/nf-tapi3if-ienumaddress-next"
+        }
+      ],
+      "familyId": "com.enumerator-next-exception.v1",
+      "kind": "enumerator-next",
+      "reason": "pceltFetched reports the number of owned ITAddress references on S_OK or S_FALSE; omission is only valid for celt == 1.",
+      "selector": {
+        "absoluteSlot": 3,
+        "declaringIid": "1666fca1-9363-11d0-835c-00aa003ccabd",
+        "interface": {
+          "iid": "1666fca1-9363-11d0-835c-00aa003ccabd",
+          "name": "IEnumAddress",
+          "namespace": "Windows.Win32.Devices.Tapi"
+        },
+        "method": "Next",
+        "parameterCount": 3,
+        "parameters": [
+          {
+            "constAttribute": false,
+            "constness": "unspecified",
+            "direction": "in",
+            "index": 0,
+            "name": "celt",
+            "nativeType": "u32",
+            "optional": false,
+            "pointerDepth": 0
+          },
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "out",
+            "index": 1,
+            "name": "ppElements",
+            "nativeType": "Windows.Win32.Devices.Tapi.ITAddress",
+            "optional": false,
+            "pointerDepth": 1
+          },
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "inout",
+            "index": 2,
+            "name": "pceltFetched",
+            "nativeType": "u32",
+            "optional": true,
+            "pointerDepth": 1
+          }
+        ],
+        "sourceFingerprint": "807FB5DC17BF74AEF0B3E49286229B52103CBDC1862CB49680F2DAE95C354057",
+        "sourceShape": {
+          "format": "raw-method-shape-v1",
+          "value": "Next@3(celt:in:required:noconstattr:u32/ptr0/Unspecified,ppElements:out:required:noconstattr:Windows.Win32.Devices.Tapi.ITAddress[Interface]{b1efc386-9355-11d0-835c-00aa003ccabd}/ptr1/Mutable:array=Some(0)/None/Elements/false/false/None,pceltFetched:inout:optional:noconstattr:u32/ptr1/Mutable)->Windows.Win32.Foundation.HRESULT[Struct]/ptr0/Unspecified/underlying=i32/ptr0/Unspecified:semantic_hresult:enumerator_next"
+        }
+      },
+      "validatedMetadata": [
+        {
+          "package": "Microsoft.Windows.SDK.Win32Metadata",
+          "sha256": "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D",
+          "version": "71.0.14-preview"
+        }
+      ]
+    },
+    {
+      "contract": {
+        "capacityParameterIndex": 1,
+        "element": {
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "kind": "interface",
+          "name": "IWbemClassObject",
+          "namespace": "Windows.Win32.System.Wmi"
+        },
+        "evidenceSource": "exact-registry",
+        "fetchedOptionalForSingle": false,
+        "fetchedParameterIndex": 3,
+        "hresult": "wbem-next",
+        "valuesParameterIndex": 2
+      },
+      "entryId": "com.enumerator-next-exception.entry.windows-win32-system-wmi.ienumwbemclassobject.027947e1d73111cea357000000000001.next.slot-4.v1",
+      "evidence": [
+        {
+          "file": null,
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-ienumwbemclassobject-next"
+        }
+      ],
+      "familyId": "com.enumerator-next-exception.v1",
+      "kind": "enumerator-next",
+      "reason": "After lTimeout, uCount bounds the owned IWbemClassObject references. puReturned gives the initialized prefix for WBEM_S_NO_ERROR, WBEM_S_FALSE and WBEM_S_TIMEDOUT.",
+      "selector": {
+        "absoluteSlot": 4,
+        "declaringIid": "027947e1-d731-11ce-a357-000000000001",
+        "interface": {
+          "iid": "027947e1-d731-11ce-a357-000000000001",
+          "name": "IEnumWbemClassObject",
+          "namespace": "Windows.Win32.System.Wmi"
+        },
+        "method": "Next",
+        "parameterCount": 4,
+        "parameters": [
+          {
+            "constAttribute": false,
+            "constness": "unspecified",
+            "direction": "in",
+            "index": 0,
+            "name": "lTimeout",
+            "nativeType": "i32",
+            "optional": false,
+            "pointerDepth": 0
+          },
+          {
+            "constAttribute": false,
+            "constness": "unspecified",
+            "direction": "in",
+            "index": 1,
+            "name": "uCount",
+            "nativeType": "u32",
+            "optional": false,
+            "pointerDepth": 0
+          },
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "out",
+            "index": 2,
+            "name": "apObjects",
+            "nativeType": "Windows.Win32.System.Wmi.IWbemClassObject",
+            "optional": false,
+            "pointerDepth": 1
+          },
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "out",
+            "index": 3,
+            "name": "puReturned",
+            "nativeType": "u32",
+            "optional": false,
+            "pointerDepth": 1
+          }
+        ],
+        "sourceFingerprint": "2470F2E362E586E1561A97AF48E232FB06E385E185E00F362013AEEA1BBA2011",
+        "sourceShape": {
+          "format": "raw-method-shape-v1",
+          "value": "Next@4(lTimeout:in:required:noconstattr:i32/ptr0/Unspecified,uCount:in:required:noconstattr:u32/ptr0/Unspecified,apObjects:out:required:noconstattr:Windows.Win32.System.Wmi.IWbemClassObject[Interface]{dc12a681-737f-11cf-884d-00aa004b2e24}/ptr1/Mutable:array=Some(1)/None/Elements/false/false/None,puReturned:out:required:noconstattr:u32/ptr1/Mutable)->Windows.Win32.Foundation.HRESULT[Struct]/ptr0/Unspecified/underlying=i32/ptr0/Unspecified:semantic_hresult:enumerator_next"
+        }
+      },
+      "validatedMetadata": [
+        {
+          "package": "Microsoft.Windows.SDK.Win32Metadata",
+          "sha256": "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D",
+          "version": "71.0.14-preview"
+        }
+      ]
     }
   ],
   "schemaVersion": 2

@@ -29,7 +29,7 @@ def main() -> None:
     from dynwinrt.com.abi import (
         DynComInterface, DynComMethodSig, DynComType, DynComValue, co_create_instance,
     )
-    from com import IWICBitmap, IWICBitmapFrameEncode, IWICImagingFactory, IWICStream, WICBitmapCreateCacheOption
+    from com import IWICBitmap, IWICBitmapFrameEncode, IWICImagingFactory, IWICPalette, IWICStream, WICBitmapCreateCacheOption
     from com.unsafe import IWICBitmapEncoderUnsafe
 
     with ComApartment(COINIT_APARTMENTTHREADED):
@@ -40,6 +40,9 @@ def main() -> None:
         )
         with IWICImagingFactory.from_value(raw_factory) as factory:
             raw_factory.release()
+            with factory.create_palette() as raw_palette, project_as(raw_palette, IWICPalette) as palette:
+                palette.initialize_predefined(2, False)  # WICBitmapPaletteTypeFixedBW
+                assert palette.get_colors(4) == [0xff000000, 0xffffffff]
 
             # Keep the writable backing bytes alive until the stream and encoder are released.
             png = ctypes.create_string_buffer(4096)

@@ -340,7 +340,7 @@ Windows.Win32.Devices.Sensors,ISensorEvents,5d8dcc91-4641-47e7-b7c3-b74f48a6c391
 Windows.Win32.Devices.Sensors,ISensorManager,bd77db67-45a8-42dc-8d00-6dcf15f8377a,true,standard_derived,
 Windows.Win32.Devices.Sensors,ISensorManagerEvents,9b3b0b86-266a-4aad-b21f-fde5501001b7,true,standard_derived,
 Windows.Win32.Devices.Tapi,IEnumACDGroup,5afc3157-4bcc-11d1-bf80-00805fc147d3,true,exact_registry_dependent,
-Windows.Win32.Devices.Tapi,IEnumAddress,1666fca1-9363-11d0-835c-00aa003ccabd,false,,safe_projection_incomplete
+Windows.Win32.Devices.Tapi,IEnumAddress,1666fca1-9363-11d0-835c-00aa003ccabd,true,exact_registry_dependent,
 Windows.Win32.Devices.Tapi,IEnumAgent,5afc314d-4bcc-11d1-bf80-00805fc147d3,true,exact_registry_dependent,
 Windows.Win32.Devices.Tapi,IEnumAgentHandler,587e8c28-9802-11d1-a0a4-00805fc147d3,true,exact_registry_dependent,
 Windows.Win32.Devices.Tapi,IEnumAgentSession,5afc314e-4bcc-11d1-bf80-00805fc147d3,true,exact_registry_dependent,
@@ -561,7 +561,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1CommandSink3,18079135-4cf3-4868-bc8e-06067e
 Windows.Win32.Graphics.Direct2D,ID2D1CommandSink4,c78a6519-40d6-4218-b2de-beeeb744bb3e,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1CommandSink5,7047dd26-b1e7-44a7-959a-8349e2144fa8,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1ComputeInfo,5598b14b-9fd7-48b7-9bdb-8f0964eb38bc,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1ComputeTransform,0d85573c-01e3-4f7d-bfd9-0d60608bf3c3,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1ComputeTransform,0d85573c-01e3-4f7d-bfd9-0d60608bf3c3,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1ConcreteTransform,1a799d8a-69f7-4e4c-9fed-437ccc6684cc,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1DCRenderTarget,1c51bc64-de61-46fd-9899-63a5d8f03950,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1Device,47dd575d-ac05-4cdd-8049-9b02cd16f44c,true,standard_derived,
@@ -581,7 +581,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext5,7836d248-68cc-4df6-b9e8-de99
 Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext6,985f7e37-4ed0-4a19-98a3-15b0edfde306,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DeviceContext7,ec891cf7-9b69-4851-9def-4e0915771e62,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DrawInfo,693ce632-7f2f-45de-93fe-18d88b37aa21,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1DrawTransform,36bfdcb6-9739-435d-a30d-a653beff6a6f,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1DrawTransform,36bfdcb6-9739-435d-a30d-a653beff6a6f,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1DrawingStateBlock,28506e39-ebf6-46a1-bb47-fd85565ab957,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1DrawingStateBlock1,689f1f85-c72e-4e33-8f19-85754efd5ace,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1Effect,28211a43-7d89-476f-8181-2d6159b220ad,true,standard_derived,
@@ -609,8 +609,8 @@ Windows.Win32.Graphics.Direct2D,ID2D1GeometryGroup,2cd906a6-12e2-11dc-9fed-00114
 Windows.Win32.Graphics.Direct2D,ID2D1GeometryRealization,a16907d7-bc02-4801-99e8-8cf7f485f774,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1GeometrySink,2cd9069f-12e2-11dc-9fed-001143a055f9,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1GradientMesh,f292e401-c050-4cde-83d7-04962d3b23c2,false,,safe_projection_incomplete
-Windows.Win32.Graphics.Direct2D,ID2D1GradientStopCollection,2cd906a7-12e2-11dc-9fed-001143a055f9,false,,safe_projection_incomplete
-Windows.Win32.Graphics.Direct2D,ID2D1GradientStopCollection1,ae1572f4-5dd0-4777-998b-9279472ae63b,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1GradientStopCollection,2cd906a7-12e2-11dc-9fed-001143a055f9,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1GradientStopCollection1,ae1572f4-5dd0-4777-998b-9279472ae63b,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1HwndRenderTarget,2cd90698-12e2-11dc-9fed-001143a055f9,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1Image,65019f75-8da2-497c-b32c-dfa34e48ede6,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1ImageBrush,fe9e984d-3f95-407c-b5db-cb94d4e8f87c,false,,incomplete_pointee_layout_for_storage
@@ -636,7 +636,7 @@ Windows.Win32.Graphics.Direct2D,ID2D1Resource,2cd90691-12e2-11dc-9fed-001143a055
 Windows.Win32.Graphics.Direct2D,ID2D1ResourceTexture,688d15c3-02b0-438d-b13a-d1b44c32c39a,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1RoundedRectangleGeometry,2cd906a3-12e2-11dc-9fed-001143a055f9,false,,external_pointee_storage
 Windows.Win32.Graphics.Direct2D,ID2D1SolidColorBrush,2cd906a9-12e2-11dc-9fed-001143a055f9,false,,incomplete_pointee_layout_for_storage
-Windows.Win32.Graphics.Direct2D,ID2D1SourceTransform,db1800dd-0c34-4cf9-be90-31cc0a5653e1,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1SourceTransform,db1800dd-0c34-4cf9-be90-31cc0a5653e1,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1SpriteBatch,4dc583bf-3a10-438a-8722-e9765224f1f1,false,,incomplete_pointee_layout_for_storage
 Windows.Win32.Graphics.Direct2D,ID2D1StrokeStyle,2cd9069d-12e2-11dc-9fed-001143a055f9,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1StrokeStyle1,10a72a66-e91c-43f4-993f-ddf4b82b0b4a,true,standard_derived,
@@ -646,10 +646,10 @@ Windows.Win32.Graphics.Direct2D,ID2D1SvgElement,ac7b67a6-183e-49c1-a823-0ebe40b0
 Windows.Win32.Graphics.Direct2D,ID2D1SvgGlyphStyle,af671749-d241-4db8-8e41-dcc2e5c1a438,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Direct2D,ID2D1SvgPaint,d59bab0a-68a2-455b-a5dc-9eb2854e2490,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1SvgPathData,c095e4f4-bb98-43d6-9745-4d1b84ec9888,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1SvgPointCollection,9dbe4c0d-3572-4dd9-9825-5530813bb712,false,,safe_projection_incomplete
-Windows.Win32.Graphics.Direct2D,ID2D1SvgStrokeDashArray,f1c0ca52-92a3-4f00-b4ce-f35691efd9d9,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1SvgPointCollection,9dbe4c0d-3572-4dd9-9825-5530813bb712,true,exact_registry_dependent,
+Windows.Win32.Graphics.Direct2D,ID2D1SvgStrokeDashArray,f1c0ca52-92a3-4f00-b4ce-f35691efd9d9,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1TessellationSink,2cd906c1-12e2-11dc-9fed-001143a055f9,true,standard_derived,
-Windows.Win32.Graphics.Direct2D,ID2D1Transform,ef1a287d-342a-4f76-8fdb-da0d6ea9f92b,false,,safe_projection_incomplete
+Windows.Win32.Graphics.Direct2D,ID2D1Transform,ef1a287d-342a-4f76-8fdb-da0d6ea9f92b,true,exact_registry_dependent,
 Windows.Win32.Graphics.Direct2D,ID2D1TransformGraph,13d29038-c3e6-4034-9081-13b53a417992,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1TransformNode,b2efe1e7-729f-4102-949f-505fa21bf666,true,standard_derived,
 Windows.Win32.Graphics.Direct2D,ID2D1TransformedGeometry,2cd906bb-12e2-11dc-9fed-001143a055f9,false,,incomplete_pointee_layout_for_storage
@@ -1230,7 +1230,7 @@ Windows.Win32.Graphics.Imaging,IWICMetadataReader,9204fe99-d8fc-4fd5-a001-9536b0
 Windows.Win32.Graphics.Imaging,IWICMetadataReaderInfo,eebf1f5b-07c1-4447-a3ab-22acaf78a804,false,,nested_pointer_lifetime
 Windows.Win32.Graphics.Imaging,IWICMetadataWriter,f7836e16-3be0-470b-86bb-160d0aecd7de,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Imaging,IWICMetadataWriterInfo,b22e3fba-3925-4323-b5c1-9ebfc430f236,false,,nested_pointer_lifetime
-Windows.Win32.Graphics.Imaging,IWICPalette,00000040-a8f2-4877-ba0a-fd2b6645fb94,true,standard_derived,
+Windows.Win32.Graphics.Imaging,IWICPalette,00000040-a8f2-4877-ba0a-fd2b6645fb94,true,exact_registry_dependent,
 Windows.Win32.Graphics.Imaging,IWICPersistStream,00675040-6908-45f8-86a3-49c7dfd6d9ad,true,standard_derived,
 Windows.Win32.Graphics.Imaging,IWICPixelFormatInfo,e8eda601-3d48-431a-ab44-69059be88bbe,false,,safe_projection_incomplete
 Windows.Win32.Graphics.Imaging,IWICPixelFormatInfo2,a9db33a2-af5f-43c7-b679-74f5984b5aa4,false,,safe_projection_incomplete
@@ -1493,8 +1493,8 @@ Windows.Win32.Media.DeviceManager,IMDSPDevice2,420d16ad-c97d-4e00-82aa-00e9f4335
 Windows.Win32.Media.DeviceManager,IMDSPDevice3,1a839845-fc55-487c-976f-ee38ac0e8c4e,false,,external_pointee_storage
 Windows.Win32.Media.DeviceManager,IMDSPDeviceControl,1dcb3a14-33ed-11d3-8470-00c04f79dbc0,true,exact_registry_dependent,
 Windows.Win32.Media.DeviceManager,IMDSPDirectTransfer,c2fe57a8-9304-478c-9ee4-47e397b912d7,true,standard_derived,
-Windows.Win32.Media.DeviceManager,IMDSPEnumDevice,1dcb3a11-33ed-11d3-8470-00c04f79dbc0,true,standard_derived,
-Windows.Win32.Media.DeviceManager,IMDSPEnumStorage,1dcb3a15-33ed-11d3-8470-00c04f79dbc0,true,standard_derived,
+Windows.Win32.Media.DeviceManager,IMDSPEnumDevice,1dcb3a11-33ed-11d3-8470-00c04f79dbc0,false,,safe_projection_incomplete
+Windows.Win32.Media.DeviceManager,IMDSPEnumStorage,1dcb3a15-33ed-11d3-8470-00c04f79dbc0,false,,safe_projection_incomplete
 Windows.Win32.Media.DeviceManager,IMDSPObject,1dcb3a18-33ed-11d3-8470-00c04f79dbc0,false,,missing_count_relation
 Windows.Win32.Media.DeviceManager,IMDSPObject2,3f34cd3e-5907-4341-9af9-97f4187c3aa5,false,,missing_count_relation
 Windows.Win32.Media.DeviceManager,IMDSPObjectInfo,1dcb3a19-33ed-11d3-8470-00c04f79dbc0,true,standard_derived,
@@ -1521,8 +1521,8 @@ Windows.Win32.Media.DeviceManager,IWMDMDevice2,e34f3d37-9d67-4fc1-9252-62d28b2f8
 Windows.Win32.Media.DeviceManager,IWMDMDevice3,6c03e4fe-05db-4dda-9e3c-06233a6d5d65,false,,external_pointee_storage
 Windows.Win32.Media.DeviceManager,IWMDMDeviceControl,1dcb3a04-33ed-11d3-8470-00c04f79dbc0,true,exact_registry_dependent,
 Windows.Win32.Media.DeviceManager,IWMDMDeviceSession,82af0a65-9d96-412c-83e5-3c43e4b06cc7,true,standard_derived,
-Windows.Win32.Media.DeviceManager,IWMDMEnumDevice,1dcb3a01-33ed-11d3-8470-00c04f79dbc0,true,standard_derived,
-Windows.Win32.Media.DeviceManager,IWMDMEnumStorage,1dcb3a05-33ed-11d3-8470-00c04f79dbc0,true,standard_derived,
+Windows.Win32.Media.DeviceManager,IWMDMEnumDevice,1dcb3a01-33ed-11d3-8470-00c04f79dbc0,false,,safe_projection_incomplete
+Windows.Win32.Media.DeviceManager,IWMDMEnumStorage,1dcb3a05-33ed-11d3-8470-00c04f79dbc0,false,,safe_projection_incomplete
 Windows.Win32.Media.DeviceManager,IWMDMLogger,110a3200-5a79-11d3-8d78-444553540000,false,,safe_projection_incomplete
 Windows.Win32.Media.DeviceManager,IWMDMMetaData,ec3b0663-0951-460a-9a80-0dceed3c043c,false,,missing_allocator
 Windows.Win32.Media.DeviceManager,IWMDMNotification,3f5e95c0-0f43-4ed4-93d2-c89a45d59b81,true,standard_derived,
@@ -4617,7 +4617,7 @@ Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsDebugFrame,c9196637-ab9d-
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsDebugProcess,3d587168-6a2d-4041-bd3b-0de674502862,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsDebugProperty,f8ffcf2b-3aa4-4320-85c3-52a312ba9633,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsDebugStackWalker,db24b094-73c4-456c-a4ec-e90ea00bdfe3,true,standard_derived,
-Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsEnumDebugProperty,4092432f-2f0f-4fe1-b638-5b74a52cdcbe,true,standard_derived,
+Windows.Win32.System.Diagnostics.Debug.ActiveScript,IJsEnumDebugProperty,4092432f-2f0f-4fe1-b638-5b74a52cdcbe,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IMachineDebugManager,51973c2c-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IMachineDebugManagerCookie,51973c2d-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IMachineDebugManagerEvents,51973c2e-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
@@ -4784,7 +4784,7 @@ Windows.Win32.System.Diagnostics.Debug.Extensions,IDebugSystemObjects,6b86fe2c-2
 Windows.Win32.System.Diagnostics.Debug.Extensions,IDebugSystemObjects2,0ae9f5ff-1852-4679-b055-494bee6407ee,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.Extensions,IDebugSystemObjects3,e9676e2f-e286-4ea3-b0f9-dfe5d9fc330e,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.Extensions,IDebugSystemObjects4,489468e6-7d0f-4af5-87ab-25207454d553,false,,safe_projection_incomplete
-Windows.Win32.System.Diagnostics.Debug.Extensions,IDeconstructableConcept,f798139e-1b2c-4077-8d87-9fa5d044f3eb,true,standard_derived,
+Windows.Win32.System.Diagnostics.Debug.Extensions,IDeconstructableConcept,f798139e-1b2c-4077-8d87-9fa5d044f3eb,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.Extensions,IDynamicConceptProviderConcept,95a7f7dd-602e-483f-9d06-a15c0ee13174,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IDynamicKeyProviderConcept,e7983fa1-80a7-498c-988f-518ddc5d4025,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IEquatableConcept,c52d5d3d-609d-4d5d-8a82-46b0acdec4f4,true,standard_derived,
@@ -4794,7 +4794,7 @@ Windows.Win32.System.Diagnostics.Debug.Extensions,IIndexableConcept,d1fad99f-3f5
 Windows.Win32.System.Diagnostics.Debug.Extensions,IIterableConcept,f5d49d0c-0b02-4301-9c9b-b3a6037628f3,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IKeyEnumerator,345fa92e-5e00-4319-9cae-971f7601cdcf,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IKeyStore,0fc7557d-401d-4fca-9365-da1e9850697c,true,standard_derived,
-Windows.Win32.System.Diagnostics.Debug.Extensions,IModelIterator,e4622136-927d-4490-874f-581f3e4e3688,true,standard_derived,
+Windows.Win32.System.Diagnostics.Debug.Extensions,IModelIterator,e4622136-927d-4490-874f-581f3e4e3688,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.Extensions,IModelKeyReference,5253dcf8-5aff-4c62-b302-56a289e00998,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IModelKeyReference2,80e2f7c5-7159-4e92-887e-7e0347e88406,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.Extensions,IModelMethod,80600c1f-b90b-4896-82ad-1c00207909e8,true,standard_derived,
@@ -5943,7 +5943,7 @@ Windows.Win32.System.WindowsSync,ISyncSessionExtendedErrorInfo,326c6810-790a-409
 Windows.Win32.System.WindowsSync,ISyncSessionState,b8a940fe-9f01-483b-9434-c37d361225d9,true,standard_derived,
 Windows.Win32.System.WindowsSync,ISyncSessionState2,9e37cfa3-9e38-4c61-9ca3-ffe810b45ca2,true,standard_derived,
 Windows.Win32.System.WindowsSync,ISynchronousDataRetriever,9b22f2a9-a4cd-4648-9d8e-3a510d4da04b,true,standard_derived,
-Windows.Win32.System.Wmi,IEnumWbemClassObject,027947e1-d731-11ce-a357-000000000001,false,,safe_projection_incomplete
+Windows.Win32.System.Wmi,IEnumWbemClassObject,027947e1-d731-11ce-a357-000000000001,true,exact_registry_dependent,
 Windows.Win32.System.Wmi,IMofCompiler,6daf974e-2e37-11d2-aec9-00c04fb68820,true,standard_derived,
 Windows.Win32.System.Wmi,ISWbemDateTime,5e97458a-cf77-11d3-b38f-00105a1f473a,true,standard_derived,
 Windows.Win32.System.Wmi,ISWbemEventSource,27d54d92-0ebe-11d2-8b22-00600806d9b6,true,standard_derived,
@@ -5990,8 +5990,8 @@ Windows.Win32.System.Wmi,IWbemEventProvider,e245105b-b06e-11d0-ad61-00c04fd8fdff
 Windows.Win32.System.Wmi,IWbemEventProviderQuerySink,580acaf8-fa1c-11d0-ad72-00c04fd8fdff,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemEventProviderSecurity,631f7d96-d993-11d2-b339-00105a1f4aaf,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemEventSink,3ae0080a-7e3a-4366-bf89-0feedc931659,true,standard_derived,
-Windows.Win32.System.Wmi,IWbemHiPerfEnum,2705c288-79ae-11d2-b348-00105a1f8177,true,standard_derived,
-Windows.Win32.System.Wmi,IWbemHiPerfProvider,49353c93-516b-11d1-aea6-00c04fb68820,true,standard_derived,
+Windows.Win32.System.Wmi,IWbemHiPerfEnum,2705c288-79ae-11d2-b348-00105a1f8177,false,,safe_projection_incomplete
+Windows.Win32.System.Wmi,IWbemHiPerfProvider,49353c93-516b-11d1-aea6-00c04fb68820,false,,safe_projection_incomplete
 Windows.Win32.System.Wmi,IWbemLevel1Login,f309ad18-d86a-11d0-a075-00c04fb68820,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemLocator,dc12a687-737f-11cf-884d-00aa004b2e24,true,standard_derived,
 Windows.Win32.System.Wmi,IWbemObjectAccess,49353c9a-516b-11d1-aea6-00c04fb68820,false,,safe_projection_incomplete

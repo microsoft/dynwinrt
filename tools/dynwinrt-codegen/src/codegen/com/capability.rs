@@ -5048,11 +5048,11 @@ mod tests {
                 if name.starts_with("IWIC") { 1 } else { 4 }
             );
         }
-        assert_eq!(report.summary.safe_complete, 5_688);
-        assert_eq!(report.summary.safe_incomplete, 2_241);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_688);
-        assert_eq!(report.summary.safe_evidence.standard_derived, 5_316);
-        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 372);
+        assert_eq!(report.summary.safe_complete, 5_689);
+        assert_eq!(report.summary.safe_incomplete, 2_240);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_689);
+        assert_eq!(report.summary.safe_evidence.standard_derived, 5_306);
+        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 383);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
                 + report.summary.safe_evidence.exact_registry_dependent,
@@ -5060,34 +5060,34 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            5_959
+            5_966
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_089
+            26_086
         );
-        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 538);
+        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 548);
         assert_eq!(
             report.summary.safe_evidence.metadata_matched_exact_entries,
-            538
+            548
         );
         assert_eq!(
             report.summary.safe_evidence.safe_consumed_exact_entries,
-            437
+            447
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_entry_interface_dependencies,
-            709
+            723
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_family_interface_dependencies,
-            431
+            443
         );
         assert_eq!(
             report.summary.safe_evidence.by_contract_kind,
@@ -5098,14 +5098,14 @@ mod tests {
                 ("compound-dispatch".into(), 1),
                 ("conditional-output".into(), 10),
                 ("contextual-effect".into(), 7),
-                ("counted-buffer".into(), 16),
-                ("enumerator-next".into(), 74),
+                ("counted-buffer".into(), 27),
+                ("enumerator-next".into(), 76),
                 ("flag-selected-buffer".into(), 3),
                 ("null-input".into(), 4),
                 ("ownership".into(), 183),
                 ("parameter-direction".into(), 48),
                 ("safearray".into(), 263),
-                ("semantic-hresult".into(), 15),
+                ("semantic-hresult".into(), 16),
             ])
         );
         assert_eq!(
@@ -5132,7 +5132,7 @@ mod tests {
             report.summary.safe_evidence.by_family_id["automation.idispatch-invoke.v1"],
             1
         );
-        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 437);
+        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 447);
         assert!(
             report
                 .summary
@@ -5143,7 +5143,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-output-owned-sysfreestring.v1"],
-            1_224
+            1_223
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
@@ -5177,7 +5177,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.safe_consumed)
                 .count(),
-            437
+            447
         );
         let status = &report.summary.safe_evidence.exact_entry_status;
         assert_eq!(
@@ -5206,7 +5206,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.family_id == "com.enumerator-next-exception.v1")
                 .count(),
-            73
+            75
         );
         assert_eq!(
             status
@@ -5379,7 +5379,7 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    415 - usize::from(target == CensusTarget::I686),
+                    414 - usize::from(target == CensusTarget::I686),
                     1_437 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )

@@ -12,14 +12,15 @@ from _helpers import setup_generated_imports
 setup_generated_imports()
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "samples" / "python" / "com"))
 from com_helpers import connect_local, first_row, interface_output
+from dynwinrt import get_runtime_diagnostics
 from dynwinrt.com import COINIT_MULTITHREADED, ComApartment, project_as
 from dynwinrt.com.abi import co_create_instance
 from com import (
-    IUIAutomationCondition, IUIAutomationElement, IWbemServices, TreeScope,
+    IEnumWbemClassObject, IUIAutomationCondition, IUIAutomationElement, IWbemServices, TreeScope,
     WbemContext, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
 )
 from com.unsafe import (
-    IClientSecurityUnsafe, IEnumWbemClassObjectUnsafe, IUIAutomationUnsafe, IWbemClassObjectUnsafe,
+    IClientSecurityUnsafe, IUIAutomationUnsafe,
 )
 
 
@@ -57,9 +58,10 @@ def query_operating_system() -> None:
         connect_local(locator, IWbemServices, IClientSecurityUnsafe) as services,
         WbemContext() as context,
         services.exec_query("WQL", query, flags, context) as result,
-        IEnumWbemClassObjectUnsafe.from_value(result) as rows,
+        project_as(result, IEnumWbemClassObject) as rows,
     ):
-        text = first_row(rows, IWbemClassObjectUnsafe)
+        text = first_row(rows)
+        assert rows.next(5000, 2) == (1, [])
         assert re.search(r"instance of Win32_OperatingSystem", text, re.I)
         assert re.search(r'Caption\s*=\s*"[^"]+"', text, re.I)
         assert re.search(r'BuildNumber\s*=\s*"\d+"', text, re.I)
@@ -68,6 +70,7 @@ def query_operating_system() -> None:
 
 with ComApartment(COINIT_MULTITHREADED):
     inspect_desktop()
+    before = get_runtime_diagnostics().com
     try:
         query_operating_system()
     except OSError as error:
@@ -76,3 +79,4 @@ with ComApartment(COINIT_MULTITHREADED):
         if hr not in (0x800706BA, 0x80070422):
             raise
         print(f"SKIP local WMI: HRESULT 0x{hr:08X}")
+    assert get_runtime_diagnostics().com == before

@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,688 complete safe
-> interface projections out of 7,929 eligible interfaces (71.74%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,689 complete safe
+> interface projections out of 7,929 eligible interfaces (71.75%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,688 / 7,929** complete safe census.
+**5,689 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -1188,7 +1188,7 @@ of every type in the 24 MB metadata file.
 | Unsupported `FORMATETC` / `STGMEDIUM` alternatives | `IDataObject`, clipboard, drag-and-drop | `DVTARGETDEVICE`, combined media, GDI, metafile, storage, custom release owners and callback shapes remain closed. | Win32 winmd + Microsoft FORMATETC/STGMEDIUM contracts |
 | Untagged/by-value/output/nested unions, bitfields, flexible arrays, and nested owned-resource structs | `STRRET`, `BINDPTR`, audio/media formats | Dedicated STGMEDIUM handling does not generalize to arbitrary unions. Tagged pointer-input unions support only safely POD fields. Missing discriminants, nested unions, BSTR/interfaces/resources, bitfields, and flexible tails fail closed. | Win32 winmd + codegen diagnostics |
 | Unknown packing or non-authoritative explicit offsets | Explicit/packed native records | Exact x86/x64/ARM64 size, alignment, and field offsets are mandatory. Missing facts fail closed rather than assuming the host compiler's defaults. | Layout validation policy |
-| Writable caller-sized native arrays outside the modeled subset | Owning, pointer-element, native-POD, or incompletely described arrays | `IDispatch::GetIDsOfNames` is supported in the complete interface when one metadata count unambiguously groups borrowed string pointers with plain scalar output. Missing count direction, element layout/ownership, or an unambiguous group still fails closed. | Win32 winmd `NativeArrayInfo` + semantic validation |
+| Writable caller-sized native arrays outside the modeled subset | Unproven owning, pointer-element or incompletely described arrays | `IDispatch::GetIDsOfNames` has a shared input count. Independent scalar/POD output arrays require an input capacity and a proven initialized range. Missing direction, layout, ownership or range still fails closed. | Win32 winmd `NativeArrayInfo` + semantic validation |
 | Unsupported BSTR pointer nesting, replacement arrays, or callee-allocated outer arrays | Automation collection APIs | Exact counted input/caller-output BSTR arrays are supported; deeper/replacement shapes still require authoritative outer allocation and per-element contracts. | Win32 winmd signature + ownership analysis |
 | Caller-owned ANSI output buffers | `PSTR` output-buffer APIs | Safe sizing and decoding are not yet projected. | Win32 winmd signature + projection limitation |
 | Private-data bytes or interface pointer | `IDXGIObject`, `ID3D10DeviceChild`, `ID3D10Device`, `ID3D11DeviceChild`, `ID3D11Device`, `ID3D12Object`, and `IDMLObject` `GetPrivateData` | The same GUID-keyed method may return ordinary bytes or an AddRef'd interface pointer. A `Buffer` projection would lose the interface ownership transfer; Direct3D 10 NULL calls are destructive, and DXGI's data parameter is required. | Exact Win32 winmd identities + Microsoft method documentation |
@@ -1539,6 +1539,8 @@ and borrowed while those wrappers remain alive. Shared authoritative counts
 may describe parallel input/output arrays, and signed count ABIs are accepted
 only through checked non-negative conversions.
 
+Independent owning output arrays require an actual-length or fetched output
+at both generation and method registration. A capacity alone is insufficient.
 Caller output storage is zeroed across the full capacity; VARIANT slots are
 additionally `VariantInit`-initialized. Successful calls validate
 `actual/fetched <= capacity`, transfer only that initialized range, and clean
@@ -1558,11 +1560,25 @@ array API or projecting unsafe members.
 
 Enumerator projection is keyed by exact namespace, interface IID, and element
 type; an `IEnum*` name is not ownership evidence. The exact enumerator registry
-contains 97 declarations, including `IEnumUnknown`, `IEnumVdsObject`,
+contains 99 declarations, including `IEnumUnknown`, `IEnumVdsObject`,
 `IEnumEventObject`, and `IEnumITfCompositionView`. Likewise, only
 NUL-terminated `*STR` aliases are automatic strings. `PWCHAR`, `PCWCHAR`,
 `LPWCH`, `LPCWCH`, `LPCH`, and `LPCCH` require an explicit counted-character
 contract.
+
+The timed `IEnumWbemClassObject::Next` exception exposes `next(timeout, count)`
+as `[hr, rows]` in JS and `(hr, rows)` in Python. Timeout is signed; capacity
+and mandatory fetched length are ULONGs. Preserve `WBEM_S_NO_ERROR` (0),
+`WBEM_S_FALSE` (1) and `WBEM_S_TIMEDOUT` (0x40004), including rows returned
+with a timeout. Standard `next(count)` still returns just the items.
+
+For non-owning element outputs, `NativeArrayInfo` binds an explicit input
+capacity but does not prove a full write. A linked actual length bounds the
+returned array (for example, `IWICPalette::GetColors`). Without one, only
+fingerprinted exact-fill operations such as Direct2D gradient-stop, SVG and
+rectangle getters use the capacity as the result length. Both hosts allocate
+checked, zeroed, aligned storage and return copied elements, never a borrowed
+native view. See the [SDK audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md).
 
 The complete-interface census moved from 5,399 to **5,531** of 7,930 eligible
 interfaces: **+132 complete** and **-132 incomplete**. Seven owning-array first
@@ -1724,12 +1740,12 @@ evidence of initialized storage. Two WIC direction contracts and four
 DirectShow success-status contracts cover six interfaces including inherited
 declarations. Rejecting unproven indirect interface inputs and counted text
 without storage bounds withdraws 36, bringing the census to
-**5,688 / 7,929 = 71.736663%**. The result remains above the
+**5,689 / 7,929 = 71.749275%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,688, or coverage
+if the denominator changes, complete generation drops below 5,689, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot

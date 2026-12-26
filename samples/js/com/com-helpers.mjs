@@ -49,20 +49,18 @@ export function connectLocal({ DynCom, DynComMethodSig }, locator, Services, Sec
   return new Services(value);
 }
 
-export function firstRow(runtime, rows, Row) {
-  const { DynCom, DynComMethodSig, DynComRawMemory } = runtime;
-  // Next writes up to uCount owned pointers and a separate ULONG count.
-  using count = DynComRawMemory.allocate(4, 4);
-  using scope = new DisposableStack();
-  const row = own(scope, interfaceOutput(runtime, slot => rows.next(5000, 1, slot, count), Row.iid));
-  if (count.readU32(0) !== 1 || row.isNull()) {
-    throw new Error('WMI did not return one row within five seconds');
+export function firstRow(runtime, rows) {
+  const { DynCom, DynComMethodSig } = runtime;
+  const [status, items] = rows.next(5000, 1);
+  using row = items[0];
+  if (!row) {
+    throw new Error(`WMI returned no row (HRESULT ${status})`);
   }
   // IWbemClassObject::GetObjectText (slot 13) returns a BSTR. Let the ABI
   // layer copy and free it rather than reading raw bytes.
-  const getText = DynCom.registerIUnknownInterface('IWbemClassObject', Row.iid)
+  const getText = DynCom.registerIUnknownInterface('IWbemClassObject', row.constructor.IID)
     .addMethodAt(13, 'GetObjectText', new DynComMethodSig()
       .addIn(DynCom.i32Type()).addOut(DynCom.bstrType()))
     .method(13);
-  return DynCom.takeBstr(getText.invoke(row, [DynCom.i32(0)]));
+  return DynCom.takeBstr(getText.invoke(row._obj, [DynCom.i32(0)]));
 }

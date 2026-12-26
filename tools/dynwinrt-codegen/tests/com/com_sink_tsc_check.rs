@@ -36,7 +36,11 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         .arg(&winmd)
         .args([
             "--class-name",
-            "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking",
+            concat!(
+                "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking,",
+                "Windows.Win32.Graphics.Direct2D.ID2D1SvgStrokeDashArray,Windows.Win32.Graphics.Imaging.IWICPalette,",
+                "Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.Devices.Tapi.IEnumAddress"
+            ),
             "--output",
         ])
         .arg(tmp.path())
@@ -57,6 +61,8 @@ import {
           IFileDialogEvents,
           IMediaSeeking,
           IWICBitmapFrameEncode,
+          ID2D1SvgStrokeDashArray, D2D1_SVG_LENGTH, IWICPalette,
+          IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress,
           MODIFIERKEYS_FLAGS,
 } from "./index.js";
 import type { IFileDialogEventsImplementation } from "./windows/win32/ui/shell/IFileDialogEvents.js";
@@ -68,6 +74,22 @@ import {
 } from "./windows/win32/system/ole/IDropTarget.js";
 
 declare const frame: IWICBitmapFrameEncode;
+declare const dashes: ID2D1SvgStrokeDashArray;
+declare const palette: IWICPalette;
+declare const rows: IEnumWbemClassObject;
+declare const addresses: IEnumAddress;
+const lengths: D2D1_SVG_LENGTH[] = dashes.getDashesAtSlot9(3, 0);
+const floats: number[] = dashes.getDashesAtSlot10(3, 0);
+const colors: number[] = palette.getColors(4);
+const batch: [number, IWbemClassObject[]] = rows.next(-1, 2);
+const items: ITAddress[] = addresses.next(2);
+const skipped: number = addresses.skip(1);
+// @ts-expect-error WMI requires both timeout and count
+rows.next(1);
+// @ts-expect-error capacity is not external storage
+palette.getColors(new Uint32Array(2));
+// @ts-expect-error the POD overload does not return scalar dashes
+const wrong: number[] = dashes.getDashesAtSlot9(3, 0);
 declare const seeking: IMediaSeeking;
 const format: typeof IWICBitmapFrameEncode.IID = frame.setPixelFormat("6fddc324-4e03-4bfe-b185-3d77768dc90f");
 frame.setPixelFormat(format);

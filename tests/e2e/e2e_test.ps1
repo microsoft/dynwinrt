@@ -396,7 +396,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.Graphics.Imaging `
-        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode" `
+        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode,IWICPalette" `
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
@@ -477,6 +477,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
         "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
         "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
+        "Windows.Win32.Graphics.Imaging.IWICPalette",
         "Windows.Win32.Graphics.Imaging.IWICBitmap",
         "Windows.Win32.Graphics.Imaging.IWICStream",
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",

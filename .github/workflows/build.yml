@@ -408,7 +408,7 @@ jobs:
           if ($result.eligible_interfaces -ne 7929) {
             throw "Classic COM census denominator changed: $($result.eligible_interfaces)"
           }
-          if ($result.complete_interfaces -lt 5688) {
+          if ($result.complete_interfaces -lt 5689) {
             throw "Classic COM complete coverage regressed: $($result.complete_interfaces)"
           }
           if ($result.coverage_percent -lt 70.0) {
@@ -425,14 +425,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = Get-Content (Join-Path $output 'classic-com-capability-summary.json') -Raw |
             ConvertFrom-Json
-          if ($result.eligible_interfaces -ne 7929 -or $result.safe_complete -ne 5688) {
+          if ($result.eligible_interfaces -ne 7929 -or $result.safe_complete -ne 5689) {
             throw "Classic COM safe totals changed in capability census"
           }
           $support = Import-Csv (Join-Path $output 'classic-com-interface-support.csv')
           if (
             @($support).Count -ne 7929 -or
-            @($support | Where-Object { $_.safe_complete -eq 'true' }).Count -ne 5688 -or
-            @($support | Where-Object { $_.safe_complete -eq 'false' }).Count -ne 2241
+            @($support | Where-Object { $_.safe_complete -eq 'true' }).Count -ne 5689 -or
+            @($support | Where-Object { $_.safe_complete -eq 'false' }).Count -ne 2240
           ) {
             throw "Classic COM compact interface support index changed"
           }
@@ -449,9 +449,9 @@ jobs:
             }
           }
           $expected = @{
-            x64 = @(415, 1437, 389)
-            i686 = @(414, 1414, 413)
-            arm64 = @(415, 1437, 389)
+            x64 = @(414, 1437, 389)
+            i686 = @(413, 1414, 413)
+            arm64 = @(414, 1437, 389)
           }
           foreach ($target in @('x64', 'i686', 'arm64')) {
             $counts = $result.targets.$target
@@ -464,16 +464,16 @@ jobs:
             }
           }
           if (
-            $result.safeEvidence.safeComplete -ne 5688 -or
-            $result.safeEvidence.standardDerived -ne 5316 -or
-            $result.safeEvidence.exactRegistryDependent -ne 372 -or
-            $result.safeEvidence.metadataFactOccurrences -ne 5959 -or
-            $result.safeEvidence.comStandardFactOccurrences -ne 26089 -or
-            $result.safeEvidence.registeredExactEntries -ne 538 -or
-            $result.safeEvidence.metadataMatchedExactEntries -ne 538 -or
-            $result.safeEvidence.safeConsumedExactEntries -ne 437 -or
-            $result.safeEvidence.exactEntryInterfaceDependencies -ne 709 -or
-            $result.safeEvidence.exactFamilyInterfaceDependencies -ne 431
+            $result.safeEvidence.safeComplete -ne 5689 -or
+            $result.safeEvidence.standardDerived -ne 5306 -or
+            $result.safeEvidence.exactRegistryDependent -ne 383 -or
+            $result.safeEvidence.metadataFactOccurrences -ne 5966 -or
+            $result.safeEvidence.comStandardFactOccurrences -ne 26086 -or
+            $result.safeEvidence.registeredExactEntries -ne 548 -or
+            $result.safeEvidence.metadataMatchedExactEntries -ne 548 -or
+            $result.safeEvidence.safeConsumedExactEntries -ne 447 -or
+            $result.safeEvidence.exactEntryInterfaceDependencies -ne 723 -or
+            $result.safeEvidence.exactFamilyInterfaceDependencies -ne 443
           ) {
             throw "Classic COM safe evidence dependency census changed"
           }
@@ -483,7 +483,7 @@ jobs:
             @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' }).Count -ne 169 -or
             @($statuses | Where-Object { $_.familyId -eq 'com.ownership.v1' -and $_.safeConsumed }).Count -ne 118 -or
             @($statuses | Where-Object { $_.familyId -eq 'windows.borrowed-hwnd-output.v1' }).Count -ne 22 -or
-            @($statuses | Where-Object { $_.familyId -eq 'com.enumerator-next-exception.v1' }).Count -ne 73 -or
+            @($statuses | Where-Object { $_.familyId -eq 'com.enumerator-next-exception.v1' }).Count -ne 75 -or
             @($statuses | Where-Object { $_.familyId -eq 'audio.conditional-output.v1' }).Count -ne 1 -or
             @($statuses | Where-Object { $_.familyId -eq 'audio.context-effect.v1' }).Count -ne 3 -or
             @($statuses | Where-Object { $_.familyId -eq 'buffers.borrowed-copy.v1' }).Count -ne 23
@@ -1158,6 +1158,9 @@ jobs:
       - name: Test actual generated unsafe COM companion
         working-directory: bindings/js
         run: npx --no-install ava __test__/generated-unsafe-companion.e2e.ts
+      - name: Test timed WMI enumeration and owned row cleanup
+        working-directory: bindings/js
+        run: node --test --test-name-pattern="timed WMI" __test__/com-support.e2e.mjs
       - name: Test metadata-driven native COM one-shot completion
         working-directory: bindings/js
         run: npx --no-install ava __test__/native-completion.e2e.ts

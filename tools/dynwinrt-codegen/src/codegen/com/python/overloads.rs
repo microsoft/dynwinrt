@@ -520,7 +520,10 @@ pub(super) fn group_py_overloads(
         let mut explicit = false;
         for &index in indices {
             let method = &py_methods[index].semantic;
-            if method.kind != ProjectedComMethodKind::Normal {
+            if !matches!(
+                method.kind,
+                ProjectedComMethodKind::Normal | ProjectedComMethodKind::CallerOutputArray { .. }
+            ) {
                 return Err(format!(
                     "{interface_name}.{name}: cannot project {} overloads sharing the name `{name}` \
                      because at least one is a synthesized/dynamic-IID method, which is not a \

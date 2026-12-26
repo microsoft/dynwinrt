@@ -240,8 +240,14 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
         ),
         (
             "Windows.Win32.Graphics.Imaging",
-            &["IWICBitmapFrameEncode"][..],
+            &["IWICBitmapFrameEncode", "IWICPalette"][..],
         ),
+        (
+            "Windows.Win32.Graphics.Direct2D",
+            &["ID2D1SvgStrokeDashArray"][..],
+        ),
+        ("Windows.Win32.System.Wmi", &["IEnumWbemClassObject"][..]),
+        ("Windows.Win32.Devices.Tapi", &["IEnumAddress"][..]),
         ("Windows.Win32.Media.DirectShow", &["IMediaSeeking"][..]),
     ];
 
@@ -400,6 +406,8 @@ from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
+    ID2D1SvgStrokeDashArray, D2D1_SVG_LENGTH, IWICPalette,
+    IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress,
     IClassFactory,
     IDataTransferManagerInterop,
     IEnumString,
@@ -440,7 +448,18 @@ def check_positive(
     init_win: IInitializeWithWindow,
     frame: IWICBitmapFrameEncode,
     seeking: IMediaSeeking,
+    dashes: ID2D1SvgStrokeDashArray,
+    palette: IWICPalette,
+    rows: IEnumWbemClassObject,
+    addresses: IEnumAddress,
 ) -> None:
+    lengths: list[D2D1_SVG_LENGTH] = dashes.get_dashes_at_slot_9(3, 0)
+    floats: list[float] = dashes.get_dashes_at_slot_10(3, 0)
+    colors: list[int] = palette.get_colors(4)
+    batch: tuple[int, list[IWbemClassObject]] = rows.next(-1, 2)
+    contacts: list[ITAddress] = addresses.next(2)
+    skipped: int = addresses.skip(1)
+    _ = lengths, floats, colors, batch, contacts, skipped
     fmt: WinGUID = frame.set_pixel_format("6fddc324-4e03-4bfe-b185-3d77768dc90f")
     frame.set_pixel_format(fmt)
     supported: int = seeking.is_format_supported(str(fmt))
@@ -525,6 +544,7 @@ def check_positive(
         r#"from __future__ import annotations
 
 from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IEnumWbemClassObject, IWICPalette
 from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW, IMediaSeeking, IWICBitmapFrameEncode
 
 
@@ -538,7 +558,11 @@ def check_negative(
     fd: WIN32_FIND_DATAW,
     frame: IWICBitmapFrameEncode,
     seeking: IMediaSeeking,
+    rows: IEnumWbemClassObject,
+    palette: IWICPalette,
 ) -> None:
+    rows.next(1)  # type: ignore[call-arg]
+    palette.get_colors(b"external")  # type: ignore[arg-type]
     frame.set_pixel_format(None)  # type: ignore[arg-type]
     seeking.set_positions(None, 0, 0)  # type: ignore[call-arg]
     current: int = seeking.set_positions(None, 0, 42, 1)[1]  # type: ignore[assignment]
@@ -560,6 +584,7 @@ def check_negative(
         r#"from __future__ import annotations
 
 from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IEnumWbemClassObject, IWICPalette
 from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW, IMediaSeeking, IWICBitmapFrameEncode
 
 
@@ -573,7 +598,11 @@ def check_negative(
     fd: WIN32_FIND_DATAW,
     frame: IWICBitmapFrameEncode,
     seeking: IMediaSeeking,
+    rows: IEnumWbemClassObject,
+    palette: IWICPalette,
 ) -> None:
+    rows.next(1)  # pyright: ignore[reportCallIssue]
+    palette.get_colors(b"external")  # pyright: ignore[reportArgumentType]
     frame.set_pixel_format(None)  # pyright: ignore[reportArgumentType]
     seeking.set_positions(None, 0, 0)  # pyright: ignore[reportCallIssue]
     current: int = seeking.set_positions(None, 0, 42, 1)[1]  # pyright: ignore[reportAssignmentType]
@@ -3009,8 +3038,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5688);
-    assert_eq!(py_json["incomplete_interfaces"], 2241);
+    assert_eq!(py_json["complete_interfaces"], 5689);
+    assert_eq!(py_json["incomplete_interfaces"], 2240);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3030,7 +3059,7 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5688);
+    assert_eq!(js_json["complete_interfaces"], 5689);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
@@ -3056,8 +3085,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5688);
-    assert_eq!(summary["safe_incomplete"], 2241);
+    assert_eq!(summary["safe_complete"], 5689);
+    assert_eq!(summary["safe_incomplete"], 2240);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3066,10 +3095,10 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5688);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5316);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 372);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 437);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5689);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5306);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 383);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 447);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();
