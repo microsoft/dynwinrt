@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterComApartment } from '../../../../bindings/js/dist/com.js';
 import { DynCom } from '../../../../bindings/js/dist/com-unsafe.js';
 import {
   createWIN32_FIND_DATAW,
@@ -12,7 +14,8 @@ import {
 const CLSID_SHELL_LINK = '00021401-0000-0000-c000-000000000046';
 const SLGP_RAWPATH = 4;
 
-DynCom.initialize(1);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 
 const link = IShellLinkW._fromNative(
   DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_IShellLinkW),

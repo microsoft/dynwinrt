@@ -176,10 +176,9 @@ if ("py" -in $Lang -or "com-py" -in $Lang -or "win32-py" -in $Lang) {
     }
 }
 
-function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180, [string[]]$runtimeArguments = @()) {
+function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
     $start = [System.Diagnostics.ProcessStartInfo]::new($executable)
     $start.UseShellExecute = $false
-    foreach ($argument in $runtimeArguments) { $start.ArgumentList.Add($argument) }
     $start.ArgumentList.Add($runnerPath)
     foreach ($argument in $runnerArguments) { $start.ArgumentList.Add($argument) }
     $process = [System.Diagnostics.Process]::Start($start)
@@ -196,12 +195,13 @@ function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[
     }
 }
 
-function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180, [string[]]$nodeOptions = @()) {
-    return Invoke-ProcessRunner (Get-Command node).Source $runnerPath $runnerArguments $timeoutSeconds $nodeOptions
+function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
+    return Invoke-ProcessRunner (Get-Command node).Source $runnerPath $runnerArguments $timeoutSeconds
 }
 
 function Invoke-PythonRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
-    return Invoke-ProcessRunner $pythonExe $runnerPath $runnerArguments $timeoutSeconds
+    $arguments = @($runnerPath) + $runnerArguments
+    return Invoke-ProcessRunner $pythonExe (Join-Path $runnersDir "runtime_diagnostics.py") $arguments $timeoutSeconds
 }
 
 # --------------------------------------------------------------------------
@@ -666,8 +666,7 @@ if ("com" -in $Lang) {
     $comFailed = 0
     foreach ($runner in $comRunners) {
         Write-Host "  $runner"
-        $nodeOptions = @(if ($runner -eq "wic-imaging-factory.mjs") { "--expose-gc" })
-        $runnerExitCode = Invoke-NodeRunner (Join-Path $runnersDir "com\$runner") -nodeOptions $nodeOptions
+        $runnerExitCode = Invoke-NodeRunner (Join-Path $runnersDir "com\$runner")
         if ($runnerExitCode -eq 0) {
             $comPassed++
         } else {

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 import { enterComApartment, projectAs } from '../../../../bindings/js/dist/com.js';
 import * as runtime from '../../../../bindings/js/dist/com-unsafe.js';
 import { connectLocal, firstRow, interfaceOutput, own } from '../../../../samples/js/com/com-helpers.mjs';
@@ -56,6 +57,7 @@ function queryOperatingSystem() {
   console.log('WMI operating system row OK');
 }
 
+using diagnostics = watchDiagnostics('com');
 using apartment = enterComApartment(1);
 inspectDesktop();
 try {

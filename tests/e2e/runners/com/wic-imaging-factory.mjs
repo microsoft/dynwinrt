@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { getRuntimeDiagnostics } from '../../../../bindings/js/dist/winrt.js';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 import { enterComApartment, projectAs } from '../../../../bindings/js/dist/com.js';
 import { DynCom, DynComMethodSig, WinGuid } from '../../../../bindings/js/dist/com-unsafe.js';
 import {
@@ -19,9 +19,9 @@ const MICROSOFT = 'f0e749ca-edef-4589-a73a-ee0e626a2a2b';
 const BGRA = '6fddc324-4e03-4bfe-b185-3d77768dc90f';
 const IID_IPropertyBag2 = WinGuid.parse('22f55882-280b-11d0-a8a9-00a0c90c2004');
 
+using diagnostics = watchDiagnostics('com');
 using apartment = enterComApartment(1);
 
-const before = getRuntimeDiagnostics().com;
 const png = Buffer.alloc(4096);
 function encodePixel() {
   using refs = new DisposableStack();
@@ -58,12 +58,5 @@ function encodePixel() {
 encodePixel();
 assert.deepEqual(png.subarray(0, 8), Buffer.from('89504e470d0a1a0a', 'hex'));
 assert.ok(png.indexOf('IDAT') > 0 && png.indexOf('IEND') > png.indexOf('IDAT'));
-assert.equal(getRuntimeDiagnostics().com.references, before.references);
-// Primitive argument/result carriers are finalized by V8, unlike the owned references above.
-for (let i = 0; i < 10 && getRuntimeDiagnostics().com.values !== before.values; i++) {
-  global.gc();
-  await new Promise(resolve => setImmediate(resolve));
-}
-assert.deepEqual(getRuntimeDiagnostics().com, before);
 
 console.log('wic-imaging-factory ok');

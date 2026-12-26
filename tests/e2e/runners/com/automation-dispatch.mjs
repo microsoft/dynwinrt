@@ -2,9 +2,10 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import {
   DynComDispatchParams,
-  initializeCom,
+  enterComApartment,
 } from "../../../../bindings/js/dist/com.js";
 import { DynComUnsafe } from "../../../../bindings/js/dist/com-unsafe.js";
 import {
@@ -18,7 +19,8 @@ const CLSID_SHELL_APPLICATION = "13709620-c279-11ce-a49e-444553540000";
 const DISPATCH_PROPERTYGET = 2;
 const IID_NULL = "00000000-0000-0000-0000-000000000000";
 
-initializeCom(1);
+using diagnostics = watchDiagnostics("com");
+using apartment = enterComApartment(1);
 
 const raw = DynComUnsafe.coCreateInstance(
   CLSID_SHELL_APPLICATION,

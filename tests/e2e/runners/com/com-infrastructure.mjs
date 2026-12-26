@@ -3,7 +3,8 @@
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { coGetObject, DynComClsCtx, getRunningObjectTable, projectAs } from '../../../../bindings/js/dist/com.js';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { coGetObject, DynComClsCtx, enterComApartment, getRunningObjectTable, projectAs } from '../../../../bindings/js/dist/com.js';
 import { DynCom } from '../../../../bindings/js/dist/com-abi.js';
 import { createItemMoniker } from '../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js';
 import {
@@ -26,7 +27,8 @@ import {
 const CLSID_TASKBAR_LIST = '56fdf344-fd6d-11d0-958a-006097c9a090';
 const ERROR_GUID = '12345678-1234-5678-90ab-1234567890ab';
 
-DynCom.initialize(1);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 
 function projectOwned(value, type) {
   try {

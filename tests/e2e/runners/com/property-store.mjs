@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterComApartment } from '../../../../bindings/js/dist/com.js';
 import {
   DynCom,
   DynComPropVariant,
@@ -16,11 +18,11 @@ import { PROPERTYKEY } from '../../e2e_generated/com/shell/com/index.mjs';
 const CLSID_SHELL_LINK = '00021401-0000-0000-c000-000000000046';
 const VT_LPWSTR = 31;
 const expected = 'Microsoft.DynWinRT.E2E.PropertyStore';
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 const key = createPROPERTYKEY(
   Buffer.from('55284c9f799f394ba8d0e1d42de1d5f305000000', 'hex'),
 );
-
-DynCom.initialize(1);
 
 const native = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_IPropertyStore);
 const store = IPropertyStore._fromNative(native);

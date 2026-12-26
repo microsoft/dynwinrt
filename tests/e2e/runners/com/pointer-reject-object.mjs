@@ -3,7 +3,9 @@
 // make it indistinguishable from an owned raw pointer to adoptComPointer(),
 // which can double-release the original wrapper's COM object.
 import { DynCom, WinGuid } from '../../../../bindings/js/dist/com-unsafe.js';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 
+using diagnostics = watchDiagnostics('com', { includeComValues: true });
 // iidPointer() returns a DynWinRtValue — a representative value input.
 const someValue = DynCom.iidPointer(WinGuid.parse('a5caee9b-8708-49d1-8d36-67d25a8da00c'));
 
@@ -12,10 +14,11 @@ try {
   DynCom.pointer(someValue);
 } catch (e) {
   rejected = String(e).includes('not accepted');
+} finally {
+  someValue.release();
 }
 
 if (!rejected) {
-  console.log('FAIL: DynCom.pointer() accepted a DynWinRtValue input (double-release hazard)');
-  process.exit(1);
+  throw new Error('DynCom.pointer() accepted a DynWinRtValue input (double-release hazard)');
 }
 console.log('PASS: DynCom.pointer() rejects DynWinRtValue inputs');
