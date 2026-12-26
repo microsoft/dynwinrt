@@ -65,6 +65,12 @@ The `.js` files run directly. TypeScript and editors use the accompanying
 `.d.ts` files for type checking and completion. Import generated classes
 from `./generated`, not from `@microsoft/dynwinrt`.
 
+Ordinary WinRT calls need no explicit initialization: the runtime uses an implicit
+multithreaded apartment (MTA) on first use, and garbage collection releases wrappers.
+Close `IClosable` resources such as streams explicitly.
+For deterministic batch cleanup, STA/WinUI threads or Node.js Workers, see
+[Apartments and cleanup](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md#apartments-and-cleanup).
+
 ### Classic COM and flat Win32
 
 For these APIs, supply `Windows.Win32.winmd` from
@@ -104,34 +110,6 @@ from the application-facing entry points.
 Runtime snapshots were added after `0.1.0-preview.27`. The
 [runtime reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md)
 describes the current source, which may be newer than your installed version.
-
-### Managing lifetimes
-
-Ordinary WinRT calls like the example above use an implicit multithreaded
-apartment (MTA) on first use. For a predictable cleanup point, return the
-data you need from a scope rather than keeping a native wrapper alive.
-
-For example, replace `example.cjs` with:
-
-```js
-const { enterRoApartment, RO_INIT_MULTITHREADED } = require('@microsoft/dynwinrt');
-const { Uri, withProjectedLifetimeScope } = require('./generated');
-
-const apartment = enterRoApartment(RO_INIT_MULTITHREADED);
-try {
-  const host = withProjectedLifetimeScope(() => {
-    const uri = new Uri('https://example.com/');
-    return uri.host;
-  });
-  console.log(host); // example.com
-} finally {
-  apartment.dispose();
-}
-```
-
-Match the host thread's apartment mode. For WinUI or an existing STA,
-use `RO_INIT_SINGLETHREADED` instead. Close `IClosable` resources such as
-streams explicitly, and await pending work before leaving the apartment.
 
 ## Documentation
 

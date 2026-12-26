@@ -69,6 +69,12 @@ Namespace imports follow the Windows metadata hierarchy. Methods and
 properties use `snake_case`, and the generator includes `.pyi` type stubs
 by default.
 
+Ordinary WinRT calls need no explicit initialization: the runtime uses an implicit
+multithreaded apartment (MTA) on first use, and CPython reference counting releases wrappers.
+Use `with` to close `IClosable` resources such as streams explicitly.
+For deterministic batch cleanup, STA/WinUI threads or worker threads, see
+[COM apartments and cleanup](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md#com-apartments-and-cleanup).
+
 ### Classic COM and flat Win32
 
 For these APIs, supply `Windows.Win32.winmd` from
@@ -111,31 +117,6 @@ Import these helpers from `dynwinrt`:
 Runtime snapshots were added after `0.1.0rc27`. The
 [runtime reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md)
 describes the current source, which may be newer than your installed version.
-
-### Managing lifetimes
-
-Ordinary WinRT calls like the example above use an implicit multithreaded
-apartment (MTA) on first use. CPython reference counting releases ordinary
-wrappers. Use `with` for `IClosable` resources such as streams.
-
-For deterministic cleanup, nest the lifetime scope inside the apartment.
-For example, replace `example.py` with:
-
-```python
-from dynwinrt import RoApartment, projected_lifetime_scope
-from generated_uri.windows.foundation import Uri
-
-with RoApartment(), projected_lifetime_scope():
-    uri = Uri("https://example.com/")
-    host = uri.host
-
-print(host)  # example.com
-```
-
-The string remains usable after the scope releases the native wrapper.
-`RoApartment()` selects MTA. For WinUI or an existing STA, import
-`RO_INIT_SINGLETHREADED` from `dynwinrt` and use
-`RoApartment(RO_INIT_SINGLETHREADED)` instead.
 
 ## Documentation
 

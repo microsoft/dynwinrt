@@ -1012,7 +1012,7 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 Ordinary WinRT calls work without opening an apartment or lifetime scope:
 
 ```python
-from generated.windows.foundation import Uri
+from generated_uri.windows.foundation import Uri
 
 uri = Uri("https://example.com/path")
 print(uri.host)
@@ -1039,6 +1039,21 @@ Under implicit MTA:
   standard `asyncio`; process exit does not raise for unfinished futures, while
   `atexit` still closes the native callback gate and guards background async
   completions so late native callbacks cannot enter a finalizing interpreter.
+
+For deterministic batch cleanup, nest a [projected lifetime scope](#projected-lifetime-scopes)
+inside the apartment. With the `generated_uri` package from [Install](#install),
+the host string remains usable after the scope releases the native wrapper:
+
+```python
+from dynwinrt import RoApartment, projected_lifetime_scope
+from generated_uri.windows.foundation import Uri
+
+with RoApartment(), projected_lifetime_scope():
+    uri = Uri("https://example.com/")
+    host = uri.host
+
+print(host)  # example.com
+```
 
 Use explicit `RoApartment` when you need an STA thread (such as WinUI 3), an
 embedded host with deterministic COM teardown, or strict exit checks that

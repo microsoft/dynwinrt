@@ -83,6 +83,31 @@ MTA (the default), unlike Win32's `COINIT_MULTITHREADED = 0`. Prefer
 `enterRoApartment(RO_INIT_MULTITHREADED)` or `enterComApartment(COM_APARTMENT_MTA)`
 with `using` or explicit `.dispose()` on the creating thread before Worker exit.
 
+For deterministic batch cleanup, use a [projected lifetime scope](#projected-lifetime-scopes).
+This example uses the [quick start](#quick-start) bindings on an explicit MTA
+thread. The scope releases the wrapper before the apartment closes, leaving
+the host string usable:
+
+```js
+const { enterRoApartment, RO_INIT_MULTITHREADED } = require('@microsoft/dynwinrt');
+const { Uri, withProjectedLifetimeScope } = require('./generated');
+
+const apartment = enterRoApartment(RO_INIT_MULTITHREADED);
+try {
+  const host = withProjectedLifetimeScope(() => {
+    const uri = new Uri('https://example.com/');
+    return uri.host;
+  });
+  console.log(host); // example.com
+} finally {
+  apartment.dispose();
+}
+```
+
+Match the host thread's apartment mode. For WinUI or an existing STA,
+use `RO_INIT_SINGLETHREADED` instead. Close `IClosable` resources such as
+streams explicitly, and await pending work before leaving the apartment.
+
 Explicit WinRT (`enterRoApartment` / `roInitialize`) and Classic COM
 (`enterComApartment` / `initializeCom`) leases on the same thread share one
 apartment lifetime. Leaving the **last** lease clears cached activation factories,
