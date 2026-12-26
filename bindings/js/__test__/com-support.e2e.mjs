@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createComSupport } from '../dist/com-support-v1.mjs'
-import { DynComClsCtx, DynComVariant, setProxyImpersonation } from '../dist/com.js'
+import { DynComClsCtx, DynComSafeArray, DynComVariant, setProxyImpersonation } from '../dist/com.js'
 
 const require = createRequire(import.meta.url)
 const native = require('../dist/index.js')
@@ -47,6 +47,99 @@ test('native caller arrays copy POD elements and trim a scalar prefix', () => {
     sink.release()
     apartment.dispose()
   }
+})
+
+test('CoTaskMem children transfer each reference once and roll back holes and failures', {
+  skip: !native.createTestCalleeArray && 'requires test-hooks',
+}, () => {
+  const apartment = enterComApartment(1)
+  const before = getRuntimeDiagnostics().com.references
+  const child = WinGuid.parse('352ffba8-0973-437c-a61f-f64cafd81df9')
+  try {
+    for (const [kind, iid] of [['and', 'a7d0af36-b912-45fe-9855-091ddc174aec'], ['or', '8753f032-3db1-47b5-a1fc-6e34a266c712']]) {
+      const method = DynCom.registerIUnknownInterface(kind, WinGuid.parse(iid))
+        .addMethodAt(4, 'GetChildrenAsNativeArray', new DynComMethodSig()
+          .addCoTaskMemOutputBuffer(DynCom.interfaceType(child), 1, false).addOut(DynCom.i32Type())).method(4)
+      for (const [mode, status, count] of [
+        ['normal', 0, 2], ['empty', 0, 0], ['allocatedEmpty', 0, 0], ['hole', 0],
+        ['negative', 0], ['overflow', 0], ['null', 0], ['normal', -2147467259],
+      ]) {
+        const owner = native.createTestCalleeArray(kind, status, mode)
+        try {
+          const call = () => method.invoke(owner, [])
+          if (count === undefined) {
+            assert.throws(call, status < 0 ? { hresult: status } : { hresult: -2147024809 })
+          } else {
+            const result = call()
+            const items = DynCom.takeComArray(result)
+            try {
+              assert.equal(items.length, count)
+              assert.throws(() => DynCom.takeComArray(result))
+              for (const item of items) item.cast(child).release()
+            } finally {
+              items.forEach(item => item.release())
+            }
+          }
+        } finally {
+          owner.release()
+        }
+        assert.equal(getRuntimeDiagnostics().com.references, before)
+      }
+    }
+  } finally {
+    apartment.dispose()
+  }
+})
+
+test('CoTaskMem scalar and POD copies retain exact layouts', {
+  skip: !native.createTestCalleeArray && 'requires test-hooks',
+}, () => {
+  const layout = { size: 16, alignment: 4, fields: ['left', 'top', 'right', 'bottom'].map((name, i) =>
+    ({ name, offset: i * 4, count: 1, type: { kind: 'i32' } })) }
+  const rect = JSON.stringify({ name: 'Windows.Win32.Foundation.RECT', x86: layout, x64: layout, arm64: layout })
+  const other = rect.replace('.RECT', '.OtherRect')
+  const signature = (kind, element) => new DynComMethodSig().addIn(DynCom.safeArrayType(kind))
+    .addCoTaskMemOutputBuffer(element, 2, false).addOut(DynCom.i32Type())
+  const automation = DynCom.registerIUnknownInterface('IUIAutomation', WinGuid.parse('30cbe57d-d9d0-452a-ab13-7ac5ac4825ee'))
+    .addMethodAt(43, 'IntSafeArrayToNativeArray', signature('i32', DynCom.i32Type()))
+    .addMethodAt(46, 'SafeArrayToRectNativeArray', signature('f64', DynCom.nativeStructType(rect)))
+  const apartment = enterComApartment(1)
+  const before = getRuntimeDiagnostics().com.references
+  const owner = native.createTestCalleeArray('automation', 0, 'normal')
+  const ints = DynComSafeArray.i32([-7, 42])
+  const doubles = DynComSafeArray.f64([-10, 20, 40, 20, 50, 60, 20, 20])
+  const intArg = DynCom.safeArray(ints)
+  const rectArg = DynCom.safeArray(doubles)
+  try {
+    assert.deepEqual(DynCom.takeI32Array(automation.method(43).invoke(owner, [intArg])), [-7, 42])
+    const result = automation.method(46).invoke(owner, [rectArg])
+    assert.throws(() => DynCom.takeNativeStructArray(result, other), /layout identity mismatch/)
+    const rects = DynCom.takeNativeStructArray(result, rect)
+    try {
+      assert.deepEqual(rects.map(item => item.getField('left')), [-10, 50])
+    } finally {
+      rects.forEach(item => item.release())
+    }
+    for (const [slot, arg] of [[43, intArg], [46, rectArg]]) {
+      for (const [mode, status] of [['empty', 0], ['allocatedEmpty', 0], ['negative', 0], ['null', 0], ['normal', -2147467259]]) {
+        const fixture = native.createTestCalleeArray('automation', status, mode)
+        try {
+          const call = () => automation.method(slot).invoke(fixture, [arg])
+          if (mode === 'empty' || mode === 'allocatedEmpty') {
+            assert.deepEqual(slot === 43 ? DynCom.takeI32Array(call()) : DynCom.takeNativeStructArray(call(), rect), [])
+          } else {
+            assert.throws(call, { hresult: status || -2147024809 })
+          }
+        } finally {
+          fixture.release()
+        }
+      }
+    }
+  } finally {
+    for (const value of [owner, intArg, rectArg, ints, doubles]) value.release()
+    apartment.dispose()
+  }
+  assert.equal(getRuntimeDiagnostics().com.references, before)
 })
 
 test('proxy impersonation blocks apartment disposal during the preflight Release', {

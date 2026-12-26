@@ -19,7 +19,7 @@ use super::abi::{
     HandleKind, QualifiedName, ScalarType, StringEncoding,
 };
 use super::contract::{
-    BufferSizing, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
+    BufferSizing, CalleeRange, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
 };
 use super::diagnostics::{ModelError, UnsupportedReason};
 use super::ids::{ComGuid, EnumId, ParamIndex, TypeId};
@@ -667,7 +667,63 @@ fn map_param(
                 .then_some(RawParamDirection::Out)
         })
         .unwrap_or(raw.direction);
-    let (abi_type, count) = if exact_null_input {
+    let callee = automation
+        .and_then(|plan| plan.callee_array)
+        .filter(|a| a.buffer == param_index);
+    let (abi_type, count) = if let Some(callee) = callee {
+        let count = raw_method
+            .params
+            .get(callee.count)
+            .ok_or(ModelError::Unsupported(
+                UnsupportedReason::MissingCountRelationship,
+            ))?;
+        let (element, element_ownership) = map_buffer_element(model, raw, true, false)?;
+        let range = match (callee.release_elements, element_ownership, count.direction) {
+            (true, BufferElementOwnership::ComOwned, RawParamDirection::Out) => {
+                CalleeRange::InterfaceArray
+            }
+            (false, BufferElementOwnership::Plain, RawParamDirection::Out) => {
+                CalleeRange::PlainArray
+            }
+            _ => {
+                return Err(ModelError::InvalidContract(
+                    "incompatible callee array range".into(),
+                ));
+            }
+        };
+        if raw.direction != RawParamDirection::Out
+            || raw.free_with.is_some()
+            || raw.native_array.as_ref().is_some_and(|a| {
+                a.count_param_index != Some(callee.count)
+                    || a.unit != RawCountUnit::Elements
+                    || a.actual_length_param_index.is_some()
+                    || a.two_call
+            })
+        {
+            return Err(ModelError::InvalidContract(
+                "conflicting callee array evidence".into(),
+            ));
+        }
+        let buffer = insert_abi(
+            model,
+            raw_native_name(&raw.typ)?,
+            None,
+            ComAbiType::CountedBuffer {
+                element,
+                element_ownership,
+                pointer_depth: nonzero_pointer_depth(raw.typ.pointer_depth)?,
+                constness: buffer_constness(raw),
+            },
+        )?;
+        (
+            buffer,
+            Some(CountRelation::CalleeAllocated {
+                count_param: ParamIndex::new(callee.count),
+                unit: CountUnit::Elements,
+                range,
+            }),
+        )
+    } else if exact_null_input {
         let interface_pointer = matches!(
             raw.typ.native_type,
             RawNativeType::Named {
@@ -930,15 +986,19 @@ fn map_param(
             _ => false,
         })
     }
-    let (ownership, cleanup) = map_ownership(
-        model,
-        abi_type,
-        direction,
-        raw,
-        raw_method,
-        param_index,
-        dynamic_iid_output,
-    )?;
+    let (ownership, cleanup) = if callee.is_some() {
+        (ComOwnership::CoTaskMemOwned, Cleanup::CoTaskMemFree)
+    } else {
+        map_ownership(
+            model,
+            abi_type,
+            direction,
+            raw,
+            raw_method,
+            param_index,
+            dynamic_iid_output,
+        )?
+    };
     let exact_nullable_audio_input = raw_method.exact_contract.as_ref().is_some_and(|contract| {
         contract.kind == RawExactMethodContractKind::NullableAudioFormatInput
             && contract.buffer_param_index == param_index
@@ -2632,7 +2692,11 @@ fn map_count_relation(
                     BufferSizing::SingleCall
                 },
             },
-            RawParamDirection::Out => CountRelation::CalleeAllocated { count_param, unit },
+            RawParamDirection::Out => CountRelation::CalleeAllocated {
+                count_param,
+                unit,
+                range: CalleeRange::Buffer,
+            },
         },
     }
 }

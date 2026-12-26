@@ -8,7 +8,7 @@ repository = "https://github.com/microsoft/dynwinrt"
 authors = ["Microsoft"]
 
 [features]
-test-hooks = ["windows/Win32_Media_MediaFoundation", "windows/Win32_System_Wmi"]
+test-hooks = ["windows/Win32_Media_MediaFoundation", "windows/Win32_System_Wmi", "windows/Win32_UI_Accessibility"]
 
 [dependencies]
 dynwinrt-com-contracts = { path = "../dynwinrt-com-contracts", version = "0.1.0" }
@@ -71,7 +71,7 @@ tokio = { version = "1.49.0", features = ["macros", "rt"] }
 
 [dev-dependencies.windows]
 version = ">=0.59, <=0.62"
-features = ["Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Win32_System_Wmi", "ApplicationModel_Background", "Win32_System_Pipes", "Graphics", "UI_Input", "Gaming_Input", "Storage_Search"]
+features = ["Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Win32_System_Wmi", "Win32_UI_Accessibility", "ApplicationModel_Background", "Win32_System_Pipes", "Graphics", "UI_Input", "Gaming_Input", "Storage_Search"]
 
 [[bench]]
 name = "bench"

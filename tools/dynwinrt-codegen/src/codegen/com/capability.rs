@@ -5059,6 +5059,15 @@ mod tests {
             "IPropertyBag",
             "IWICMetadataReader",
             "IWICMetadataWriter",
+            "IUIAutomation",
+            "IUIAutomation2",
+            "IUIAutomation3",
+            "IUIAutomation4",
+            "IUIAutomation5",
+            "IUIAutomation6",
+            "IUIAutomationAndCondition",
+            "IUIAutomationOrCondition",
+            "IShellItem2",
         ] {
             let row = report
                 .interfaces
@@ -5076,6 +5085,7 @@ mod tests {
         for name in [
             "IWbemObjectAccess",
             "IDispatchEx",
+            "IRegisteredTask",
             "IShellUIHelper",
             "ITsSbPropertySet",
         ] {
@@ -5089,11 +5099,11 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(report.summary.safe_complete, 5_690);
-        assert_eq!(report.summary.safe_incomplete, 2_239);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_690);
+        assert_eq!(report.summary.safe_complete, 5_699);
+        assert_eq!(report.summary.safe_incomplete, 2_230);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_699);
         assert_eq!(report.summary.safe_evidence.standard_derived, 5_305);
-        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 385);
+        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 394);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
                 + report.summary.safe_evidence.exact_registry_dependent,
@@ -5101,34 +5111,34 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            5_963
+            5_973
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_096
+            26_153
         );
-        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 568);
+        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 587);
         assert_eq!(
             report.summary.safe_evidence.metadata_matched_exact_entries,
-            568
+            587
         );
         assert_eq!(
             report.summary.safe_evidence.safe_consumed_exact_entries,
-            469
+            502
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_entry_interface_dependencies,
-            744
+            882
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_family_interface_dependencies,
-            451
+            479
         );
         assert_eq!(
             report.summary.safe_evidence.by_contract_kind,
@@ -5139,19 +5149,19 @@ mod tests {
                 ("compound-dispatch".into(), 1),
                 ("conditional-output".into(), 10),
                 ("contextual-effect".into(), 7),
-                ("counted-buffer".into(), 23),
+                ("counted-buffer".into(), 38),
                 ("enumerator-next".into(), 76),
                 ("flag-selected-buffer".into(), 3),
-                ("null-input".into(), 11),
-                ("ownership".into(), 183),
+                ("null-input".into(), 54),
+                ("ownership".into(), 185),
                 ("parameter-direction".into(), 58),
-                ("safearray".into(), 265),
-                ("semantic-hresult".into(), 22),
+                ("safearray".into(), 339),
+                ("semantic-hresult".into(), 26),
             ])
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["com.ownership.v1"],
-            124
+            125
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["audio.conditional-output.v1"],
@@ -5159,7 +5169,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["com.nullable-input.v1"],
-            5
+            13
         );
         assert_eq!(
             report.summary.safe_evidence.by_family_id["windows.borrowed-hwnd-output.v1"],
@@ -5173,7 +5183,7 @@ mod tests {
             report.summary.safe_evidence.by_family_id["automation.idispatch-invoke.v1"],
             1
         );
-        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 469);
+        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 502);
         assert!(
             report
                 .summary
@@ -5184,7 +5194,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-output-owned-sysfreestring.v1"],
-            1_225
+            1_231
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
@@ -5218,7 +5228,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.safe_consumed)
                 .count(),
-            469
+            502
         );
         let status = &report.summary.safe_evidence.exact_entry_status;
         assert_eq!(
@@ -5226,14 +5236,14 @@ mod tests {
                 .values()
                 .filter(|entry| entry.family_id == "com.ownership.v1")
                 .count(),
-            169
+            170
         );
         assert_eq!(
             status
                 .values()
                 .filter(|entry| entry.family_id == "com.ownership.v1" && entry.safe_consumed)
                 .count(),
-            118
+            119
         );
         assert_eq!(
             status
@@ -5420,8 +5430,8 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    413 - usize::from(target == CensusTarget::I686),
-                    1_437 - 23 * usize::from(target == CensusTarget::I686),
+                    411 - usize::from(target == CensusTarget::I686),
+                    1_430 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )
             );

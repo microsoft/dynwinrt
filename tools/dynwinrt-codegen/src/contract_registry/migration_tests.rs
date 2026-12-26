@@ -71,8 +71,8 @@ fn five_families_preserve_record_counts_and_evidence_tiers() {
     assert_eq!(registry.parameter_directions.len(), 5);
     assert_eq!(registry.borrowed_handles.len(), 22);
     assert_eq!(registry.enumerators.len(), 99);
-    assert_eq!(registry.exact_entry_ids().len(), 469);
-    assert_eq!(statically_declared_exact_entry_ids().unwrap().len(), 568);
+    assert_eq!(registry.exact_entry_ids().len(), 470);
+    assert_eq!(statically_declared_exact_entry_ids().unwrap().len(), 587);
     let generic = registry
         .enumerators
         .iter()

@@ -26,7 +26,7 @@ use super::model::abi::{
     ComTypeDefinition, Constness, ScalarType, StringEncoding as SemanticStringEncoding,
 };
 use super::model::contract::{
-    BufferSizing, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
+    BufferSizing, CalleeRange, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
 };
 use super::model::layout::Architecture;
 use super::model::method::{ComMethodContract, ComMethodSpecialContract, ComReturnKind};
@@ -159,8 +159,8 @@ fn project_validated_interface(
                 &semantic.methods()[index],
                 meta.interface.methods[index].doc.clone(),
                 interop_target.as_ref(),
-                &meta.interface.namespace,
-                &meta.interface.name,
+                &meta.raw_methods.as_ref().expect("validated raw methods")[index],
+                &meta.interface,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -708,8 +708,8 @@ fn project_method(
     method: &ComMethodContract,
     doc: Option<String>,
     interop_target: Option<&(String, String, String)>,
-    interface_namespace: &str,
-    interface_name: &str,
+    raw: &crate::com_metadata::RawComMethod,
+    target: &crate::com_metadata::InterfaceMeta,
 ) -> Result<ProjectedComMethod, String> {
     let context = || method.name().to_string();
     let dynamic_iid = method.dynamic_iid_contract();
@@ -832,8 +832,8 @@ fn project_method(
             interop_target.map(|(_, _, target_iid)| target_iid.as_str()),
         ),
     };
-    let is_idispatch_invoke = interface_namespace == "Windows.Win32.System.Com"
-        && interface_name == "IDispatch"
+    let is_idispatch_invoke = target.namespace == "Windows.Win32.System.Com"
+        && target.name == "IDispatch"
         && method.name() == "Invoke";
 
     let string_buffer = project_string_buffer(semantic, method)?;
@@ -932,12 +932,33 @@ fn project_method(
     }
 
     validate_buffer_plan_composition(method.name(), string_buffer.as_ref(), &typed_buffers)?;
-    validate_dynamic_iid_buffers(
-        &context(),
-        dynamic_iid.is_some(),
-        string_buffer.as_ref(),
-        &typed_buffers,
-    )?;
+    if dynamic_iid.is_some()
+        && crate::com_metadata::automation::lookup(raw)?
+            .is_some_and(|plan| plan.dynamic_iid_input_array)
+    {
+        if string_buffer.is_some()
+            || !matches!(
+                typed_buffers.as_slice(),
+                [TypedBufferPlan {
+                    element: ComType::NativePod { .. },
+                    relation: TypedBufferRelation::Input {
+                        actual_length_param_index: None,
+                        ..
+                    },
+                    ..
+                }]
+            )
+        {
+            return Err(format!("{}: invalid dynamic-IID input array", context()));
+        }
+    } else {
+        validate_dynamic_iid_buffers(
+            &context(),
+            dynamic_iid.is_some(),
+            string_buffer.as_ref(),
+            &typed_buffers,
+        )?;
+    }
 
     let malloc_contract = matches!(
         method.special_contract(),
@@ -1235,9 +1256,7 @@ fn project_method(
                 ));
             }
         } else {
-            if interface_namespace != "Windows.Win32.System.Com"
-                || interface_name != "IDispatch"
-                || method.name() != "Invoke"
+            if !is_idispatch_invoke
                 || params.len() != 8
                 || optional_outputs != [5, 6, 7]
                 || params[..5]
@@ -1429,7 +1448,9 @@ fn project_method(
                         ResultConversion::OwningArray {
                             interface: project_buffer_interface_ref(semantic, method, index)?,
                         }
-                    } else if matches!(kind, ProjectedComMethodKind::CallerOutputArray { buffer_param_index, .. } if buffer_param_index == index)
+                    } else if matches!(contract.count(), Some(CountRelation::CalleeAllocated {
+                        range: CalleeRange::PlainArray, ..
+                    })) || matches!(kind, ProjectedComMethodKind::CallerOutputArray { buffer_param_index, .. } if buffer_param_index == index)
                         || shared_counts.iter().any(|group| match group {
                         SharedCountPlan::StringInputScalarOutput {
                             scalar_output_param_index,
@@ -2818,6 +2839,10 @@ fn project_typed_buffers(
                 Some(
                     CountRelation::InputCount { .. }
                         | CountRelation::EnumeratorNext { .. }
+                        | CountRelation::CalleeAllocated {
+                            range: CalleeRange::PlainArray,
+                            ..
+                        }
                         | CountRelation::CallerCapacity {
                             sizing: BufferSizing::CallerArray,
                             ..
@@ -2891,12 +2916,12 @@ fn project_typed_buffers(
                 fetched_param_index: fetched_param.index(),
                 fetched_optional_for_single: *fetched_optional_for_single,
             },
-            CountRelation::CalleeAllocated { count_param, unit } => {
-                TypedBufferRelation::CalleeAllocated {
-                    count_param_index: count_param.index(),
-                    unit: project_count_unit(*unit),
-                }
-            }
+            CountRelation::CalleeAllocated {
+                count_param, unit, ..
+            } => TypedBufferRelation::CalleeAllocated {
+                count_param_index: count_param.index(),
+                unit: project_count_unit(*unit),
+            },
         };
         plans.push(TypedBufferPlan {
             buffer_param_index,

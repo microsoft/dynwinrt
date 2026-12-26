@@ -28,16 +28,17 @@ links to the local `bindings/js` build. Generated files stay in `generated/`.
 
 | Command | What to expect |
 | --- | --- |
-| [npm run uia](uia-inspector.mjs) | The desktop and up to five child elements, with names, class names, process IDs and window handles. Window titles may contain private information. |
+| [npm run uia](uia-inspector.mjs) | The desktop runtime ID, available bounds and up to five child controls, with names, class names, process IDs and window handles. Window titles may contain private information. |
 | [npm run wmi](wmi-system-info.mjs) | Two local `ROOT\CIMV2` query results: Windows caption and version, then the first processor's name and core count. Requires access to the Windows Management Instrumentation service. |
 | [npm run shell](shell-shortcut.mjs) | A temporary `.lnk` pointing to Node.js. A fresh `ShellLink` checks the path, description and `System.AppUserModel.ID` before the temporary directory is removed. |
 
 ## Where the ABI matters
 
 `CUIAutomation` is activated by CLSID because it has no generated default
-interface. The inspector uses `IUIAutomationUnsafe` for the factory calls
-and the safe `IUIAutomationElement` projection for the properties.
-[com-helpers.mjs](com-helpers.mjs) adopts each transferred interface once.
+interface. `projectAs` gives the inspector a safe generated `IUIAutomation`.
+The inspector converts desktop SAFEARRAYs into numbers and `RECT` objects,
+and reads the conditions of an `IUIAutomationAndCondition` filter.
+The `DisposableStack` releases each returned rectangle and condition wrapper.
 
 The WMI sample uses generated interfaces throughout. It passes `null` credentials
 to `connectServer` and calls `setProxyImpersonation` only on the trusted local
