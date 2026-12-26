@@ -1831,6 +1831,17 @@ fn param_abi_type_js(param: &ProjectedComParam) -> String {
 }
 
 fn wrap_param_arg_js(param: &ProjectedComParam, variable: &str) -> String {
+    if param.is_plain_in_out() {
+        let wrapped = if param.typ == ComType::Guid {
+            format!(
+                "DynCom.guid(typeof {variable} === 'string' ? WinGuid.parse({variable}) : {variable})"
+            )
+        } else {
+            wrap_arg_js(&param.typ, variable)
+        };
+        // Preserve null before BOOL/number coercion; the signature enforces required slots.
+        return format!("{variable} == null ? DynCom.nullComValue() : {wrapped}");
+    }
     let wrapped = wrap_arg_js(&param.typ, variable);
     if param.nullable {
         return match param.typ {
@@ -1875,6 +1886,18 @@ fn wrap_callback_result_js(
 }
 
 fn param_input_type_dts(param: &ProjectedComParam) -> String {
+    if param.is_plain_in_out() {
+        let typ = if param.typ == ComType::Guid {
+            "WinGuid | string".into()
+        } else {
+            input_type_dts(&param.typ)
+        };
+        return if param.nullable {
+            format!("{typ} | null | undefined")
+        } else {
+            typ
+        };
+    }
     let typ = input_type_dts(&param.typ);
     if param.nullable {
         format!("{typ} | null")
@@ -2230,6 +2253,15 @@ fn emit_method_js_named(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!("    {js_name}({}) {{\n", params.join(", ")));
+    if let Some(last) = inputs
+        .iter()
+        .rposition(|(_, param)| param.nullable && param.is_plain_in_out())
+    {
+        out.push_str(&format!(
+            "        if (arguments.length < {}) throw new TypeError('Missing nullable in/out argument');\n",
+            last + 1
+        ));
+    }
     if let Some(plan) = &method.string_buffer {
         emit_string_buffer_method_body(out, method, plan, &inputs, iface_var, self_identity);
         out.push_str("    }\n");
@@ -4010,6 +4042,20 @@ fn unwrap_method_result_js(
     expression: &str,
     self_identity: (&str, &str),
 ) -> String {
+    if let ResultSource::Param(index) = result.source
+        && method.params[index].is_plain_in_out()
+    {
+        let converted = if result.typ == ComType::Guid {
+            format!("{expression}.toGuid()")
+        } else {
+            unwrap_result_js(result, expression, self_identity)
+        };
+        return if method.params[index].nullable {
+            format!("({expression}.isNull() ? null : {converted})")
+        } else {
+            converted
+        };
+    }
     match nullable_result_param(method, result).map(|param| &param.typ) {
         Some(ComType::NativePodPointer { .. }) => {
             let converted = unwrap_result_js(result, "value", self_identity);
@@ -4026,7 +4072,13 @@ fn unwrap_method_result_js(
 }
 
 fn method_result_type_dts(method: &ProjectedComMethod, result: &ProjectedComResult) -> String {
-    let typ = result_type_dts(result);
+    let typ = if matches!(result.source, ResultSource::Param(index) if method.params[index].direction == ComParamDirection::InOut)
+        && result.typ == ComType::Guid
+    {
+        "WinGuid".into()
+    } else {
+        result_type_dts(result)
+    };
     if nullable_result_param(method, result).is_some() {
         format!("{typ} | null")
     } else {

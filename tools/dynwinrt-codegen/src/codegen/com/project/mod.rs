@@ -323,7 +323,8 @@ fn project_sink_plan(
                             || !callback_output_type_supported(&param.typ)
                     }
                     ComParamDirection::InOut => {
-                        !param.surface_input
+                        param.nullable
+                            || !param.surface_input
                             || !param.surface_result
                             || !callback_input_type_supported(&param.typ)
                             || !callback_inout_type_supported(&param.typ)
@@ -606,6 +607,8 @@ fn diagnostic_compatibility(
         || semantic_error.contains("STATSTG")
         || semantic_error.contains("IDispatch::Invoke")
         || semantic_error.contains("optional COM outputs")
+        || semantic_error.contains("ambiguous GUID storage")
+        || semantic_error.contains("fetched-count relationship")
         || semantic_error.contains("nested interface")
         || semantic_error.contains("nested string/interface")
         || semantic_error.contains("exact contract evidence")
@@ -1181,6 +1184,45 @@ fn project_method(
         params[capacity_param_index].name = "capacity".into();
     }
 
+    // A writable GUID beside an unbound capacity/length pair may be an array.
+    // Without a count relation we cannot size that storage as a single GUID.
+    let has_count = |direction| {
+        params.iter().any(|p| {
+            p.direction == direction
+                && (p.surface_input || p.surface_result)
+                && p.typ == ComType::Primitive(ComPrimitive::U32)
+        })
+    };
+    if params
+        .iter()
+        .any(|p| p.is_plain_in_out() && p.typ == ComType::Guid)
+        && has_count(ComParamDirection::In)
+        && has_count(ComParamDirection::Out)
+    {
+        return Err(format!(
+            "{}: ambiguous GUID storage requires a validated count relationship",
+            context()
+        ));
+    }
+    // A nullable fetched count is not independent of an owning output array:
+    // the runtime must know how many elements were initialized, even on S_FALSE.
+    if typed_buffers.iter().any(|plan| {
+        matches!(
+            plan.relation,
+            TypedBufferRelation::CallerOutput {
+                actual_length_param_index: None,
+                ..
+            }
+        ) && is_owning_array_output_element(&plan.element)
+    }) && params.iter().any(|p| {
+        p.nullable && p.is_plain_in_out() && p.typ == ComType::Primitive(ComPrimitive::U32)
+    }) {
+        return Err(format!(
+            "{}: owning array requires a validated fetched-count relationship",
+            context()
+        ));
+    }
+
     let optional_outputs = params
         .iter()
         .enumerate()
@@ -1275,6 +1317,9 @@ fn project_method(
     }
 
     fn supports_nullable_projection(typ: &ComType, direction: ComParamDirection) -> bool {
+        if direction == ComParamDirection::InOut {
+            return typ.is_plain_in_out() || matches!(typ, ComType::NativePodPointer { .. });
+        }
         matches!(
             typ,
             ComType::RawPointer
@@ -1608,18 +1653,46 @@ fn project_param_type(
 ) -> Result<ComType, String> {
     match param.direction() {
         Direction::In => project_input_type(semantic, param.abi_type()),
-        Direction::InOut if param.nullability() == Nullability::Nullable => {
-            let typ = project_input_type(semantic, param.abi_type())?;
-            if matches!(typ, ComType::NativePodPointer { .. }) {
-                Ok(typ)
-            } else {
-                Err(format!(
-                    "nullable [in, out] parameter `{}` requires a native POD pointer contract",
-                    param.name()
-                ))
+        Direction::InOut => {
+            let nullable = param.nullability() == Nullability::Nullable;
+            let abi = semantic
+                .type_definition(param.abi_type())
+                .map_err(|error| error.to_string())?
+                .abi();
+            // Nullable PODs retain the existing caller-owned pointer contract.
+            if nullable
+                && let ComAbiType::Pointer { pointee, .. } = abi
+                && matches!(
+                    semantic
+                        .type_definition(*pointee)
+                        .map_err(|error| error.to_string())?
+                        .abi(),
+                    ComAbiType::NativeStruct(_)
+                )
+            {
+                return project_input_type(semantic, param.abi_type());
             }
+            let typ = project_output_type(semantic, param.abi_type())?;
+            if (typ == ComType::Guid || nullable)
+                && !matches!(
+                    abi,
+                    ComAbiType::Pointer { depth, constness: Constness::Mutable, .. } if depth.get() == 1
+                )
+            {
+                return Err(format!(
+                    "[in, out] parameter `{}` requires a mutable single pointer",
+                    param.name()
+                ));
+            }
+            if nullable && !typ.is_plain_in_out() {
+                return Err(format!(
+                    "unsupported nullable [in, out] parameter `{}`",
+                    param.name()
+                ));
+            }
+            Ok(typ)
         }
-        Direction::Out | Direction::InOut => project_output_type(semantic, param.abi_type()),
+        Direction::Out => project_output_type(semantic, param.abi_type()),
     }
 }
 
@@ -3379,19 +3452,11 @@ fn project_string_encoding(encoding: SemanticStringEncoding) -> StringEncoding {
 }
 
 fn is_scalar_in_out(typ: &ComType) -> bool {
-    matches!(
-        typ,
-        ComType::Primitive(_)
-            | ComType::NativeIsize
-            | ComType::NativeUsize
-            | ComType::Win32Bool
-            | ComType::HResult
-            | ComType::Enum { .. }
-            | ComType::ScalarAlias { .. }
-            | ComType::Bstr
-            | ComType::NativePod { .. }
-            | ComType::NativePodPointer { .. }
-    )
+    typ.is_plain_in_out()
+        || matches!(
+            typ,
+            ComType::Bstr | ComType::NativePod { .. } | ComType::NativePodPointer { .. }
+        )
 }
 
 fn is_supported_direct_return(typ: &ComType) -> bool {
@@ -3799,8 +3864,14 @@ mod tests {
         .unwrap()
         .unwrap();
         let photo = model::validate_interface(&photo).unwrap();
-        let error = project_validated_interface(&photo, &winmd, None).unwrap_err();
-        assert!(error.contains("pnDeviceType"), "{error}");
+        let photo = project_validated_interface(&photo, &winmd, None).unwrap();
+        assert!(
+            photo
+                .methods
+                .iter()
+                .flat_map(|method| &method.params)
+                .any(|p| { p.name == "pnDeviceType" && p.nullable && p.is_plain_in_out() })
+        );
 
         let recorder = crate::com_metadata::parse_com_interface(
             &winmd,

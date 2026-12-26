@@ -976,6 +976,22 @@ clean-regeneration version gates in [section 4.2](#42-generate-files) (JS
 manifest **8**, Python manifest **2**, support schema **14**) apply when
 upgrading older output.
 
+### 5.9 Mutable scalar and GUID pointers
+
+Pass the initial value of an `[in, out]` scalar or GUID, not a pointer. The
+generated method returns the updated value in output order. For example,
+`frame.setPixelFormat(format)` returns a `WinGuid` and
+`frame.set_pixel_format(format)` returns a `WinGUID`. Both accept a GUID
+string or the corresponding GUID object. Use the returned format because
+the encoder may negotiate a different one.
+
+Nullable slots still take an argument. For `IMediaSeeking::SetPositions`,
+`seeking.setPositions(null, 0, 42n, 1)` in JS or
+`seeking.set_positions(None, 0, 42, 1)` in Python passes a native `NULL` for
+the current position and returns `null` or `None` in the first result slot.
+JS also accepts `undefined` for that slot. Zero is a real value with writable
+storage. The positioning flags must agree with the supplied pointers.
+
 ## 6. JavaScript projections of common native types
 
 | Native semantics                  | JavaScript/TypeScript                                                 |
@@ -1483,7 +1499,8 @@ Available builders:
 | `addIn(type)`                           | `[in]`                                                          |
 | `addOut(type)`                          | Required `[out]`                                                |
 | `addOptionalOut(type)`                  | Nullable `[out]`                                                |
-| `addInOut(type)`                        | `[in, out]` replacement                                         |
+| `addInOut(type)`                        | Required `[in, out]` storage                                    |
+| `addNullableInOut(type)`                | Nullable scalar, GUID, or validated native POD pointer storage   |
 | `returns(type)`                         | Direct native return value                                      |
 | `returnsVoid()`                         | Native `void` return                                            |
 | `preserveHresult()`                     | Preserves a successful HRESULT as a semantic result             |

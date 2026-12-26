@@ -7921,12 +7921,12 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
     }
 
     assert_eq!(
-        safe_complete, 5_718,
+        safe_complete, 5_747,
         "safe-complete baseline must not regress"
     );
-    assert_eq!(incomplete_total, 2_211);
-    assert_eq!(non_blocked_incomplete, 1_822);
-    assert_eq!(raw_metadata_complete_x64, 396);
+    assert_eq!(incomplete_total, 2_182);
+    assert_eq!(non_blocked_incomplete, 1_793);
+    assert_eq!(raw_metadata_complete_x64, 367);
     assert_eq!(raw_manual_contract_x64, 1_426);
     assert_eq!(raw_runtime_blocked_x64, 389);
     assert_eq!(

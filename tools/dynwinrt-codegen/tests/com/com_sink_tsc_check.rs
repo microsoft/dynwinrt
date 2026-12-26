@@ -36,16 +36,13 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         .arg(&winmd)
         .args([
             "--class-name",
-            "Windows.Win32.System.Ole.IDropTarget",
+            "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking,Windows.Win32.System.Search.ICommandStream",
             "--output",
         ])
         .arg(tmp.path())
         .status()
-        .expect("spawn IDropTarget codegen");
-    assert!(
-        status.success(),
-        "IDropTarget sink codegen failed: {status:?}"
-    );
+        .expect("spawn COM sink and InOut codegen");
+    assert!(status.success(), "COM codegen failed: {status:?}");
 
     let com_dir = tmp.path().join("com");
     fs::write(
@@ -57,7 +54,10 @@ import {
           DROPEFFECT,
           FDE_OVERWRITE_RESPONSE,
           FDE_SHAREVIOLATION_RESPONSE,
+          ICommandStream,
           IFileDialogEvents,
+          IMediaSeeking,
+          IWICBitmapFrameEncode,
           MODIFIERKEYS_FLAGS,
 } from "./index.js";
 import type { IFileDialogEventsImplementation } from "./windows/win32/ui/shell/IFileDialogEvents.js";
@@ -67,6 +67,24 @@ import {
   type IDropTargetImplementation,
   type POINTL,
 } from "./windows/win32/system/ole/IDropTarget.js";
+
+declare const frame: IWICBitmapFrameEncode;
+declare const seeking: IMediaSeeking;
+declare const command: ICommandStream;
+const format: typeof IWICBitmapFrameEncode.IID = frame.setPixelFormat("6fddc324-4e03-4bfe-b185-3d77768dc90f");
+frame.setPixelFormat(format);
+const dialect: typeof format | null = command.getCommandStream(undefined)[1];
+command.getCommandStream(dialect);
+// @ts-expect-error a nullable GUID must still occupy its position
+command.getCommandStream();
+// @ts-expect-error a required mutable GUID pointer cannot be null
+frame.setPixelFormat(null);
+const positions: [bigint | null, bigint | null] = seeking.setPositions(null, 0, undefined, 0);
+seeking.setPositions(0n, 1, positions[1], 0);
+// @ts-expect-error nullable positions do not remove arguments
+seeking.setPositions(null, 0, 0);
+// @ts-expect-error a skipped position is returned as null
+const current: bigint = seeking.setPositions(null, 0, 42n, 1)[0];
 
 new TaskbarList().release();
 new TaskbarList(4).release();

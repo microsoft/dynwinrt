@@ -1999,6 +1999,7 @@ fn render_interface_py(
     let lazy_interfaces = collect_enumerator_interfaces(meta)
         .into_iter()
         .filter(|interface| interface.name != meta.name || interface.namespace != meta.namespace)
+        .filter(|interface| full_code_probe.contains(&format!("_get_{}()", interface.name)))
         .collect::<Vec<_>>();
     let needs_type_checking = !lazy_interfaces.is_empty();
     if needs_type_checking {

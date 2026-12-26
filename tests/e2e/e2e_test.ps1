@@ -176,9 +176,10 @@ if ("py" -in $Lang -or "com-py" -in $Lang -or "win32-py" -in $Lang) {
     }
 }
 
-function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
+function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180, [string[]]$runtimeArguments = @()) {
     $start = [System.Diagnostics.ProcessStartInfo]::new($executable)
     $start.UseShellExecute = $false
+    foreach ($argument in $runtimeArguments) { $start.ArgumentList.Add($argument) }
     $start.ArgumentList.Add($runnerPath)
     foreach ($argument in $runnerArguments) { $start.ArgumentList.Add($argument) }
     $process = [System.Diagnostics.Process]::Start($start)
@@ -195,8 +196,8 @@ function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[
     }
 }
 
-function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
-    return Invoke-ProcessRunner (Get-Command node).Source $runnerPath $runnerArguments $timeoutSeconds
+function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180, [string[]]$nodeOptions = @()) {
+    return Invoke-ProcessRunner (Get-Command node).Source $runnerPath $runnerArguments $timeoutSeconds $nodeOptions
 }
 
 function Invoke-PythonRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
@@ -395,7 +396,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.Graphics.Imaging `
-        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder" `
+        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode" `
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
@@ -473,6 +474,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Graphics.Imaging.IWICStream",
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
         "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
+        "Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode",
         "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
         "Windows.Win32.System.Ole.IDropTarget",
@@ -664,7 +666,8 @@ if ("com" -in $Lang) {
     $comFailed = 0
     foreach ($runner in $comRunners) {
         Write-Host "  $runner"
-        $runnerExitCode = Invoke-NodeRunner (Join-Path $runnersDir "com\$runner")
+        $nodeOptions = @(if ($runner -eq "wic-imaging-factory.mjs") { "--expose-gc" })
+        $runnerExitCode = Invoke-NodeRunner (Join-Path $runnersDir "com\$runner") -nodeOptions $nodeOptions
         if ($runnerExitCode -eq 0) {
             $comPassed++
         } else {

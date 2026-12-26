@@ -80,14 +80,14 @@
   "parsed_interface_identities": 7944,
   "eligible_interfaces": 7929,
   "not_addressable": 15,
-  "safe_complete": 5718,
-  "safe_incomplete": 2211,
+  "safe_complete": 5747,
+  "safe_incomplete": 2182,
   "safeEvidence": {
-    "safeComplete": 5718,
-    "standardDerived": 5352,
+    "safeComplete": 5747,
+    "standardDerived": 5381,
     "exactRegistryDependent": 366,
-    "metadataFactOccurrences": 6006,
-    "comStandardFactOccurrences": 26226,
+    "metadataFactOccurrences": 6022,
+    "comStandardFactOccurrences": 26350,
     "registeredExactEntries": 532,
     "metadataMatchedExactEntries": 532,
     "safeConsumedExactEntries": 431,
@@ -563,22 +563,22 @@
     },
     "byMetadataAttribute": {
       "CanReturnMultipleSuccessValuesAttribute": 46,
-      "ConstAttribute": 3348,
+      "ConstAttribute": 3360,
       "FreeWithAttribute": 3,
-      "NativeArrayInfoAttribute": 2609
+      "NativeArrayInfoAttribute": 2613
     },
     "byStandardRuleId": {
-      "com.activation.output-plus-one.v1": 976,
+      "com.activation.output-plus-one.v1": 979,
       "com.automation.bstr-output-owned-sysfreestring.v1": 1228,
-      "com.automation.bstr-replacement.v1": 99,
+      "com.automation.bstr-replacement.v1": 101,
       "com.enumerator-next.generic.v1": 25,
       "com.handle.borrowed-no-cleanup.v1": 45,
-      "com.hresult.failure.v1": 5600,
-      "com.interface.input-borrow.v1": 1905,
-      "com.interface.typed-output-plus-one.v1": 3477,
-      "com.iunknown.identity-refcount.v1": 5718,
-      "com.query-interface.output-plus-one.v1": 5718,
-      "com.standard-cleanup.matching-allocator.v1": 1435
+      "com.hresult.failure.v1": 5628,
+      "com.interface.input-borrow.v1": 1921,
+      "com.interface.typed-output-plus-one.v1": 3492,
+      "com.iunknown.identity-refcount.v1": 5747,
+      "com.query-interface.output-plus-one.v1": 5747,
+      "com.standard-cleanup.matching-allocator.v1": 1437
     },
     "exactEntryStatus": {
       "audio.conditional-output.entry.windows-win32-media-audio.iaudioclient.1cb9ad4cdbfa4c32b178c2f568a703b2.isformatsupported.slot-7.v1": {
@@ -11356,7 +11356,7 @@
       "raw_metadata_complete": 6114,
       "raw_manual_contract": 1426,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 396,
+      "safe_incomplete_raw_metadata_complete": 367,
       "safe_incomplete_raw_manual_contract": 1426,
       "safe_incomplete_raw_runtime_blocked": 389
     },
@@ -11364,7 +11364,7 @@
       "raw_metadata_complete": 6113,
       "raw_manual_contract": 1403,
       "raw_runtime_blocked": 413,
-      "safe_incomplete_raw_metadata_complete": 395,
+      "safe_incomplete_raw_metadata_complete": 366,
       "safe_incomplete_raw_manual_contract": 1403,
       "safe_incomplete_raw_runtime_blocked": 413
     },
@@ -11372,7 +11372,7 @@
       "raw_metadata_complete": 6114,
       "raw_manual_contract": 1426,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 396,
+      "safe_incomplete_raw_metadata_complete": 367,
       "safe_incomplete_raw_manual_contract": 1426,
       "safe_incomplete_raw_runtime_blocked": 389
     }

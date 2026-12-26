@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,718 complete safe
-> interface projections out of 7,929 eligible interfaces (72.12%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,747 complete safe
+> interface projections out of 7,929 eligible interfaces (72.48%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,718 / 7,929** complete safe census.
+**5,747 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -1079,7 +1079,7 @@ the separate [Win32 contract layer](flat-win32-contracts.md).
 | Native `void` returns | Supported | Used by interfaces such as `IMalloc`. |
 | Direct scalar returns | Supported | Includes signed/unsigned integers, floating point values, and enums. |
 | Direct pointer returns | Exact-contract support | `IMalloc` returns opaque allocator-bound values. Other direct pointer returns fail closed until ownership and cleanup are proven. |
-| `[in]`, `[out]`, and `[in, out]` parameters | Supported for modeled types | Scalars and validated native POD storage are supported. Other composite in/out types fail generation. |
+| `[in]`, `[out]`, and `[in, out]` parameters | Supported for modeled types | Outbound scalar and GUID InOut pointers use initialized, writable storage. A nullable slot still takes an argument; a null input passes native `NULL` and preserves a null result at that position. Validated native POD storage retains its separate pointer contract. Nullable InOut callbacks and unmodeled ownership transfers fail closed. |
 | Primitive integer and floating-point types | Supported | `i8` through `u64`, `f32`, `f64`, `BOOL`, and `HRESULT`. |
 | `ISize` / `USize` | Supported | Projected with the target pointer width; verified by an i686 compile check. |
 | GUID values and `REFIID`/`REFGUID` pointers | Supported | GUID out storage uses the full 16-byte layout. |
@@ -1357,9 +1357,9 @@ method; 38 were inherited descendants. The complete-interface result is:
 
 The simulated bucket was larger because 18 replacement candidates expose another
 unsupported contract after BSTR replacement becomes valid.
-`IPhotoAcquireDeviceSelectionDialog` is one example: its BSTR is correctly
-normalized to Out, but `pnDeviceType` remains an optional scalar InOut
-contract without a safe nullable lowering. `IDiscRecorder` becomes complete
+`IPhotoAcquireDeviceSelectionDialog` was one example: its BSTR was correctly
+normalized to Out, but `pnDeviceType` also needed nullable scalar InOut
+storage, now supported. `IDiscRecorder` becomes complete
 and returns its three display-name strings deterministically.
 Separately, `IFileSearchBand` deliberately moves from complete to incomplete:
 its scalar input `BSTR*` had previously degraded to a raw pointer even though
@@ -1718,13 +1718,14 @@ audio method contracts promote five more interfaces, bringing that census to
 complete interface, bringing that census to 5,697, unchanged by PR2 completion
 and PR3 copy-only facades. PR4's explicit overload names move 24 previously
 raw-metadata-complete interfaces into the safe set, bringing that census to
-5,721. Rejecting unmodeled optional VARIANT outputs brings the current
-literal census to **5,718 / 7,929 = 72.115021%**. The result remains above the
+5,721. Rejecting unmodeled optional VARIANT outputs reduced the census to
+5,718. Mutable GUID and nullable scalar/GUID InOut support adds 29 interfaces,
+bringing the census to **5,747 / 7,929 = 72.480767%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,718, or coverage
+if the denominator changes, complete generation drops below 5,747, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot
@@ -1916,7 +1917,7 @@ meaningful `argErr`, and generate an `Error` with `hresult` plus optional
 | `FileOperation` | Node E2E | Coclass construction, unsigned flags, and state query. |
 | `FileOpenDialog` / `IFileDialogEvents` | Core + Node E2E | STA coclass construction, generated synchronous JS implementation, self-vtable callback dispatch, public native-value bridge, and real `Advise`/`Unadvise` without showing UI. |
 | `IDropTarget` | Core + Node E2E | Dynamic libffi callbacks, interface/scalar/POD/InOut parameters, generated multi-interface composition, and QueryInterface to the additional view. |
-| `IWICImagingFactory` | Node E2E | Explicit CLSID activation and typed interface output. |
+| `IWICImagingFactory`, `IWICBitmapFrameEncode` | Node + Python E2E | Explicit CLSID activation, typed interface output, pixel format negotiation and in-memory PNG encoding. |
 | `IDataTransferManagerInterop` | Core + Node E2E | `IUnknown` base, HWND, REFIID, and WinRT interface output. |
 | `ISystemMediaTransportControlsInterop` | Node E2E | `IInspectable` base and meaningful use of the returned WinRT projection. |
 

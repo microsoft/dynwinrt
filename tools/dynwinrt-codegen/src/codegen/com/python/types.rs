@@ -388,7 +388,15 @@ pub(super) fn wrap_param_arg_py(param: &ProjectedComParam, variable: &str) -> St
         return wrapped;
     }
     match &param.typ {
-        ComType::NativePodPointer { .. } => {
+        ComType::NativePodPointer { .. }
+        | ComType::Primitive(_)
+        | ComType::NativeIsize
+        | ComType::NativeUsize
+        | ComType::Win32Bool
+        | ComType::HResult
+        | ComType::Guid
+        | ComType::Enum { .. }
+        | ComType::ScalarAlias { .. } => {
             format!("(DynComValue.null_value() if {variable} is None else {wrapped})")
         }
         ComType::ManagedInterface { .. } => {
@@ -429,15 +437,7 @@ pub(super) fn wrap_param_arg_py(param: &ProjectedComParam, variable: &str) -> St
         ComType::AudioFormat => {
             format!("(DynComValue.null_value() if {variable} is None else {wrapped})")
         }
-        ComType::Primitive(_)
-        | ComType::NativeIsize
-        | ComType::NativeUsize
-        | ComType::Win32Bool
-        | ComType::HResult
-        | ComType::Guid
-        | ComType::HString
-        | ComType::Enum { .. }
-        | ComType::ScalarAlias { .. }
+        ComType::HString
         | ComType::ExactNullPointer
         | ComType::NativePod { .. }
         | ComType::NativeUnionPointer { .. }
@@ -620,10 +620,15 @@ pub(super) fn unwrap_method_result_py(
             | ComType::Win32Bool
             | ComType::HResult
             | ComType::Guid
-            | ComType::GuidPointer
-            | ComType::HString
             | ComType::Enum { .. }
-            | ComType::ScalarAlias { .. }
+            | ComType::ScalarAlias { .. },
+        ) => {
+            let converted = unwrap_result_py(result, expression, self_identity);
+            format!("(None if {expression}.is_null() else {converted})")
+        }
+        Some(
+            ComType::GuidPointer
+            | ComType::HString
             | ComType::RawPointer
             | ComType::ExactNullPointer
             | ComType::AllocatorPointer

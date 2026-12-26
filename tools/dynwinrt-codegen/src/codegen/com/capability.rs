@@ -4070,6 +4070,90 @@ mod tests {
     }
 
     #[test]
+    fn mutable_in_out_pointers_project_nullable_values_without_ownership() {
+        use crate::codegen::com::{
+            generate_complete_com_interface_files, generate_complete_py_com_interface_files,
+        };
+
+        let guid = RawNativeType::Named {
+            namespace: "System".into(),
+            name: "Guid".into(),
+            kind: RawNamedKind::Unknown,
+            iid: None,
+            layout: None,
+        };
+        let in_out = |name, typ, optional| {
+            let mut param = raw_param(name, raw(typ, 1), RawParamDirection::InOut);
+            param.typ.constness = RawConstness::Mutable;
+            param.optional = optional;
+            param
+        };
+        let interface = |params| {
+            let mut method = raw_method(params);
+            method.projected_name = method.metadata_name.clone();
+            method.return_type = raw(RawNativeType::Void, 0);
+            let params = method
+                .params
+                .iter()
+                .map(|p| ParamMeta {
+                    name: p.name.clone(),
+                    typ: match p.typ.native_type {
+                        RawNativeType::I64 => crate::types::TypeMeta::I64,
+                        RawNativeType::Named { ref name, .. } if name == "BSTR" => {
+                            crate::types::TypeMeta::String
+                        }
+                        _ => crate::types::TypeMeta::Guid,
+                    },
+                    direction: ParamDirection::InOut,
+                })
+                .collect();
+            let mut meta = raw_interface(Some(vec![method]));
+            meta.interface.methods[0].params = params;
+            meta
+        };
+        let meta = interface(vec![
+            in_out("format", guid.clone(), false),
+            in_out("position", RawNativeType::I64, true),
+            in_out("other", guid.clone(), true),
+        ]);
+        let js = generate_complete_com_interface_files(&meta, "").unwrap();
+        assert!(js.js.contains(".addInOut(DynCom.guidType())"));
+        assert!(js.js.contains(".addNullableInOut(DynCom.guidType())"));
+        assert!(js.js.contains("other == null ? DynCom.nullComValue()"));
+        assert!(js.js.contains("arguments.length < 3"));
+        assert!(js.js.contains(".isNull() ? null : "));
+        assert!(
+            js.dts
+                .contains("other: WinGuid | string | null | undefined")
+        );
+        assert!(js.dts.contains("WinGuid, bigint | null, WinGuid | null]"));
+        let py = generate_complete_py_com_interface_files(&meta, "").unwrap();
+        assert!(py.py.contains(".add_in_out(DynComType.guid())"));
+        assert!(py.py.contains(".add_nullable_in_out(DynComType.guid())"));
+        assert!(py.py.contains("DynComValue.null_value() if other is None"));
+        assert!(py.py.contains(".is_null() else "));
+        assert!(py.pyi.contains("other: _GuidLike | None"));
+        assert!(py.pyi.contains("WinGUID, int | None, WinGUID | None]"));
+
+        let mut constant = in_out("format", guid.clone(), false);
+        constant.typ.constness = RawConstness::Const;
+        let mut indirect = in_out("format", guid, true);
+        indirect.typ.pointer_depth = 2;
+        let bstr = RawNativeType::Named {
+            namespace: "Windows.Win32.Foundation".into(),
+            name: "BSTR".into(),
+            kind: RawNamedKind::Struct,
+            iid: None,
+            layout: None,
+        };
+        for param in [constant, indirect, in_out("text", bstr, true)] {
+            let meta = interface(vec![param]);
+            assert!(generate_complete_com_interface_files(&meta, "").is_err());
+            assert!(generate_complete_py_com_interface_files(&meta, "").is_err());
+        }
+    }
+
+    #[test]
     fn known_guid_precedes_unknown_named_kind_for_all_directions() {
         let guid = |depth| {
             raw(
@@ -4871,10 +4955,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.summary.eligible_interfaces, 7_929);
-        assert_eq!(report.summary.safe_complete, 5_718);
-        assert_eq!(report.summary.safe_incomplete, 2_211);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_718);
-        assert_eq!(report.summary.safe_evidence.standard_derived, 5_352);
+        for (name, reason) in [
+            ("ITunerCap", "ambiguous GUID storage"),
+            ("IBDA_AutoDemodulateEx", "ambiguous GUID storage"),
+            ("IRTCEnumBuddies", "fetched-count relationship"),
+        ] {
+            let row = report
+                .interfaces
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap();
+            assert!(!row.safe_complete);
+            assert!(
+                row.safe_error.as_deref().unwrap().contains(reason),
+                "{row:?}"
+            );
+        }
+        assert_eq!(report.summary.safe_complete, 5_747);
+        assert_eq!(report.summary.safe_incomplete, 2_182);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_747);
+        assert_eq!(report.summary.safe_evidence.standard_derived, 5_381);
         assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 366);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
@@ -4883,11 +4983,11 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            6_006
+            6_022
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_226
+            26_350
         );
         assert_eq!(report.summary.safe_evidence.registered_exact_entries, 532);
         assert_eq!(
@@ -4970,7 +5070,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
-            99
+            101
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.enumerator-next.generic.v1"],
@@ -5202,7 +5302,7 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    396 - usize::from(target == CensusTarget::I686),
+                    367 - usize::from(target == CensusTarget::I686),
                     1_426 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )

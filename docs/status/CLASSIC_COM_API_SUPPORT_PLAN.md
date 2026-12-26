@@ -32,16 +32,24 @@ B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 | Result                                               | Interfaces | Percentage |
 | ---------------------------------------------------- | ---------: | ---------: |
 | Externally addressable Classic COM interfaces        |      7,929 |       100% |
-| Complete safe generation                             |      5,718 |     72.12% |
-| Rejected because at least one contract is incomplete |      2,211 |     27.88% |
+| Complete safe generation                             |      5,747 |     72.48% |
+| Rejected because at least one contract is incomplete |      2,182 |     27.52% |
 
 The denominator contains addressable COM interface identities, not flat Win32
 DLL exports. A complete interface means that its full inherited vtable can be
 generated without guessing ABI, layout, count relationships, ownership, or
 cleanup.
 
-The 5,718 figure is semantic codegen coverage, not a claim that every interface
+The 5,747 figure is semantic codegen coverage, not a claim that every interface
 has a dedicated live Windows test or can be activated on every machine.
+
+Mutable GUID and nullable scalar/GUID InOut slots promote **29** previously
+raw-metadata-complete interfaces, including `IWICBitmapFrameEncode`,
+`IGameExplorer`, `IMediaSeeking`, and `IPhotoAcquireDeviceSelectionDialog`.
+All 29 use standard rules; no new ownership overrides are required.
+`IBDA_AutoDemodulateEx` and `ITunerCap` still need a proven GUID buffer
+capacity/length relationship. Seven `IRTCEnum*` interfaces still need a
+fetched-count contract for their owning output arrays.
 
 PR4 promotes **24** previously raw-metadata-complete interfaces by naming
 otherwise validated normal overloads explicitly. Every member of a formerly
@@ -90,7 +98,7 @@ generation with real runtime coverage.
 | Shell UI             | `TaskbarList`, `ITaskbarList3`, `FileOperation`, `FileOpenDialog`     | Coclass construction, inherited slots, HWND input, unsigned flags, `u64`, and option/state round trips.                                                                 |
 | Property System      | `IPropertyStore`                                                      | `PROPERTYKEY`, owned PROPVARIANT values, Set/Get/Commit, and cleanup.                                                                                                   |
 | Automation core      | `IDispatch`                                                           | `GetIDsOfNames`, natural-order `DISPPARAMS`, optional Invoke outputs, EXCEPINFO, VARIANT results, and HRESULT failure information.                                      |
-| Imaging              | `IWICImagingFactory`                                                  | Explicit CLSID activation and typed interface outputs.                                                                                                                  |
+| Imaging              | `IWICImagingFactory`, `IWICBitmapFrameEncode`                         | Explicit CLSID activation, typed interface outputs, pixel format negotiation, and in-memory PNG encoding.                                                                |
 | WinRT interop        | `IDataTransferManagerInterop`, `ISystemMediaTransportControlsInterop` | HWND plus REFIID bridges and owned WinRT interface output.                                                                                                              |
 | JavaScript COM sinks | `IFileDialogEvents`, `IDropTarget`                                    | Generated JavaScript implementations, real `Advise`/`Unadvise`, static and libffi callbacks, POD/InOut arguments, multiple interfaces, and canonical IUnknown identity. |
 
@@ -357,17 +365,17 @@ interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 Stage 1 of the
 [Classic COM contract evidence registry](../architecture/classic-com-contract-evidence-registry.md)
-classifies all 5,718 safe-complete interfaces exactly once:
+classifies all 5,747 safe-complete interfaces exactly once:
 
 | Evidence class | Interfaces |
 | --- | ---: |
-| `standard_derived` | 5,352 |
+| `standard_derived` | 5,381 |
 | `exact_registry_dependent` | 366 |
 
 The registry declares 532 selector-specific entries; all 532 match pinned
 metadata, 431 distinct entries are consumed by complete safe plans, which contain 694
 entry/interface plus 425 family/interface dependencies. They also consume
-6,006 metadata-attribute and 26,226 universal COM-rule dependency sets.
+6,022 metadata-attribute and 26,350 universal COM-rule dependency sets.
 Entry/interface dependencies by kind are SAFEARRAY 263, enumerator-next 74,
 borrowed-handle 54, ownership 183, parameter-direction 45, bounded-two-call 16,
 counted-buffer 16, conditional-output 10, flag-selected-buffer 3, null-input 4,
@@ -432,14 +440,14 @@ allocator, or ownership declaration can corrupt memory or crash the process.
 For `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview
 (`Windows.Win32.winmd` SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`),
-the safe census is 5,718 of 7,929 interfaces. The separate outbound raw census
-classifies the 2,211 safe-incomplete interfaces as:
+the safe census is 5,747 of 7,929 interfaces. The separate outbound raw census
+classifies the 2,182 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               396 |           1,426 |             389 |
-| i686   |               395 |           1,403 |             413 |
-| ARM64  |               396 |           1,426 |             389 |
+| x64    |               367 |           1,426 |             389 |
+| i686   |               366 |           1,403 |             413 |
+| ARM64  |               367 |           1,426 |             389 |
 
 Including safe-complete interfaces, x64 and ARM64 have 6,114
 metadata-complete, 1,426 manual, and 389 blocked interfaces. i686 has 6,113
@@ -468,7 +476,7 @@ External pointer/callback requirements affect 1,089 x64/ARM64 interfaces and
 1,090 i686 interfaces; 6,804 require external acquisition and all 7,929 retain
 the current-apartment rule.
 
-For all 5,718 safe-complete interfaces, cleanup is derived from the validated
+For all 5,747 safe-complete interfaces, cleanup is derived from the validated
 projected result conversions rather than the raw analyzer. Pure values,
 borrowed handles, caller buffers, and plain arrays are `none_required`.
 Managed COM/dynamic-IID adoption, BSTR, HSTRING, CoTaskMem, VARIANT,
@@ -533,7 +541,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,718 / 7,929`).
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,747 / 7,929`).
 - Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
 - Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
@@ -553,7 +561,7 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
 > metadata for both JavaScript/TypeScript and Python. With Win32Metadata
-> 71.0.14-preview, 5,718 of 7,929 addressable COM interfaces pass complete safe
+> 71.0.14-preview, 5,747 of 7,929 addressable COM interfaces pass complete safe
 > generation. Safe symbols never fall back to an unsafe implementation;
 > ordinary generation may instead emit an explicitly named `*Unsafe` outbound
 > companion under `generated/com/unsafe/` with required explicit ownership,

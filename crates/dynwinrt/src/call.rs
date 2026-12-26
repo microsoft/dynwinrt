@@ -1596,7 +1596,12 @@ where
                 }
                 continue;
             }
-            let requested = if p.is_optional_out() {
+            let requested = if p.is_nullable_in_out() && !p.typ.is_native_struct_pointer() {
+                !matches!(
+                    args.get_value(p.input_index.expect("in/out input index")),
+                    WinRTValue::Null
+                )
+            } else if p.is_optional_out() {
                 match args.get_value(p.input_index.expect("optional output request index")) {
                     WinRTValue::Bool(requested) => *requested,
                     _ => {
@@ -1692,7 +1697,20 @@ where
                         .flatten(),
                 )?)
             } else if p.typ.is_guid() {
-                OutSlot::Guid(windows_core::GUID::zeroed())
+                let guid = if p.is_in_out() {
+                    let WinRTValue::Guid(guid) =
+                        args.get_value(p.input_index.expect("GUID in/out input index"))
+                    else {
+                        return Err(windows_core::Error::new(
+                            windows_core::HRESULT(0x80070057u32 as i32),
+                            "expected GUID in/out value",
+                        ));
+                    };
+                    *guid
+                } else {
+                    windows_core::GUID::zeroed()
+                };
+                OutSlot::Guid(guid)
             } else if p.typ.is_native_union() {
                 let layout = p
                     .typ

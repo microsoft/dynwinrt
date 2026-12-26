@@ -594,15 +594,15 @@ The safe-complete evidence census is:
 
 | Evidence class | Safe interfaces |
 | --- | ---: |
-| `standard_derived` | 5,352 |
+| `standard_derived` | 5,381 |
 | `exact_registry_dependent` | 366 |
-| **Total** | **5,718** |
+| **Total** | **5,747** |
 
 The registry contains **532 declared entries**, all 532 match the pinned
 metadata, and 431 distinct entries are consumed by complete safe plans. These plans have
 694 entry/interface dependencies and 425 family/interface dependencies.
-Per-interface dependency-set totals also include 6,006 metadata-attribute
-dependencies and 26,226 COM-standard-rule dependencies.
+Per-interface dependency-set totals also include 6,022 metadata-attribute
+dependencies and 26,350 COM-standard-rule dependencies.
 
 PR4's explicit overload names promote 24 previously raw-metadata-complete
 interfaces: 23 standard-derived and one exact-registry-dependent.
@@ -667,17 +667,17 @@ Universal rule dependencies are:
 
 | COM standard rule ID | Safe-interface dependencies |
 | --- | ---: |
-| `com.activation.output-plus-one.v1` | 976 |
+| `com.activation.output-plus-one.v1` | 979 |
 | `com.automation.bstr-output-owned-sysfreestring.v1` | 1,228 |
-| `com.automation.bstr-replacement.v1` | 99 |
+| `com.automation.bstr-replacement.v1` | 101 |
 | `com.enumerator-next.generic.v1` | 25 |
 | `com.handle.borrowed-no-cleanup.v1` | 45 |
-| `com.hresult.failure.v1` | 5,600 |
-| `com.interface.input-borrow.v1` | 1,905 |
-| `com.interface.typed-output-plus-one.v1` | 3,477 |
-| `com.iunknown.identity-refcount.v1` | 5,718 |
-| `com.query-interface.output-plus-one.v1` | 5,718 |
-| `com.standard-cleanup.matching-allocator.v1` | 1,435 |
+| `com.hresult.failure.v1` | 5,628 |
+| `com.interface.input-borrow.v1` | 1,921 |
+| `com.interface.typed-output-plus-one.v1` | 3,492 |
+| `com.iunknown.identity-refcount.v1` | 5,747 |
+| `com.query-interface.output-plus-one.v1` | 5,747 |
+| `com.standard-cleanup.matching-allocator.v1` | 1,437 |
 
 These are dependency counts: an inherited contract can be consumed by several
 interfaces, and one interface can consume several IDs or kinds. They are not

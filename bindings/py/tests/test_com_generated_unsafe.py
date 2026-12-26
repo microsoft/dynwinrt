@@ -45,7 +45,7 @@ from dynwinrt.com import (
     ComApartment,
     DynComOwnedHandle,
 )
-from dynwinrt.com.abi import DynComValue
+from dynwinrt.com.abi import DynComInterface, DynComMethodSig, DynComType, DynComValue
 from dynwinrt.com.unsafe import (
     DynComRawMemory,
     DynComRawOwnedComPointer,
@@ -611,6 +611,56 @@ class _FullVtableComObject:
         return DynComRawOwnedComPointer.assume_transferred(
             DynComRawPointer.from_address(self.address), str(self.iid)
         )
+
+
+def test_guid_and_nullable_scalar_in_out() -> None:
+    _run_in_sta(_exercise_guid_and_nullable_scalar_in_out)
+
+
+def _exercise_guid_and_nullable_scalar_in_out() -> None:
+    iid = "d967a0ad-83cb-4656-aed5-58facfb8a2b4"
+    calls: list[tuple[bool, bool, bool]] = []
+
+    def update(_this: int, required: Any, position: Any, optional: Any) -> int:
+        calls.append((bool(required), bool(position), bool(optional)))
+        if not required or required.contents.to_uuid() != uuid.UUID(iid):
+            return E_FAIL
+        required[0] = _GUID.from_buffer_copy(uuid.UUID(IID_IUNKNOWN).bytes_le)
+        if position:
+            position[0] += 1
+        if optional:
+            if optional.contents.to_uuid() != uuid.UUID(IID_IUNKNOWN):
+                return E_FAIL
+            optional[0] = _GUID.from_buffer_copy(uuid.UUID(iid).bytes_le)
+        return S_OK
+
+    guid = ctypes.POINTER(_GUID)
+    slot = _wf(ctypes.c_int32, guid, ctypes.POINTER(ctypes.c_int64), guid)
+    obj = _FullVtableComObject(iid, (slot,), {3: update})
+    with obj.adopt_as_com_value() as receiver:
+        sig = (
+            DynComMethodSig()
+            .add_in_out(DynComType.guid())
+            .add_nullable_in_out(DynComType.i64())
+            .add_nullable_in_out(DynComType.guid())
+        )
+        iface = DynComInterface.register_iunknown("Test.IInOut", iid)
+        method = iface.add_method_at(3, "Update", sig).method(3)
+        required = DynComValue.from_guid(iid)
+        absent = method.invoke_all(
+            receiver, [required, DynComValue.null_value(), DynComValue.null_value()]
+        )
+        assert absent[0].to_guid().to_string().upper() == IID_IUNKNOWN
+        assert absent[1].is_null() and absent[2].is_null()
+        present = method.invoke_all(
+            receiver, [required, DynComValue.from_i64(-1), DynComValue.from_guid(IID_IUNKNOWN)]
+        )
+        assert present[1].to_int() == 0
+        assert present[2].to_guid().to_string().lower() == iid
+        with pytest.raises((ValueError, OSError), match="cannot be null"):
+            method.invoke_all(receiver, [DynComValue.null_value() for _ in range(3)])
+        assert calls == [(True, False, False), (True, True, True)]
+    assert obj.refcount == 1
 
 
 # ======================================================================
