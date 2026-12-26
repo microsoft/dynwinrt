@@ -143,7 +143,7 @@ exit $LASTEXITCODE
     } $namespaces.Count
     $native = Invoke-GenerationCase "e2e_test.ps1" @{
         SkipBuild = $true; Suite = "standard"; Lang = @("com", "win32"); Python = $shell
-    } 12 $prebuilt
+    } 13 $prebuilt
     foreach ($record in @($winrt) + @($native)) {
         if ($record.kind -ne "prebuilt" -or $record.arguments[0] -ne "generate") {
             throw "Artifact mode invoked Cargo or lost generation arguments"
