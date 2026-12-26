@@ -452,6 +452,7 @@ pub(crate) fn validate_exact_entry_catalog(
 
 pub(crate) fn statically_declared_exact_entry_ids() -> Result<BTreeSet<String>, String> {
     let mut ids = registry()?.exact_entry_ids();
+    ids.extend(crate::com_metadata::automation::entry_ids());
     ids.extend(
         crate::com_metadata::borrowed::all_evidence()
             .iter()
@@ -1301,7 +1302,7 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(SCHEMA_JSON).unwrap();
         let registry = load_registry().unwrap();
         let ids = statically_declared_exact_entry_ids().unwrap();
-        assert_eq!(ids.len(), 547);
+        assert_eq!(ids.len(), 568);
         assert_eq!(registry.conditional_outputs.len(), 7);
         assert_eq!(registry.ownership_outputs.len(), 149);
         assert_eq!(

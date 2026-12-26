@@ -63,6 +63,7 @@ const comOnlyExports = new Set([
   'getErrorInfo',
   'getRunningObjectTable',
   'initializeCom',
+  'setProxyImpersonation',
 ])
 const comExports = new Set([
   ...comOnlyExports,

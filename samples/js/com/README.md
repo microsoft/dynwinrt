@@ -29,7 +29,7 @@ links to the local `bindings/js` build. Generated files stay in `generated/`.
 | Command | What to expect |
 | --- | --- |
 | [npm run uia](uia-inspector.mjs) | The desktop and up to five child elements, with names, class names, process IDs and window handles. Window titles may contain private information. |
-| [npm run wmi](wmi-system-info.mjs) | Two local `ROOT\CIMV2` query results: Windows caption and build, then the first processor's name and core count. Requires access to the Windows Management Instrumentation service. |
+| [npm run wmi](wmi-system-info.mjs) | Two local `ROOT\CIMV2` query results: Windows caption and version, then the first processor's name and core count. Requires access to the Windows Management Instrumentation service. |
 | [npm run shell](shell-shortcut.mjs) | A temporary `.lnk` pointing to Node.js. A fresh `ShellLink` checks the path, description and `System.AppUserModel.ID` before the temporary directory is removed. |
 
 ## Where the ABI matters
@@ -38,9 +38,10 @@ links to the local `bindings/js` build. Generated files stay in `generated/`.
 interface. The inspector uses `IUIAutomationUnsafe` for the factory calls
 and the safe `IUIAutomationElement` projection for the properties.
 [com-helpers.mjs](com-helpers.mjs) adopts each transferred interface once.
-It also supplies native NULL credentials for `ConnectServer`, sets impersonation
-only on the local services proxy, and gives `Next` space for exactly one row.
-`GetObjectText` returns a BSTR that the runtime copies and frees. All COM
-references are released before the apartment closes.
+
+The WMI sample uses generated interfaces throughout. It passes `null` credentials
+to `connectServer` and calls `setProxyImpersonation` only on the trusted local
+services proxy. `row.get` and `row.next` return owned variants; `using` releases
+each one. `[0x40005]` ends property enumeration without a value.
 
 See also the [Python versions](../../python/com/README.md).

@@ -595,6 +595,16 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
 // Activation & IErrorInfo helpers
 // ======================================================================
 
+/// Allow a trusted COM server to impersonate the caller on this proxy only.
+#[pyfunction]
+fn set_proxy_impersonation(py: Python<'_>, proxy: &Bound<'_, DynComValue>) -> PyResult<()> {
+    let (view, slot) = clone_com_receiver_detached(py, proxy, "set_proxy_impersonation()")?;
+    detach_native(py, (view, slot), |(view, _slot)| {
+        dynwinrt::com::set_proxy_impersonation(&view)
+    })
+    .map_err(map_com_error)
+}
+
 #[pyfunction]
 #[pyo3(signature = (clsid, iid, clsctx = ClsCtxArg::INPROC_SERVER))]
 fn co_create_instance(
@@ -1944,6 +1954,14 @@ impl DynComMethodSig {
         next.native = next.native.preserve_hresult();
         next.return_meta = SigReturnMeta::SemanticHResult;
         next
+    }
+
+    fn outputs_on_success(&self, empty_status: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let status = i32::try_from(parse_usize(empty_status, "empty_status")?)
+            .map_err(|_| PyValueError::new_err("empty_status must fit a signed HRESULT"))?;
+        let mut next = self.clone();
+        next.native = next.native.outputs_on_success(status);
+        Ok(next)
     }
 
     #[pyo3(signature = (vtable_index = StrictUsizeArg::ENUMERATOR_NEXT_SLOT))]
@@ -4657,6 +4675,7 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(initialize_com, &m)?)?;
     m.add_function(wrap_pyfunction!(uninitialize_com, &m)?)?;
     m.add_function(wrap_pyfunction!(co_create_instance, &m)?)?;
+    m.add_function(wrap_pyfunction!(set_proxy_impersonation, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_class_object, &m)?)?;
     m.add_function(wrap_pyfunction!(co_get_malloc, &m)?)?;
     m.add_function(wrap_pyfunction!(get_running_object_table, &m)?)?;

@@ -80,19 +80,19 @@
   "parsed_interface_identities": 7944,
   "eligible_interfaces": 7929,
   "not_addressable": 15,
-  "safe_complete": 5685,
-  "safe_incomplete": 2244,
+  "safe_complete": 5690,
+  "safe_incomplete": 2239,
   "safeEvidence": {
-    "safeComplete": 5685,
-    "standardDerived": 5306,
-    "exactRegistryDependent": 379,
-    "metadataFactOccurrences": 5958,
-    "comStandardFactOccurrences": 26071,
-    "registeredExactEntries": 547,
-    "metadataMatchedExactEntries": 547,
-    "safeConsumedExactEntries": 446,
-    "exactEntryInterfaceDependencies": 719,
-    "exactFamilyInterfaceDependencies": 439,
+    "safeComplete": 5690,
+    "standardDerived": 5305,
+    "exactRegistryDependent": 385,
+    "metadataFactOccurrences": 5963,
+    "comStandardFactOccurrences": 26096,
+    "registeredExactEntries": 568,
+    "metadataMatchedExactEntries": 568,
+    "safeConsumedExactEntries": 469,
+    "exactEntryInterfaceDependencies": 744,
+    "exactFamilyInterfaceDependencies": 451,
     "byContractKind": {
       "borrowed-handle": 54,
       "borrowed-storage": 15,
@@ -103,11 +103,11 @@
       "counted-buffer": 23,
       "enumerator-next": 76,
       "flag-selected-buffer": 3,
-      "null-input": 4,
+      "null-input": 11,
       "ownership": 183,
-      "parameter-direction": 48,
-      "safearray": 263,
-      "semantic-hresult": 16
+      "parameter-direction": 58,
+      "safearray": 265,
+      "semantic-hresult": 22
     },
     "byEntryId": {
       "audio.conditional-output.entry.windows-win32-media-audio.iaudioclient.1cb9ad4cdbfa4c32b178c2f568a703b2.isformatsupported.slot-7.v1": 3,
@@ -248,7 +248,9 @@
       "automation.safearray.entry.windows-win32-system-remotedesktop.iworkspace2.96d8d7cf783e4286834cebc0e95f783c.startremoteapplicationex.slot-6.param-5-psaparams.v1": 2,
       "automation.safearray.entry.windows-win32-system-remotedesktop.iworkspacerestyperegistry.1d428c796e2e4351a361c0401a03a0ba.getregisteredfileextensions.slot-9.param-1-psafileextensions.v1": 1,
       "automation.safearray.entry.windows-win32-system-windowsprogramming.icamerauicontrol.b8733adf3d684b8fbb08e28a0bed0376.getselecteditems.slot-9.param-0-ppselecteditempaths.v1": 1,
+      "automation.safearray.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.getnames.slot-7.param-3-pnames.v1": 1,
       "automation.safearray.entry.windows-win32-system-wmi.iwbemcontext.44aca674e8fc11d0a07c00c04fb68820.getnames.slot-4.param-1-pnames.v1": 1,
+      "automation.safearray.entry.windows-win32-system-wmi.iwbemqualifierset.dc12a680737f11cf884d00aa004b2e24.getnames.slot-6.param-1-pnames.v1": 1,
       "automation.safearray.entry.windows-win32-ui-accessibility.iaccessibleex.f8b80ada2c4448d089be5ff23c9cd875.getruntimeid.slot-5.param-0-pretval.v1": 1,
       "automation.safearray.entry.windows-win32-ui-accessibility.iaccessiblehostingelementproviders.33ac331b943e4020b295db37784974a3.getembeddedfragmentroots.slot-3.param-0-pretval.v1": 1,
       "automation.safearray.entry.windows-win32-ui-accessibility.iaccessiblewindowlesssite.bf3abd9c76da43899eb61427d25abab7.queryobjectidranges.slot-5.param-1-psaranges.v1": 1,
@@ -394,8 +396,15 @@
       "com.enumerator-next-exception.entry.windows-win32-ui-textservices.ienumtfproperties.19188cb0aca911d2afc500105a2799b5.next.slot-4.v1": 1,
       "com.enumerator-next-exception.entry.windows-win32-ui-textservices.ienumtfranges.f99d3f408e3211d2bf4600105a2799b5.next.slot-4.v1": 1,
       "com.enumerator-next-exception.entry.windows-win32-ui-textservices.ienumtfuielements.887aa91eacba493184da3c5208cf543f.next.slot-4.v1": 1,
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.removevalue.slot-11.v1": 1,
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.setvalue.slot-9.v1": 1,
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.setvaluebyindex.slot-10.v1": 1,
       "com.nullable-input.entry.windows-win32-media-devicemanager.imdspdevicecontrol.1dcb3a1433ed11d3847000c04f79dbc0.record.slot-6.v1": 1,
       "com.nullable-input.entry.windows-win32-media-devicemanager.iwmdmdevicecontrol.1dcb3a0433ed11d3847000c04f79dbc0.record.slot-6.v1": 1,
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.getnames.slot-7.v1": 1,
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.put.slot-5.v1": 1,
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.putmethod.slot-20.v1": 1,
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemlocator.dc12a687737f11cf884d00aa004b2e24.connectserver.slot-3.v1": 1,
       "com.ownership.entry.windows-win32-devices-tapi.itcallinfo.350f85d1122711d383d400c04fb6809f.getcallinfobuffer.slot-17.param-2-ppcallinfobuffer.v1": 2,
       "com.ownership.entry.windows-win32-devices-tapi.itlegacycallmediacontrol.d624582fcc234436b8a547c625c8045d.getid.slot-9.param-2-ppdeviceid.v1": 2,
       "com.ownership.entry.windows-win32-graphics-direct3d-dxc.idxcversioninfo2.fb6904c442f04b629c46983af7da7c83.getcommitinfo.slot-5.param-1-pcommithash.v1": 1,
@@ -516,9 +525,17 @@
       "com.ownership.entry.windows-win32-ui-shell.ithumbnailprovider.e357fccda9954576b01f234630154e96.getthumbnail.slot-3.param-1-phbmp.v1": 1,
       "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapframeencode.00000105a8f24877ba0afd2b6645fb94.setpixelformat.slot-6.param-0-ppixelformat.v1": 1,
       "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapsourcetransform.3b16811b6a434ec9b7133d5a0c13b940.getclosestpixelformat.slot-5.param-0-pguiddstformat.v1": 2,
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicmetadatareader.9204fe99d8fc4fd5a0019536b067a899.getvalue.slot-7.v1": 2,
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicmetadatareader.9204fe99d8fc4fd5a0019536b067a899.getvaluebyindex.slot-6.v1": 2,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitem.slot-3.param-1-pvalue.v1": 15,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitembyindex.slot-31.param-2-pvalue.v1": 15,
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getstring.slot-12.param-3-pcchlength.v1": 15,
+      "com.parameter-direction.entry.windows-win32-system-com-structuredstorage.ipropertybag.55272a0042cb11ce813500aa004bb851.read.slot-3.v1": 1,
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.get.slot-4.v1": 1,
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.getmethod.slot-19.v1": 1,
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.spawnderivedclass.slot-14.v1": 1,
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.spawninstance.slot-15.v1": 1,
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemqualifierset.dc12a680737f11cf884d00aa004b2e24.get.slot-3.v1": 1,
       "com.reserved-null-input.entry.windows-win32-system-com-structuredstorage.istorage.0000000b00000000c000000000000046.enumelements.slot-11.param-1-reserved2.v1": 1,
       "com.reserved-null-input.entry.windows-win32-system-com-structuredstorage.istorage.0000000b00000000c000000000000046.openstream.slot-4.param-1-reserved1.v1": 1,
       "com.semantic-hresult.entry.windows-win32-devices-tapi.ienumaddress.1666fca1936311d0835c00aa003ccabd.skip.slot-5.v1": 1,
@@ -528,6 +545,12 @@
       "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.setpositions.slot-14.v1": 3,
       "com.semantic-hresult.entry.windows-win32-system-com.idataobject.0000010e00000000c000000000000046.getcanonicalformatetc.slot-6.v1": 1,
       "com.semantic-hresult.entry.windows-win32-system-com.ipersistfile.0000010b00000000c000000000000046.getcurfile.slot-8.v1": 2,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.compareto.slot-16.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.delete.slot-6.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.inheritsfrom.slot-18.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.next.slot-9.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.nextmethod.slot-23.v1": 1,
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemqualifierset.dc12a680737f11cf884d00aa004b2e24.next.slot-8.v1": 1,
       "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.read.slot-3.param-0-pv.v1": 7,
       "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.write.slot-4.param-0-pv.v1": 7,
       "shell.flag-selected-string.entry.windows-win32-ui-shell.icontextmenu.000214e400000000c000000000000046.getcommandstring.slot-5.v1": 3,
@@ -561,16 +584,16 @@
       "audio.conditional-output.v1": 3,
       "audio.context-effect.v1": 3,
       "automation.idispatch-invoke.v1": 1,
-      "automation.safearray.v1": 121,
+      "automation.safearray.v1": 123,
       "buffers.borrowed-copy.v1": 4,
       "buffers.bounded-two-call.v1": 16,
       "buffers.counted-buffer.v1": 7,
       "com.enumerator-next-exception.v1": 76,
-      "com.nullable-input.v1": 2,
+      "com.nullable-input.v1": 5,
       "com.ownership.v1": 124,
-      "com.parameter-direction.v1": 18,
+      "com.parameter-direction.v1": 23,
       "com.reserved-null-input.v1": 1,
-      "com.semantic-hresult.v1": 7,
+      "com.semantic-hresult.v1": 9,
       "com.sequential-stream-buffer.v1": 7,
       "shell.flag-selected-string.v1": 3,
       "windows.borrowed-hwnd-output.v1": 45,
@@ -578,22 +601,22 @@
     },
     "byMetadataAttribute": {
       "CanReturnMultipleSuccessValuesAttribute": 47,
-      "ConstAttribute": 3328,
+      "ConstAttribute": 3333,
       "FreeWithAttribute": 3,
       "NativeArrayInfoAttribute": 2580
     },
     "byStandardRuleId": {
-      "com.activation.output-plus-one.v1": 976,
-      "com.automation.bstr-output-owned-sysfreestring.v1": 1223,
+      "com.activation.output-plus-one.v1": 977,
+      "com.automation.bstr-output-owned-sysfreestring.v1": 1225,
       "com.automation.bstr-replacement.v1": 99,
       "com.enumerator-next.generic.v1": 18,
       "com.handle.borrowed-no-cleanup.v1": 45,
-      "com.hresult.failure.v1": 5565,
-      "com.interface.input-borrow.v1": 1878,
-      "com.interface.typed-output-plus-one.v1": 3467,
-      "com.iunknown.identity-refcount.v1": 5685,
-      "com.query-interface.output-plus-one.v1": 5685,
-      "com.standard-cleanup.matching-allocator.v1": 1430
+      "com.hresult.failure.v1": 5570,
+      "com.interface.input-borrow.v1": 1880,
+      "com.interface.typed-output-plus-one.v1": 3470,
+      "com.iunknown.identity-refcount.v1": 5690,
+      "com.query-interface.output-plus-one.v1": 5690,
+      "com.standard-cleanup.matching-allocator.v1": 1432
     },
     "exactEntryStatus": {
       "audio.conditional-output.entry.windows-win32-media-audio.iaudioclient.1cb9ad4cdbfa4c32b178c2f568a703b2.isformatsupported.slot-7.v1": {
@@ -3728,8 +3751,8 @@
         "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-getnames",
         "registered": true,
         "metadataMatched": true,
-        "safeConsumed": false,
-        "interfaceDependencies": 0
+        "safeConsumed": true,
+        "interfaceDependencies": 1
       },
       "automation.safearray.entry.windows-win32-system-wmi.iwbemcontext.44aca674e8fc11d0a07c00c04fb68820.getnames.slot-4.param-1-pnames.v1": {
         "familyId": "automation.safearray.v1",
@@ -3770,8 +3793,8 @@
         "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemqualifierset-getnames",
         "registered": true,
         "metadataMatched": true,
-        "safeConsumed": false,
-        "interfaceDependencies": 0
+        "safeConsumed": true,
+        "interfaceDependencies": 1
       },
       "automation.safearray.entry.windows-win32-ui-accessibility.iaccessibleex.f8b80ada2c4448d089be5ff23c9cd875.getruntimeid.slot-5.param-0-pretval.v1": {
         "familyId": "automation.safearray.v1",
@@ -7067,6 +7090,60 @@
         "safeConsumed": true,
         "interfaceDependencies": 1
       },
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.removevalue.slot-11.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICMetadataWriter",
+          "iid": "f7836e16-3be0-470b-86bb-160d0aecd7de",
+          "method": "RemoveValue",
+          "slot": 11,
+          "parameter": null
+        },
+        "sourceFingerprint": "8C443E8C087D19F6AC18A5A243BD97402E177AB59EDE22AC030D9EADE45BBE73",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodecsdk/nf-wincodecsdk-iwicmetadatawriter-removevalue",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.setvalue.slot-9.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICMetadataWriter",
+          "iid": "f7836e16-3be0-470b-86bb-160d0aecd7de",
+          "method": "SetValue",
+          "slot": 9,
+          "parameter": null
+        },
+        "sourceFingerprint": "6FB695DE5DE5EA9E2960E7F236F07CFB7D992F4A77AECBFD85748E47606009BB",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodecsdk/nf-wincodecsdk-iwicmetadatawriter-setvalue",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-graphics-imaging.iwicmetadatawriter.f7836e163be0470b86bb160d0aecd7de.setvaluebyindex.slot-10.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICMetadataWriter",
+          "iid": "f7836e16-3be0-470b-86bb-160d0aecd7de",
+          "method": "SetValueByIndex",
+          "slot": 10,
+          "parameter": null
+        },
+        "sourceFingerprint": "5459A5CFA81604EF8A59E27DDEF4DECC23CBAACC1EF3543D94E2B3673AEA5FEE",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodecsdk/nf-wincodecsdk-iwicmetadatawriter-setvaluebyindex",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
       "com.nullable-input.entry.windows-win32-media-devicemanager.imdspdevicecontrol.1dcb3a1433ed11d3847000c04f79dbc0.record.slot-6.v1": {
         "familyId": "com.nullable-input.v1",
         "contractKind": "null-input",
@@ -7098,6 +7175,78 @@
         },
         "sourceFingerprint": "68EB1BDA9994CE96C21642D9D336EBBF7BC38DD14C04E799A9091025D0D55871",
         "citation": "https://learn.microsoft.com/windows/win32/api/mswmdm/nf-mswmdm-iwmdmdevicecontrol-record",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.getnames.slot-7.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "GetNames",
+          "slot": 7,
+          "parameter": null
+        },
+        "sourceFingerprint": "B2F652AECE5550768CA1210F01215E012B0C2D76E742F10399EC9AB4B003ED3A",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-getnames",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.put.slot-5.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "Put",
+          "slot": 5,
+          "parameter": null
+        },
+        "sourceFingerprint": "5473AFF58408B147F31184EA7A14D2C988F0DCBE62AB88F62E287E4E4F495073",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-put",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.putmethod.slot-20.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "PutMethod",
+          "slot": 20,
+          "parameter": null
+        },
+        "sourceFingerprint": "021D0E36304BB785A586EAAC0A15BF782DD619BEBEB1963C4EF93B6532A2538B",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-putmethod",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.nullable-input.entry.windows-win32-system-wmi.iwbemlocator.dc12a687737f11cf884d00aa004b2e24.connectserver.slot-3.v1": {
+        "familyId": "com.nullable-input.v1",
+        "contractKind": "null-input",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemLocator",
+          "iid": "dc12a687-737f-11cf-884d-00aa004b2e24",
+          "method": "ConnectServer",
+          "slot": 3,
+          "parameter": null
+        },
+        "sourceFingerprint": "26BD38531AC8023D701DCB1FC0142EDC1E8D081A17A4EB9B1C8262D68A260109",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemlocator-connectserver",
         "registered": true,
         "metadataMatched": true,
         "safeConsumed": true,
@@ -10652,6 +10801,42 @@
         "safeConsumed": true,
         "interfaceDependencies": 2
       },
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicmetadatareader.9204fe99d8fc4fd5a0019536b067a899.getvalue.slot-7.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICMetadataReader",
+          "iid": "9204fe99-d8fc-4fd5-a001-9536b067a899",
+          "method": "GetValue",
+          "slot": 7,
+          "parameter": null
+        },
+        "sourceFingerprint": "604DB63A6248797D842E36C36ABF21663A8AEAF3CCDBB95EA2B57B4B1514C58C",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodecsdk/nf-wincodecsdk-iwicmetadatareader-getvalue",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 2
+      },
+      "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicmetadatareader.9204fe99d8fc4fd5a0019536b067a899.getvaluebyindex.slot-6.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.Graphics.Imaging",
+          "interface": "IWICMetadataReader",
+          "iid": "9204fe99-d8fc-4fd5-a001-9536b067a899",
+          "method": "GetValueByIndex",
+          "slot": 6,
+          "parameter": null
+        },
+        "sourceFingerprint": "AE01FDB008E74FDD4B986742A7A5C781ECFA7F1E95FB494944742BEA7625AB00",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wincodecsdk/nf-wincodecsdk-iwicmetadatareader-getvaluebyindex",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 2
+      },
       "com.parameter-direction.entry.windows-win32-media-mediafoundation.imfattributes.2cd2d921c44744a7a13c4adabfc247e3.getitem.slot-3.param-1-pvalue.v1": {
         "familyId": "com.parameter-direction.v1",
         "contractKind": "parameter-direction",
@@ -10714,6 +10899,114 @@
         "metadataMatched": true,
         "safeConsumed": true,
         "interfaceDependencies": 15
+      },
+      "com.parameter-direction.entry.windows-win32-system-com-structuredstorage.ipropertybag.55272a0042cb11ce813500aa004bb851.read.slot-3.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Com.StructuredStorage",
+          "interface": "IPropertyBag",
+          "iid": "55272a00-42cb-11ce-8135-00aa004bb851",
+          "method": "Read",
+          "slot": 3,
+          "parameter": null
+        },
+        "sourceFingerprint": "7B7578F174331D8AC328731B847792828801F361AC81D76BC75434903BA670BA",
+        "citation": "https://learn.microsoft.com/windows/win32/api/oaidl/nf-oaidl-ipropertybag-read",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.get.slot-4.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "Get",
+          "slot": 4,
+          "parameter": null
+        },
+        "sourceFingerprint": "90C2B6F0406DDE745B594C78F01C465679D5711165A18D029B17521F9C411D10",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-get",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.getmethod.slot-19.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "GetMethod",
+          "slot": 19,
+          "parameter": null
+        },
+        "sourceFingerprint": "9423F8B02654C9E044DC45B4A8A14087261E4A969416117F741831662B8ADBCE",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-getmethod",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.spawnderivedclass.slot-14.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "SpawnDerivedClass",
+          "slot": 14,
+          "parameter": null
+        },
+        "sourceFingerprint": "2630C3CF8FC2A6C0B086E5369FEE3DDDE94FDE254D15E42FC41A591A3BF7DFD7",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-spawnderivedclass",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.spawninstance.slot-15.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "SpawnInstance",
+          "slot": 15,
+          "parameter": null
+        },
+        "sourceFingerprint": "2552A41B2D6811B38B4E5723E4CCD39176EB4D74F2C5A7B7A6E987BECF052220",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-spawninstance",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.parameter-direction.entry.windows-win32-system-wmi.iwbemqualifierset.dc12a680737f11cf884d00aa004b2e24.get.slot-3.v1": {
+        "familyId": "com.parameter-direction.v1",
+        "contractKind": "parameter-direction",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemQualifierSet",
+          "iid": "dc12a680-737f-11cf-884d-00aa004b2e24",
+          "method": "Get",
+          "slot": 3,
+          "parameter": null
+        },
+        "sourceFingerprint": "2E216C0B4D9E6C1494D904C20FCB745BEB6108617B3097C2E6E163EF1846E0DF",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemqualifierset-get",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
       },
       "com.reserved-null-input.entry.windows-win32-system-com-structuredstorage.istorage.0000000b00000000c000000000000046.enumelements.slot-11.param-1-reserved2.v1": {
         "familyId": "com.reserved-null-input.v1",
@@ -10882,6 +11175,114 @@
         "metadataMatched": true,
         "safeConsumed": true,
         "interfaceDependencies": 2
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.compareto.slot-16.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "CompareTo",
+          "slot": 16,
+          "parameter": null
+        },
+        "sourceFingerprint": "822DC51735C00C7F263938FCB280CF517C0C148419B92860DE3658FF9ABA7D3B",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-compareto",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.delete.slot-6.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "Delete",
+          "slot": 6,
+          "parameter": null
+        },
+        "sourceFingerprint": "DE0668D5AB9DD35D69E00BB711383928D0202FA557513ACABCD3E92941601FA8",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-delete",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.inheritsfrom.slot-18.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "InheritsFrom",
+          "slot": 18,
+          "parameter": null
+        },
+        "sourceFingerprint": "FD83FF4B990339EE1BAF38EC2D9287F0B426797B41512EC4C428475241F825C0",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-inheritsfrom",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.next.slot-9.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "Next",
+          "slot": 9,
+          "parameter": null
+        },
+        "sourceFingerprint": "1FF36C97BD8E7030F008333EA9EF66BC2B5517DB2202457D13D8FE3F02835FBD",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-next",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemclassobject.dc12a681737f11cf884d00aa004b2e24.nextmethod.slot-23.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemClassObject",
+          "iid": "dc12a681-737f-11cf-884d-00aa004b2e24",
+          "method": "NextMethod",
+          "slot": 23,
+          "parameter": null
+        },
+        "sourceFingerprint": "3765A2A6F4874D680C8A51A5228E4D6E802F04639AD2209C5DAB80DE9300FCA5",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-nextmethod",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
+      },
+      "com.semantic-hresult.entry.windows-win32-system-wmi.iwbemqualifierset.dc12a680737f11cf884d00aa004b2e24.next.slot-8.v1": {
+        "familyId": "com.semantic-hresult.v1",
+        "contractKind": "semantic-hresult",
+        "selector": {
+          "namespace": "Windows.Win32.System.Wmi",
+          "interface": "IWbemQualifierSet",
+          "iid": "dc12a680-737f-11cf-884d-00aa004b2e24",
+          "method": "Next",
+          "slot": 8,
+          "parameter": null
+        },
+        "sourceFingerprint": "4E2352BF553DFEFABD1F417004663338583AF076691FC2030DAADD6E9DEC7282",
+        "citation": "https://learn.microsoft.com/windows/win32/api/wbemcli/nf-wbemcli-iwbemqualifierset-next",
+        "registered": true,
+        "metadataMatched": true,
+        "safeConsumed": true,
+        "interfaceDependencies": 1
       },
       "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.read.slot-3.param-0-pv.v1": {
         "familyId": "com.sequential-stream-buffer.v1",
@@ -11665,7 +12066,7 @@
       "raw_metadata_complete": 6103,
       "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 418,
+      "safe_incomplete_raw_metadata_complete": 413,
       "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     },
@@ -11673,7 +12074,7 @@
       "raw_metadata_complete": 6102,
       "raw_manual_contract": 1414,
       "raw_runtime_blocked": 413,
-      "safe_incomplete_raw_metadata_complete": 417,
+      "safe_incomplete_raw_metadata_complete": 412,
       "safe_incomplete_raw_manual_contract": 1414,
       "safe_incomplete_raw_runtime_blocked": 413
     },
@@ -11681,7 +12082,7 @@
       "raw_metadata_complete": 6103,
       "raw_manual_contract": 1437,
       "raw_runtime_blocked": 389,
-      "safe_incomplete_raw_metadata_complete": 418,
+      "safe_incomplete_raw_metadata_complete": 413,
       "safe_incomplete_raw_manual_contract": 1437,
       "safe_incomplete_raw_runtime_blocked": 389
     }

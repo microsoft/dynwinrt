@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createComSupport } from '../dist/com-support-v1.mjs'
-import { DynComClsCtx } from '../dist/com.js'
+import { DynComClsCtx, DynComVariant } from '../dist/com.js'
 
 const require = createRequire(import.meta.url)
 const native = require('../dist/index.js')
@@ -80,6 +80,75 @@ test('timed WMI Next releases owned rows on success, timeout and failure', {
   } finally {
     apartment.dispose()
   }
+})
+
+test('timed WMI rows expose generated property and method outputs only on S_OK', {
+  skip: (!native.createTestWbemEnumerator || !process.env.DYNWINRT_CODEGEN || !process.env.DYNWINRT_WIN32_WINMD)
+    && 'requires test-hooks, codegen and Win32 metadata',
+}, (t) => {
+  const cwd = mkdtempSync(join(process.cwd(), 'target-generated-wmi-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const output = join(cwd, 'generated')
+  execFileSync(process.env.DYNWINRT_CODEGEN, [
+    'generate', '--winmd', process.env.DYNWINRT_WIN32_WINMD,
+    '--class-name', 'Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.System.Wmi.IWbemClassObject',
+    '--import-name', require.resolve('../dist/com.js').replaceAll('\\', '/'),
+    '--output', output,
+  ])
+  const { IEnumWbemClassObject } = require(join(output, 'com'))
+  const apartment = enterComApartment(1)
+  const before = getRuntimeDiagnostics().com.references
+  const owned = []
+  try {
+    const raw = native.createTestWbemEnumerator(0, 2)
+    owned.push(raw)
+    const rows = IEnumWbemClassObject._fromNative(raw)
+    owned.push(rows)
+    const [status, items] = rows.next(-1, 2)
+    owned.push(...items)
+    assert.equal(status, 0)
+    const [row, failing] = items
+    for (const [key, vt, cim, expected] of [
+      ['Caption', 8, 8, 'Windows\0fixture'],
+      ['Count', 3, 3, -42],
+      ['Absent', 1, 8, null],
+    ]) {
+      const [value, type, flavor] = row.get(key, 0)
+      owned.push(value)
+      assert.deepEqual([value.vt, type, flavor], [vt, cim, 32])
+      if (vt === 8) assert.equal(value.toStringValue(), expected)
+      if (vt === 3) assert.equal(value.toNumber(), expected)
+    }
+    assert.throws(() => row.get('Caption\0truncated', 0), /embedded NUL/)
+    row.put('NewCount', 0, null, 3)
+    const count = DynComVariant.i32(-42)
+    owned.push(count)
+    row.put('Count', 0, count, 0)
+    assert.equal(count.toNumber(), -42)
+
+    const [hr, name, value, type, flavor] = row.next(0)
+    owned.push(value)
+    assert.deepEqual([hr, name, value.vt, type, flavor], [0, 'Child', 13, 13, 32])
+    const child = value.toInterface()
+    owned.push(child)
+    assert.equal(child.isNull(), false)
+    const [methodHr, method, input, outputSignature] = row.nextMethod(0)
+    owned.push(input, outputSignature)
+    assert.deepEqual([methodHr, method, input.isNull(), outputSignature.isNull()], [0, 'Run', false, false])
+
+    const active = getRuntimeDiagnostics().com.references
+    assert.deepEqual(row.next(0), [0x40005])
+    assert.deepEqual(row.nextMethod(0), [0x40005])
+    assert.equal(getRuntimeDiagnostics().com.references, active)
+    for (const call of [() => failing.get('Caption', 0), () => failing.next(0), () => failing.nextMethod(0)]) {
+      assert.throws(call, { hresult: 0x80004005 | 0 })
+      assert.equal(getRuntimeDiagnostics().com.references, active)
+    }
+  } finally {
+    for (const value of owned.reverse()) value?.release()
+    apartment.dispose()
+  }
+  assert.equal(getRuntimeDiagnostics().com.references, before)
 })
 
 test('COM support preserves two-argument activation and forwards explicit CLSCTX masks', () => {

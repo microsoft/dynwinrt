@@ -1453,6 +1453,7 @@ fn render_js(
                 emit_restricted_activation_js(&mut out, method, &iface_var)
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
             | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::CallerOutputArray { .. }
@@ -1793,6 +1794,13 @@ fn build_method_sig_js(method: &ProjectedComMethod) -> String {
         ComReturnConvention::Void => parts.push(".returnsVoid()".into()),
         ComReturnConvention::Direct(typ) => parts.push(format!(".returns({})", abi_type_js(typ))),
     }
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        parts.push(format!(".outputsOnSuccess({status})"));
+    }
     if let ProjectedComMethodKind::CanonicalFormatEtc {
         input_param_index,
         output_param_index,
@@ -1849,7 +1857,7 @@ fn wrap_param_arg_js(param: &ProjectedComParam, variable: &str) -> String {
             ComType::NativePodPointer { .. } => {
                 format!("{variable} === null ? DynCom.nullNativeStructPointer() : {wrapped}")
             }
-            ComType::ManagedInterface { .. } => {
+            ComType::ManagedInterface { .. } | ComType::Variant | ComType::PropVariant => {
                 format!("{variable} === null ? DynCom.nullComValue() : {wrapped}")
             }
             ComType::AllocatorPointer
@@ -2266,11 +2274,22 @@ fn emit_method_js_named(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!("    {js_name}({}) {{\n", params.join(", ")));
-    if let ProjectedComMethodKind::FlagRequiredPointers { pairs, mask } = method.kind {
-        for (pointer, flags) in pairs {
+    if let ProjectedComMethodKind::Automation {
+        reserved_zero: Some(index),
+        ..
+    } = method.kind
+    {
+        let flags = &params[index];
+        out.push_str(&format!(
+            "        if ({flags} !== 0) throw new RangeError('{flags} must be zero');\n"
+        ));
+    }
+    if let ProjectedComMethodKind::FlagRequiredPointers { checks, mask } = method.kind {
+        for (pointer, flags, expected) in checks {
             let (value, flags) = (&params[pointer], &params[flags]);
+            let test = expected.map_or_else(|| "!== 0".into(), |bits| format!("=== {bits}"));
             out.push_str(&format!(
-                "        if ({value} == null && ({flags} & {mask}) !== 0) throw new TypeError('{flags} requires {value}');\n"
+                "        if ({value} == null && ({flags} & {mask}) {test}) throw new TypeError('{flags} requires {value}');\n"
             ));
         }
     }
@@ -2953,6 +2972,16 @@ fn emit_invocation_and_results(
                     unwrap_method_result_js(method, result, &format!("_r[{index}]"), self_identity)
                 })
                 .collect::<Vec<_>>();
+            if let ProjectedComMethodKind::Automation {
+                empty_status: Some(status),
+                ..
+            } = method.kind
+            {
+                out.push_str(&format!(
+                    "        if ({} === {status}) return [{status}];\n",
+                    values[0]
+                ));
+            }
             out.push_str(&format!("        return [{}];\n", values.join(", ")));
         }
     }
@@ -3879,6 +3908,7 @@ fn render_dts(
         let (params, ret) = match method.kind {
             ProjectedComMethodKind::RestrictedActivation { .. } => unreachable!("emitted above"),
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
             | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::CallerOutputArray { .. }
@@ -4020,6 +4050,18 @@ fn dts_params(method: &ProjectedComMethod) -> Vec<String> {
 }
 
 fn dts_return_type(method: &ProjectedComMethod) -> String {
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        let outputs = method.results[1..]
+            .iter()
+            .map(|result| method_result_type_dts(method, result))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("[0, {outputs}] | [{status}]");
+    }
     if method.string_buffer.is_some() {
         return if method.results.is_empty() {
             "string".into()

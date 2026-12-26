@@ -1880,7 +1880,7 @@ where
     let mut format_etc_in_slots: Vec<Box<windows::Win32::System::Com::FORMATETC>> = Vec::new();
     let mut stg_medium_in_slots: Vec<crate::com::StgMediumStorage> = Vec::new();
     let mut audio_format_in_ptrs: Vec<*const c_void> = Vec::new();
-    let mut variant_inputs: Vec<&crate::com::VariantValue> = Vec::new();
+    let mut variant_inputs: Vec<Option<&crate::com::VariantValue>> = Vec::new();
     let mut safe_array_inputs: Vec<&crate::com::SafeArrayValue> = Vec::new();
     let mut prop_variant_in_ptrs: Vec<*const c_void> = Vec::new();
     let mut dispatch_params_inputs: Vec<&crate::com::DispatchParamsValue> = Vec::new();
@@ -1979,10 +1979,7 @@ where
             };
             audio_format_in_ptrs.push(pointer);
         } else if p.typ.is_variant() {
-            variant_inputs.push(
-                args.get_variant(p.input_index.expect("VARIANT input index"))
-                    .expect("validated VARIANT input"),
-            );
+            variant_inputs.push(args.get_variant(p.input_index.expect("VARIANT input index")));
         } else if p.typ.is_safe_array() {
             safe_array_inputs.push(
                 args.get_safe_array(p.input_index.expect("SAFEARRAY input index"))
@@ -1991,9 +1988,7 @@ where
         } else if p.typ.is_prop_variant() {
             prop_variant_in_ptrs.push(
                 args.get_prop_variant(p.input_index.expect("PROPVARIANT input index"))
-                    .expect("validated PROPVARIANT input")
-                    .raw()
-                    .cast::<c_void>(),
+                    .map_or(std::ptr::null(), |value| value.raw().cast::<c_void>()),
             );
         } else if p.typ.is_dispatch_params() {
             dispatch_params_inputs.push(
@@ -2035,6 +2030,7 @@ where
     } else {
         let unique_variants = variant_inputs
             .iter()
+            .flatten()
             .map(|value| (value.identity(), *value))
             .collect::<std::collections::BTreeMap<_, _>>();
         _variant_in_guards = unique_variants
@@ -2055,7 +2051,11 @@ where
             .collect::<std::collections::BTreeMap<_, _>>();
         variant_inputs
             .iter()
-            .map(|value| variant_raw_by_identity[&value.identity()].cast::<c_void>())
+            .map(|value| {
+                value.map_or(std::ptr::null(), |v| {
+                    variant_raw_by_identity[&v.identity()].cast::<c_void>()
+                })
+            })
             .collect()
     };
     let mut _safe_array_in_guards = Vec::new();
@@ -2249,7 +2249,7 @@ where
                 let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((None, Some(hr)))
             }
-            MethodReturn::SemanticHResult => {
+            MethodReturn::SemanticHResult | MethodReturn::OutputsOnSuccess { .. } => {
                 mark_dispatched()?;
                 let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((
@@ -2435,6 +2435,27 @@ where
     if let Some(error) = excep_info_error {
         cleanup_failed_outputs(parameters, slots);
         return Err(error);
+    }
+    if let MethodReturn::OutputsOnSuccess { empty_status } = return_kind
+        && let Some(hr) = native_hresult
+        && hr.0 != 0
+    {
+        // No payload is valid. Roll back pointer cells and let owning slots
+        // drop without decoding them. Keep the ABI result vector positional.
+        cleanup_failed_outputs(parameters, slots);
+        if hr.0 != *empty_status {
+            return Err(windows_core::Error::new(
+                HRESULT(0x8000FFFFu32 as i32),
+                format!(
+                    "Unexpected success HRESULT {:#x} for conditional outputs",
+                    hr.0
+                ),
+            ));
+        }
+        let mut values = Vec::with_capacity(out_count + 1);
+        values.push(NativeCallValue::WinRt(WinRTValue::HResult(hr)));
+        values.extend((0..out_count).map(|_| NativeCallValue::WinRt(WinRTValue::Null)));
+        return Ok(DynamicCallOutcome::Values(values));
     }
 
     // Phase 4: Extract results

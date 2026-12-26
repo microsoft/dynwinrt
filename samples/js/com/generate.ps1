@@ -24,7 +24,6 @@ $targets = @(
     "Windows.Win32.UI.Accessibility.IUIAutomationElementArray",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",
-    "Windows.Win32.System.Com.IClientSecurity",
     "Windows.Win32.System.Wmi.IWbemLocator",
     "Windows.Win32.System.Wmi.IWbemServices",
     "Windows.Win32.System.Wmi.IEnumWbemClassObject",

@@ -350,11 +350,11 @@ $uiaWmiClasses = @(
     "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",
-    "Windows.Win32.System.Com.IClientSecurity",
     "Windows.Win32.System.Wmi.IWbemLocator",
     "Windows.Win32.System.Wmi.IWbemServices",
     "Windows.Win32.System.Wmi.IEnumWbemClassObject",
-    "Windows.Win32.System.Wmi.IWbemClassObject"
+    "Windows.Win32.System.Wmi.IWbemClassObject",
+    "Windows.Win32.System.Wmi.IWbemQualifierSet"
 )
 
 if ("com" -in $Lang) {
@@ -396,13 +396,14 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.Graphics.Imaging `
-        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode,IWICPalette" `
+        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode,IWICPalette,IWICMetadataReader,IWICMetadataWriter" `
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
 
     $automationClasses = @(
         "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.StructuredStorage.IPropertyBag",
         "Windows.Win32.System.Ole.IEnumVARIANT",
         "Windows.Win32.System.Wmi.IWbemContext"
     ) + $uiaWmiClasses
@@ -467,6 +468,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.StructuredStorage.IPropertyBag",
         "Windows.Win32.System.Wmi.IWbemContext",
         "Windows.Win32.System.Com.IDataObject",
         "Windows.Win32.System.Com.IMalloc",
@@ -483,6 +485,8 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
         "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
         "Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode",
+        "Windows.Win32.Graphics.Imaging.IWICMetadataReader",
+        "Windows.Win32.Graphics.Imaging.IWICMetadataWriter",
         "Windows.Win32.Media.DirectShow.IMediaSeeking",
         "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
@@ -662,6 +666,7 @@ if ("com" -in $Lang) {
         "sequential-stream-buffer.mjs",
         "data-object.mjs",
         "automation-values.mjs",
+        "metadata-values.mjs",
         "automation-dispatch.mjs",
         "automation-scripting.mjs",
         "uia-wmi.mjs",
@@ -717,6 +722,7 @@ if ("com-py" -in $Lang) {
         "taskbarlist.py",
         "shell_link_persist.py",
         "property_store.py",
+        "metadata_values.py",
         "stream.py",
         "automation_dispatch.py",
         "automation_scripting.py",

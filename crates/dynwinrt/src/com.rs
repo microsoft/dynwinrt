@@ -3621,6 +3621,7 @@ struct CallbackMethodPlan {
     // libffi closures are lowering choices over the same plan.
     parameters: Vec<ComParameterSpec>,
     return_plan: ComReturnPlan,
+    conditional_outputs: bool,
 }
 
 struct PreparedCallback {
@@ -3774,14 +3775,22 @@ impl PreparedCallbackWrites {
 }
 
 impl CallbackMethodPlan {
-    fn new(parameters: Vec<ComParameterSpec>, return_plan: ComReturnPlan) -> Self {
+    fn new(
+        parameters: Vec<ComParameterSpec>,
+        return_plan: ComReturnPlan,
+        conditional_outputs: bool,
+    ) -> Self {
         Self {
             parameters,
             return_plan,
+            conditional_outputs,
         }
     }
 
     fn static_shape(&self) -> Option<StaticCallbackShape> {
+        if self.conditional_outputs {
+            return None;
+        }
         let interface_input = |parameter: &ComParameterSpec| {
             parameter.direction == ComParameterDirection::In
                 && parameter.buffer.is_none()
@@ -3827,6 +3836,9 @@ impl CallbackMethodPlan {
     }
 
     fn libffi_signature(&self) -> Option<crate::native_callback::CallbackSignature> {
+        if self.conditional_outputs {
+            return None;
+        }
         let parameters = self
             .parameters
             .iter()
@@ -6436,6 +6448,7 @@ pub struct MethodSignature {
     return_plan: ComReturnPlan,
     enumerator_next_vtable_index: Option<usize>,
     canonical_format_etc: Option<CanonicalFormatEtcContract>,
+    empty_status: Option<i32>,
     context_effect: Option<borrowed::ContextEffect>,
 }
 
@@ -6453,6 +6466,7 @@ impl MethodSignature {
             return_plan: ComReturnPlan::HResult,
             enumerator_next_vtable_index: None,
             canonical_format_etc: None,
+            empty_status: None,
             context_effect: None,
         }
     }
@@ -6676,6 +6690,13 @@ impl MethodSignature {
         self
     }
 
+    /// Only S_OK publishes outputs; `empty_status` returns the status and
+    /// null ABI slots. Other positive statuses are contract violations.
+    pub fn outputs_on_success(mut self, empty_status: i32) -> Self {
+        self.empty_status = Some(empty_status);
+        self
+    }
+
     pub fn preserve_enumerator_next_hresult(mut self) -> Self {
         self.enumerator_next_vtable_index = Some(3);
         self.return_plan = ComReturnPlan::EnumeratorNextHResult;
@@ -6834,6 +6855,26 @@ impl MethodSignature {
         validate_automation_contracts(&self.parameters, &self.return_plan)?;
         validate_in_out_ownership(&self.parameters)?;
         validate_buffer_contracts(&self.parameters)?;
+        if let Some(status) = self.empty_status
+            && (status <= 0
+                || !matches!(self.return_plan, ComReturnPlan::SemanticHResult)
+                || self.canonical_format_etc.is_some()
+                || !self
+                    .parameters
+                    .iter()
+                    .any(|p| p.direction == ComParameterDirection::Out)
+                || self.parameters.iter().any(|p| {
+                    !matches!(
+                        p.direction,
+                        ComParameterDirection::In | ComParameterDirection::Out
+                    ) || p.buffer.is_some()
+                        || p.typ.abi.is_excep_info()
+                }))
+        {
+            return Err(invalid_argument(
+                "conditional outputs require a positive empty status, a semantic HRESULT and plain In/Out parameters",
+            ));
+        }
         if let Some(contract) = self.canonical_format_etc {
             let valid = contract.input_param_index == 0
                 && contract.output_param_index == 1
@@ -6872,8 +6913,11 @@ impl MethodSignature {
                 "EnumeratorNext buffers require the enumerator HRESULT return convention",
             ));
         }
-        let callback_plan =
-            CallbackMethodPlan::new(self.parameters.clone(), self.return_plan.clone());
+        let callback_plan = CallbackMethodPlan::new(
+            self.parameters.clone(),
+            self.return_plan.clone(),
+            self.empty_status.is_some(),
+        );
         let native_parameters = self
             .parameters
             .iter()
@@ -6902,7 +6946,10 @@ impl MethodSignature {
             .collect();
         let native_return = match &self.return_plan {
             ComReturnPlan::HResult => MethodReturn::HResult,
-            ComReturnPlan::SemanticHResult => MethodReturn::SemanticHResult,
+            ComReturnPlan::SemanticHResult => match self.empty_status {
+                Some(empty_status) => MethodReturn::OutputsOnSuccess { empty_status },
+                None => MethodReturn::SemanticHResult,
+            },
             ComReturnPlan::EnumeratorNextHResult => MethodReturn::PreservedHResult,
             ComReturnPlan::DispatchInvokeHResult(plan) => MethodReturn::CapturedHResult(*plan),
             ComReturnPlan::Void => MethodReturn::Void,
@@ -8915,6 +8962,30 @@ pub fn enter_com_apartment(apartment_type: ApartmentType) -> result::Result<ComA
             windows_core::Error::from_hresult(hr),
         ))
     }
+}
+
+/// Set WinNT call authentication and caller impersonation on this proxy only.
+/// The caller must select a trusted server and pass the actual interface proxy,
+/// not its canonical IUnknown.
+pub fn set_proxy_impersonation(proxy: &IUnknown) -> result::Result<()> {
+    use windows::Win32::System::Com::{
+        CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const RPC_C_AUTHZ_NONE: u32 = 0;
+    unsafe {
+        CoSetProxyBlanket(
+            proxy,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+    }
+    .map_err(result::Error::WindowsError)
 }
 
 pub fn co_create_instance(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {

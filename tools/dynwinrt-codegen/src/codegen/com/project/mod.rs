@@ -714,9 +714,17 @@ fn project_method(
     let context = || method.name().to_string();
     let dynamic_iid = method.dynamic_iid_contract();
     let mut kind = match method.special_contract() {
-        Some(ComMethodSpecialContract::FlagRequiredPointers { pairs, mask }) => {
+        Some(ComMethodSpecialContract::Automation {
+            reserved_zero,
+            empty_status,
+        }) => ProjectedComMethodKind::Automation {
+            reserved_zero: reserved_zero.map(|index| index.index()),
+            empty_status,
+        },
+        Some(ComMethodSpecialContract::FlagRequiredPointers { checks, mask }) => {
             ProjectedComMethodKind::FlagRequiredPointers {
-                pairs: pairs.map(|(pointer, flags)| (pointer.index(), flags.index())),
+                checks: checks
+                    .map(|(pointer, flags, expected)| (pointer.index(), flags.index(), expected)),
                 mask,
             }
         }
@@ -1309,7 +1317,11 @@ fn project_method(
                 | ComType::Bstr
                 | ComType::ManagedInterface { .. }
                 | ComType::SafeArray { .. }
-        ) || (direction == ComParamDirection::In && matches!(typ, ComType::AudioFormat))
+        ) || (direction == ComParamDirection::In
+            && matches!(
+                typ,
+                ComType::AudioFormat | ComType::Variant | ComType::PropVariant
+            ))
             || (direction == ComParamDirection::InputBuffer
                 && matches!(
                     typ,
