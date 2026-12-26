@@ -790,7 +790,7 @@ pub(super) fn render_interface_pyi(
             ProjectedComMethodKind::Normal
             | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
-            | ProjectedComMethodKind::OwningCallerOutput { .. }
+            | ProjectedComMethodKind::CallerOutputArray { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
@@ -849,8 +849,11 @@ pub(super) fn render_interface_pyi(
                     "DynComVariant | None",
                 );
             }
-            ProjectedComMethodKind::EnumeratorNext { .. } => {
-                let params = vec!["count: SupportsIndex".into()];
+            ProjectedComMethodKind::EnumeratorNext { timed, .. } => {
+                let mut params = vec!["count: SupportsIndex".into()];
+                if *timed {
+                    params.insert(0, "timeout: SupportsIndex".into());
+                }
                 let ret = pyi_return_type(method);
                 emit_method_stub(&mut methods_body, &py_method.py_name, &params, &ret);
             }
@@ -1313,7 +1316,7 @@ fn pyi_params(method: &ProjectedComMethod) -> Vec<String> {
                 | ProjectedComMethodKind::SynthesizedGetForWindow { .. }
                 | ProjectedComMethodKind::DispatchInvoke { .. }
                 | ProjectedComMethodKind::EnumeratorNext { .. }
-                | ProjectedComMethodKind::OwningCallerOutput { .. }
+                | ProjectedComMethodKind::CallerOutputArray { .. }
                 | ProjectedComMethodKind::FlagSelectedString { .. }
                 | ProjectedComMethodKind::ConditionalInterfaceOutput { .. }
                 | ProjectedComMethodKind::BorrowedStgMediumInput { .. }

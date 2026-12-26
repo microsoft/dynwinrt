@@ -8,10 +8,10 @@ import * as runtime from '../../../../bindings/js/dist/com-unsafe.js';
 import { connectLocal, firstRow, interfaceOutput, own } from '../../../../samples/js/com/com-helpers.mjs';
 import {
   CLSID_WbemContext, CLSID_WbemLocator, IUIAutomationCondition, IUIAutomationElement,
-  IWbemContext, IWbemServices, TreeScope, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
+  IEnumWbemClassObject, IWbemContext, IWbemServices, TreeScope, WbemLocator, WBEM_GENERIC_FLAG_TYPE as Flags,
 } from '../../e2e_generated/com/automation/com/index.mjs';
 import {
-  IClientSecurityUnsafe, IEnumWbemClassObjectUnsafe, IUIAutomationUnsafe, IWbemClassObjectUnsafe,
+  IClientSecurityUnsafe, IUIAutomationUnsafe,
 } from '../../e2e_generated/com/automation/com/unsafe/index.mjs';
 
 function inspectDesktop() {
@@ -49,8 +49,9 @@ function queryOperatingSystem() {
   const flags = Flags.WBEM_FLAG_FORWARD_ONLY | Flags.WBEM_FLAG_RETURN_IMMEDIATELY;
   const query = 'SELECT Caption, BuildNumber FROM Win32_OperatingSystem';
   const result = own(scope, services.execQuery('WQL', query, flags, context));
-  using rows = IEnumWbemClassObjectUnsafe.from(result);
-  const text = firstRow(runtime, rows, IWbemClassObjectUnsafe);
+  using rows = projectAs(result, IEnumWbemClassObject);
+  const text = firstRow(runtime, rows);
+  assert.deepEqual(rows.next(5000, 2), [1, []]);
   assert.match(text, /instance of Win32_OperatingSystem/i);
   assert.match(text, /Caption\s*=\s*"[^"]+"/i);
   assert.match(text, /BuildNumber\s*=\s*"\d+"/i);

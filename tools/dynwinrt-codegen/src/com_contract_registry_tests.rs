@@ -169,7 +169,7 @@ fn all_migrated_records_match_pinned_metadata_and_keep_exact_provenance() {
         }
         matched += 1;
     }
-    assert_eq!(matched, 335);
+    assert_eq!(matched, 337);
 }
 
 #[test]

@@ -65,18 +65,15 @@ def connect_local(locator, services_type, security_type):
         return services_type.from_value(value)
 
 
-def first_row(rows, row_type):
-    # Next writes up to uCount owned pointers and a separate ULONG count.
-    with (
-        DynComRawMemory.allocate(4, 4) as count,
-        interface_output(lambda slot: rows.next(5000, 1, slot, count), row_type.IID) as row,
-    ):
-        if count.read_u32(0) != 1 or row.is_null():
-            raise RuntimeError("WMI did not return one row within five seconds")
+def first_row(rows):
+    status, items = rows.next(5000, 1)
+    if not items:
+        raise RuntimeError(f"WMI returned no row (HRESULT {status})")
+    with items[0] as row:
         # IWbemClassObject::GetObjectText (slot 13) returns a BSTR.
         # Let the ABI layer copy and free it rather than reading raw bytes.
-        interface = DynComInterface.register_iunknown("IWbemClassObject", row_type.IID)
+        interface = DynComInterface.register_iunknown("IWbemClassObject", row.IID)
         signature = DynComMethodSig().add_in(DynComType.i32()).add_out(DynComType.bstr())
         interface.add_method_at(13, "GetObjectText", signature)
-        with DynComValue.from_i32(0) as flags, interface.method(13).invoke(row, [flags]) as text:
+        with DynComValue.from_i32(0) as flags, interface.method(13).invoke(row._obj, [flags]) as text:
             return text.to_bstr()

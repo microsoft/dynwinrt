@@ -789,6 +789,11 @@ pub struct GeneratedUnsafeComStats {
 }
 
 #[napi]
+pub fn create_test_wbem_enumerator(status: i32, fetched: u32) -> napi::Result<DynWinRTValue> {
+  crate::com::apartment_bound_com_object(dynwinrt::com::wbem_fixture::create(status, fetched).0)
+}
+
+#[napi]
 pub fn create_generated_iwbem_services_fake() -> napi::Result<DynWinRTValue> {
   QUERY_INTERFACE_CALLS.store(0, Ordering::SeqCst);
   ADD_REF_CALLS.store(0, Ordering::SeqCst);
