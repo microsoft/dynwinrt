@@ -9,10 +9,14 @@
 import { DynCom, DynComMethodSig, WinGuid } from '../../../../bindings/js/dist/com-unsafe.js';
 import { IDataTransferManagerInterop } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/IDataTransferManagerInterop.js';
 import { acquireHwndBigInt } from './hwnd.mjs';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterRoApartment } from '../../../../bindings/js/dist/winrt.js';
+
+using diagnostics = watchDiagnostics('com');
+using apartment = enterRoApartment(1);
 
 function fail(msg) {
-    console.error(`[e2e] FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(`[e2e] FAIL: ${msg}`);
 }
 
 console.log('[e2e] step 1: acquiring a process-owned HWND via napi createTestHwnd()');
@@ -27,7 +31,8 @@ if (hwndBig === 0n) fail('acquireHwndBigInt returned NULL');
 console.log('[e2e] step 2: IDataTransferManagerInterop.getForWindow(hwnd)');
 let dtm;
 try {
-    dtm = IDataTransferManagerInterop.create().getForWindow(hwndBig);
+    using interop = IDataTransferManagerInterop.create();
+    dtm = interop.getForWindow(hwndBig);
 } catch (e) {
     fail(`getForWindow threw: ${e && e.message ? e.message : e}`);
 }
@@ -54,5 +59,5 @@ console.log(`[e2e]   runtimeClassName = ${JSON.stringify(name)}`);
 const expected = 'Windows.ApplicationModel.DataTransfer.DataTransferManager';
 if (name !== expected) fail(`expected runtimeClassName='${expected}', got '${name}'`);
 
+dtm.release();
 console.log('PASS');
-process.exit(0);

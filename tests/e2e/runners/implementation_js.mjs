@@ -14,6 +14,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { watchDiagnostics } from './runtime_diagnostics.cjs';
 
 const require = createRequire(import.meta.url);
 const filename = fileURLToPath(import.meta.url);
@@ -771,20 +772,17 @@ function options() {
 
 function runOne(id, args) {
     const started = performance.now();
-    const owners = [];
     let error = null;
     try {
         const runtime = require(args.runtime);
         assert.equal(typeof runtime.DynWinRtImplementation, 'function', 'Build the JS runtime with WinRT implementation support');
-        runtime.roInitialize(1);
+        using diagnostics = watchDiagnostics('winrt', { runtime });
+        using apartment = runtime.enterRoApartment(1);
+        using owners = new DisposableStack();
         const g = require(path.join(args.generated, 'index.js'));
-        cases[id]({ g, runtime, own(value) { owners.push(value); return value; } });
+        cases[id]({ g, runtime, own: value => owners.use(value) });
     } catch (caught) {
         error = caught.stack ?? String(caught);
-    } finally {
-        for (const owner of owners.reverse()) {
-            try { owner.dispose(); } catch (caught) { error ??= caught.stack ?? String(caught); }
-        }
     }
     return { id, pass: error === null, error, duration_ms: Math.round(performance.now() - started) };
 }

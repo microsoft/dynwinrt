@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,6 +23,8 @@ import {
   createFileW,
   readDirectoryChangesWAsync,
 } from "../../e2e_generated/win32/win32/windows/win32/storage/file-system/Apis.js";
+
+using diagnostics = watchDiagnostics("win32");
 
 function owned(call) {
   assert(call.result, `Expected a managed handle, LastError=${call.lastError}`);

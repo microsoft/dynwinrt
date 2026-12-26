@@ -9,10 +9,14 @@
 import { TaskbarList } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/TaskbarList.js';
 import { TBPFLAG } from '../../e2e_generated/com/shell/com/windows/win32/ui/shell/TBPFLAG.js';
 import { acquireHwndBigInt } from './hwnd.mjs';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterRoApartment } from '../../../../bindings/js/dist/winrt.js';
+
+using diagnostics = watchDiagnostics('com');
+using apartment = enterRoApartment(1);
 
 function fail(msg) {
-    console.error(`[e2e] FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(`[e2e] FAIL: ${msg}`);
 }
 
 console.log('[e2e] step 1: acquiring a process-owned HWND');
@@ -48,4 +52,3 @@ try {
 
 taskbar.release();
 console.log('PASS');
-process.exit(0);

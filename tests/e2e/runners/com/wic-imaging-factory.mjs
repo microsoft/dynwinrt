@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterComApartment } from '../../../../bindings/js/dist/com.js';
 import { DynCom } from '../../../../bindings/js/dist/com-unsafe.js';
 import {
   IID_IWICImagingFactory,
@@ -10,7 +12,8 @@ import {
 
 const CLSID_WIC_IMAGING_FACTORY = 'cacaf262-9370-4615-a13b-9f5539da4c0a';
 
-DynCom.initialize(1);
+using diagnostics = watchDiagnostics('com', { includeComValues: true });
+using apartment = enterComApartment(1);
 
 const factory = IWICImagingFactory._fromNative(
   DynCom.coCreateInstance(CLSID_WIC_IMAGING_FACTORY, IID_IWICImagingFactory),

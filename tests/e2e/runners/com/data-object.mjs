@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,7 @@ function checkDisconnected(data, format, medium) {
   assert.throws(() => data.getData(format), notRunning);
 }
 
+using diagnostics = watchDiagnostics('com');
 using apartment = enterComApartment(0);
 using data = projectOwned(DynCom.coCreateInstance(CLSID_STD_OLE_LINK, IDataObject.IID), IDataObject);
 using factory = projectOwned(

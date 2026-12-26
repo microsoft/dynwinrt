@@ -184,3 +184,11 @@ The Classic COM and flat Win32 suites require `DYNWINRT_WIN32_WINMD` or an
 installed `Microsoft.Windows.SDK.Win32Metadata` package. The Win32 suite uses
 the runners in `tests\e2e\runners\win32` to exercise Registry buffers, resource
 cleanup, native structures, IOCP, subsystem loading, and package isolation.
+
+Use the current workspace bindings with `-SkipBuild`. The runners compare
+read-only runtime diagnostics before and after teardown. Flat Win32 checks
+all its counters. Classic COM checks all owner counts, including `values`
+only where no inline scalar temporaries depend on V8 finalization. WinRT checks
+active projected scopes, memory buffer pins, pending async waits, and native
+delegates, not temporary values whose lifetime depends on garbage collection.
+Failures show the counter, baseline, final count, and signed delta.

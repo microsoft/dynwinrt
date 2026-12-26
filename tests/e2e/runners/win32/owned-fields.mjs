@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { spawnSync } from "node:child_process";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -32,6 +33,7 @@ if (!stage) {
   }
   console.log("PASS owned fields: actual CreateProcessW delivery failures leave no handles");
 } else {
+  using diagnostics = watchDiagnostics("win32");
   assert.equal(typeof global.gc, "function");
   const counter = DynWin32Function.bind({
     dll: "kernel32.dll",

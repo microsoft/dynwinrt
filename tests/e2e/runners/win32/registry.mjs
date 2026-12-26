@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import {
   HKEY_LOCAL_MACHINE as PROJECTED_HKEY_LOCAL_MACHINE,
   HKEY_PERFORMANCE_DATA as PROJECTED_HKEY_PERFORMANCE_DATA,
@@ -22,6 +23,7 @@ import {
   DynWin32Resource,
 } from "../../../../bindings/js/dist/win32-unsafe.js";
 
+using diagnostics = watchDiagnostics("win32");
 assert.equal(PROJECTED_HKEY_LOCAL_MACHINE, -2147483646n);
 assert.equal(PROJECTED_HKEY_PERFORMANCE_DATA, -2147483644n);
 

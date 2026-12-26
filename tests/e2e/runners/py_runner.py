@@ -23,6 +23,8 @@ import sys
 import os
 import threading
 
+from runtime_diagnostics import watch_diagnostics
+
 
 _WINRT_UINT_SUFFIXES = {'int8', 'int16', 'int32', 'int64'}
 _RELEASED_REASON = (
@@ -4869,9 +4871,7 @@ def main():
         gen_pkg = json.load(stamp)["layout"]["import_name"]
     sys.path.insert(0, gen_parent)
 
-    # Init WinRT
     import dynwinrt as dw
-    dw.ro_initialize(1)
 
     # Load specs
     with open(args.specs) as f:
@@ -4889,7 +4889,8 @@ def main():
             all_results.append(await run_spec(spec, args.generated, gen_pkg))
         return all_results
 
-    results = asyncio.run(run_all_specs())
+    with watch_diagnostics("winrt", dw.get_runtime_diagnostics), dw.RoApartment(1):
+        results = asyncio.run(run_all_specs())
 
     for r in results:
         if r['pass']:
