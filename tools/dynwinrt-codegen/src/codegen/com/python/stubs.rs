@@ -788,6 +788,7 @@ pub(super) fn render_interface_pyi(
                 ));
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
             | ProjectedComMethodKind::OwningCallerOutput { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
@@ -1305,6 +1306,7 @@ fn pyi_params(method: &ProjectedComMethod) -> Vec<String> {
                     "_GuidLike".into()
                 }
                 ProjectedComMethodKind::Normal
+                | ProjectedComMethodKind::FlagRequiredPointers { .. }
                 | ProjectedComMethodKind::RestrictedActivation { .. }
                 | ProjectedComMethodKind::FixedCapacityBytes { .. }
                 | ProjectedComMethodKind::CallerSuppliedDynamicIid { .. }

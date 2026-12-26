@@ -467,6 +467,10 @@ pub(super) fn group_js_overloads(
                 let mut seen: Vec<DispatchShape> = Vec::new();
                 bucket.iter().all(|&index| {
                     let (_, param) = input_params_of(&js_methods[index].semantic)[key_index];
+                    // A nullable slot or GUID object has no single typeof discriminator.
+                    if param.is_plain_in_out() && (param.nullable || param.typ == ComType::Guid) {
+                        return false;
+                    }
                     match dispatch_shape(&param.typ) {
                         Some(shape) if !seen.contains(&shape) => {
                             seen.push(shape);
@@ -597,6 +601,18 @@ mod tests {
                     .unwrap()
                     .contains("ambiguous unsuffixed method is not exposed")
             );
+        }
+    }
+
+    #[test]
+    fn in_out_unions_are_not_single_shape_overload_keys() {
+        for (typ, nullable) in [(ComType::Guid, false), (ComType::Win32Bool, true)] {
+            let mut update = overload_method("Pick", 3, vec![typ]);
+            update.params[0].direction = ComParamDirection::InOut;
+            update.params[0].nullable = nullable;
+            let other = overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::I32)]);
+            let methods = group_js_overloads(vec![update, other], "IExample").unwrap();
+            assert_eq!(methods[0].js_name, "pickAtSlot3");
         }
     }
 

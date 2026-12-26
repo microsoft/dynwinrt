@@ -118,6 +118,7 @@ pub(crate) struct ParameterDirectionSemantics {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum OutputDirection {
     Out,
+    InOut,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -404,9 +405,13 @@ impl FamilySemantics for ParameterDirectionSemantics {
 
     fn validate(&self, entry: &ParameterDirectionContract) -> Result<(), String> {
         let parameter = &entry.selector.parameters[self.parameter_index];
-        if self.direction != OutputDirection::Out
-            || parameter.direction != "inout"
+        if parameter.direction != "inout"
             || parameter.pointer_depth == 0
+            || (self.direction == OutputDirection::InOut
+                && (parameter.native_type != "System.Guid"
+                    || parameter.pointer_depth != 1
+                    || parameter.const_attribute
+                    || parameter.constness != "mutable"))
         {
             return Err(unsupported(entry));
         }

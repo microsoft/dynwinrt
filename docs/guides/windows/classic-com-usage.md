@@ -976,6 +976,29 @@ clean-regeneration version gates in [section 4.2](#42-generate-files) (JS
 manifest **8**, Python manifest **2**, support schema **14**) apply when
 upgrading older output.
 
+### 5.9 Mutable scalar and GUID pointers
+
+Pass the initial value of an `[in, out]` scalar or GUID, not a pointer. The
+generated method returns the updated value in output order. For example,
+`frame.setPixelFormat(format)` returns a `WinGuid` and
+`frame.set_pixel_format(format)` returns a `WinGUID`. Both accept a GUID
+string or the corresponding GUID object. Use the returned format because
+the encoder may negotiate a different one.
+
+Nullable slots still take an argument. For `IMediaSeeking::SetPositions`,
+`seeking.setPositions(null, 0, 42n, 1)` in JS or
+`seeking.set_positions(None, 0, 42, 1)` in Python passes a native `NULL` for
+the current position. The result is `[status, null, stop]` in JS or
+`(status, None, stop)` in Python. The first value preserves the success
+HRESULT, including `S_FALSE` (1) for no position change. The time slots
+contain their input values unless the callee updates them. JS also accepts
+explicit `undefined`. Zero is a real value with writable storage. Positioning
+or requesting `AM_SEEKING_ReturnTime` requires a non-null slot for that time.
+
+`isUsingTimeFormat` and `isFormatSupported` return `S_OK` (0) for yes and
+`S_FALSE` (1) for no; compare explicitly rather than testing truthiness.
+`checkCapabilities` returns the status followed by the updated capability mask.
+
 ## 6. JavaScript projections of common native types
 
 | Native semantics                  | JavaScript/TypeScript                                                 |
@@ -1483,7 +1506,8 @@ Available builders:
 | `addIn(type)`                           | `[in]`                                                          |
 | `addOut(type)`                          | Required `[out]`                                                |
 | `addOptionalOut(type)`                  | Nullable `[out]`                                                |
-| `addInOut(type)`                        | `[in, out]` replacement                                         |
+| `addInOut(type)`                        | Required `[in, out]` storage                                    |
+| `addNullableInOut(type)`                | Nullable scalar, GUID, or validated native POD pointer storage   |
 | `returns(type)`                         | Direct native return value                                      |
 | `returnsVoid()`                         | Native `void` return                                            |
 | `preserveHresult()`                     | Preserves a successful HRESULT as a semantic result             |

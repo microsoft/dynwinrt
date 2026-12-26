@@ -36,16 +36,13 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         .arg(&winmd)
         .args([
             "--class-name",
-            "Windows.Win32.System.Ole.IDropTarget",
+            "Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode,Windows.Win32.Media.DirectShow.IMediaSeeking",
             "--output",
         ])
         .arg(tmp.path())
         .status()
-        .expect("spawn IDropTarget codegen");
-    assert!(
-        status.success(),
-        "IDropTarget sink codegen failed: {status:?}"
-    );
+        .expect("spawn COM sink and InOut codegen");
+    assert!(status.success(), "COM codegen failed: {status:?}");
 
     let com_dir = tmp.path().join("com");
     fs::write(
@@ -58,6 +55,8 @@ import {
           FDE_OVERWRITE_RESPONSE,
           FDE_SHAREVIOLATION_RESPONSE,
           IFileDialogEvents,
+          IMediaSeeking,
+          IWICBitmapFrameEncode,
           MODIFIERKEYS_FLAGS,
 } from "./index.js";
 import type { IFileDialogEventsImplementation } from "./windows/win32/ui/shell/IFileDialogEvents.js";
@@ -67,6 +66,22 @@ import {
   type IDropTargetImplementation,
   type POINTL,
 } from "./windows/win32/system/ole/IDropTarget.js";
+
+declare const frame: IWICBitmapFrameEncode;
+declare const seeking: IMediaSeeking;
+const format: typeof IWICBitmapFrameEncode.IID = frame.setPixelFormat("6fddc324-4e03-4bfe-b185-3d77768dc90f");
+frame.setPixelFormat(format);
+const supported: number = seeking.isFormatSupported(format.toString());
+const active: number = seeking.isUsingTimeFormat(format.toString());
+const capabilities: [number, number] = seeking.checkCapabilities(1);
+// @ts-expect-error a required mutable GUID pointer cannot be null
+frame.setPixelFormat(null);
+const positions: [number, bigint | null, bigint | null] = seeking.setPositions(null, 0, undefined, 0);
+seeking.setPositions(0n, 1, positions[2], 0);
+// @ts-expect-error nullable positions do not remove arguments
+seeking.setPositions(null, 0, 0);
+// @ts-expect-error a skipped position is returned as null
+const current: bigint = seeking.setPositions(null, 0, 42n, 1)[1];
 
 new TaskbarList().release();
 new TaskbarList(4).release();

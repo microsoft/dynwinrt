@@ -5,25 +5,35 @@
 
 from __future__ import annotations
 
+import ctypes
+
 from _helpers import setup_generated_imports
 
 CLSID_WIC_IMAGING_FACTORY = "cacaf262-9370-4615-a13b-9f5539da4c0a"
 GUID_WIC_PIXEL_FORMAT_32BPP_BGRA = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
+GUID_CONTAINER_FORMAT_PNG = "1b7cfaf4-713f-473c-bbcd-6137425faeaf"
+GUID_VENDOR_MICROSOFT = "f0e749ca-edef-4589-a73a-ee0e626a2a2b"
+IID_IPROPERTYBAG2 = "22f55882-280b-11d0-a8a9-00a0c90c2004"
 
 
 def main() -> None:
     setup_generated_imports()
 
+    from dynwinrt import WinGUID, get_runtime_diagnostics
     from dynwinrt.com import (
         COINIT_APARTMENTTHREADED,
         ComApartment,
         DynComBitmapCopy,
         project_as,
     )
-    from dynwinrt.com.abi import co_create_instance
-    from com import IWICBitmap, IWICImagingFactory, WICBitmapCreateCacheOption
+    from dynwinrt.com.abi import (
+        DynComInterface, DynComMethodSig, DynComType, DynComValue, co_create_instance,
+    )
+    from com import IWICBitmap, IWICBitmapFrameEncode, IWICImagingFactory, IWICStream, WICBitmapCreateCacheOption
+    from com.unsafe import IWICBitmapEncoderUnsafe
 
     with ComApartment(COINIT_APARTMENTTHREADED):
+        before = get_runtime_diagnostics().com
         raw_factory = co_create_instance(
             CLSID_WIC_IMAGING_FACTORY,
             IWICImagingFactory.IID,
@@ -31,8 +41,47 @@ def main() -> None:
         with IWICImagingFactory.from_value(raw_factory) as factory:
             raw_factory.release()
 
-            with factory.create_stream() as wic_stream:
+            # Keep the writable backing bytes alive until the stream and encoder are released.
+            png = ctypes.create_string_buffer(4096)
+            with (
+                factory.create_stream() as wic_stream,
+                factory.create_encoder(GUID_CONTAINER_FORMAT_PNG, GUID_VENDOR_MICROSOFT) as raw_encoder,
+                IWICBitmapEncoderUnsafe.from_value(raw_encoder) as encoder,
+            ):
                 assert not wic_stream.is_null()
+                stream = DynComInterface.register_iunknown("IWICStream", IWICStream.IID)
+                init = DynComMethodSig().add_in(DynComType.data_pointer()).add_in(DynComType.u32())
+                stream.add_method_at(16, "InitializeFromMemory", init).method(16).invoke(
+                    wic_stream,
+                    [DynComValue.from_data_pointer(ctypes.addressof(png)), DynComValue.from_u32(len(png))],
+                )
+                encoder.initialize(wic_stream, 2)  # WICBitmapEncoderNoCache
+                # Request the default bag with an initially NULL IPropertyBag2* slot.
+                abi = DynComInterface.register_iunknown("IWICBitmapEncoder", IWICBitmapEncoderUnsafe.IID)
+                create = (
+                    DynComMethodSig()
+                    .add_out(DynComType.interface_type(IWICBitmapFrameEncode.IID))
+                    .add_out(DynComType.interface_type(IID_IPROPERTYBAG2))
+                )
+                create_frame = abi.add_method_at(10, "CreateNewFrame", create).method(10)
+                raw_frame, options = create_frame.invoke_all(raw_encoder)
+                with raw_frame, options, project_as(raw_frame, IWICBitmapFrameEncode) as frame:
+                    frame.initialize(options)
+                    frame.set_size(1, 1)
+                    try:
+                        frame.set_pixel_format(None)
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        raise AssertionError("A required GUID pointer accepted None")
+                    fmt = frame.set_pixel_format(WinGUID.parse(GUID_WIC_PIXEL_FORMAT_32BPP_BGRA))
+                    assert isinstance(fmt, WinGUID)
+                    assert fmt.to_string().lower() == GUID_WIC_PIXEL_FORMAT_32BPP_BGRA
+                    frame.write_pixels(1, 4, b"\x00\x00\xff\xff")
+                    frame.commit()
+                    encoder.commit()
+            assert png.raw.startswith(b"\x89PNG\r\n\x1a\n")
+            assert 0 < png.raw.index(b"IDAT") < png.raw.index(b"IEND")
 
             # Create an in-memory 4x2 BGRA bitmap with known pixel bytes and query it.
             width, height = 4, 2
@@ -86,6 +135,8 @@ def main() -> None:
             ) as raw_empty:
                 with project_as(raw_empty, IWICBitmap) as empty_bmp:
                     assert empty_bmp.get_size() == (16, 8)
+
+        assert get_runtime_diagnostics().com == before
 
     print("wic-imaging-factory ok")
 

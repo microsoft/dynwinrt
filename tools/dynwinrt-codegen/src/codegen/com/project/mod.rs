@@ -323,7 +323,8 @@ fn project_sink_plan(
                             || !callback_output_type_supported(&param.typ)
                     }
                     ComParamDirection::InOut => {
-                        !param.surface_input
+                        param.nullable
+                            || !param.surface_input
                             || !param.surface_result
                             || !callback_input_type_supported(&param.typ)
                             || !callback_inout_type_supported(&param.typ)
@@ -606,6 +607,7 @@ fn diagnostic_compatibility(
         || semantic_error.contains("STATSTG")
         || semantic_error.contains("IDispatch::Invoke")
         || semantic_error.contains("optional COM outputs")
+        || semantic_error.contains("counted character input")
         || semantic_error.contains("nested interface")
         || semantic_error.contains("nested string/interface")
         || semantic_error.contains("exact contract evidence")
@@ -712,6 +714,12 @@ fn project_method(
     let context = || method.name().to_string();
     let dynamic_iid = method.dynamic_iid_contract();
     let mut kind = match method.special_contract() {
+        Some(ComMethodSpecialContract::FlagRequiredPointers { pairs, mask }) => {
+            ProjectedComMethodKind::FlagRequiredPointers {
+                pairs: pairs.map(|(pointer, flags)| (pointer.index(), flags.index())),
+                mask,
+            }
+        }
         Some(ComMethodSpecialContract::RestrictedActivation {
             iid_param,
             context_param,
@@ -1275,6 +1283,9 @@ fn project_method(
     }
 
     fn supports_nullable_projection(typ: &ComType, direction: ComParamDirection) -> bool {
+        if direction == ComParamDirection::InOut {
+            return typ.is_plain_in_out() || matches!(typ, ComType::NativePodPointer { .. });
+        }
         matches!(
             typ,
             ComType::RawPointer
@@ -1608,18 +1619,46 @@ fn project_param_type(
 ) -> Result<ComType, String> {
     match param.direction() {
         Direction::In => project_input_type(semantic, param.abi_type()),
-        Direction::InOut if param.nullability() == Nullability::Nullable => {
-            let typ = project_input_type(semantic, param.abi_type())?;
-            if matches!(typ, ComType::NativePodPointer { .. }) {
-                Ok(typ)
-            } else {
-                Err(format!(
-                    "nullable [in, out] parameter `{}` requires a native POD pointer contract",
-                    param.name()
-                ))
+        Direction::InOut => {
+            let nullable = param.nullability() == Nullability::Nullable;
+            let abi = semantic
+                .type_definition(param.abi_type())
+                .map_err(|error| error.to_string())?
+                .abi();
+            // Nullable PODs retain the existing caller-owned pointer contract.
+            if nullable
+                && let ComAbiType::Pointer { pointee, .. } = abi
+                && matches!(
+                    semantic
+                        .type_definition(*pointee)
+                        .map_err(|error| error.to_string())?
+                        .abi(),
+                    ComAbiType::NativeStruct(_)
+                )
+            {
+                return project_input_type(semantic, param.abi_type());
             }
+            let typ = project_output_type(semantic, param.abi_type())?;
+            if (typ == ComType::Guid || nullable)
+                && !matches!(
+                    abi,
+                    ComAbiType::Pointer { depth, constness: Constness::Mutable, .. } if depth.get() == 1
+                )
+            {
+                return Err(format!(
+                    "[in, out] parameter `{}` requires a mutable single pointer",
+                    param.name()
+                ));
+            }
+            if nullable && !typ.is_plain_in_out() {
+                return Err(format!(
+                    "unsupported nullable [in, out] parameter `{}`",
+                    param.name()
+                ));
+            }
+            Ok(typ)
         }
-        Direction::Out | Direction::InOut => project_output_type(semantic, param.abi_type()),
+        Direction::Out => project_output_type(semantic, param.abi_type()),
     }
 }
 
@@ -1636,9 +1675,7 @@ fn project_input_type(
             let pointee_definition = semantic
                 .type_definition(*pointee)
                 .map_err(|error| error.to_string())?;
-            if matches!(pointee_definition.abi(), ComAbiType::ComInterface { .. }) {
-                project_value_type(semantic, *pointee)
-            } else if matches!(pointee_definition.abi(), ComAbiType::Guid) {
+            if matches!(pointee_definition.abi(), ComAbiType::Guid) {
                 Ok(ComType::GuidPointer)
             } else if matches!(pointee_definition.abi(), ComAbiType::NativeStruct(_)) {
                 let ComType::NativePod { layout } = project_value_type(semantic, *pointee)? else {
@@ -3157,7 +3194,11 @@ fn project_string_buffer(
             continue;
         };
         if param.direction() == Direction::In {
-            continue;
+            return Err(format!(
+                "{}: counted character input `{}` requires a bound on the backing storage",
+                method.name(),
+                param.name()
+            ));
         }
         let (capacity_param, encoding) = match param.count() {
             Some(CountRelation::CallerCapacity {
@@ -3379,19 +3420,11 @@ fn project_string_encoding(encoding: SemanticStringEncoding) -> StringEncoding {
 }
 
 fn is_scalar_in_out(typ: &ComType) -> bool {
-    matches!(
-        typ,
-        ComType::Primitive(_)
-            | ComType::NativeIsize
-            | ComType::NativeUsize
-            | ComType::Win32Bool
-            | ComType::HResult
-            | ComType::Enum { .. }
-            | ComType::ScalarAlias { .. }
-            | ComType::Bstr
-            | ComType::NativePod { .. }
-            | ComType::NativePodPointer { .. }
-    )
+    typ.is_plain_in_out()
+        || matches!(
+            typ,
+            ComType::Bstr | ComType::NativePod { .. } | ComType::NativePodPointer { .. }
+        )
 }
 
 fn is_supported_direct_return(typ: &ComType) -> bool {
@@ -3798,8 +3831,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let photo = model::validate_interface(&photo).unwrap();
-        let error = project_validated_interface(&photo, &winmd, None).unwrap_err();
+        let error = project_com_interface(&photo, &winmd).unwrap_err();
         assert!(error.contains("pnDeviceType"), "{error}");
 
         let recorder = crate::com_metadata::parse_com_interface(

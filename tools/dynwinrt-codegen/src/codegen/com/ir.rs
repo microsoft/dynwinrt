@@ -395,6 +395,22 @@ pub(super) enum ComParamDirection {
     CalleeAllocatedBuffer,
 }
 
+impl ComType {
+    pub(super) fn is_plain_in_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Primitive(_)
+                | Self::NativeIsize
+                | Self::NativeUsize
+                | Self::Win32Bool
+                | Self::HResult
+                | Self::Guid
+                | Self::Enum { .. }
+                | Self::ScalarAlias { .. }
+        )
+    }
+}
+
 impl ComParamDirection {
     pub(super) fn is_input(self) -> bool {
         matches!(
@@ -412,6 +428,12 @@ pub(super) struct ProjectedComParam {
     pub(super) surface_input: bool,
     pub(super) surface_result: bool,
     pub(super) nullable: bool,
+}
+
+impl ProjectedComParam {
+    pub(super) fn is_plain_in_out(&self) -> bool {
+        self.direction == ComParamDirection::InOut && self.typ.is_plain_in_out()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +569,10 @@ pub(super) struct ProjectedInterfaceRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProjectedComMethodKind {
     Normal,
+    FlagRequiredPointers {
+        pairs: [(usize, usize); 2],
+        mask: u32,
+    },
     RestrictedActivation {
         iid_param_index: usize,
         context_param_index: usize,

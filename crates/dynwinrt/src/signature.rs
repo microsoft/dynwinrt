@@ -109,7 +109,7 @@ impl MethodSignature {
                     ParamKind::In => WinRtParameterDirection::In,
                     ParamKind::Out => WinRtParameterDirection::Out,
                     ParamKind::OutFillArray => WinRtParameterDirection::FillArray,
-                    ParamKind::OptionalOut | ParamKind::InOut => {
+                    ParamKind::OptionalOut | ParamKind::InOut { .. } => {
                         return Err(windows_core::Error::new(
                             windows_core::HRESULT(0x80070057u32 as i32),
                             "WinRT implementations require WinRT input/output contracts",

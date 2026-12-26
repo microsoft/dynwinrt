@@ -4070,6 +4070,140 @@ mod tests {
     }
 
     #[test]
+    fn mutable_in_out_pointers_project_nullable_values_without_ownership() {
+        use crate::codegen::com::{
+            generate_complete_com_interface_files, generate_complete_py_com_interface_files, ir::*,
+            javascript, project, python,
+        };
+
+        let guid = RawNativeType::Named {
+            namespace: "System".into(),
+            name: "Guid".into(),
+            kind: RawNamedKind::Unknown,
+            iid: None,
+            layout: None,
+        };
+        let in_out = |name, typ, optional| {
+            let mut param = raw_param(name, raw(typ, 1), RawParamDirection::InOut);
+            param.typ.constness = RawConstness::Mutable;
+            param.optional = optional;
+            param
+        };
+        let interface = |params| {
+            let mut method = raw_method(params);
+            method.projected_name = method.metadata_name.clone();
+            method.return_type = raw(RawNativeType::Void, 0);
+            let params = method
+                .params
+                .iter()
+                .map(|p| ParamMeta {
+                    name: p.name.clone(),
+                    typ: match p.typ.native_type {
+                        RawNativeType::I64 => crate::types::TypeMeta::I64,
+                        RawNativeType::Named { ref name, .. } if name == "BSTR" => {
+                            crate::types::TypeMeta::String
+                        }
+                        _ => crate::types::TypeMeta::Guid,
+                    },
+                    direction: ParamDirection::InOut,
+                })
+                .collect();
+            let mut meta = raw_interface(Some(vec![method]));
+            meta.interface.methods[0].params = params;
+            meta
+        };
+        let meta = interface(vec![
+            in_out("format", guid.clone(), false),
+            in_out("position", RawNativeType::I64, true),
+            in_out("other", guid.clone(), true),
+        ]);
+        assert!(generate_complete_com_interface_files(&meta, "").is_err());
+        assert!(generate_complete_py_com_interface_files(&meta, "").is_err());
+        // Exercise the language projections independently of the WinMD evidence
+        // gate: the pinned corpus has no proven nullable GUID method.
+        let mut projected = project::project_com_reference_interface(&meta).unwrap();
+        let params = [
+            ("format", ComType::Guid, false),
+            ("position", ComType::Primitive(ComPrimitive::I64), true),
+            ("other", ComType::Guid, true),
+        ]
+        .map(|(name, typ, nullable)| ProjectedComParam {
+            name: name.into(),
+            typ,
+            nullable,
+            direction: ComParamDirection::InOut,
+            surface_input: true,
+            surface_result: true,
+        });
+        projected.methods.push(ProjectedComMethod {
+            name: "Call".into(),
+            vtable_index: 3,
+            results: params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| ProjectedComResult {
+                    typ: param.typ.clone(),
+                    source: ResultSource::Param(index),
+                    conversion: ResultConversion::Value,
+                })
+                .collect(),
+            params: params.into(),
+            return_convention: ComReturnConvention::Void,
+            string_buffer: None,
+            typed_buffers: vec![],
+            shared_counts: vec![],
+            kind: ProjectedComMethodKind::Normal,
+            doc: None,
+        });
+        let js = javascript::render_projected_interface_closure(&projected, "", None).unwrap();
+        assert!(js.js.contains(".addInOut(DynCom.guidType())"));
+        assert!(js.js.contains(".addNullableInOut(DynCom.guidType())"));
+        assert!(js.js.contains("other == null ? DynCom.nullComValue()"));
+        assert!(js.js.contains("arguments.length < 3"));
+        assert!(js.js.contains(".isNull() ? null : "));
+        assert!(
+            js.dts
+                .contains("other: WinGuid | string | null | undefined")
+        );
+        assert!(js.dts.contains("WinGuid, bigint | null, WinGuid | null]"));
+        let py = python::render_projected_py_interface_closure(
+            &projected,
+            &Default::default(),
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(py.py.contains(".add_in_out(DynComType.guid())"));
+        assert!(py.py.contains(".add_nullable_in_out(DynComType.guid())"));
+        assert!(py.py.contains("DynComValue.null_value() if other is None"));
+        assert!(py.py.contains(".is_null() else "));
+        assert!(py.pyi.contains("other: _GuidLike | None"));
+        assert!(py.pyi.contains("WinGUID, int | None, WinGUID | None]"));
+
+        let mut constant = in_out("format", guid.clone(), false);
+        constant.typ.constness = RawConstness::Const;
+        let mut indirect = in_out("format", guid, true);
+        indirect.typ.pointer_depth = 2;
+        let bstr = RawNativeType::Named {
+            namespace: "Windows.Win32.Foundation".into(),
+            name: "BSTR".into(),
+            kind: RawNamedKind::Struct,
+            iid: None,
+            layout: None,
+        };
+        for param in [
+            constant,
+            indirect,
+            in_out("text", bstr, true),
+            in_out("cookie", RawNativeType::U32, true),
+        ] {
+            let meta = interface(vec![param]);
+            assert!(generate_complete_com_interface_files(&meta, "").is_err());
+            assert!(generate_complete_py_com_interface_files(&meta, "").is_err());
+        }
+    }
+
+    #[test]
     fn known_guid_precedes_unknown_named_kind_for_all_directions() {
         let guid = |depth| {
             raw(
@@ -4871,11 +5005,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.summary.eligible_interfaces, 7_929);
-        assert_eq!(report.summary.safe_complete, 5_718);
-        assert_eq!(report.summary.safe_incomplete, 2_211);
-        assert_eq!(report.summary.safe_evidence.safe_complete, 5_718);
-        assert_eq!(report.summary.safe_evidence.standard_derived, 5_352);
-        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 366);
+        for (name, reason) in [
+            ("ITunerCap", "initialized [in, out] storage"),
+            ("IBDA_AutoDemodulateEx", "initialized [in, out] storage"),
+            ("IRTCEnumBuddies", "initialized [in, out] storage"),
+            ("IDVB_BAT", "indirect interface input"),
+            ("IXmlWriter", "counted character input"),
+            ("ICOMLBArguments", "GetCLSID.pCLSID"),
+            ("IDirectMusic", "GetMasterClock.pguidClock"),
+            ("IDirectMusic8", "GetMasterClock.pguidClock"),
+            ("ICommandStream", "GetCommandStream.pguidDialect"),
+            ("IWiaDevMgr", "GetImageDlg.pguidFormat"),
+            ("IObjectContextInfo2", "GetTransactionId.pGuid"),
+        ] {
+            let row = report
+                .interfaces
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap();
+            assert!(!row.safe_complete);
+            assert!(
+                row.safe_error.as_deref().unwrap().contains(reason),
+                "{row:?}"
+            );
+        }
+        for name in [
+            "IWICBitmapFrameEncode",
+            "IWICBitmapSourceTransform",
+            "IWICBitmapSourceTransform2",
+            "IMediaSeeking",
+            "IStreamBufferMediaSeeking",
+            "IStreamBufferMediaSeeking2",
+        ] {
+            let row = report
+                .interfaces
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap();
+            assert!(row.safe_complete, "{name}: {:?}", row.safe_error);
+            assert_eq!(
+                row.exact_entry_ids.len(),
+                if name.starts_with("IWIC") { 1 } else { 4 }
+            );
+        }
+        assert_eq!(report.summary.safe_complete, 5_688);
+        assert_eq!(report.summary.safe_incomplete, 2_241);
+        assert_eq!(report.summary.safe_evidence.safe_complete, 5_688);
+        assert_eq!(report.summary.safe_evidence.standard_derived, 5_316);
+        assert_eq!(report.summary.safe_evidence.exact_registry_dependent, 372);
         assert_eq!(
             report.summary.safe_evidence.standard_derived
                 + report.summary.safe_evidence.exact_registry_dependent,
@@ -4883,34 +5060,34 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.metadata_fact_occurrences,
-            6_006
+            5_959
         );
         assert_eq!(
             report.summary.safe_evidence.com_standard_fact_occurrences,
-            26_226
+            26_089
         );
-        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 532);
+        assert_eq!(report.summary.safe_evidence.registered_exact_entries, 538);
         assert_eq!(
             report.summary.safe_evidence.metadata_matched_exact_entries,
-            532
+            538
         );
         assert_eq!(
             report.summary.safe_evidence.safe_consumed_exact_entries,
-            431
+            437
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_entry_interface_dependencies,
-            694
+            709
         );
         assert_eq!(
             report
                 .summary
                 .safe_evidence
                 .exact_family_interface_dependencies,
-            425
+            431
         );
         assert_eq!(
             report.summary.safe_evidence.by_contract_kind,
@@ -4926,9 +5103,9 @@ mod tests {
                 ("flag-selected-buffer".into(), 3),
                 ("null-input".into(), 4),
                 ("ownership".into(), 183),
-                ("parameter-direction".into(), 45),
+                ("parameter-direction".into(), 48),
                 ("safearray".into(), 263),
-                ("semantic-hresult".into(), 3),
+                ("semantic-hresult".into(), 15),
             ])
         );
         assert_eq!(
@@ -4955,7 +5132,7 @@ mod tests {
             report.summary.safe_evidence.by_family_id["automation.idispatch-invoke.v1"],
             1
         );
-        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 431);
+        assert_eq!(report.summary.safe_evidence.by_entry_id.len(), 437);
         assert!(
             report
                 .summary
@@ -4966,7 +5143,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-output-owned-sysfreestring.v1"],
-            1_228
+            1_224
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.automation.bstr-replacement.v1"],
@@ -4974,7 +5151,7 @@ mod tests {
         );
         assert_eq!(
             report.summary.safe_evidence.by_standard_rule_id["com.enumerator-next.generic.v1"],
-            25
+            18
         );
         assert!(
             report
@@ -5000,7 +5177,7 @@ mod tests {
                 .values()
                 .filter(|entry| entry.safe_consumed)
                 .count(),
-            431
+            437
         );
         let status = &report.summary.safe_evidence.exact_entry_status;
         assert_eq!(
@@ -5202,8 +5379,8 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    396 - usize::from(target == CensusTarget::I686),
-                    1_426 - 23 * usize::from(target == CensusTarget::I686),
+                    415 - usize::from(target == CensusTarget::I686),
+                    1_437 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )
             );
