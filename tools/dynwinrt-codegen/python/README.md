@@ -5,7 +5,7 @@ metadata.**
 
 `dynwinrt-codegen` reads the metadata shipped by the Windows SDK, WinAppSDK, and
 other Windows components. It emits Python modules that use
-[`dynwinrt`](https://pypi.org/project/dynwinrt/) to invoke those APIs at runtime.
+[`dynwinrt`](https://github.com/microsoft/dynwinrt/blob/main/bindings/py/README.md) to invoke those APIs at runtime.
 The generated API uses Python naming, values, collections, type annotations, and
 asyncio-compatible operations.
 
@@ -27,6 +27,10 @@ not require Cargo or Rust.
 
 ## Install and generate
 
+The PyPI package defaults to Python (`--lang py` is optional) for generation,
+search, and inspection. For JavaScript and TypeScript, install
+[`@microsoft/dynwinrt-codegen`](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/npm/README.md) from npm instead.
+
 ```powershell
 python -m pip install --pre dynwinrt-codegen
 
@@ -34,7 +38,6 @@ python -m pip install --pre dynwinrt-codegen
 dynwinrt-codegen generate `
   --namespace Windows.Foundation `
   --class-name Uri `
-  --lang py `
   --output .\generated_uri
 
 # Install the generated package (zero build dependencies; works offline) and a compatible dynwinrt runtime.
@@ -74,13 +77,12 @@ results from generated factories and methods (for example,
 | `--dry-run` | Validate metadata and dependencies without writing files. |
 | `--pyi` | Explicitly request the default Python type stubs; retained for compatibility. |
 | `--no-pyi` | Omit `.pyi` files and the `py.typed` marker. |
-| `--emit-wheel` | Also emit a ready-to-install PEP 427 `.whl` archive under `<output>/dist/` directly without invoking a Python build frontend (`--lang py`). |
+| `--emit-wheel` | Also emit a ready-to-install PEP 427 `.whl` archive under `<output>/dist/` directly without invoking a Python build frontend. |
 | `--winappsdk-version MAJOR.MINOR` | Stable SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
 | `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle in generated Python packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE header. |
 
-Use `--lang py` for every Python generation command. Run
-`dynwinrt-codegen generate --help` for the complete command reference.
+Run `dynwinrt-codegen generate --help` for the complete command reference.
 
 ### More examples
 
@@ -90,7 +92,6 @@ Generate two classes from the Windows SDK:
 dynwinrt-codegen generate `
   --namespace Windows.Storage `
   --class-name StorageFile,StorageFolder `
-  --lang py `
   --output .\storage_bindings
 ```
 
@@ -99,7 +100,6 @@ Generate all non-system namespaces from a restored metadata folder:
 ```powershell
 dynwinrt-codegen generate `
   --folder C:\path\to\metadata `
-  --lang py `
   --output .\component_bindings
 ```
 
@@ -109,7 +109,6 @@ Use explicit reference metadata for a reproducible generation:
 dynwinrt-codegen generate `
   --winmd-list .\winmd-inputs.txt `
   --ref-list .\winmd-references.txt `
-  --lang py `
   --output .\component_bindings
 ```
 
@@ -118,7 +117,6 @@ Validate a request without changing its output directory:
 ```powershell
 dynwinrt-codegen generate `
   --folder C:\path\to\metadata `
-  --lang py `
   --output .\component_bindings `
   --dry-run
 ```
@@ -151,7 +149,7 @@ and [runtime initialization](https://github.com/microsoft/dynwinrt/blob/main/doc
 
 ## Links
 
-- [`dynwinrt` runtime on PyPI](https://pypi.org/project/dynwinrt/)
+- [`dynwinrt` runtime](https://github.com/microsoft/dynwinrt/blob/main/bindings/py/README.md)
 - [Python runtime documentation](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md)
 - [Project overview](https://github.com/microsoft/dynwinrt/blob/main/README.md)
 

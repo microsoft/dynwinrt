@@ -35,3 +35,4 @@ Issues = "https://github.com/microsoft/dynwinrt/issues"
 
 [tool.maturin]
 bindings = "bin"
+features = ["package-py"]
