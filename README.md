@@ -170,7 +170,7 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 | Use the runtime and manage object lifetimes | [JavaScript](docs/guides/node/runtime-reference.md), [Python](docs/guides/python/runtime-reference.md) |
 | Implement WinRT interfaces in JavaScript or Python | [Interface implementations](docs/guides/windows/winrt-interface-implementations.md) |
 | Use Classic COM APIs | [Usage guide](docs/guides/windows/classic-com-usage.md) |
-| Use flat Win32 APIs | [Capabilities and contract boundaries](docs/architecture/flat-win32-contracts.md) |
+| Use flat Win32 APIs | [Usage guide](docs/guides/windows/flat-win32-usage.md), [Capabilities and contract boundaries](docs/architecture/flat-win32-contracts.md) |
 | Configure package identity and deployment | [Node.js development](docs/guides/node/dev-mode.md), [MSIX packaging](docs/guides/windows/msix-packaging.md) |
 | Troubleshoot metadata, apartments, bootstrap, and wheels | [Troubleshooting guide](docs/guides/troubleshooting.md) |
 

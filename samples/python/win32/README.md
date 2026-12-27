@@ -1,5 +1,7 @@
 # Python Flat Win32 + Classic COM desktop sample
 
+See the [Flat Win32 usage guide](../../../docs/guides/windows/flat-win32-usage.md) for the workflow matrix and cleanup rules.
+
 This sample generates **one unified installable Python wheel** containing both
 Flat Win32 (`generated.win32`) and Classic COM (`generated.com`) bindings from
 `Windows.Win32.winmd`, then runs seven real Windows desktop workflows on any
