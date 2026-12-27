@@ -5,10 +5,10 @@ bindings for [dynwinrt](https://github.com/microsoft/dynwinrt):
 
 - WinRT JavaScript (`.js`) with TypeScript declarations (`.d.ts`)
 - WinRT Python (`.py`) with type stubs (`.pyi`) and a `py.typed` marker
-- Supported Classic COM APIs from `Windows.Win32.winmd` as JavaScript and
-  TypeScript
-- Contract-driven Win32 DLL exports from `Windows.Win32.winmd` as JavaScript
-  and TypeScript
+- Supported Classic COM APIs from `Windows.Win32.winmd` as JavaScript/TypeScript
+  and Python
+- Contract-driven Win32 DLL exports from `Windows.Win32.winmd` as JavaScript/TypeScript
+  and Python
 
 Python output uses an installable `src/<import_name>` project layout. Install the
 `--output` directory normally or editable; do not add its parent to the import
@@ -54,7 +54,8 @@ dynwinrt-codegen generate [OPTIONS]
 ```
 
 Use `npx dynwinrt-codegen` instead of `dynwinrt-codegen` when running the npm
-package.
+package. Run `dynwinrt-codegen --version` (or `-V`) to print the installed
+version reported by `capabilities --json`.
 
 | Option | Description |
 |---|---|
@@ -68,7 +69,7 @@ package.
 | `--ref PATH[;PATH...]` | Metadata used only for type resolution. Sibling discovery is disabled for references. |
 | `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
 | `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
-| `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
+| `-o DIR`, `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
 | `--import-name NAME` | Runtime imported by generated JavaScript (default `@microsoft/dynwinrt`). Bootstrap bundling requires an npm package name, not a file path or package subpath. |
 | `--dry-run` | Validate metadata, dependencies, ABI contracts, and layout without publishing output. |
 | `--json` | Print a single JSON receipt on success, sending progress and warnings to stderr. |

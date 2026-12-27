@@ -1496,6 +1496,31 @@ fn configured_report_only_com_errors_roll_back_instead_of_stripping_package_meta
 }
 
 #[test]
+fn short_output_preserves_legacy_python_options() {
+    let fixture = Fixture::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&fixture.metadata)
+        .args([
+            "--namespace",
+            "Windows.BootstrapTest",
+            "--lang",
+            "py",
+            "--pyi",
+            "--raw-object-returns",
+            "--import-name",
+            "custom",
+            "-o",
+        ])
+        .arg(&fixture.output)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--raw-object-returns is deprecated"));
+    succeeded(out);
+    assert!(fixture.package("py").join("py.typed").is_file());
+}
+
+#[test]
 fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
     let node = std::env::var_os("DYNWINRT_TEST_NODE").unwrap_or_else(|| "node".into());
     let probe = Command::new(&node).args(["-p", "process.arch"]).output();
@@ -1525,14 +1550,21 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         format!(r#"{{"version":"{version}"}}"#),
     )
     .unwrap();
-    let capabilities = |args: &[&str]| {
-        Command::new(&node)
-            .arg(wrapper.join("cli.js"))
-            .arg("capabilities")
-            .args(args)
-            .output()
-            .unwrap()
+    let npm = || {
+        let mut cmd = Command::new(&node);
+        cmd.arg(wrapper.join("cli.js"))
+            .env("DYNWINRT_CODEGEN_NPM_VERSION", "9.9.9");
+        cmd
     };
+    for flag in ["--version", "-V"] {
+        let out = npm().arg(flag).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            format!("dynwinrt-codegen {version}\n").as_bytes()
+        );
+    }
+    let capabilities = |args: &[&str]| npm().arg("capabilities").args(args).output().unwrap();
     let plain = capabilities(&[]);
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout).unwrap();
@@ -1558,16 +1590,22 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         assert_eq!(capabilities(&[flag]), native, "{flag}");
     }
 
+    let short_output = fixture.root.join("short output");
+    succeeded(
+        npm()
+            .args(["generate", "--winmd"])
+            .arg(&fixture.metadata)
+            .args(["--namespace", "Windows.BootstrapTest", "-o"])
+            .arg(&short_output)
+            .args(["--source-map", "--declaration", "--no-declaration"])
+            .output()
+            .unwrap(),
+    );
+    assert!(short_output.join("index.d.ts").is_file());
+
     for configured in [true, false] {
         let args = fixture.command("js", configured);
-        succeeded(
-            Command::new(&node)
-                .arg(wrapper.join("cli.js"))
-                .args(args.get_args())
-                .env("DYNWINRT_CODEGEN_NPM_VERSION", "9.9.9")
-                .output()
-                .unwrap(),
-        );
+        succeeded(npm().args(args.get_args()).output().unwrap());
         let package: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap())
                 .unwrap();
@@ -1583,13 +1621,7 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
     );
     let python = Fixture::new();
     let args = python.command("py", true);
-    succeeded(
-        Command::new(node)
-            .arg(wrapper.join("cli.js"))
-            .args(args.get_args())
-            .output()
-            .unwrap(),
-    );
+    succeeded(npm().args(args.get_args()).output().unwrap());
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(python.output.join(MANIFEST)).unwrap()).unwrap();
     assert_eq!(manifest["generator_version"], env!("CARGO_PKG_VERSION"));
