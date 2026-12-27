@@ -21,8 +21,8 @@ use super::super::model;
 use super::ir::{
     AbiType, AsyncIoKind, AsyncIoRole, Cleanup, Delivery, Direction, FunctionContract, LoweredApis,
     LoweredAsyncFunction, LoweredFunction, LoweredInput, LoweredOutput, LoweredParameter,
-    LoweredResultDelivery, LoweredReturn, ParameterContract, ResultContract, ResultOwnership,
-    ResultPolicy, ResultTarget, RuntimeParameter, RuntimePlan, ValueType,
+    LoweredResultDelivery, LoweredReturn, OmissionCode, ParameterContract, ResultContract,
+    ResultOwnership, ResultPolicy, ResultTarget, RuntimeParameter, RuntimePlan, ValueType,
 };
 
 pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
@@ -61,10 +61,10 @@ pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
     for contract in contracts {
         match lower_function(&contract) {
             Ok(function) => functions.push(function),
-            Err(reason) => omitted.push((
-                format!("{}.{}::{}", raw.namespace, raw.class_name, contract.name),
-                reason,
-            )),
+            Err(error) => omitted.push(error.omit(format!(
+                "{}.{}::{}",
+                raw.namespace, raw.class_name, contract.name
+            ))),
         }
     }
     LoweredApis {
@@ -247,9 +247,12 @@ pub(crate) fn classify_result_delivery(
     }
 }
 
-pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunction, String> {
+pub(in crate::codegen::win32) fn lower_function(
+    contract: &FunctionContract,
+) -> Result<LoweredFunction, model::Rejection> {
     model::validate_call_contract(contract)?;
-    let count_buffers = count_buffer_relations(contract)?;
+    let count_buffers =
+        count_buffer_relations(contract).map_err(|e| OmissionCode::BufferContract.reject(e))?;
     let mut parameters = Vec::<LoweredParameter>::new();
     let mut native_surface = vec![None; contract.parameters.len()];
     let mut inputs = Vec::<LoweredInput>::new();
@@ -265,7 +268,10 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
                 .and_then(|buffer| {
                     buffer.constant_count.map(|count| {
                         count.checked_mul(buffer.element_size).ok_or_else(|| {
-                            format!("buffer `{}` fixed size overflows usize", parameter.name)
+                            OmissionCode::BufferContract.reject(format!(
+                                "buffer `{}` fixed size overflows usize",
+                                parameter.name
+                            ))
                         })
                     })
                 })

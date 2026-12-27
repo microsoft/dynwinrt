@@ -257,6 +257,38 @@ fn packing_forced_alignment_and_declared_tail_padding_are_not_guessed() {
 }
 
 #[test]
+fn aggregate_omissions_preserve_the_first_unsupported_field() {
+    let mut shape = layout(
+        RawLayoutKind::Sequential,
+        vec![field(
+            "bitfield",
+            pointer(scalar(RawScalar::U8), 1, RawConstness::Mutable),
+            None,
+        )],
+    );
+    for (bitfield, flexible, expected) in [
+        (true, true, "bitfield"),
+        (false, true, "flexible_array"),
+        (false, false, "pointer_aggregate"),
+    ] {
+        let field = &mut shape.variants[0].fields[0];
+        field.bitfield = bitfield;
+        field.flexible_array = flexible;
+        let raw = apis(vec![argument(
+            "BadLayout",
+            shape.clone(),
+            1,
+            RawDirection::In,
+        )]);
+        let projection = project_apis(&raw);
+        assert_eq!(
+            serde_json::to_value(projection.omitted[0].code).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn invalid_layout_facts_fail_before_emitting_a_native_wrapper() {
     let base = layout(
         RawLayoutKind::Sequential,
@@ -530,6 +562,10 @@ fn nested_pod_structs_propagate_by_value_compatibility_and_enforce_abi_gates() {
         )]));
         assert!(by_val.projected.functions.is_empty(), "{label}");
         assert_eq!(by_val.omitted.len(), 1, "{label}");
+        assert_eq!(
+            serde_json::to_value(by_val.omitted[0].code).unwrap(),
+            "by_value_aggregate"
+        );
         assert!(
             by_val.omitted[0].reason.contains(&format!(
                 "Win64 by-value native aggregate size {expected_size}"

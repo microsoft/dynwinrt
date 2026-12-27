@@ -130,16 +130,13 @@ pub(crate) fn project_apis(raw: &RawApis) -> ProjectionResult {
             async_functions,
             enumerations,
         },
-        omitted: omitted
-            .into_iter()
-            .map(|(identity, reason)| OmittedFunction { identity, reason })
-            .collect(),
+        omitted,
     }
 }
 
 #[cfg(test)]
 pub(crate) fn project_function(contract: &FunctionContract) -> Result<ProjectedFunction, String> {
-    let lowered = lower::lower_function(contract)?;
+    let lowered = lower::lower_function(contract).map_err(|e| e.reason)?;
     Ok(project_lowered_function(&lowered))
 }
 
@@ -311,7 +308,7 @@ fn disambiguate_native_layouts(
     BTreeMap<(String, String), EnumDefinition>,
     BTreeMap<String, NativeLayout>,
     BTreeMap<(String, String), String>,
-    Vec<(String, String)>,
+    Vec<OmittedFunction>,
 ) {
     let mut active = candidates;
     let mut forced_qualified = BTreeSet::<(String, String)>::new();
@@ -416,11 +413,10 @@ fn disambiguate_native_layouts(
                 let has_conflict = fn_layouts.keys().any(|key| unresolvable.contains(key))
                     || !fn_unresolvable.is_empty();
                 if has_conflict {
-                    omitted.push((
-                        format!("{}.{}::{}", raw.namespace, raw.class_name, contract.name),
-                        "referenced native aggregate layout identifier is ambiguous across namespaces"
-                            .into(),
-                    ));
+                    omitted.push(OmittedFunction::layout_collision(format!(
+                        "{}.{}::{}",
+                        raw.namespace, raw.class_name, contract.name
+                    )));
                 } else {
                     next_active.push((contract, function));
                 }

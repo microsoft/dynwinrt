@@ -14,9 +14,48 @@ use super::shared::ir::{
     AbiType, BufferContract, CallContract, CallingConvention, Cleanup, Condition, Constness,
     Direction, EnumDefinition, EnumMember, EnumUnderlying, FunctionContract, InputPredicate,
     NativeAggregateKind, NativeArchitectureLayout, NativeField, NativeFieldType, NativeLayout,
-    NativeScalar, OutputAction, ParameterContract, ResourceEffect, ResultOwnership, ResultPolicy,
-    ResultTarget, Scalar, StringEncoding, SuccessRule, ValueType,
+    NativeScalar, OmissionCode as Code, OmittedFunction, OutputAction, ParameterContract,
+    ResourceEffect, ResultOwnership, ResultPolicy, ResultTarget, Scalar, StringEncoding,
+    SuccessRule, ValueType,
 };
+
+#[derive(Debug)]
+pub(super) struct Rejection {
+    code: Code,
+    pub(super) reason: String,
+}
+
+impl Code {
+    pub(super) fn reject(self, reason: impl Into<String>) -> Rejection {
+        Rejection {
+            code: self,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl Rejection {
+    pub(super) fn omit(self, identity: String) -> OmittedFunction {
+        OmittedFunction {
+            identity,
+            code: self.code,
+            reason: self.reason,
+        }
+    }
+}
+
+// Contract evidence and structural validation helpers return plain diagnostics.
+impl From<String> for Rejection {
+    fn from(reason: String) -> Self {
+        Code::ContractValidation.reject(reason)
+    }
+}
+
+impl From<&str> for Rejection {
+    fn from(reason: &str) -> Self {
+        Code::ContractValidation.reject(reason)
+    }
+}
 
 pub(super) fn validate_enumeration(raw: &RawFunction) -> Option<super::shared::ir::Enumeration> {
     use super::shared::ir::{Enumeration, EnumerationKind};
@@ -103,7 +142,7 @@ pub(super) fn validate_enumeration(raw: &RawFunction) -> Option<super::shared::i
     })
 }
 
-pub(super) fn validate_apis(raw: &RawApis) -> (Vec<FunctionContract>, Vec<(String, String)>) {
+pub(super) fn validate_apis(raw: &RawApis) -> (Vec<FunctionContract>, Vec<OmittedFunction>) {
     let name_counts =
         raw.functions
             .iter()
@@ -129,81 +168,73 @@ pub(super) fn validate_apis(raw: &RawApis) -> (Vec<FunctionContract>, Vec<(Strin
     let mut functions = Vec::new();
     let mut omitted = Vec::new();
     for function in &raw.functions {
-        if name_counts
+        let result = if name_counts
             .get(function.name.as_str())
             .copied()
             .unwrap_or(0)
             > 1
         {
-            omitted.push((
-                format!(
-                    "{}.{}::{}",
-                    function.namespace, function.container, function.name
-                ),
-                "unresolved metadata overload or architecture collision".into(),
-            ));
-            continue;
-        }
-        if enum_definitions(function).is_ok_and(|definitions| {
+            Err(Code::MetadataCollision
+                .reject("unresolved metadata overload or architecture collision"))
+        } else if enum_definitions(function).is_ok_and(|definitions| {
             definitions
                 .iter()
                 .any(|definition| ambiguous_enums.contains(&definition.name))
         }) {
-            omitted.push((
-                format!(
-                    "{}.{}::{}",
-                    function.namespace, function.container, function.name
-                ),
-                "referenced enum simple name is ambiguous across namespaces".into(),
-            ));
-            continue;
-        }
-        match validate_function(function) {
+            Err(Code::EnumCollision
+                .reject("referenced enum simple name is ambiguous across namespaces"))
+        } else {
+            validate_function(function)
+        };
+        match result {
             Ok(function) => functions.push(function),
-            Err(reason) => omitted.push((
-                format!(
-                    "{}.{}::{}",
-                    function.namespace, function.container, function.name
-                ),
-                reason,
-            )),
+            Err(error) => omitted.push(error.omit(format!(
+                "{}.{}::{}",
+                function.namespace, function.container, function.name
+            ))),
         }
     }
     (functions, omitted)
 }
 
-pub(super) fn validate_function(raw: &RawFunction) -> Result<FunctionContract, String> {
-    let policy = Registry::builtin()?.function_policy(raw)?;
+pub(super) fn validate_function(raw: &RawFunction) -> Result<FunctionContract, Rejection> {
+    let policy = Registry::builtin()?
+        .function_policy(raw)
+        .map_err(|e| Code::FunctionPolicy.reject(e))?;
     validate_function_with_policy(raw, &policy)
 }
 
 pub(super) fn validate_function_with_policy(
     raw: &RawFunction,
     policy: &FunctionPolicy<'_>,
-) -> Result<FunctionContract, String> {
+) -> Result<FunctionContract, Rejection> {
     if policy.require_explicit_function_contract && policy.entry.is_none() {
-        return Err(format!(
+        return Err(Code::ExplicitFunctionContract.reject(format!(
             "explicit audited function contract required for un-SAL-annotated domain `{}`",
             raw.namespace
-        ));
+        )));
     }
-    let expanded = policy.apply_buffers(raw)?;
+    let expanded = policy
+        .apply_buffers(raw)
+        .map_err(|e| Code::BufferContract.reject(e))?;
     let raw = &expanded;
     let factory = policy.com_factory(raw)?;
     let calling_convention = match raw.calling_convention {
         RawCallingConvention::System => CallingConvention::System,
         RawCallingConvention::Cdecl => CallingConvention::Cdecl,
         RawCallingConvention::Unsupported => {
-            return Err("unsupported native calling convention".into());
+            return Err(Code::CallingConvention.reject("unsupported native calling convention"));
         }
     };
     if raw.variadic {
-        return Err("variadic flat Win32 exports are unsupported".into());
+        return Err(Code::Variadic.reject("variadic flat Win32 exports are unsupported"));
     }
     if !raw.architectures.x64 || !raw.architectures.arm64 {
-        return Err("export is not available on both x64 and ARM64".into());
+        return Err(
+            Code::ArchitecturePolicy.reject("export is not available on both x64 and ARM64")
+        );
     }
-    validate_module(&raw.dll)?;
+    validate_module(&raw.dll).map_err(|e| Code::ModulePolicy.reject(e))?;
     let subsystem = policy.subsystem;
     if raw.entry_point.is_empty() || raw.entry_point.as_bytes().contains(&0) {
         return Err("entry point is empty or contains NUL".into());
@@ -224,15 +255,15 @@ pub(super) fn validate_function_with_policy(
         .enumerate()
         .map(|(parameter_index, parameter)| {
             if parameter.reserved && parameter.direction != RawDirection::In {
-                return Err(format!(
+                return Err(Code::ReservedParameter.reject(format!(
                     "reserved parameter `{}` must be input-only",
                     parameter.name
-                ));
+                )));
             }
             let buffer = parameter
                 .buffer
                 .as_ref()
-                .map(|buffer| -> Result<BufferContract, String> {
+                .map(|buffer| -> Result<BufferContract, Rejection> {
                     if parameter.direction != RawDirection::In
                         && buffer.element.pointer_depth == 0
                         && matches!(
@@ -243,10 +274,10 @@ pub(super) fn validate_function_with_policy(
                             }
                         )
                     {
-                        return Err(format!(
+                        return Err(Code::WritableHandleArray.reject(format!(
                             "writable handle array `{}` requires an element ownership and cleanup contract",
                             parameter.name
-                        ));
+                        )));
                     }
                     let (element_size, element_alignment) = match buffer.size {
                         RawBufferSize::ByteCountParam(_)
@@ -267,10 +298,9 @@ pub(super) fn validate_function_with_policy(
                             (1, alignment)
                         }
                         RawBufferSize::ByteCountParam(_) => {
-                            return Err(
+                            return Err(Code::BufferContract.reject(
                                 "byte-sized native buffer does not have one data indirection"
-                                    .into(),
-                            );
+                            ));
                         }
                         _ => map_buffer_element(&buffer.element)?,
                     };
@@ -279,7 +309,7 @@ pub(super) fn validate_function_with_policy(
                         RawBufferSize::ByteCountParam(index) => (Some(index), None, true),
                         RawBufferSize::Constant(count) => (None, Some(count), false),
                         RawBufferSize::Unknown => {
-                            return Err("native buffer has no complete size contract".into());
+                            return Err(Code::BufferContract.reject("native buffer has no complete size contract"));
                         }
                     };
                     Ok(BufferContract {
@@ -311,10 +341,10 @@ pub(super) fn validate_function_with_policy(
                 && matches!(parameter.typ.base, RawBaseType::Void);
             let forced_null_pointer = if policy.null_pointer_only(parameter_index) {
                 if !crate::win32_contracts::supports_null_only(raw, parameter_index) {
-                    return Err(format!(
+                    return Err(Code::ContractValidation.reject(format!(
                         "null-pointer-only evidence conflicts with native parameter `{}`",
                         parameter.name
-                    ));
+                    )));
                 }
                 true
             } else {
@@ -348,16 +378,16 @@ pub(super) fn validate_function_with_policy(
             {
                 match parameter.typ.pointer_depth {
                     0 => {
-                        return Err(format!(
+                        return Err(Code::ByValueAggregate.reject(format!(
                             "opaque marker struct `{namespace}.{name}` cannot be passed by value"
-                        ));
+                        )));
                     }
                     1 => {
                         if !matches!(parameter.direction, RawDirection::In | RawDirection::InOut) {
-                            return Err(format!(
+                            return Err(Code::HandlePointerDepth.reject(format!(
                                 "opaque pointer handle `{}` at pointer depth 1 must be a borrowed input",
                                 parameter.name
-                            ));
+                            )));
                         }
                         effective_direction = Direction::In;
                         effective_pointer_depth = 0;
@@ -372,22 +402,22 @@ pub(super) fn validate_function_with_policy(
                     }
                     2 => {
                         if !matches!(parameter.direction, RawDirection::Out | RawDirection::InOut) {
-                            return Err(format!(
+                            return Err(Code::HandlePointerDepth.reject(format!(
                                 "opaque pointer handle `{}` at pointer depth 2 requires an output contract",
                                 parameter.name
-                            ));
+                            )));
                         }
                         let owned_cleanup = policy.output_cleanup(parameter_index).ok_or_else(|| {
-                            format!(
+                            Code::MissingHandleOutOwnership.reject(format!(
                                 "opaque pointer handle output `{}` has no function-specific ownership and cleanup contract",
                                 parameter.name
-                            )
+                            ))
                         })?;
                         if !compatible_handle_cleanup(&parameter.typ, owned_cleanup) {
-                            return Err(format!(
+                            return Err(Code::Cleanup.reject(format!(
                                 "ownership evidence conflicts with opaque pointer handle cleanup for `{}`",
                                 parameter.name
-                            ));
+                            )));
                         }
                         if return_status == RawStatusSemantics::None
                             && !policy.result_contracts().any(|contract| {
@@ -397,10 +427,10 @@ pub(super) fn validate_function_with_policy(
                                     }
                             })
                         {
-                            return Err(format!(
+                            return Err(Code::ContractValidation.reject(format!(
                                 "opaque pointer handle output `{}` requires status-checked success or an explicit result contract",
                                 parameter.name
-                            ));
+                            )));
                         }
                         effective_direction = Direction::Out;
                         effective_pointer_depth = 1;
@@ -414,9 +444,9 @@ pub(super) fn validate_function_with_policy(
                         )
                     }
                     depth => {
-                        return Err(format!(
+                        return Err(Code::HandlePointerDepth.reject(format!(
                             "unsupported opaque pointer handle {namespace}.{name} pointer depth {depth}"
-                        ));
+                        )));
                     }
                 }
             } else if let RawBaseType::Named {
@@ -434,24 +464,24 @@ pub(super) fn validate_function_with_policy(
                 let policy_cleanup = policy.output_cleanup(parameter_index);
                 let owned_cleanup = match (metadata_cleanup, policy_cleanup) {
                     (Some(meta), Some(evidence)) if meta != evidence => {
-                        return Err(format!(
+                        return Err(Code::Cleanup.reject(format!(
                             "string output `{}` cleanup evidence conflicts with FreeWith metadata",
                             parameter.name
-                        ));
+                        )));
                     }
                     (Some(cleanup), _) | (None, Some(cleanup)) => cleanup,
                     (None, None) => {
-                        return Err(format!(
+                        return Err(Code::MissingStringOutOwnership.reject(format!(
                             "owned string output `{}` requires FreeWith(CoTaskMemFree/LocalFree) or function-specific cleanup evidence",
                             parameter.name
-                        ));
+                        )));
                     }
                 };
                 if !matches!(owned_cleanup, Cleanup::CoTaskMemFree | Cleanup::LocalFree) {
-                    return Err(format!(
+                    return Err(Code::Cleanup.reject(format!(
                         "owned string output `{}` only supports CoTaskMemFree or LocalFree cleanup",
                         parameter.name
-                    ));
+                    )));
                 }
                 let (enc, abi) = match encoding {
                     RawStringEncoding::Utf16 => (StringEncoding::Wide, AbiType::OwnedWideString),
@@ -503,17 +533,17 @@ pub(super) fn validate_function_with_policy(
             {
                 if cleanup == Cleanup::None {
                     cleanup = policy.output_cleanup(parameter_index).ok_or_else(|| {
-                        format!(
+                        Code::MissingHandleOutOwnership.reject(format!(
                             "handle output `{}` has no function-specific ownership and cleanup contract",
                             parameter.name
-                        )
+                        ))
                     })?;
                 }
                 if effective_direction == Direction::InOut {
-                    return Err(format!(
+                    return Err(Code::ContractValidation.reject(format!(
                         "owning InOut handle `{}` is unsupported until replacement ownership is modeled",
                         parameter.name
-                    ));
+                    )));
                 }
             }
             let raw_handle_input = policy.raw_handle_input(parameter_index);
@@ -526,10 +556,10 @@ pub(super) fn validate_function_with_policy(
                 && matches!(&typ, ValueType::Handle { .. })
                 && !compatible_handle_cleanup(&parameter.typ, cleanup)
             {
-                return Err(format!(
+                return Err(Code::Cleanup.reject(format!(
                     "ownership evidence conflicts with native cleanup for `{}`",
                     parameter.name
-                ));
+                )));
             }
             if let Some(expected) = policy.borrowed_resource_input(parameter_index) {
                 if effective_direction == Direction::Out
@@ -537,10 +567,10 @@ pub(super) fn validate_function_with_policy(
                     || !matches!(typ, ValueType::Handle { .. })
                     || !compatible_handle_cleanup(&parameter.typ, expected)
                 {
-                    return Err(format!(
+                    return Err(Code::ContractValidation.reject(format!(
                         "resource input evidence conflicts with native handle `{}`",
                         parameter.name
-                    ));
+                    )));
                 }
                 resource_cleanup = expected;
             }
@@ -550,10 +580,10 @@ pub(super) fn validate_function_with_policy(
                     || !matches!(typ, ValueType::Handle { .. })
                     || !compatible_handle_cleanup(&parameter.typ, expected)
                 {
-                    return Err(format!(
+                    return Err(Code::ContractValidation.reject(format!(
                         "consuming evidence conflicts with native handle `{}`",
                         parameter.name
-                    ));
+                    )));
                 }
                 resource_cleanup = expected;
                 true
@@ -566,10 +596,10 @@ pub(super) fn validate_function_with_policy(
                     | (ValueType::DataPointer, Direction::Out)
             ) && (matches!(&typ, ValueType::StringPointer(_)) || buffer.is_some());
             if parameter.null_null_terminated && !supported_double_null {
-                return Err(format!(
+                return Err(Code::DoubleNulString.reject(format!(
                     "NullNullTerminated parameter `{}` must be an input string pointer or an explicit output buffer",
                     parameter.name
-                ));
+                )));
             }
             Ok(ParameterContract {
                 name: parameter.name.clone(),
@@ -607,7 +637,7 @@ pub(super) fn validate_function_with_policy(
                 buffer,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, Rejection>>()?;
 
     for (index, parameter) in parameters.iter_mut().enumerate() {
         if policy.mutable_string(index) {
@@ -627,10 +657,10 @@ pub(super) fn validate_function_with_policy(
                 ValueType::Scalar(_) | ValueType::Enum { .. } | ValueType::Handle { .. }
             )
     }) {
-        return Err(format!(
+        return Err(Code::ContractValidation.reject(format!(
             "by-value parameter `{}` cannot use an output-only contract",
             parameter.name
-        ));
+        )));
     }
     let enums = enum_definitions(raw)?;
     let success_rule = match return_status {
@@ -684,7 +714,7 @@ pub(super) fn validate_function_with_policy(
     Ok(contract)
 }
 
-pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), String> {
+pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), Rejection> {
     for (parameter_index, parameter) in function.parameters.iter().enumerate() {
         if matches!(parameter.typ, ValueType::ComInterface { .. })
             && parameter.direction != Direction::In
@@ -710,7 +740,8 @@ pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), 
                     })
                 )
             {
-                return Err("unsupported COM interface output without fixed-IID ownership".into());
+                return Err(Code::ComInterfaceParam
+                    .reject("unsupported COM interface output without fixed-IID ownership"));
             }
         }
         if let ValueType::NativeStructPointer { layout }
@@ -733,10 +764,10 @@ pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), 
                         .chain(&function.call_contract.results)
                         .any(|result| result.target == target);
                     if !has_explicit {
-                        return Err(format!(
+                        return Err(Code::AggregateOutput.reject(format!(
                             "aggregate output `{}` ({}) requires an explicit function-level result ownership contract",
                             parameter.name, layout.name
-                        ));
+                        )));
                     }
                 }
             }
@@ -1059,7 +1090,7 @@ fn validate_result_ownership(
 fn map_return(
     function: &RawFunction,
     policy: &FunctionPolicy<'_>,
-) -> Result<(Option<ValueType>, Option<AbiType>, Cleanup), String> {
+) -> Result<(Option<ValueType>, Option<AbiType>, Cleanup), Rejection> {
     let raw = &function.return_type;
     if matches!(raw.base, RawBaseType::Void) && raw.pointer_depth == 0 {
         return Ok((None, None, Cleanup::None));
@@ -1092,9 +1123,9 @@ fn map_return(
         } else if !handle_requires_return_ownership(raw) {
             Cleanup::None
         } else {
-            return Err(format!(
+            return Err(Code::MissingHandleReturnOwnership.reject(format!(
                 "direct handle return `{name}` has no verified ownership and success-sentinel contract"
-            ));
+            )));
         };
         return Ok((
             Some(ValueType::Handle {
@@ -1133,7 +1164,9 @@ fn map_return(
             | ValueType::OwnedStringOut(_)
     ) && cleanup == Cleanup::None
     {
-        return Err("pointer return lifetime and ownership are not modeled".into());
+        return Err(
+            Code::PointerReturn.reject("pointer return lifetime and ownership are not modeled")
+        );
     }
     Ok((Some(typ), Some(abi), cleanup))
 }
@@ -1142,7 +1175,7 @@ fn map_parameter_type(
     raw: &RawType,
     direction: RawDirection,
     free_with: Option<&str>,
-) -> Result<(ValueType, AbiType, Cleanup), String> {
+) -> Result<(ValueType, AbiType, Cleanup), Rejection> {
     let (typ, abi, mut cleanup) = map_type(raw, direction, free_with)?;
     if direction == RawDirection::In {
         cleanup = Cleanup::None;
@@ -1154,7 +1187,7 @@ fn map_type(
     raw: &RawType,
     direction: RawDirection,
     free_with: Option<&str>,
-) -> Result<(ValueType, AbiType, Cleanup), String> {
+) -> Result<(ValueType, AbiType, Cleanup), Rejection> {
     match (&raw.base, raw.pointer_depth) {
         (RawBaseType::Scalar(scalar), 0) => {
             let scalar = map_scalar(*scalar);
@@ -1269,7 +1302,7 @@ fn map_type(
             },
             0,
         ) if direction == RawDirection::In => {
-            Err("managed callback thunks are not implemented".into())
+            Err(Code::Callback.reject("managed callback thunks are not implemented"))
         }
         (
             RawBaseType::Named {
@@ -1317,17 +1350,17 @@ fn map_type(
                 if layout.kind != NativeAggregateKind::Struct
                     || native_layout_contains_union(&layout)
                 {
-                    return Err(
-                        "by-value native aggregate contains unsupported union fields".into(),
-                    );
+                    return Err(Code::ByValueAggregate
+                        .reject("by-value native aggregate contains unsupported union fields"));
                 }
                 if matches!(layout.x64.size, 3 | 5 | 6 | 7) {
-                    return Err(format!(
+                    return Err(Code::ByValueAggregate.reject(format!(
                         "Win64 by-value native aggregate size {} is unsupported",
                         layout.x64.size
-                    ));
+                    )));
                 }
-                return Err("by-value native aggregate layout is unsupported".into());
+                return Err(Code::ByValueAggregate
+                    .reject("by-value native aggregate layout is unsupported"));
             }
             Ok((
                 ValueType::NativeStruct { layout },
@@ -1378,32 +1411,38 @@ fn map_type(
                 kind,
             },
             _,
-        ) => Err(format!(
-            "unsupported {} {namespace}.{name} pointer depth {}",
-            raw_named_kind_label(kind),
-            raw.pointer_depth
-        )),
-        (RawBaseType::Unknown(reason), _) => Err(format!("native type is unknown: {reason}")),
-        (RawBaseType::Void, _) => Err("void is not a parameter or pointer value".into()),
-        (RawBaseType::Scalar(_), _) => Err(format!(
+        ) => {
+            let (label, code) = match kind {
+                RawNamedKind::Enum { .. } => ("enum", Code::EnumPointerDepth),
+                RawNamedKind::Handle { .. } => ("handle", Code::HandlePointerDepth),
+                RawNamedKind::OpaquePointerHandle => {
+                    ("opaque pointer handle", Code::HandlePointerDepth)
+                }
+                RawNamedKind::StringPointer { .. } => ("string pointer", Code::StringPointerDepth),
+                RawNamedKind::DataPointer => ("data pointer", Code::DataPointerDepth),
+                RawNamedKind::FunctionPointer => ("function pointer", Code::FunctionPointerDepth),
+                RawNamedKind::Guid => ("GUID", Code::GuidShape),
+                RawNamedKind::ComInterface { .. } => ("COM interface", Code::ComInterfaceParam),
+                RawNamedKind::NativeStruct { .. } => {
+                    ("native aggregate", Code::AggregatePointerDepth)
+                }
+                RawNamedKind::Unknown => ("unknown native type", Code::UnknownNativeType),
+            };
+            Err(code.reject(format!(
+                "unsupported {label} {namespace}.{name} pointer depth {}",
+                raw.pointer_depth
+            )))
+        }
+        (RawBaseType::Unknown(reason), _) => {
+            Err(Code::UnknownNativeType.reject(format!("native type is unknown: {reason}")))
+        }
+        (RawBaseType::Void, _) => {
+            Err(Code::VoidPointer.reject("void is not a parameter or pointer value"))
+        }
+        (RawBaseType::Scalar(_), _) => Err(Code::ScalarPointerDepth.reject(format!(
             "unsupported scalar pointer depth {}",
             raw.pointer_depth
-        )),
-    }
-}
-
-fn raw_named_kind_label(kind: &RawNamedKind) -> &'static str {
-    match kind {
-        RawNamedKind::Enum { .. } => "enum",
-        RawNamedKind::Handle { .. } => "handle",
-        RawNamedKind::OpaquePointerHandle => "opaque pointer handle",
-        RawNamedKind::StringPointer { .. } => "string pointer",
-        RawNamedKind::DataPointer => "data pointer",
-        RawNamedKind::FunctionPointer => "function pointer",
-        RawNamedKind::Guid => "GUID",
-        RawNamedKind::ComInterface { .. } => "COM interface",
-        RawNamedKind::NativeStruct { .. } => "native aggregate",
-        RawNamedKind::Unknown => "unknown native type",
+        ))),
     }
 }
 
@@ -1473,18 +1512,18 @@ fn validate_native_layout(
     namespace: &str,
     name: &str,
     raw: &RawNativeLayoutSet,
-) -> Result<NativeLayout, String> {
+) -> Result<NativeLayout, Rejection> {
     if Registry::builtin()?
         .type_entry(namespace, name)
         .is_some_and(|entry| entry.aggregate.is_some())
         && raw.evidence.is_none()
     {
-        return Err(format!("win32.missing-type-evidence: {namespace}.{name}"));
+        return Err(format!("win32.missing-type-evidence: {namespace}.{name}").into());
     }
     if raw.recursive {
-        return Err(format!(
+        return Err(Code::ByValueAggregate.reject(format!(
             "recursive by-value native layout {namespace}.{name}"
-        ));
+        )));
     }
     let mut visiting = BTreeSet::new();
     let (x86, x86_by_value) = compute_native_layout(raw, LayoutArchitecture::X86, &mut visiting)?;
@@ -1507,9 +1546,9 @@ fn validate_native_layout(
                 | (NativeAggregateKind::Union, RawLayoutKind::Sequential)
         )
     }) {
-        return Err(format!(
+        return Err(Code::ArchitecturePolicy.reject(format!(
             "architecture variants disagree on aggregate kind for {namespace}.{name}"
-        ));
+        )));
     }
     let contract = Registry::builtin()?.layout_contract(raw)?;
     let output_fields = x64
@@ -1660,18 +1699,18 @@ fn compute_native_layout(
     raw: &RawNativeLayoutSet,
     architecture: LayoutArchitecture,
     visiting: &mut BTreeSet<String>,
-) -> Result<(NativeArchitectureLayout, bool), String> {
+) -> Result<(NativeArchitectureLayout, bool), Rejection> {
     let candidates = raw
         .variants
         .iter()
         .filter(|variant| architecture.supports(variant.architectures))
         .collect::<Vec<_>>();
     let [variant] = candidates.as_slice() else {
-        return Err(if candidates.is_empty() {
+        return Err(Code::ArchitecturePolicy.reject(if candidates.is_empty() {
             format!("missing {architecture:?} native layout facts")
         } else {
             format!("ambiguous {architecture:?} native layout facts")
-        });
+        }));
     };
     let contract = Registry::builtin()?.layout_contract(raw)?;
     if let Some(contract) = contract {
@@ -1713,7 +1752,7 @@ fn compute_native_layout_variant(
     architecture: LayoutArchitecture,
     visiting: &mut BTreeSet<String>,
     contract: Option<&AggregateContract>,
-) -> Result<(NativeArchitectureLayout, bool), String> {
+) -> Result<(NativeArchitectureLayout, bool), Rejection> {
     if raw.kind == RawLayoutKind::Unknown || raw.fields.is_empty() {
         return Err("native aggregate has unknown or empty layout".into());
     }
@@ -1721,7 +1760,7 @@ fn compute_native_layout_variant(
         RawPacking::Default => 8usize,
         RawPacking::Explicit(value) if value.is_power_of_two() => usize::from(value),
         RawPacking::Explicit(value) => {
-            return Err(format!("invalid native packing {value}"));
+            return Err(format!("invalid native packing {value}").into());
         }
     };
     let mut fields = Vec::with_capacity(raw.fields.len());
@@ -1729,22 +1768,22 @@ fn compute_native_layout_variant(
     let mut aggregate_alignment = 1usize;
     for raw_field in &raw.fields {
         if raw_field.bitfield {
-            return Err(format!(
+            return Err(Code::Bitfield.reject(format!(
                 "native bitfield `{}` requires dedicated accessors",
                 raw_field.name
-            ));
+            )));
         }
         if raw_field.flexible_array {
-            return Err(format!(
+            return Err(Code::FlexibleArray.reject(format!(
                 "flexible native array `{}` requires a variable-size contract",
                 raw_field.name
-            ));
+            )));
         }
         if let Some(forced_alignment) = raw.forced_alignment {
             if !forced_alignment.is_power_of_two() || forced_alignment > 8 {
-                return Err(format!(
+                return Err(Code::ContractValidation.reject(format!(
                     "unsupported forced native alignment {forced_alignment}"
-                ));
+                )));
             }
             aggregate_alignment = aggregate_alignment.max(forced_alignment);
         }
@@ -1778,7 +1817,8 @@ fn compute_native_layout_variant(
         let count_u32 = u32::try_from(count)
             .map_err(|_| format!("fixed array `{}` exceeds u32", raw_field.name))?;
         if count_u32 == 0 {
-            return Err(format!("fixed array `{}` has zero length", raw_field.name));
+            return Err(Code::AggregateField
+                .reject(format!("fixed array `{}` has zero length", raw_field.name)));
         }
         let field_size = element_size
             .checked_mul(count)
@@ -1805,9 +1845,9 @@ fn compute_native_layout_variant(
     let natural_size = align_up(cursor, aggregate_alignment)?;
     let size = match raw.declared_size {
         Some(size) if size < cursor || size % aggregate_alignment != 0 => {
-            return Err(format!(
+            return Err(Code::ContractValidation.reject(format!(
                 "declared aggregate size {size} cannot contain {cursor} bytes at alignment {aggregate_alignment}"
-            ));
+            )));
         }
         Some(size) => size,
         None => natural_size,
@@ -1831,7 +1871,7 @@ fn native_field_type(
     architecture: LayoutArchitecture,
     visiting: &mut BTreeSet<String>,
     contract: Option<&FieldContract>,
-) -> Result<(NativeFieldType, usize, usize), String> {
+) -> Result<(NativeFieldType, usize, usize), Rejection> {
     if let Some(contract) = contract {
         let width = architecture.pointer_size();
         match contract {
@@ -2113,7 +2153,8 @@ fn native_field_type(
             }
         )
     {
-        return Err("pointer-bearing native aggregate requires retained pointee ownership".into());
+        return Err(Code::PointerAggregate
+            .reject("pointer-bearing native aggregate requires retained pointee ownership"));
     }
     match &raw.base {
         RawBaseType::Scalar(scalar) => {
@@ -2142,7 +2183,8 @@ fn native_field_type(
         } => {
             let identity = format!("{namespace}.{name}");
             if layout.recursive {
-                return Err(format!("recursive nested native layout {identity}"));
+                return Err(Code::AggregateField
+                    .reject(format!("recursive nested native layout {identity}")));
             }
             if Registry::builtin()?
                 .layout_contract(layout)?
@@ -2153,13 +2195,13 @@ fn native_field_type(
                         .any(|field| field.contract.is_output())
                 })
             {
-                return Err(
-                    "nested native aggregate result fields require a dedicated result contract"
-                        .into(),
-                );
+                return Err(Code::AggregateOutput.reject(
+                    "nested native aggregate result fields require a dedicated result contract",
+                ));
             }
             if !visiting.insert(identity.clone()) {
-                return Err(format!("recursive nested native layout {identity}"));
+                return Err(Code::AggregateField
+                    .reject(format!("recursive nested native layout {identity}")));
             }
             let (nested, nested_by_value) = compute_native_layout(layout, architecture, visiting)?;
             visiting.remove(&identity);
@@ -2175,9 +2217,9 @@ fn native_field_type(
                         | (Some(RawLayoutKind::Union), RawLayoutKind::Sequential)
                 )
             }) {
-                return Err(format!(
+                return Err(Code::ArchitecturePolicy.reject(format!(
                     "architecture variants disagree on aggregate kind for {identity}"
-                ));
+                )));
             }
             let typ = match kind {
                 Some(RawLayoutKind::Sequential) => NativeFieldType::Struct {
@@ -2194,17 +2236,19 @@ fn native_field_type(
             };
             Ok((typ, nested.size, nested.alignment))
         }
-        RawBaseType::Void => Err("void native aggregate field".into()),
-        RawBaseType::Unknown(reason) => Err(format!("unknown aggregate field type: {reason}")),
+        RawBaseType::Void => Err(Code::AggregateField.reject("void native aggregate field")),
+        RawBaseType::Unknown(reason) => {
+            Err(Code::AggregateField.reject(format!("unknown aggregate field type: {reason}")))
+        }
         RawBaseType::Named {
             namespace,
             name,
             kind: RawNamedKind::Unknown,
-        } => Err(format!(
+        } => Err(Code::AggregateField.reject(format!(
             "unsupported aggregate field type {namespace}.{name}"
-        )),
+        ))),
         RawBaseType::Named { kind, .. } => {
-            Err(format!("unsupported aggregate field type {kind:?}"))
+            Err(Code::AggregateField.reject(format!("unsupported aggregate field type {kind:?}")))
         }
     }
 }
@@ -2331,7 +2375,7 @@ fn compatible_handle_cleanup(raw: &RawType, requested: Cleanup) -> bool {
     native == Cleanup::None || native == requested
 }
 
-fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), String> {
+fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), Rejection> {
     for (index, parameter) in parameters.iter().enumerate() {
         let Some(buffer) = &parameter.buffer else {
             if matches!(
@@ -2339,22 +2383,23 @@ fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), String> {
                 ValueType::DataPointer | ValueType::StringPointer(_)
             ) && parameter.direction != Direction::In
             {
-                return Err(format!(
+                return Err(Code::UnboundedWritablePointer.reject(format!(
                     "writable pointer parameter `{}` has no size relationship",
                     parameter.name
-                ));
+                )));
             }
             continue;
         };
         if let Some(count_index) = buffer.count_parameter {
             let count = parameters.get(count_index).ok_or_else(|| {
-                format!(
+                Code::BufferContract.reject(format!(
                     "buffer `{}` references missing count parameter {count_index}",
                     parameter.name
-                )
+                ))
             })?;
             if count_index == index {
-                return Err(format!("buffer `{}` counts itself", parameter.name));
+                return Err(Code::BufferContract
+                    .reject(format!("buffer `{}` counts itself", parameter.name)));
             }
             if !matches!(
                 count.typ,
@@ -2369,17 +2414,17 @@ fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), String> {
                         | Scalar::NativeIsize
                 )
             ) {
-                return Err(format!(
+                return Err(Code::BufferContract.reject(format!(
                     "buffer `{}` count parameter `{}` is not an integer scalar",
                     parameter.name, count.name
-                ));
+                )));
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>, String> {
+pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>, Rejection> {
     let mut definitions = BTreeMap::<(String, String), EnumDefinition>::new();
     for parameter in &raw.parameters {
         collect_raw_enum(&parameter.typ, &mut definitions)?;
@@ -2396,7 +2441,7 @@ pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>,
 fn collect_builder_enums(
     raw: &RawType,
     definitions: &mut BTreeMap<(String, String), EnumDefinition>,
-) -> Result<(), String> {
+) -> Result<(), Rejection> {
     let RawBaseType::Named {
         kind: RawNamedKind::NativeStruct { layout },
         ..
@@ -2432,7 +2477,7 @@ fn collect_builder_enums(
 fn collect_raw_enum(
     raw: &RawType,
     definitions: &mut BTreeMap<(String, String), EnumDefinition>,
-) -> Result<(), String> {
+) -> Result<(), Rejection> {
     let RawBaseType::Named {
         namespace,
         name,
@@ -2463,7 +2508,7 @@ fn collect_raw_enum(
         definitions.insert((namespace.clone(), name.clone()), definition.clone())
         && existing != definition
     {
-        return Err(format!("enum metadata disagrees for {namespace}.{name}"));
+        return Err(format!("enum metadata disagrees for {namespace}.{name}").into());
     }
     Ok(())
 }
@@ -2513,7 +2558,7 @@ fn map_scalar(scalar: RawScalar) -> Scalar {
     }
 }
 
-fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, String> {
+fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, Rejection> {
     match scalar {
         RawScalar::I8 => Ok(EnumUnderlying::I8),
         RawScalar::U8 => Ok(EnumUnderlying::U8),
@@ -2530,7 +2575,8 @@ fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, String> {
         | RawScalar::Char16
         | RawScalar::Bool8
         | RawScalar::Bool32 => {
-            Err("enum underlying type is not representable as a JS number enum".into())
+            Err(Code::EnumAbi
+                .reject("enum underlying type is not representable as a JS number enum"))
         }
     }
 }
@@ -2565,7 +2611,7 @@ fn enum_abi(underlying: EnumUnderlying) -> AbiType {
     }
 }
 
-fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
+fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), Rejection> {
     match (&raw.base, raw.pointer_depth) {
         (RawBaseType::Scalar(scalar), 0) => {
             let size = element_size(*scalar);
@@ -2578,7 +2624,7 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
             },
             0,
         ) => {
-            let _ = map_enum_underlying(*underlying)?;
+            map_enum_underlying(*underlying)?;
             let size = element_size(*underlying);
             Ok((size, size.min(8)))
         }
@@ -2599,21 +2645,20 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
         ) => {
             let layout = validate_native_layout(namespace, name, layout)?;
             if !layout.output_fields.is_empty() {
-                return Err(
+                return Err(Code::BufferContract.reject(
                     "native buffer element with owned aggregate result fields requires a dedicated contract"
-                        .into(),
-                );
+                ));
             }
             if super::shared::metadata::layout_contains_pointers(&layout) {
-                return Err(
-                    "pointer-bearing native buffer element requires retained per-element ownership"
-                        .into(),
-                );
+                return Err(Code::BufferContract.reject(
+                    "pointer-bearing native buffer element requires retained per-element ownership",
+                ));
             }
             if layout.x64.size != layout.arm64.size
                 || layout.x64.alignment != layout.arm64.alignment
             {
-                return Err("native buffer element layout differs between x64 and ARM64".into());
+                return Err(Code::BufferContract
+                    .reject("native buffer element layout differs between x64 and ARM64"));
             }
             Ok((layout.x64.size, layout.x64.alignment))
         }
@@ -2624,7 +2669,9 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
             },
             0,
         ) => Ok((16, 4)),
-        _ => Err("native buffer element has no validated fixed layout".into()),
+        _ => {
+            Err(Code::BufferContract.reject("native buffer element has no validated fixed layout"))
+        }
     }
 }
 
@@ -2641,7 +2688,7 @@ fn element_size(scalar: RawScalar) -> usize {
     }
 }
 
-fn parse_cleanup(value: &str) -> Result<Cleanup, String> {
+fn parse_cleanup(value: &str) -> Result<Cleanup, Rejection> {
     match value {
         "CloseHandle" => Ok(Cleanup::CloseHandle),
         "RegCloseKey" => Ok(Cleanup::RegCloseKey),
@@ -2676,7 +2723,7 @@ fn parse_cleanup(value: &str) -> Result<Cleanup, String> {
         "GdipDeleteCustomLineCap" => Ok(Cleanup::GdipDeleteCustomLineCap),
         "GdipDeleteCachedBitmap" => Ok(Cleanup::GdipDeleteCachedBitmap),
         "GdipDeleteEffect" => Ok(Cleanup::GdipDeleteEffect),
-        other => Err(format!("unsupported native cleanup `{other}`")),
+        other => Err(Code::Cleanup.reject(format!("unsupported native cleanup `{other}`"))),
     }
 }
 
