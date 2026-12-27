@@ -127,9 +127,16 @@ from win32.windows.win32.system.system_information import (
     get_tick_count64,
 )
 from win32.windows.win32.system.threading import (
-    get_current_thread_id,
+    TOKEN_ACCESS_MASK,
     create_process_information,
     create_startup_info_w,
+    get_current_process,
+    get_current_thread,
+    get_current_thread_id,
+    get_priority_class,
+    get_thread_description,
+    open_process_token,
+    set_thread_description,
     take_process_information_process,
 )
 from win32.windows.win32.ui.shell import (
@@ -248,6 +255,22 @@ def check_screenshot(screen: HDC, region: DynWin32Resource[HRGN], encoder: bytes
         if image:
             assert_type(drawing.gdip_save_image_to_file(ctx, image, "test.png", encoder).status, int)
             drawing.gdip_save_image_to_file(ctx, image, "test.png", encoder, b"")  # type: ignore[call-arg]
+
+
+def check_current_handles() -> None:
+    process = assert_type(get_current_process(), HANDLE)
+    thread = assert_type(get_current_thread(), HANDLE)
+    assert_type(get_priority_class(process).result, int)
+    token = open_process_token(process, TOKEN_ACCESS_MASK.TOKEN_QUERY)
+    assert_type(token.token_handle, DynWin32Resource[HANDLE] | None)
+    description = get_thread_description(thread)
+    assert_type(description.status, int)
+    assert_type(description.thread_description, str | None)
+    if description.thread_description is not None:
+        set_thread_description(thread, description.thread_description)
+    process.close()  # type: ignore[attr-defined]
+    thread.close()  # type: ignore[attr-defined]
+    get_thread_description(None)  # type: ignore[arg-type]
 
 
 def check_enumeration(key: HKEY, dc: HDC, parent: DynWin32Resource[HWND]) -> None:
