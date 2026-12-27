@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use dynwinrt_codegen::codegen::com;
@@ -48,15 +48,24 @@ use dynwinrt_codegen::meta;
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 use dynwinrt_codegen::xml_doc::DocTable;
 
+fn cli_version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::var("DYNWINRT_CODEGEN_NPM_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+    });
+    &VERSION
+}
+
 #[derive(Parser)]
-#[command(name = "dynwinrt-codegen")]
+#[command(name = "dynwinrt-codegen", version = cli_version())]
 #[command(about = "Generate typed language bindings from Windows metadata (.winmd) files")]
 #[command(
     long_about = "dynwinrt-codegen reads .winmd metadata and generates typed bindings\n\
     for dynamic Windows API invocation. JavaScript and TypeScript output uses\n\
-    @microsoft/dynwinrt; Python output uses dynwinrt. Supported Classic COM APIs\n\
-    from Windows.Win32 metadata are available for JavaScript and TypeScript.\n\
-    Flat Win32 emits isolated JavaScript/TypeScript and Python bindings.\n\n\
+    @microsoft/dynwinrt; Python output uses dynwinrt. Both targets support\n\
+    Classic COM interfaces and flat Win32 exports from Windows.Win32.winmd.\n\n\
     It auto-detects Windows SDK metadata and discovers sibling .winmd files\n\
     in the same directory, so you typically only need to point at one file."
 )]
@@ -67,6 +76,8 @@ use dynwinrt_codegen::xml_doc::DocTable;
     dynwinrt-codegen generate --winmd path\\to\\Microsoft.Windows.AI.Imaging.winmd --namespace Microsoft.Windows.AI.Imaging\n\n\
     # Generate multiple namespaces in one invocation\n\
     dynwinrt-codegen generate --namespace Windows.Foundation --namespace Windows.Storage --output ./generated\n\n\
+    # Select classes across namespaces\n\
+    dynwinrt-codegen generate --target Windows.Foundation:Uri --target Windows.Storage.Streams:Buffer -o ./generated\n\n\
     # Generate a batch from a JSON specification file\n\
     dynwinrt-codegen generate --spec ./targets.json --output ./generated\n\n\
     # Generate a single class\n\
@@ -192,6 +203,7 @@ enum Commands {
     },
 
     /// Measure complete safe Classic COM interface generation.
+    #[command(hide = true)]
     ComCensus {
         /// Path(s) to Windows.Win32.winmd metadata, separated by ';'.
         #[arg(long, value_name = "PATH")]
@@ -207,6 +219,7 @@ enum Commands {
     },
 
     /// Measure flat Win32 coverage and verify JavaScript/Python projection parity.
+    #[command(hide = true)]
     Win32Census {
         #[arg(long, value_name = "PATH")]
         winmd: String,
@@ -220,13 +233,14 @@ enum Commands {
     },
 
     /// Generate exact per-target Classic COM raw/type capability reports.
+    #[command(hide = true)]
     ComCapabilityCensus {
-        /// Path to Microsoft Windows.Win32.winmd 71.0.14-preview.
+        /// Path to Windows.Win32.winmd.
         #[arg(long, value_name = "PATH")]
         winmd: String,
 
         /// Directory receiving deterministic JSON, CSV, and Markdown reports.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, alias = "output", value_name = "DIR")]
         output_dir: String,
 
         /// Target language (`js` or `py`). Defaults to `js`.
@@ -254,105 +268,129 @@ enum Commands {
         /// Path(s) to .winmd metadata files, separated by ';'.
         /// Sibling .winmd files in the same directory are auto-discovered.
         /// If omitted, auto-detects Windows.winmd from Windows SDK.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help_heading = "Metadata inputs")]
         winmd: Option<String>,
 
         /// File containing newline-separated .winmd paths to emit (one path per line).
         /// Equivalent to --winmd but read from a file, avoiding command-line length
         /// limits when many winmds are involved. Blank lines and '#' comments are ignored.
-        #[arg(long = "winmd-list", value_name = "FILE")]
+        #[arg(
+            long = "winmd-list",
+            value_name = "FILE",
+            help_heading = "Metadata inputs"
+        )]
         winmd_list: Option<String>,
 
         /// Directory containing .winmd files.
         /// All .winmd files in this directory will be loaded.
         /// When --namespace is omitted, generates all non-Windows namespaces.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Metadata inputs")]
         folder: Option<String>,
 
         /// Generate one or more namespaces (e.g. "Microsoft.Windows.AI.Imaging").
         /// Repeat `--namespace` (or pass a comma-separated list) to generate multiple
         /// namespaces in a single batch invocation. If omitted (along with `--class-name`
         /// `--target` and `--spec`), generates all non-Windows namespaces found in the winmd files.
-        #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append)]
+        #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append, help_heading = "Target selection")]
         namespace: Vec<String>,
 
         /// Generate specific classes, public interfaces, or non-generic WinRT delegates,
         /// comma-separated.
         /// Names may be qualified, or unqualified when a single --namespace is supplied.
         /// E.g. --class-name Uri or --class-name Windows.Foundation.Uri
-        #[arg(long, name = "class", value_name = "NAME")]
+        #[arg(
+            long,
+            name = "class",
+            value_name = "NAME",
+            help_heading = "Target selection"
+        )]
         class_name: Option<String>,
 
         /// Path to a JSON batch specification file selecting multiple namespaces and/or
         /// fully qualified classes in one invocation.
         /// Version 1 also accepts winmds, refs and generation defaults. Explicit flags override defaults.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"], help_heading = "Target selection")]
         spec: Option<String>,
 
         /// Repeat to mix entire namespaces with Namespace:Class1,Class2 selections.
-        #[arg(long, value_name = "SPEC", conflicts_with_all = ["spec", "namespace", "class"])]
+        #[arg(long, value_name = "SPEC", conflicts_with_all = ["spec", "namespace", "class"], help_heading = "Target selection")]
         target: Vec<String>,
 
         /// Additional .winmd files for type resolution only (no code generated).
         /// Paths separated by ';'. Sibling .winmd files are NOT auto-discovered.
-        #[arg(long = "ref", value_name = "PATH")]
+        #[arg(long = "ref", value_name = "PATH", help_heading = "Metadata inputs")]
         ref_winmd: Option<String>,
 
         /// File containing newline-separated .winmd paths for type resolution only
         /// (no code generated). Equivalent to --ref but read from a file. Merged with
         /// --ref when both are given. Blank lines and '#' comments are ignored.
-        #[arg(long = "ref-list", value_name = "FILE")]
+        #[arg(
+            long = "ref-list",
+            value_name = "FILE",
+            help_heading = "Metadata inputs"
+        )]
         ref_list: Option<String>,
 
         /// Target language. `js` (default) emits .js + .d.ts (recommended for Node consumers).
         /// `py` emits .py + .pyi and a py.typed marker.
-        #[arg(long, value_parser = ["js", "py"])]
+        #[arg(long, value_parser = ["js", "py"], help_heading = "Output and language")]
         lang: Option<String>,
 
         /// Dedicated codegen-owned output directory (default: ./generated).
         /// For Python, this is the installable project root; package sources are in src/<import_name>.
         /// Existing contents may be replaced or removed; do not store handwritten files here.
-        #[arg(long, value_name = "DIR")]
+        #[arg(
+            short = 'o',
+            long,
+            value_name = "DIR",
+            help_heading = "Output and language"
+        )]
         output: Option<String>,
 
-        /// Custom import name for the dynwinrt runtime package in generated JS/TS files.
+        /// Custom runtime package import name for generated JS/TS files (--lang js).
         /// Defaults to "@microsoft/dynwinrt".
         /// Bootstrap bundling requires an npm package name, not a file path or package subpath.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help_heading = "Output and language")]
         import_name: Option<String>,
 
         /// Validate metadata and resolve dependencies without writing files
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         dry_run: bool,
 
         /// Print one JSON generation receipt to stdout; send progress to stderr.
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         json: bool,
 
         /// Include the generated file list in --json or --manifest.
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         json_verbose: bool,
 
         /// Atomically write the JSON receipt outside the managed output directory.
-        #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "dry_run",
+            help_heading = "Bundling and automation"
+        )]
         manifest: Option<PathBuf>,
 
         /// Emit Python type stubs (the default for --lang py; retained for compatibility).
-        #[arg(long, conflicts_with = "no_pyi")]
+        #[arg(long, conflicts_with = "no_pyi", hide = true)]
         pyi: bool,
 
         /// Skip .pyi type stubs and the py.typed marker (requires --lang py).
-        #[arg(long, conflicts_with = "pyi")]
+        #[arg(long, conflicts_with = "pyi", help_heading = "Output and language")]
         no_pyi: bool,
 
         /// Emit a ready-to-install PEP 427 .whl archive under <output>/dist/ (requires --lang py).
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         emit_wheel: bool,
 
         /// Stable Windows App SDK product MAJOR.MINOR for an explicit initializer configuration.
         /// For example, 2.5, not a full NuGet servicing version.
         #[arg(
             long,
+            help_heading = "Bundling and automation",
             value_name = "MAJOR.MINOR",
             requires = "winappsdk_bootstrap_path"
         )]
@@ -362,6 +400,7 @@ enum Commands {
         /// Directories match Microsoft.WindowsAppRuntime.Bootstrap.dll; architecture comes from PE.
         #[arg(
             long,
+            help_heading = "Bundling and automation",
             value_name = "PATH",
             num_args = 1,
             requires = "winappsdk_version"
@@ -371,20 +410,30 @@ enum Commands {
         /// Third-party WinRT component DLL file or directory to bundle in generated
         /// JavaScript or Python packages; repeat for multiple inputs. Architecture
         /// (x64/arm64) comes from each PE.
-        #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
+        #[arg(
+            long = "native-dll-path",
+            value_name = "PATH",
+            num_args = 1,
+            help_heading = "Bundling and automation"
+        )]
         native_dll_path: Vec<String>,
 
         /// [DEPRECATED] Disable `IInspectable::GetRuntimeClassName()` auto-projection on
         /// both WinRT `Object` returns (keeping raw `DynWinRtValue`/`DynWinRTValue`) and
         /// unsealed base-class returns (always wrapping as the declared base class)
         /// (requires --lang js or --lang py). Transitional escape hatch for legacy callers.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         raw_object_returns: bool,
 
         /// JavaScript module format for WinRT bindings (`cjs` default, or `esm` for pure
         /// tree-shakable native ES modules with `"type": "module"` and `"sideEffects": false`).
         /// Requires --lang js; defaults --runtime-classes to `on-demand` when set to `esm`.
-        #[arg(long = "module-format", value_enum, value_name = "FORMAT")]
+        #[arg(
+            long = "module-format",
+            value_enum,
+            value_name = "FORMAT",
+            help_heading = "Output and language"
+        )]
         module_format: Option<CliModuleFormat>,
 
         /// Runtime-class auto-projection registration strategy for JavaScript WinRT bindings
@@ -392,7 +441,12 @@ enum Commands {
         /// `on-demand` avoids static class references so bundlers can tree-shake unused classes,
         /// self-registering imported classes and exporting `registerRuntimeClasses`).
         /// Defaults to `eager` for `cjs` and `on-demand` for `esm`. Requires --lang js.
-        #[arg(long = "runtime-classes", value_enum, value_name = "MODE")]
+        #[arg(
+            long = "runtime-classes",
+            value_enum,
+            value_name = "MODE",
+            help_heading = "Output and language"
+        )]
         runtime_classes: Option<CliRuntimeClassesMode>,
     },
 }
@@ -725,7 +779,13 @@ fn discovery_paths(winmd: Option<String>) -> Result<String, String> {
 }
 
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    // Build first so clap's implicit `help` command can stay callable but unlisted.
+    let mut command = Cli::command();
+    command.build();
+    let mut matches = command
+        .mut_subcommand("help", |cmd| cmd.hide(true))
+        .get_matches();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit());
 
     match cli.command {
         Commands::Capabilities { json } => {
@@ -9641,7 +9701,7 @@ fn print_capabilities(json: bool) {
             "{}",
             serde_json::json!({
                 "schemaVersion": 1,
-                "codegenVersion": env!("CARGO_PKG_VERSION"),
+                "codegenVersion": cli_version(),
                 "capabilities": capabilities,
                 "runtimeAbi": {
                     "jsWinrtSupportVersion": javascript::lifetime::WINRT_SUPPORT_VERSION,
@@ -9724,6 +9784,25 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn capability_census_accepts_both_output_spellings() {
+        for flag in ["--output-dir", "--output"] {
+            let cli = Cli::try_parse_from([
+                "dynwinrt-codegen",
+                "com-capability-census",
+                "--winmd",
+                "Windows.Win32.winmd",
+                flag,
+                "reports",
+            ])
+            .unwrap();
+            let Commands::ComCapabilityCensus { output_dir, .. } = cli.command else {
+                panic!("expected capability census")
+            };
+            assert_eq!(output_dir, "reports");
+        }
+    }
 
     #[test]
     fn targets_use_batch_deduplication_and_reject_empty_segments() {
