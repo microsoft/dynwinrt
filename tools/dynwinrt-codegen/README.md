@@ -23,12 +23,22 @@ See [Codegen benchmarks](../../docs/benchmarks/CODEGEN_BENCHMARKS.md) for genera
 
 ## Install
 
+Choose the package for your target language. The npm CLI
+(`@microsoft/dynwinrt-codegen`) defaults to `js` and supports only JavaScript
+and TypeScript. The PyPI CLI (`dynwinrt-codegen`) defaults to `py` and supports
+only Python. Cargo builds support both languages and default to `js`.
+
+These defaults apply to `generate`, `search`, `inspect`, and the Classic COM
+census commands. For `generate`, an explicit `--lang` overrides `lang` in
+`--spec`. If the resolved language is unsupported, the CLI points to the
+other package before processing metadata or writing output.
+
 ### Python
 
 ```powershell
 python -m pip install --pre dynwinrt-codegen
 dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
-  --lang py --output .\generated
+  --output .\generated
 ```
 
 The Python distribution is a standalone native command. Its
@@ -68,7 +78,7 @@ version reported by `capabilities --json`.
 | `--target SPEC` | Repeat `Namespace` or `Namespace:Class1,Class2` for one atomic batch. Cannot be combined with `--namespace`, `--class-name`, or `--spec`. |
 | `--ref PATH[;PATH...]` | Repeat for multiple resolution-only metadata files. See the legacy sibling discovery rules below. |
 | `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
-| `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
+| `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files; `py` emits `.py`, `.pyi`, and `py.typed`. See [package defaults](#install). |
 | `-o DIR`, `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
 | `--import-name NAME` | Runtime imported by generated JavaScript (default `@microsoft/dynwinrt`). Bootstrap bundling requires an npm package name, not a file path or package subpath. |
 | `--dry-run` | Validate metadata, dependencies, ABI contracts, and layout without publishing output. |
@@ -89,7 +99,8 @@ dynwinrt-codegen generate --target Windows.Foundation:Uri --output .\generated `
   --json --json-verbose --manifest .\receipt.json
 ```
 
-`capabilities` lists one feature per line by default. Its version 1 JSON object
+`capabilities` lists the installed command's supported languages and features,
+one per line by default. Its version 1 JSON object
 includes `codegenVersion`, the same `capabilities` list, and `runtimeAbi` versions.
 The npm CLI reports its published package version in `codegenVersion` and lists
 `runtime-dependency` in both plain text and JSON.
@@ -119,7 +130,7 @@ persisted, no callable export or success receipt is published.
 Generate two Windows SDK classes as JavaScript and TypeScript:
 
 ```powershell
-dynwinrt-codegen generate `
+npx dynwinrt-codegen generate `
   --namespace Windows.Storage `
   --class-name StorageFile,StorageFolder `
   --output .\generated
@@ -239,7 +250,7 @@ dynwinrt-codegen generate `
 
 ### Contract-driven flat Win32
 
-Generate JavaScript/TypeScript (`--lang js`, default) or Python (`--lang py`,
+Generate JavaScript/TypeScript (`--lang js`) or Python (`--lang py`,
 optionally with `--emit-wheel`) bindings and declarations for Win32 DLL exports
 from `Windows.Win32.winmd`. Built-in contracts are validated against the pinned
 `Microsoft.Windows.SDK.Win32Metadata` `71.0.14-preview` package. Metadata
@@ -248,7 +259,7 @@ ownership, buffer, and lifecycle evidence where required.
 
 ```powershell
 # JavaScript / TypeScript
-dynwinrt-codegen generate `
+npx dynwinrt-codegen generate `
   --winmd $env:DYNWINRT_WIN32_WINMD `
   --class-name "Windows.Win32.System.SystemInformation.Apis,Windows.Win32.System.Registry.Apis" `
   --output .\generated
@@ -295,7 +306,7 @@ With neither option, `search --kind winrt` uses the installed Windows SDK;
 both sources when available and require at least one. An invalid configured
 path is an error. `generate` never reads `DYNWINRT_WIN32_WINMD` implicitly.
 
-Both commands accept `--lang js|py` (default `js`) for projected names and
+Both commands use the [package language](#install) for projected names and
 native support checks. `search` matches
 case-insensitive substrings of full names, filters by namespace prefix and
 `--kind all|winrt|com|win32`, and returns up to 50 sorted results by default.

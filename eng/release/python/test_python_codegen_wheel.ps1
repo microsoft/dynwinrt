@@ -31,21 +31,30 @@ if (Get-Command rustc -ErrorAction SilentlyContinue) {
 }
 
 $codegen = Join-Path $scripts 'dynwinrt-codegen.exe'
+$reportedVersion = & $codegen --version
+if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne "dynwinrt-codegen $Version") {
+    throw "Unexpected installed codegen version: $reportedVersion"
+}
+$capabilities = & $codegen capabilities
+if ($LASTEXITCODE -ne 0 -or $capabilities -notcontains 'lang.py' -or
+    $capabilities -contains 'lang.js' -or $capabilities -match '^javascript\.') {
+    throw "Unexpected Python codegen capabilities: $capabilities"
+}
+
 $jsOutput = Join-Path $root 'generated_js'
 $pyOutput = Join-Path $root 'generated_py'
-& $codegen generate --namespace Windows.Foundation --class-name Uri `
-    --lang js --output $jsOutput
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $codegen generate --namespace Windows.Foundation --class-name Uri `
-    --lang py --output $pyOutput
+$rejection = & $codegen generate --namespace Windows.Foundation --class-name Uri `
+    --lang js --output $jsOutput 2>&1
+if ($LASTEXITCODE -eq 0 -or "$rejection" -notmatch '@microsoft/dynwinrt-codegen' -or
+    (Test-Path $jsOutput)) {
+    throw "Expected JavaScript generation to fail before writing output and point to npm: $rejection"
+}
+
+& $codegen generate --namespace Windows.Foundation --class-name Uri --output $pyOutput
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-if (-not (Get-ChildItem $jsOutput -Filter *.js -File -Recurse) -or
-    -not (Get-ChildItem $jsOutput -Filter *.d.ts -File -Recurse)) {
-    throw 'The installed codegen wheel did not generate JS and TypeScript declarations'
-}
-if (-not (Get-ChildItem $pyOutput -Filter *.py -File -Recurse) -or
-    -not (Get-ChildItem $pyOutput -Filter *.pyi -File -Recurse) -or
+if (-not (Get-ChildItem $pyOutput -Filter *uri.py -File -Recurse) -or
+    -not (Get-ChildItem $pyOutput -Filter *uri.pyi -File -Recurse) -or
     -not (Test-Path (Join-Path $pyOutput 'pyproject.toml'))) {
     throw 'The installed codegen wheel did not generate a typed Python package'
 }
@@ -64,4 +73,7 @@ if ($manifest -notmatch 'requires = \[\]' -or $manifest -notmatch 'build-backend
 if (-not (Test-Path (Join-Path $pyOutput '_dynwinrt_build.py'))) {
     throw 'Generated package is missing _dynwinrt_build.py'
 }
+& $codegen generate --namespace Windows.Foundation --class-name Uri `
+    --lang py --output (Join-Path $root 'explicit_py')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Standalone $Architecture codegen wheel ($Version / PEP 440 $PythonPackageVersion) consumed without cargo or rustc"

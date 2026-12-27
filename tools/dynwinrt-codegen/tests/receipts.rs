@@ -11,7 +11,8 @@ use std::process::{Command, Output};
 
 fn cli() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
-    cmd.env_remove("DYNWINRT_CODEGEN_NPM_VERSION");
+    cmd.env_remove("DYNWINRT_CODEGEN_NPM_VERSION")
+        .env_remove("DYNWINRT_CODEGEN_PACKAGE_TARGET");
     cmd
 }
 
@@ -80,6 +81,7 @@ fn version_flags_match_capabilities_with_and_without_npm_override() {
             cmd.args(args).output().unwrap()
         };
         let expected = match version {
+            _ if cfg!(feature = "package-py") => env!("CARGO_PKG_VERSION"),
             None | Some("") => env!("CARGO_PKG_VERSION"),
             Some(value) => value,
         };
@@ -157,6 +159,18 @@ fn capabilities_match_plain_output() {
     let plain = cli().arg("capabilities").output().unwrap();
     let lines = String::from_utf8(plain.stdout).unwrap();
     assert!(lines.ends_with("inspect\ncapabilities.json\ngenerate.json\n"));
+    assert!(lines.lines().any(|name| name == "lang.py"));
+    assert!(lines.lines().any(|name| name == "python.emit-wheel"));
+    if cfg!(feature = "package-py") {
+        assert!(
+            !lines
+                .lines()
+                .any(|name| name == "lang.js" || name.starts_with("javascript."))
+        );
+    } else {
+        assert!(lines.lines().any(|name| name == "lang.js"));
+        assert!(lines.lines().any(|name| name == "javascript.module-format"));
+    }
     let value = json(&cli().args(["capabilities", "--json"]).output().unwrap());
     assert_eq!(
         value["capabilities"],

@@ -179,6 +179,33 @@ fn native_discovery_and_census_load_each_canonical_file_once() {
 }
 
 #[test]
+fn package_language_defaults_apply_to_discovery_and_com_census() {
+    let py = cfg!(feature = "package-py");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/nullable_collection_inputs.winmd");
+    let info = json(&fixture, &["inspect", "Tests.IProbe"]);
+    assert_eq!(info["lang"], if py { "py" } else { "js" });
+    let census = json(&fixture, &["com-census"]);
+    if py {
+        assert_eq!(census["lang"], "py");
+    } else {
+        assert!(census.get("lang").is_none());
+    }
+    let scratch = support::TempDir::new("discovery-default-lang");
+    let path = scratch.path().join("fixture.winmd");
+    write_discovery_fixture(&path, "Apis");
+    let rows = json(&path, &["search", "Windows.Win32.Test.GetCurrentProcessId"]);
+    assert_eq!(
+        rows[0]["projected_name"],
+        if py {
+            "get_current_process_id"
+        } else {
+            "getCurrentProcessId"
+        }
+    );
+}
+
+#[test]
 fn native_discovery_defaults_use_the_requested_language() {
     let Some(path) = support::resolve_win32_winmd() else {
         return;
@@ -295,20 +322,17 @@ fn inspection_names_match_event_and_property_accessors() {
     }
 }
 
-#[test]
-fn discovery_rejects_non_apis_projection_and_ambiguous_exact_names() {
+fn write_discovery_fixture(path: &Path, container: &str) {
     use windows_metadata::{
         MethodAttributes, MethodImplAttributes, PInvokeAttributes, Signature, Type, TypeAttributes,
         writer,
     };
-    let scratch = support::TempDir::new("discovery");
-    let path = scratch.path().join("fixture.winmd");
     let mut file = writer::File::new("Test");
     let ns = "Windows.Win32.Test";
     let object = file.TypeRef("System", "Object");
     file.TypeDef(
         ns,
-        "Other",
+        container,
         writer::TypeDefOrRef::TypeRef(object),
         TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::Abstract,
     );
@@ -348,7 +372,14 @@ fn discovery_rejects_non_apis_projection_and_ambiguous_exact_names() {
     for row in rows {
         bytes[row + 6] |= 0x10;
     }
-    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn discovery_rejects_non_apis_projection_and_ambiguous_exact_names() {
+    let scratch = support::TempDir::new("discovery");
+    let path = scratch.path().join("fixture.winmd");
+    write_discovery_fixture(&path, "Other");
     let name = "Windows.Win32.Test.GetCurrentProcessId";
     let rows = json(&path, &["search", name]);
     assert_eq!(rows[0]["status"], "safe-incomplete");
