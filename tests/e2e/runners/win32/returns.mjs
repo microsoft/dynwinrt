@@ -27,14 +27,21 @@ import {
   createProcessInformation,
   createStartupInfoW,
   createProcessW,
+  getCurrentProcess,
+  getCurrentThread,
   getExitCodeProcess,
+  getPriorityClass,
   getProcessInformationProcessId,
   getProcessInformationThreadId,
+  getThreadDescription,
   openProcess,
+  openProcessToken,
+  setThreadDescription,
   takeProcessInformationProcess,
   takeProcessInformationThread,
   waitForSingleObject,
 } from "../../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+import { TOKEN_ACCESS_MASK } from "../../e2e_generated/win32/win32/windows/win32/system/threading/TOKEN_ACCESS_MASK.js";
 import {
   createSecurityAttributes,
   createPipe,
@@ -65,6 +72,7 @@ import { existsSync } from "node:fs";
 import {
   DynWinRtValue,
   enterRoApartment,
+  getRuntimeDiagnostics,
 } from "../../../../bindings/js/dist/winrt.js";
 import { rm } from "node:fs/promises";
 import { pbkdf2 } from "node:crypto";
@@ -197,6 +205,42 @@ const devmode = createDEVMODEW();
 devmode.dmDeviceNameText = "DISPLAY1";
 assert.equal(devmode.dmDeviceNameText, "DISPLAY1");
 console.log("[win32-e2e] by-value POINT, live nested MONITORINFO, and DEVMODEW UTF-16 passed");
+
+{
+  const before = getRuntimeDiagnostics().win32;
+  const self = getCurrentProcess();
+  const thread = getCurrentThread();
+  const width = process.arch === "ia32" ? 32 : 64;
+  assert.equal(self, BigInt.asUintN(width, -1n));
+  assert.equal(thread, BigInt.asUintN(width, -2n));
+  assert.notEqual(getPriorityClass(self).result, 0);
+  const opened = openProcessToken(self, TOKEN_ACCESS_MASK.TOKEN_QUERY);
+  assert.equal(opened.result, true);
+  assert(opened.tokenHandle);
+  {
+    using token = opened.tokenHandle;
+    assert.equal(token.closed, false);
+  }
+  assert.equal(opened.tokenHandle.closed, true);
+  const previous = getThreadDescription(thread);
+  assert(previous.status >= 0);
+  assert.equal(typeof previous.threadDescription, "string");
+  try {
+    for (const text of ["", "dynwinrt \u7ebf\u7a0b \u{1F680}"]) {
+      assert(setThreadDescription(thread, text).status >= 0);
+      const read = getThreadDescription(thread);
+      assert(read.status >= 0);
+      assert.equal(read.threadDescription, text);
+      assert.deepEqual(getRuntimeDiagnostics().win32, before);
+    }
+    const failed = getThreadDescription(self);
+    assert(failed.status < 0);
+    assert.equal(failed.threadDescription, null);
+  } finally {
+    assert(setThreadDescription(thread, previous.threadDescription).status >= 0);
+  }
+  assert.deepEqual(getRuntimeDiagnostics().win32, before);
+}
 
 const processHandle = openProcess(0x1000, false, process.pid);
 assert(processHandle.result);

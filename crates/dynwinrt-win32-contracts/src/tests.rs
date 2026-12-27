@@ -409,6 +409,57 @@ fn every_cleanup_variant_round_trips_exact_kebab_case_wire_names() {
 }
 
 #[test]
+fn borrowed_pseudo_handles_and_hresult_string_cleanup_are_width_independent() {
+    for pointer_width in [32, 64] {
+        let mut shape = SignatureShape {
+            pointer_width,
+            parameters: vec![],
+            return_type: Some(NativeType::Handle),
+            return_cleanup: Cleanup::None,
+            success_rule: SuccessRule::Always,
+        };
+        let contract = CallContract::default().upgrade_metadata(&shape).unwrap();
+        assert_eq!(
+            contract.results[0].on_success,
+            ResultPolicy::delivered(ResultOwnership::Borrowed {})
+        );
+        let all_bits = u64::MAX >> (64 - pointer_width);
+        assert!(shape.succeeds(all_bits) && shape.succeeds(all_bits - 1));
+
+        shape.return_type = Some(NativeType::I32);
+        shape.success_rule = SuccessRule::SignedNonNegative;
+        shape.parameters = vec![
+            ParameterShape {
+                typ: NativeType::Handle,
+                direction: Direction::In,
+                cleanup: Cleanup::None,
+                resource_cleanup: Cleanup::CloseHandle,
+                consumes_resource: false,
+                result_fields: vec![],
+            },
+            ParameterShape {
+                typ: NativeType::Pointer,
+                direction: Direction::Out,
+                cleanup: Cleanup::LocalFree,
+                resource_cleanup: Cleanup::None,
+                consumes_resource: false,
+                result_fields: vec![],
+            },
+        ];
+        assert!(shape.succeeds(1));
+        assert!(!shape.succeeds(0x8007_0006));
+        let mut contract = CallContract::default().upgrade_metadata(&shape).unwrap();
+        assert_eq!(contract.results[1].on_failure, ResultPolicy::Undefined {});
+        contract.results[1].on_failure = ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: Cleanup::LocalFree,
+        });
+        contract.validate_signature(&shape).unwrap();
+        shape.parameters[1].cleanup = Cleanup::CoTaskMemFree;
+        assert!(contract.validate_signature(&shape).is_err());
+    }
+}
+
+#[test]
 fn return_valid_socket_accepts_zero_and_rejects_only_invalid_socket() {
     let mut shape = registry_shape();
     shape.return_type = Some(NativeType::Handle);
