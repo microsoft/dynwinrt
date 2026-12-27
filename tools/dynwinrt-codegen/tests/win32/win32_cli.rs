@@ -72,10 +72,10 @@ fn win32_census_reports_one_specific_reason_per_omission() {
         String::from_utf8_lossy(&output.stderr)
     );
     let census: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(census["omission_reasons"]["other"], 3386);
+    assert_eq!(census["omission_reasons"]["other"], 3384);
     assert_eq!(census["omission_reasons"]["pointer-contract"], 3190);
     let records = census["omissions"].as_array().unwrap();
-    assert_eq!(records.len(), 8_800);
+    assert_eq!(records.len(), 8_797);
     let mut counts = BTreeMap::new();
     let mut previous = "";
     for record in records {

@@ -11900,6 +11900,118 @@
       ]
     },
     {
+      "id": "windows.win32.system.threading.apis.getcurrentprocess.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "GetCurrentProcess",
+        "name": "GetCurrentProcess",
+        "namespace": "Windows.Win32.System.Threading",
+        "sourceFingerprint": "55C9DB8438A3153BBAA8B9711A2419AFCCF2FAE48FB90C268016C44E717D72A0"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-return"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocess"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "processthreadsapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.threading.apis.getcurrentthread.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "GetCurrentThread",
+        "name": "GetCurrentThread",
+        "namespace": "Windows.Win32.System.Threading",
+        "sourceFingerprint": "A570E485B9249D9767D6E413CDB8737E00E37577A104C9E082F4F06746B92994"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-return"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthread"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "processthreadsapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.threading.apis.getthreaddescription.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "GetThreadDescription",
+        "name": "GetThreadDescription",
+        "namespace": "Windows.Win32.System.Threading",
+        "sourceFingerprint": "1680216B6D2D3BB9B7E325990EF8301ADE2D8453378F4412F15DCE5ECF799551"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "local-free"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "parameter",
+              "index": 1
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "local-free"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "local-free"
+              },
+              "delivery": "discard"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreaddescription"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "processthreadsapi.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.system.threading.apis.openeventa.v1",
       "selector": {
         "architectures": 7,

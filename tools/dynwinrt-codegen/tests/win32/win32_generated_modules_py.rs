@@ -124,7 +124,7 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
 
     assert_eq!(
         (py_namespaces, py_complete, py_pods, py_constants),
-        (183, 9_521, 523, 71_635)
+        (183, 9_524, 523, 71_635)
     );
     eprintln!(
         "Validated Python Win32 parity across {py_namespaces} namespaces: {py_complete} complete functions, {py_pods} POD structs, {py_constants} constants"

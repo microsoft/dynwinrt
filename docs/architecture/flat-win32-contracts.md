@@ -159,10 +159,10 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,521 complete projections (51.97%): 9,513 synchronous call plans,
+exports and 9,524 complete projections (51.98%): 9,516 synchronous call plans,
 4 synchronous enumeration snapshots and 4 asynchronous helpers. Across
 183 of 222 namespaces with eligible exports, codegen emits
-523 typed POD structs and 71,635 constants. The 84,701 `Apis` exports include
+523 typed POD structs and 71,635 constants. The 84,704 `Apis` exports include
 Unicode aliases, constants, POD wrappers, builders and helper functions;
 namespace indexes also expose 734 enum modules. The JS/TS and Python
 projections agree on the enum definitions. These are generation counts, not a claim
@@ -175,7 +175,7 @@ counts, async or snapshot kinds, POD or constant counts, enum definitions, or
 omissions disagree. `host_parity` reports the checked scope and counts for
 supported namespaces.
 
-For the 8,800 omissions, `detailed_omitted_reasons` counts the first failed
+For the 8,797 omissions, `detailed_omitted_reasons` counts the first failed
 check per export, not every blocker. For example, `pointer_aggregate` means
 a field needs a pointee ownership contract; `aggregate_pointer_depth` means
 the indirection itself is unsupported. The original `omission_reasons`
@@ -550,6 +550,21 @@ can display a native initialization message before returning `E_FAIL`, as
 documented in [MAPI stub registry settings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/windowsmapi/mapi32-dll-stub-registry-settings).
 The unsafe entrypoint preserves that native behavior; it does not install a
 provider, change mail-client registration, or substitute a successful no-op.
+
+`GetCurrentProcess` and `GetCurrentThread` return borrowed `HANDLE` bits
+(`bigint` in JS, `int` in Python), never closeable resources. The all-ones
+process value is valid here. The thread value refers to the thread **using**
+it, not necessarily the one that obtained it. Pass these directly to
+`OpenProcessToken` (close only the returned token) or `GetThreadDescription`.
+The latter preserves the signed HRESULT in `status`. On nonnegative status
+it copies the UTF-16 text, including empty strings. On failure the description
+is `null`/`None`. The output starts at NULL and any allocation is released
+with `LocalFree` without decoding failed output.
+
+`GetStdHandle` remains unprojected. A borrowed return alone would accept
+`INVALID_HANDLE_VALUE`, while the ordinary valid-handle rule also rejects
+NULL (a valid absent standard stream). It needs failure-only `LastError`
+and a distinct absence result.
 
 `CreateToolhelp32Snapshot` has a pinned owned-return contract like `CreateFileW`.
 `INVALID_HANDLE_VALUE` produces no resource and preserves the captured last

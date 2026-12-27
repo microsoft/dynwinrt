@@ -2444,6 +2444,15 @@ fn owned_string_outputs_decode_and_free_immediately_including_null_and_failure_c
         0 // FALSE -> failure
     }
 
+    unsafe extern "system" fn fail_with_hresult(out: *mut *mut u16) -> i32 {
+        if !unsafe { *out }.is_null() {
+            return 0x8000_FFFFu32 as i32;
+        }
+        // Decoding this allocation would mask the failing HRESULT.
+        unsafe { produce_invalid_utf16(out) };
+        0x8007_0006u32 as i32
+    }
+
     let make_plan = |func: usize,
                      typ: Type,
                      cleanup: Cleanup,
@@ -2576,6 +2585,28 @@ fn owned_string_outputs_decode_and_free_immediately_including_null_and_failure_c
     let err = unsafe { bad_plan.invoke(&[]) }.unwrap_err();
     assert!(err.message().contains("UTF-16"));
     assert!(err.cleanup_failures().is_empty());
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
+    assert!(calls[0].succeeded);
+
+    // GetThreadDescription has a required success output but only a cleanup obligation on failure.
+    let hresult_plan = make_plan(
+        fail_with_hresult as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        false,
+        SuccessRule::SignedNonNegative,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+    );
+    reset();
+    let result = unsafe { hresult_plan.invoke(&[]) }.unwrap();
+    assert!(!result.succeeded);
+    assert!(matches!(result.return_value, Some(Value::I32(hr)) if hr == 0x8007_0006u32 as i32));
+    assert_eq!(result.last_error, None);
+    assert!(matches!(result.outputs[0], Value::Discarded));
     let calls = cleanups();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].kind, Cleanup::LocalFree);

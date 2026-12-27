@@ -71,7 +71,29 @@ import {
   createNamedPipeW,
   disconnectNamedPipe,
 } from "../e2e_generated/win32/win32/windows/win32/system/pipes/Apis.js";
-import { createStartupInfoW, getCurrentThreadId } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+import {
+  createStartupInfoW, getCurrentProcess, getCurrentThread, getCurrentThreadId,
+  getPriorityClass, getThreadDescription, openProcessToken, setThreadDescription, type HANDLE,
+} from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+import { TOKEN_ACCESS_MASK } from "../e2e_generated/win32/win32/windows/win32/system/threading/TOKEN_ACCESS_MASK.js";
+
+function checkCurrentHandles() {
+  const self: HANDLE = getCurrentProcess();
+  const thread: HANDLE = getCurrentThread();
+  const priority: number = getPriorityClass(self).result;
+  const token: DynWin32Resource<'HANDLE'> | null = openProcessToken(self, TOKEN_ACCESS_MASK.TOKEN_QUERY).tokenHandle;
+  const description = getThreadDescription(thread);
+  const status: number = description.status;
+  if (description.threadDescription !== null) setThreadDescription(thread, description.threadDescription);
+  // @ts-expect-error pseudo-handles are not owned resources
+  self.close();
+  // @ts-expect-error a thread pseudo-handle is not a disposable resource
+  thread.close();
+  // @ts-expect-error failed HRESULTs have no description
+  const text: string = description.threadDescription;
+  // @ts-expect-error HRESULT is not LastError
+  description.lastError;
+}
 
 function checkEnumeration(key: HKEY, dc: HDC, parent: DynWin32Resource<'HWND'>) {
   const hwnd: HWND = enumWindows()[0];

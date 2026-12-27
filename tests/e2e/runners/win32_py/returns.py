@@ -24,8 +24,8 @@ def guid_to_bytes(guid_str: str) -> bytes:
 def main() -> None:
     setup_generated_imports()
 
-    from dynwinrt import DynWinRTValue, RO_INIT_MULTITHREADED, RoApartment
-    from dynwinrt.win32 import DynWin32Resource, HANDLE
+    from dynwinrt import DynWinRTValue, RO_INIT_MULTITHREADED, RoApartment, get_runtime_diagnostics
+    from dynwinrt.win32 import DynWin32Resource
     from win32.windows.win32.graphics.gdi import (
         DEVMODEA,
         DEVMODEW,
@@ -77,14 +77,21 @@ def main() -> None:
         get_tick_count64,
     )
     from win32.windows.win32.system.threading import (
+        TOKEN_ACCESS_MASK,
         create_process_information,
         create_process_w,
         create_startup_info_w,
+        get_current_process,
+        get_current_thread,
         get_exit_code_process,
+        get_priority_class,
         get_process_handle_count,
         get_process_information_process_id,
         get_process_information_thread_id,
+        get_thread_description,
         open_process,
+        open_process_token,
+        set_thread_description,
         take_process_information_process,
         take_process_information_thread,
         wait_for_single_object,
@@ -189,7 +196,32 @@ def main() -> None:
         assert proc_self.closed is False
     assert proc_self.closed is True
 
-    current_process = HANDLE(-1)
+    before = get_runtime_diagnostics().win32
+    current_process = get_current_process()
+    thread = get_current_thread()
+    assert current_process == 2 * sys.maxsize + 1
+    assert thread == 2 * sys.maxsize
+    assert get_priority_class(current_process).result != 0
+    opened = open_process_token(current_process, TOKEN_ACCESS_MASK.TOKEN_QUERY)
+    assert opened.result and opened.token_handle is not None
+    with opened.token_handle as token:
+        assert not token.closed
+    assert opened.token_handle.closed
+    previous = get_thread_description(thread)
+    assert previous.status >= 0 and isinstance(previous.thread_description, str)
+    try:
+        for text in ("", "dynwinrt \u7ebf\u7a0b \U0001F680"):
+            written = set_thread_description(thread, text)
+            assert written.status >= 0
+            read = get_thread_description(thread)
+            assert read.status >= 0 and read.thread_description == text
+            assert get_runtime_diagnostics().win32 == before
+        failed = get_thread_description(current_process)
+        assert failed.status < 0 and failed.thread_description is None
+    finally:
+        restored = set_thread_description(thread, previous.thread_description)
+        assert restored.status >= 0
+    assert get_runtime_diagnostics().win32 == before
 
     def current_handle_count() -> int:
         res = get_process_handle_count(current_process)
