@@ -154,3 +154,11 @@ fn legacy_reason_code(reason: &str) -> &'static str {
         "other"
     }
 }
+
+#[test]
+fn unsupported_enum_keeps_legacy_histogram_key() {
+    assert_eq!(
+        legacy_reason_code("enum underlying type is not representable as a JS number enum"),
+        "enum-abi"
+    );
+}

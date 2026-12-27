@@ -1492,22 +1492,54 @@ for (const entry of descriptors) {
 
     #[test]
     fn unsupported_enum_underlying_type_fails_closed() {
-        let mut function = synthetic_function("LargeEnum");
-        function.return_type = enum_type("Tests", "LARGE_ENUM", RawScalar::U64);
-        let projection = project_apis(&RawApis {
-            namespace: "Tests".into(),
-            class_name: "Apis".into(),
-            functions: vec![function],
-            constants: Vec::new(),
-        });
+        use super::test_support::{apis, parameter};
+
+        let wide = enum_type("Tests", "LARGE_ENUM", RawScalar::U64);
+        let mut returned = synthetic_function("LargeEnum");
+        returned.return_type = wide.clone();
+        let mut functions = vec![returned];
+        for (name, size) in [
+            ("ByValue", None),
+            ("Fixed", Some(RawBufferSize::Constant(4))),
+            ("Bytes", Some(RawBufferSize::ByteCountParam(1))),
+        ] {
+            let mut function = synthetic_function(name);
+            function
+                .parameters
+                .push(parameter("values", wide.clone(), RawDirection::In));
+            if let Some(size) = size {
+                let values = &mut function.parameters[0];
+                values.typ.pointer_depth = 1;
+                values.buffer = Some(RawBuffer {
+                    element: wide.clone(),
+                    size: size.clone(),
+                });
+                if matches!(size, RawBufferSize::ByteCountParam(_)) {
+                    function.parameters.push(parameter(
+                        "len",
+                        scalar(RawScalar::U32),
+                        RawDirection::In,
+                    ));
+                }
+            }
+            functions.push(function);
+        }
+        let raw = apis(functions);
+        let projection = project_apis(&raw);
+        verify_host_parity(&projection, &project_apis_py(&raw)).unwrap();
         assert_eq!(projection.complete_count(), 0);
-        assert!(
-            projection.omitted[0]
-                .reason
-                .contains("enum underlying type is not representable"),
-            "{:#?}",
-            projection.omitted
-        );
+        assert_eq!(projection.omitted.len(), raw.functions.len());
+        for omission in projection.omitted {
+            assert_eq!(
+                serde_json::to_value(omission.code).unwrap(),
+                "enum_abi",
+                "{omission:?}"
+            );
+            assert_eq!(
+                omission.reason,
+                "enum underlying type is not representable as a JS number enum"
+            );
+        }
     }
 
     #[test]

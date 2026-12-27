@@ -1223,8 +1223,7 @@ fn map_type(
             || (pointer_depth == 1
                 && matches!(direction, RawDirection::Out | RawDirection::InOut)) =>
         {
-            let underlying =
-                map_enum_underlying(*underlying).map_err(|e| Code::EnumAbi.reject(e))?;
+            let underlying = map_enum_underlying(*underlying)?;
             let _ = (members, is_flags);
             Ok((
                 ValueType::Enum {
@@ -2425,7 +2424,7 @@ fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), Rejection> {
     Ok(())
 }
 
-pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>, String> {
+pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>, Rejection> {
     let mut definitions = BTreeMap::<(String, String), EnumDefinition>::new();
     for parameter in &raw.parameters {
         collect_raw_enum(&parameter.typ, &mut definitions)?;
@@ -2442,7 +2441,7 @@ pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>,
 fn collect_builder_enums(
     raw: &RawType,
     definitions: &mut BTreeMap<(String, String), EnumDefinition>,
-) -> Result<(), String> {
+) -> Result<(), Rejection> {
     let RawBaseType::Named {
         kind: RawNamedKind::NativeStruct { layout },
         ..
@@ -2478,7 +2477,7 @@ fn collect_builder_enums(
 fn collect_raw_enum(
     raw: &RawType,
     definitions: &mut BTreeMap<(String, String), EnumDefinition>,
-) -> Result<(), String> {
+) -> Result<(), Rejection> {
     let RawBaseType::Named {
         namespace,
         name,
@@ -2509,7 +2508,7 @@ fn collect_raw_enum(
         definitions.insert((namespace.clone(), name.clone()), definition.clone())
         && existing != definition
     {
-        return Err(format!("enum metadata disagrees for {namespace}.{name}"));
+        return Err(format!("enum metadata disagrees for {namespace}.{name}").into());
     }
     Ok(())
 }
@@ -2559,7 +2558,7 @@ fn map_scalar(scalar: RawScalar) -> Scalar {
     }
 }
 
-fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, String> {
+fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, Rejection> {
     match scalar {
         RawScalar::I8 => Ok(EnumUnderlying::I8),
         RawScalar::U8 => Ok(EnumUnderlying::U8),
@@ -2576,7 +2575,8 @@ fn map_enum_underlying(scalar: RawScalar) -> Result<EnumUnderlying, String> {
         | RawScalar::Char16
         | RawScalar::Bool8
         | RawScalar::Bool32 => {
-            Err("enum underlying type is not representable as a JS number enum".into())
+            Err(Code::EnumAbi
+                .reject("enum underlying type is not representable as a JS number enum"))
         }
     }
 }
@@ -2624,7 +2624,7 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), Rejection> {
             },
             0,
         ) => {
-            let _ = map_enum_underlying(*underlying)?;
+            map_enum_underlying(*underlying)?;
             let size = element_size(*underlying);
             Ok((size, size.min(8)))
         }
