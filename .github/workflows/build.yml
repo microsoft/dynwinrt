@@ -375,7 +375,7 @@ jobs:
           }
           "DYNWINRT_WIN32_WINMD=$($winmd.FullName)" >> $env:GITHUB_ENV
           "DYNWINRT_REQUIRE_WIN32_METADATA=1" >> $env:GITHUB_ENV
-      - name: Enforce flat Win32 coverage baseline
+      - name: Enforce flat Win32 coverage and JS/Python plan parity
         shell: pwsh
         run: |
           $firstPath = Join-Path $env:RUNNER_TEMP 'win32-census-1.json'
@@ -396,7 +396,16 @@ jobs:
           if ($result.eligible_functions -ne 18321 -or $result.complete_functions -ne 9524 -or $result.omission_reasons.callback -ne 394) {
             throw "Flat Win32 coverage regressed: $($result.complete_functions)/$($result.eligible_functions)"
           }
-          Write-Host "Flat Win32 coverage: $($result.complete_functions)/$($result.eligible_functions) (deterministic)"
+          $parity = $result.host_parity
+          if ($parity.checked_namespaces -ne 222 -or $parity.supported_namespaces -ne 183) {
+            throw "Unexpected Win32 parity scope: $($parity.supported_namespaces)/$($parity.checked_namespaces) namespaces"
+          }
+          $reasons = $result.detailed_omitted_reasons.PSObject.Properties
+          if (($reasons | Measure-Object -Property Value -Sum).Sum -ne $result.omitted_functions -or
+              $result.detailed_omitted_reasons.callback -ne 394) {
+            throw 'Flat Win32 first-reason census is incomplete or callback coverage changed'
+          }
+          Write-Host "Flat Win32 coverage: $($result.complete_functions)/$($result.eligible_functions) (deterministic, JS/Python parity across $($parity.checked_namespaces) namespaces)"
       - name: Enforce Classic COM coverage baseline
         shell: pwsh
         run: |

@@ -136,6 +136,10 @@ fn incomplete_conflicting_or_nonintegral_counts_never_emit_a_callable_export() {
         let projection = project_apis(&raw);
         assert!(projection.projected.functions.is_empty(), "{reason}");
         assert_eq!(projection.omitted.len(), 1);
+        assert_eq!(
+            serde_json::to_value(projection.omitted[0].code).unwrap(),
+            "buffer_contract"
+        );
         assert!(
             projection.omitted[0].reason.contains(reason),
             "{reason}: {:?}",
@@ -643,15 +647,16 @@ fn unsupported_strings_callbacks_com_outputs_and_architectures_fail_before_rende
         },
         RawDirection::Out,
     );
-    for (parameter, reason) in [
-        (string, "size relationship"),
-        (callback, "callback"),
-        (com, "COM interface"),
+    for (parameter, reason, code) in [
+        (string, "size relationship", "unbounded_writable_pointer"),
+        (callback, "callback", "callback"),
+        (com, "COM interface", "com_interface_param"),
     ] {
         invalid.parameters = vec![parameter];
         let (generated, omitted) =
             generate_apis_files(&apis(vec![invalid.clone()]), "@test/runtime/win32");
         assert_eq!(omitted.len(), 1);
+        assert_eq!(serde_json::to_value(omitted[0].code).unwrap(), code);
         assert!(
             omitted[0]
                 .reason
@@ -673,6 +678,53 @@ fn unsupported_strings_callbacks_com_outputs_and_architectures_fail_before_rende
     invalid.calling_convention = RawCallingConvention::System;
     invalid.architectures.arm64 = false;
     assert!(validate_function(&invalid).unwrap_err().contains("ARM64"));
+}
+
+#[test]
+fn omission_code_tracks_the_first_rejection_not_diagnostic_text() {
+    let mut f = synthetic_function("Test");
+    f.parameters.push(parameter(
+        "cleanup callback",
+        RawType {
+            base: RawBaseType::Void,
+            pointer_depth: 1,
+            constness: RawConstness::Mutable,
+        },
+        RawDirection::Out,
+    ));
+    f.dll = "bad/path.dll".into();
+    f.architectures.x64 = false;
+    f.variadic = true;
+    let check = |function: &RawFunction, expected: &str| {
+        let raw = apis(vec![function.clone()]);
+        let js = project_apis(&raw);
+        let py = project_apis_py(&raw);
+        verify_host_parity(&js, &py).unwrap();
+        assert_eq!(js.omitted.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&js.omitted[0]).unwrap()["code"],
+            expected
+        );
+    };
+    check(&f, "variadic");
+    f.variadic = false;
+    check(&f, "architecture_policy");
+    f.architectures.x64 = true;
+    check(&f, "module_policy");
+    f.dll = "kernel32.dll".into();
+    check(&f, "void_pointer");
+    f.parameters[0].typ = scalar(RawScalar::U32);
+    f.parameters[0].null_null_terminated = true;
+    check(&f, "double_nul_string");
+    f.parameters[0].null_null_terminated = false;
+    f.parameters[0].typ = pointer(
+        native_string(RawStringEncoding::Utf16),
+        1,
+        RawConstness::Mutable,
+    );
+    check(&f, "missing_string_out_ownership");
+    f.return_type = native_string(RawStringEncoding::Utf16);
+    check(&f, "pointer_return");
 }
 
 #[test]

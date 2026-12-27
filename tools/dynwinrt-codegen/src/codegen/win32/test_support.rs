@@ -116,14 +116,15 @@ pub(crate) fn project_one(function: RawFunction) -> ProjectedFunction {
 
 pub(crate) fn semantic(function: &RawFunction) -> super::ir::FunctionContract {
     super::model::validate_function(function)
-        .unwrap_or_else(|reason| panic!("{}: {reason}", function.name))
+        .unwrap_or_else(|e| panic!("{}: {}", function.name, e.reason))
 }
 
 pub(crate) fn project_with_policy(
     function: &RawFunction,
     policy: &crate::win32_contracts::FunctionPolicy<'_>,
 ) -> Result<ProjectedFunction, String> {
-    let native = super::model::validate_function_with_policy(function, policy)?;
+    let native =
+        super::model::validate_function_with_policy(function, policy).map_err(|e| e.reason)?;
     super::project::project_function(&native)
 }
 

@@ -56,7 +56,7 @@ use dynwinrt_codegen::xml_doc::DocTable;
     for dynamic Windows API invocation. JavaScript and TypeScript output uses\n\
     @microsoft/dynwinrt; Python output uses dynwinrt. Supported Classic COM APIs\n\
     from Windows.Win32 metadata are available for JavaScript and TypeScript.\n\
-    An initial contract-audited flat Win32 slice emits isolated JavaScript bindings.\n\n\
+    Flat Win32 emits isolated JavaScript/TypeScript and Python bindings.\n\n\
     It auto-detects Windows SDK metadata and discovers sibling .winmd files\n\
     in the same directory, so you typically only need to point at one file."
 )]
@@ -206,13 +206,17 @@ enum Commands {
         json: bool,
     },
 
-    /// Measure complete flat Win32 generation from native metadata and contracts.
+    /// Measure flat Win32 coverage and verify JavaScript/Python projection parity.
     Win32Census {
         #[arg(long, value_name = "PATH")]
         winmd: String,
 
         #[arg(long)]
         json: bool,
+
+        /// Include each omitted export's identity, first reason code and diagnostic.
+        #[arg(long, requires = "json")]
+        include_omissions: bool,
     },
 
     /// Generate exact per-target Classic COM raw/type capability reports.
@@ -760,8 +764,12 @@ fn run() -> Result<(), String> {
         Commands::ComCensus { winmd, lang, json } => {
             run_com_census(&winmd, &lang, json)?;
         }
-        Commands::Win32Census { winmd, json } => {
-            win32_census::run(&winmd, json)?;
+        Commands::Win32Census {
+            winmd,
+            json,
+            include_omissions,
+        } => {
+            win32_census::run(&winmd, json, include_omissions)?;
         }
         Commands::ComCapabilityCensus {
             winmd,
