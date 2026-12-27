@@ -484,6 +484,18 @@ pub fn search(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
+    search_with_lang(paths, query, kind, namespace, limit, "js", json)
+}
+
+pub fn search_with_lang(
+    paths: &str,
+    query: &str,
+    kind: &str,
+    namespace: Option<&str>,
+    limit: usize,
+    lang: &str,
+    json: bool,
+) -> Result<(), String> {
     let index = meta::try_load_index(paths)?.ok_or("Cannot load metadata")?;
     let entries = lookup(
         &index,
@@ -494,7 +506,7 @@ pub fn search(
             prefix: namespace.unwrap_or_default().to_lowercase(),
             limit,
         },
-        "js",
+        lang,
     )?;
     if json {
         return print_json(&entries);

@@ -314,10 +314,14 @@ fn spec_resolves_relative_inputs_and_honors_explicit_cli_defaults() {
     assert_ok(&invoke(&[
         "--ref",
         reference.to_str().unwrap(),
+        "--ref",
+        &format!(";{};;", reference.display()),
         "--ref-list",
         refs.to_str().unwrap(),
         "--winmd",
         dir.join("probe.winmd").to_str().unwrap(),
+        "--winmd",
+        ";spec/probe.winmd;;",
         "--dry-run",
     ]));
     fs::remove_file(dir.join("refs/Windows.winmd")).unwrap();
@@ -335,6 +339,64 @@ fn spec_resolves_relative_inputs_and_honors_explicit_cli_defaults() {
         reference.to_str().unwrap(),
         "--dry-run",
     ]));
+}
+
+#[test]
+fn spec_rejects_invalid_packaging_defaults_before_writing() {
+    let scratch = TempDir::new("spec-packaging");
+    let spec = scratch.path().join("targets.json");
+    let output = scratch.path().join("out");
+    for (field, value, expected) in [
+        (
+            "no_pyi",
+            serde_json::json!(true),
+            "--pyi and --no-pyi require --lang py",
+        ),
+        (
+            "emit_wheel",
+            serde_json::json!(true),
+            "--emit-wheel requires --lang py",
+        ),
+        (
+            "winappsdk_version",
+            serde_json::json!("2.5"),
+            "must be supplied together",
+        ),
+        (
+            "winappsdk_bootstrap_paths",
+            serde_json::json!(["sdk"]),
+            "must be supplied together",
+        ),
+        (
+            "winappsdk_bootstrap_paths",
+            serde_json::json!([" "]),
+            "Invalid --spec winappsdk_bootstrap_paths",
+        ),
+        (
+            "winappsdk_bootstrap_paths",
+            serde_json::json!(["a;b"]),
+            "Invalid --spec winappsdk_bootstrap_paths",
+        ),
+        (
+            "native_dll_paths",
+            serde_json::json!([""]),
+            "Invalid --spec native_dll_paths",
+        ),
+        (
+            "native_dll_paths",
+            serde_json::json!(["a;b"]),
+            "Invalid --spec native_dll_paths",
+        ),
+    ] {
+        let mut defaults =
+            serde_json::json!({"version":1, "classes":["Tests.IProbe"], "lang":"js"});
+        defaults[field] = value;
+        fs::write(&spec, defaults.to_string()).unwrap();
+        let result = run_codegen(&["--spec", spec.to_str().unwrap()], &output);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && !output.exists(), "{defaults}");
+        assert!(error.contains(expected), "{defaults}: {error}");
+    }
 }
 
 #[test]

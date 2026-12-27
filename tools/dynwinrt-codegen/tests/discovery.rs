@@ -5,15 +5,18 @@ mod support;
 
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
-fn run(path: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
-        .args(args)
-        .arg("--winmd")
-        .arg(path)
-        .output()
-        .unwrap();
+fn invoke(args: &[&str], native: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+    command.args(args).env_remove("DYNWINRT_WIN32_WINMD");
+    if let Some(path) = native {
+        command.env("DYNWINRT_WIN32_WINMD", path);
+    }
+    command.output().unwrap()
+}
+
+fn success(output: Output) -> String {
     assert!(
         output.status.success(),
         "{}",
@@ -22,10 +25,137 @@ fn run(path: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn failure(output: Output) -> String {
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn run(path: &Path, args: &[&str]) -> String {
+    let mut args = args.to_vec();
+    args.extend(["--winmd", path.to_str().unwrap()]);
+    success(invoke(&args, None))
+}
+
 fn json(path: &Path, args: &[&str]) -> Value {
     let mut args = args.to_vec();
     args.push("--json");
     serde_json::from_str(&run(path, &args)).unwrap()
+}
+
+#[test]
+fn explicit_discovery_combines_folder_and_files_without_ambient_inputs() {
+    let scratch = support::TempDir::new("discovery-folder");
+    let dir = scratch.path().to_str().unwrap();
+    let missing = scratch.path().join("missing.winmd");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/nullable_collection_inputs.winmd");
+    let file = fixture.to_str().unwrap();
+    for command in ["search", "inspect"] {
+        for (path, diagnostic) in [(file, "not a directory"), (dir, "No .winmd files found")] {
+            let err = failure(invoke(&[command, "Tests.IProbe", "--folder", path], None));
+            assert!(err.contains(diagnostic), "{err}");
+        }
+    }
+    std::fs::copy(&fixture, scratch.path().join("Probe.WINMD")).unwrap();
+    for command in ["search", "inspect"] {
+        let explicit = [command, "Tests.IProbe", "--winmd", file];
+        assert!(success(invoke(&explicit, Some(&missing))).contains("Tests.IProbe"));
+        let args = [command, "Tests.IProbe", "--folder", dir, "--json"];
+        assert!(success(invoke(&args, Some(&missing))).contains("Tests.IProbe"));
+        let mut invalid = args.to_vec();
+        invalid.extend(["--winmd", missing.to_str().unwrap()]);
+        assert!(failure(invoke(&invalid, None)).contains("missing.winmd"));
+        if let Some(sdk) = support::resolve_windows_winmd() {
+            let input = format!(";{};;", sdk.display());
+            let args = [
+                command,
+                "Windows.Foundation.Uri",
+                "--folder",
+                dir,
+                "--winmd",
+                &input,
+                "--winmd",
+                file,
+            ];
+            assert!(success(invoke(&args, Some(&missing))).contains("Windows.Foundation.Uri"));
+        }
+    }
+}
+
+#[test]
+fn discovery_defaults_validate_native_metadata_but_generation_does_not_use_it() {
+    let scratch = support::TempDir::new("discovery-defaults");
+    let missing = scratch.path().join("missing.winmd");
+    // A configured test corpus is not necessarily installed in the SDK search path.
+    let installed = Path::new(support::DEFAULT_WINDOWS_WINMD).is_file();
+    for kind in ["com", "win32"] {
+        let args = ["search", "Probe", "--kind", kind];
+        for native in [None, Some(Path::new(""))] {
+            let error = failure(invoke(&args, native));
+            for hint in ["--winmd", "--folder", "DYNWINRT_WIN32_WINMD"] {
+                assert!(error.contains(hint), "{error}");
+            }
+        }
+        assert!(failure(invoke(&args, Some(&missing))).contains("missing.winmd"));
+    }
+    for args in [
+        &["search", "Windows.Foundation.Uri", "--kind", "all"][..],
+        &["inspect", "Windows.Foundation.Uri"],
+    ] {
+        assert!(failure(invoke(args, Some(&missing))).contains("missing.winmd"));
+        if installed {
+            assert!(success(invoke(args, None)).contains("Windows.Foundation.Uri"));
+        }
+    }
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/nullable_collection_inputs.winmd");
+    let args = ["generate", "--class-name", "Tests.IProbe", "--dry-run"];
+    let without = invoke(&args, None);
+    assert!(!without.status.success());
+    run(&fixture, &args);
+    for native in [&fixture, &missing] {
+        let result = invoke(&args, Some(native));
+        assert_eq!(result.status, without.status);
+        assert_eq!(result.stderr, without.stderr);
+    }
+    if installed {
+        let args = ["search", "Windows.Foundation.Uri", "--kind", "winrt"];
+        assert!(success(invoke(&args, Some(&missing))).contains("Windows.Foundation.Uri"));
+    }
+}
+
+#[test]
+fn native_discovery_defaults_use_the_requested_language() {
+    let Some(path) = support::resolve_win32_winmd() else {
+        return;
+    };
+    let api = "Windows.Win32.System.Threading.GetCurrentProcessId";
+    for (kind, lang, expected) in [
+        ("win32", "py", "get_current_process_id"),
+        ("win32", "js", "getCurrentProcessId"),
+        ("all", "py", "get_current_process_id"),
+    ] {
+        let rows: Value = serde_json::from_str(&success(invoke(
+            &["search", api, "--kind", kind, "--lang", lang, "--json"],
+            Some(&path),
+        )))
+        .unwrap();
+        assert_eq!(rows[0]["projected_name"], expected);
+    }
+    let com = "Windows.Win32.UI.Shell.ITaskbarList3";
+    assert!(success(invoke(&["search", com, "--kind", "com"], Some(&path))).contains(com));
+    assert!(success(invoke(&["inspect", com], Some(&path))).contains(com));
+    if Path::new(support::DEFAULT_WINDOWS_WINMD).is_file() {
+        for command in ["search", "inspect"] {
+            assert!(
+                success(invoke(&[command, "Windows.Foundation.Uri"], Some(&path)))
+                    .contains("Windows.Foundation.Uri")
+            );
+        }
+    }
 }
 
 #[test]
