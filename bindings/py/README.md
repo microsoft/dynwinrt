@@ -126,6 +126,7 @@ describes the current source, which may be newer than your installed version.
 | [Generated Python packages](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/generated-packages.md) | Editable installs, wheels, Bootstrap and regeneration |
 | [Code generator](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md) | Metadata inputs, CLI options and generated output |
 | [Classic COM usage](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md) | Activation, interfaces and ownership |
+| [Flat Win32 usage](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md) | Workflow matrix, generated APIs and handle cleanup |
 | [Flat Win32 architecture](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/flat-win32-contracts.md) | Supported DLL exports and resource contracts |
 | [Troubleshooting](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md) | Metadata, apartments, Bootstrap and wheel installation |
 | [Samples](https://github.com/microsoft/dynwinrt/blob/main/samples/python/README.md) | Runnable Python projects |
