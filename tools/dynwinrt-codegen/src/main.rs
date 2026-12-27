@@ -48,6 +48,73 @@ use dynwinrt_codegen::meta;
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 use dynwinrt_codegen::xml_doc::DocTable;
 
+#[derive(Clone, Copy)]
+enum PackageTarget {
+    Workspace,
+    NpmJs,
+    PypiPy,
+}
+
+impl PackageTarget {
+    fn current() -> Self {
+        if cfg!(feature = "package-py") {
+            Self::PypiPy
+        } else if std::env::var("DYNWINRT_CODEGEN_PACKAGE_TARGET").as_deref() == Ok("npm-js") {
+            Self::NpmJs
+        } else {
+            Self::Workspace
+        }
+    }
+
+    fn default_lang(&self) -> &'static str {
+        match self {
+            Self::Workspace | Self::NpmJs => "js",
+            Self::PypiPy => "py",
+        }
+    }
+
+    fn validate_lang(&self, lang: &str) -> Result<(), String> {
+        match (self, lang) {
+            (Self::NpmJs, "py") => Err(
+                "The npm package supports only JavaScript/TypeScript. For --lang py, install \
+                 dynwinrt-codegen from PyPI: pip install dynwinrt-codegen"
+                    .into(),
+            ),
+            (Self::PypiPy, "js") => Err(
+                "The PyPI package supports only Python. For --lang js, install the npm package: \
+                 npm install -D @microsoft/dynwinrt-codegen"
+                    .into(),
+            ),
+            (_, "js" | "py") => Ok(()),
+            _ => Err(format!("Invalid --spec lang `{lang}`; expected js or py")),
+        }
+    }
+
+    fn resolve_lang(&self, lang: Option<String>) -> Result<String, String> {
+        let lang = lang.unwrap_or_else(|| self.default_lang().into());
+        self.validate_lang(&lang)?;
+        Ok(lang)
+    }
+
+    fn lang_help(&self) -> String {
+        let languages = match self {
+            Self::Workspace => "js or py",
+            Self::NpmJs => "JavaScript/TypeScript only",
+            Self::PypiPy => "Python only",
+        };
+        format!(
+            "Target language ({languages}) [default: {}]",
+            self.default_lang()
+        )
+    }
+}
+
+#[cfg(feature = "package-py")]
+fn cli_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(not(feature = "package-py"))]
 fn cli_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         std::env::var("DYNWINRT_CODEGEN_NPM_VERSION")
@@ -165,6 +232,13 @@ impl CliRuntimeClassesMode {
     }
 }
 
+#[derive(clap::Args)]
+struct LanguageArgs {
+    // A clap default here would override the language in --spec.
+    #[arg(long, value_parser = ["js", "py"], hide_possible_values = true, help = PackageTarget::current().lang_help())]
+    lang: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Print supported machine-readable capabilities, one per line.
@@ -183,9 +257,8 @@ enum Commands {
         /// Load .winmd files directly inside this directory.
         #[arg(long, value_name = "DIR")]
         folder: Option<String>,
-        /// Target language for projected names and native support checks.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
         #[arg(long, default_value = "all", value_parser = ["all", "winrt", "com", "win32"])]
         kind: String,
         #[arg(long, value_name = "PREFIX")]
@@ -205,8 +278,8 @@ enum Commands {
         /// Load .winmd files directly inside this directory.
         #[arg(long, value_name = "DIR")]
         folder: Option<String>,
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
         #[arg(long)]
         json: bool,
     },
@@ -218,9 +291,8 @@ enum Commands {
         #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
         winmd: Vec<String>,
 
-        /// Target language (`js` or `py`). Defaults to `js`.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
 
         /// Emit one machine-readable JSON object.
         #[arg(long)]
@@ -252,9 +324,8 @@ enum Commands {
         #[arg(long, alias = "output", value_name = "DIR")]
         output_dir: String,
 
-        /// Target language (`js` or `py`). Defaults to `js`.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
 
         /// Also emit large JSON duplicates of interface/type/shape CSV datasets.
         #[arg(long)]
@@ -266,9 +337,8 @@ enum Commands {
         group(clap::ArgGroup::new("bootstrap_paths").args(["spec", "winappsdk_bootstrap_path"]).multiple(true)),
         group(clap::ArgGroup::new("bootstrap_version").args(["spec", "winappsdk_version"]).multiple(true)),
         long_about = "Parse .winmd metadata and generate typed binding files.\n\n\
-        By default (`--lang js`) the tool emits CommonJS JavaScript (`.js`), ESM\n\
-        facades (`.mjs`), and matching ambient TypeScript declarations (`.d.ts`) —\n\
-        no TypeScript compiler or SWC step is involved.\n\n\
+        JavaScript output includes TypeScript declarations. Python output\n\
+        includes type stubs and a py.typed marker by default.\n\n\
         The tool automatically:\n\
         - Detects Windows.winmd from the Windows SDK install path\n\
         - Discovers sibling .winmd files in the same directory as --winmd\n\
@@ -342,10 +412,8 @@ enum Commands {
         )]
         ref_list: Option<String>,
 
-        /// Target language. `js` (default) emits .js + .d.ts (recommended for Node consumers).
-        /// `py` emits .py + .pyi and a py.typed marker.
-        #[arg(long, value_parser = ["js", "py"], help_heading = "Output and language")]
-        lang: Option<String>,
+        #[command(flatten, next_help_heading = "Output and language")]
+        language: LanguageArgs,
 
         /// Dedicated codegen-owned output directory (default: ./generated).
         /// For Python, this is the installable project root; package sources are in src/<import_name>.
@@ -887,6 +955,7 @@ fn census_paths(winmd: &[String]) -> Result<Vec<String>, String> {
 }
 
 fn run() -> Result<(), String> {
+    let package_target = PackageTarget::current();
     // Build first so clap's implicit `help` command can stay callable but unlisted.
     let mut command = Cli::command();
     command.build();
@@ -897,18 +966,19 @@ fn run() -> Result<(), String> {
 
     match cli.command {
         Commands::Capabilities { json } => {
-            print_capabilities(json);
+            print_capabilities(package_target, json);
         }
         Commands::Search {
             query,
             winmd,
             folder,
-            lang,
+            language,
             kind,
             namespace,
             limit,
             json,
         } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             return dynwinrt_codegen::discovery::search_with_lang(
                 &discovery_paths(&winmd, folder.as_deref(), &kind)?,
                 &query,
@@ -923,9 +993,10 @@ fn run() -> Result<(), String> {
             full_name,
             winmd,
             folder,
-            lang,
+            language,
             json,
         } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             return dynwinrt_codegen::discovery::inspect(
                 &discovery_paths(&winmd, folder.as_deref(), "all")?,
                 &full_name,
@@ -933,7 +1004,12 @@ fn run() -> Result<(), String> {
                 json,
             );
         }
-        Commands::ComCensus { winmd, lang, json } => {
+        Commands::ComCensus {
+            winmd,
+            language,
+            json,
+        } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             // Match ComMetadataSession's list syntax before validating paths.
             let paths = split_paths(&winmd)
                 .map(|path| path.trim().to_owned())
@@ -951,9 +1027,10 @@ fn run() -> Result<(), String> {
         Commands::ComCapabilityCensus {
             winmd,
             output_dir,
-            lang,
+            language,
             large_json,
         } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             let census_lang = com::capability::CensusLang::from_cli(&lang)?;
             let paths = census_paths(&winmd)?;
             // The report records one pinned metadata identity, never a mixed inventory.
@@ -991,7 +1068,7 @@ fn run() -> Result<(), String> {
             target,
             ref_winmd,
             ref_list,
-            lang,
+            language,
             output,
             import_name,
             dry_run,
@@ -1008,6 +1085,16 @@ fn run() -> Result<(), String> {
             module_format,
             runtime_classes,
         } => {
+            let mut defaults = match &spec {
+                Some(path) => {
+                    if let Some(lang) = &language.lang {
+                        package_target.validate_lang(lang)?;
+                    }
+                    read_batch_spec_file(path)?
+                }
+                None => parse_targets(&target)?,
+            };
+            let lang = package_target.resolve_lang(language.lang.or(defaults.lang.take()))?;
             if json_verbose && !json && manifest.is_none() {
                 return Err("--json-verbose requires --json or --manifest".into());
             }
@@ -1021,19 +1108,11 @@ fn run() -> Result<(), String> {
             // A JSON preview renders into a disposable overlay, so file counts
             // include all packaging, indexes, and optional artifacts.
             let dry_run = dry_run && !preview;
-            let defaults = match &spec {
-                Some(path) => read_batch_spec_file(path)?,
-                None => parse_targets(&target)?,
-            };
             let batch_selection = if spec.is_some() || !target.is_empty() {
                 spec_selection(&defaults, spec.as_deref().unwrap_or("--target"))?
             } else {
                 resolve_batch_selection(&namespace, class_name.as_deref())?
             };
-            let lang = lang.or(defaults.lang).unwrap_or_else(|| "js".into());
-            if !matches!(lang.as_str(), "js" | "py") {
-                return Err(format!("Invalid --spec lang `{lang}`; expected js or py"));
-            }
             let output = output
                 .or(defaults.output)
                 .unwrap_or_else(|| "./generated".into());
@@ -9778,7 +9857,7 @@ fn normalize_python_package_name(name: &str) -> String {
     normalized
 }
 
-fn print_capabilities(json: bool) {
+fn print_capabilities(target: PackageTarget, json: bool) {
     let capabilities = [
         "generate",
         "lang.js",
@@ -9804,7 +9883,14 @@ fn print_capabilities(json: bool) {
         "inspect",
         "capabilities.json",
         "generate.json",
-    ];
+    ]
+    .into_iter()
+    .filter(|&name| match target {
+        PackageTarget::Workspace => true,
+        PackageTarget::NpmJs => name != "lang.py" && !name.starts_with("python."),
+        PackageTarget::PypiPy => name != "lang.js" && !name.starts_with("javascript."),
+    })
+    .collect::<Vec<_>>();
     if json {
         println!(
             "{}",
@@ -9893,6 +9979,37 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn language_help_reports_the_package_default_without_overriding_spec() {
+        let default = if cfg!(feature = "package-py") {
+            "py"
+        } else {
+            "js"
+        };
+        for command in [
+            "generate",
+            "search",
+            "inspect",
+            "com-census",
+            "com-capability-census",
+        ] {
+            let help = Cli::try_parse_from(["dynwinrt-codegen", command, "--help"])
+                .err()
+                .unwrap();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            assert!(
+                help.to_string().contains(&format!("[default: {default}]")),
+                "{command}"
+            );
+        }
+        let cli = Cli::try_parse_from(["dynwinrt-codegen", "generate", "--spec", "targets.json"])
+            .unwrap();
+        let Commands::Generate { language, .. } = cli.command else {
+            unreachable!()
+        };
+        assert!(language.lang.is_none());
+    }
 
     #[test]
     fn metadata_flags_mix_repeated_and_semicolon_separated_values() {

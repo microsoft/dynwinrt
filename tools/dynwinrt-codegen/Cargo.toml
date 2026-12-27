@@ -7,6 +7,9 @@ description = "WinRT metadata reader and typed wrapper code generator for dynwin
 repository = "https://github.com/microsoft/dynwinrt"
 authors = ["Microsoft"]
 
+[features]
+package-py = []
+
 [dependencies]
 dynwinrt-com-contracts = { path = "../../crates/dynwinrt-com-contracts", version = "0.1.0" }
 dynwinrt-win32-contracts = { path = "../../crates/dynwinrt-win32-contracts", version = "0.1.0" }

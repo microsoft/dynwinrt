@@ -12,7 +12,11 @@ const args = process.argv.slice(2);
 const pkg = require("./package.json");
 const arch = process.arch === "arm64" ? "arm64" : "x64";
 const exe = path.join(__dirname, "bin", arch, "dynwinrt-codegen.exe");
-const env = { ...process.env, DYNWINRT_CODEGEN_NPM_VERSION: pkg.version };
+const env = {
+  ...process.env,
+  DYNWINRT_CODEGEN_PACKAGE_TARGET: "npm-js",
+  DYNWINRT_CODEGEN_NPM_VERSION: pkg.version,
+};
 
 if (args[0] === "runtime-dependency") {
   console.log(`@microsoft/dynwinrt@${pkg.version}`);
