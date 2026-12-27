@@ -53,6 +53,51 @@ fn metadata() -> Option<String> {
     path
 }
 
+#[test]
+fn win32_census_reports_one_specific_reason_per_omission() {
+    let Some(winmd) = metadata() else { return };
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "win32-census",
+            "--winmd",
+            &winmd,
+            "--json",
+            "--include-omissions",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let census: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(census["omission_reasons"]["other"], 3386);
+    assert_eq!(census["omission_reasons"]["pointer-contract"], 3190);
+    let records = census["omissions"].as_array().unwrap();
+    assert_eq!(records.len(), 8_800);
+    let mut counts = BTreeMap::new();
+    let mut previous = "";
+    for record in records {
+        let identity = record["identity"].as_str().unwrap();
+        assert!(identity >= previous && !record["reason"].as_str().unwrap().is_empty());
+        previous = identity;
+        let code = record["code"].as_str().unwrap();
+        assert!(
+            !matches!(code, "other" | "pointer_contract" | "contract_validation"),
+            "{record}"
+        );
+        *counts.entry(code).or_insert(0) += 1;
+    }
+    assert_eq!(counts["pointer_aggregate"], 2_269);
+    assert_eq!(counts["void_pointer"], 1_848);
+    assert_eq!(counts["explicit_function_contract"], 413);
+    assert_eq!(
+        census["detailed_omitted_reasons"],
+        serde_json::to_value(counts).unwrap()
+    );
+}
+
 fn generate(winmd: &str, output: &Path, args: &[&str]) -> Output {
     command(winmd, output, args)
         .output()

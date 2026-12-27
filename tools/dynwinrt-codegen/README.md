@@ -255,8 +255,9 @@ under `win32/windows/win32/system/registry/` and
 `win32/windows/win32/system/system_information/`, outside the WinRT root.
 The runtime package must include the matching `win32` entrypoint
 (`@microsoft/dynwinrt/win32` or `dynwinrt.win32`). The deterministic
-`win32-census --winmd <PATH> --json` command reports eligible exports and
-complete projections. Support requires validated ABI, ownership, and lifecycle
+`win32-census --winmd <PATH> --json` command checks JS/Python plan parity and
+reports coverage and first rejection codes (`--include-omissions` for details).
+Support requires validated ABI, ownership, and lifecycle
 contracts; unsupported APIs remain explicit diagnostics.
 See the [supported capabilities and contract architecture](../../docs/architecture/flat-win32-contracts.md).
 

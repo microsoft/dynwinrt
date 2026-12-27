@@ -15,6 +15,7 @@ mod model;
 mod naming_tests;
 #[cfg(test)]
 mod native_call_outcome_tests;
+mod parity;
 #[cfg(test)]
 mod projection_semantics_tests;
 pub mod python;
@@ -34,6 +35,7 @@ pub use crate::win32_metadata::FlatFunctionIndex;
 use crate::win32_metadata::RawApis;
 
 pub use javascript::{GeneratedOutput, OmittedFunction, ProjectionResult};
+pub use parity::verify_host_parity;
 pub use python::{GeneratedPyOutput, PyProjectionResult};
 
 pub fn validate_container(namespace: &str, name: &str) -> Result<(), String> {
@@ -70,7 +72,9 @@ pub fn validate_function(function: &crate::win32_metadata::RawFunction) -> Resul
     if model::validate_enumeration(function).is_some() {
         return Ok(());
     }
-    model::validate_function(function).map(|_| ())
+    model::validate_function(function)
+        .map(|_| ())
+        .map_err(|e| e.reason)
 }
 
 #[cfg(test)]
@@ -78,7 +82,9 @@ pub(crate) fn validate_function_with_policy(
     function: &crate::win32_metadata::RawFunction,
     policy: &crate::win32_contracts::FunctionPolicy<'_>,
 ) -> Result<(), String> {
-    model::validate_function_with_policy(function, policy).map(|_| ())
+    model::validate_function_with_policy(function, policy)
+        .map(|_| ())
+        .map_err(|e| e.reason)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -525,6 +531,10 @@ mod tests {
         };
         let projection = project_apis(&raw);
         assert_eq!(projection.complete_count(), 0);
+        assert_eq!(
+            serde_json::to_value(projection.omitted[0].code).unwrap(),
+            "missing_handle_out_ownership"
+        );
         assert!(
             projection.omitted[0]
                 .reason
@@ -1908,6 +1918,14 @@ assert.deepEqual(called, [
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(omitted.len(), 5, "{omitted:#?}");
+        let mystery = omitted
+            .iter()
+            .find(|o| o.identity.ends_with("::MysteryAlloc"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(mystery.code).unwrap(),
+            "missing_handle_return_ownership"
+        );
         assert_eq!(
             omitted
                 .iter()
