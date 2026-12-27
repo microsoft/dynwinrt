@@ -287,6 +287,8 @@ dynwinrt-codegen inspect Windows.Win32.UI.Shell.SHCreateItemFromParsingName --wi
 
 `search` and `inspect` read only the files specified by repeatable `--winmd`
 and/or `--folder DIR` (all `.winmd` files directly inside, sorted).
+Discovery and census commands load each canonical path once, keeping the
+first spelling and input order. `com-census` accepts spaces around `;`.
 With neither option, `search --kind winrt` uses the installed Windows SDK;
 `--kind com` and `--kind win32` require `DYNWINRT_WIN32_WINMD` to point to
 `Windows.Win32.winmd`. `search --kind all` (the default) and `inspect` use

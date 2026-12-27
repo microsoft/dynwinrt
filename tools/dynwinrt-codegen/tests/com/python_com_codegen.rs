@@ -3029,6 +3029,49 @@ print("coinstall-beta-survived-ok")
 }
 
 #[test]
+fn com_censuses_preserve_distinct_inputs_and_validate_each_pinned_file() {
+    let (Some(win32), Some(sdk)) = (resolve_win32_winmd(), support::resolve_windows_winmd()) else {
+        return;
+    };
+    let spaced = format!("{};  ; {}", win32.display(), sdk.display());
+    let output = Command::new(codegen_bin())
+        .args(["com-census", "--winmd", &spaced, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let census: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        census["metadata"],
+        format!("{};{}", win32.display(), sdk.display())
+    );
+    assert_eq!(census["eligible_interfaces"], 7929);
+
+    let tmp = support::TempDir::new("capability-mixed");
+    let reports = tmp.path().join("reports");
+    for (first, second, diagnostic) in [
+        (&win32, &sdk, "requires the pinned Windows.Win32.winmd"),
+        (&sdk, &win32, "SHA-256 mismatch"),
+    ] {
+        let output = Command::new(codegen_bin())
+            .args(["com-capability-census", "--winmd"])
+            .arg(first)
+            .arg("--winmd")
+            .arg(second)
+            .arg("--output-dir")
+            .arg(&reports)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && !reports.exists(), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
 fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     let Some(win32_winmd) = resolve_win32_winmd() else {
         return;
@@ -3082,13 +3125,18 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
+    let pinned = tmp.path().join("Windows.Win32.winmd");
+    fs::copy(&win32_winmd, &pinned).unwrap();
     let cap_run = Command::new(codegen_bin())
+        .current_dir(tmp.path())
         .args([
             "com-capability-census",
             "--lang",
             "py",
             "--winmd",
-            win32_winmd.to_str().unwrap(),
+            "Windows.Win32.winmd",
+            "--winmd",
+            pinned.to_str().unwrap(),
             "--output-dir",
             cap_dir.to_str().unwrap(),
         ])

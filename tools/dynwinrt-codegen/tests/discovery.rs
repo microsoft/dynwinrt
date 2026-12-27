@@ -128,6 +128,57 @@ fn discovery_defaults_validate_native_metadata_but_generation_does_not_use_it() 
 }
 
 #[test]
+fn native_discovery_and_census_load_each_canonical_file_once() {
+    let Some(native) = support::resolve_win32_winmd() else {
+        return;
+    };
+    let scratch = support::TempDir::new("discovery-alias");
+    let folder = scratch.path().join("metadata");
+    std::fs::create_dir(&folder).unwrap();
+    let relative = "metadata/Windows.Win32.winmd";
+    let absolute = scratch.path().join(relative);
+    std::fs::copy(native, &absolute).unwrap();
+    let file = absolute.to_str().unwrap();
+    let query = |args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .current_dir(scratch.path())
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        serde_json::from_str(&success(output)).unwrap()
+    };
+    let name = "Windows.Win32.System.Threading.GetCurrentProcess";
+    for command in ["search", "inspect"] {
+        let control = query(&[command, name, "--winmd", file]);
+        let entry = if command == "search" {
+            control
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["full_name"] == name)
+                .unwrap()
+        } else {
+            &control
+        };
+        assert_eq!(entry["status"], "safe-complete");
+        assert_eq!(
+            query(&[command, name, "--folder", "metadata", "--winmd", file]),
+            control
+        );
+    }
+    let control = query(&["win32-census", "--winmd", file]);
+    assert_eq!(control["complete_functions"], 9_524);
+    assert_eq!(control["eligible_functions"], 18_321);
+    for alias in [file, relative] {
+        assert_eq!(
+            query(&["win32-census", "--winmd", file, "--winmd", alias]),
+            control
+        );
+    }
+}
+
+#[test]
 fn native_discovery_defaults_use_the_requested_language() {
     let Some(path) = support::resolve_win32_winmd() else {
         return;

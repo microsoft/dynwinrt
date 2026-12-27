@@ -841,7 +841,16 @@ fn required_winmd_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
         return Err(format!("A metadata file path cannot contain ';': {path}"));
     }
     validate_winmd_paths(&paths, "winmd")?;
-    Ok(paths)
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for path in paths {
+        let canonical = fs::canonicalize(&path)
+            .map_err(|error| format!("Failed to canonicalize winmd path '{path}': {error}"))?;
+        if seen.insert(canonical) {
+            unique.push(path);
+        }
+    }
+    Ok(unique)
 }
 
 fn discovery_paths(winmd: &[String], folder: Option<&str>, kind: &str) -> Result<String, String> {
@@ -870,8 +879,6 @@ fn discovery_paths(winmd: &[String], folder: Option<&str>, kind: &str) -> Result
             }.into());
         }
     }
-    let mut seen = HashSet::new();
-    paths.retain(|path| seen.insert(path.clone()));
     Ok(required_winmd_paths(paths)?.join(";"))
 }
 
@@ -927,7 +934,12 @@ fn run() -> Result<(), String> {
             );
         }
         Commands::ComCensus { winmd, lang, json } => {
-            run_com_census(&census_paths(&winmd)?.join(";"), &lang, json)?;
+            // Match ComMetadataSession's list syntax before validating paths.
+            let paths = split_paths(&winmd)
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .collect();
+            run_com_census(&required_winmd_paths(paths)?.join(";"), &lang, json)?;
         }
         Commands::Win32Census {
             winmd,
