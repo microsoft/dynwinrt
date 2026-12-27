@@ -177,9 +177,15 @@ enum Commands {
     /// Find metadata names by case-insensitive substring.
     Search {
         query: String,
-        /// Semicolon-separated metadata files (default: Windows SDK).
-        #[arg(long, value_name = "PATH")]
-        winmd: Option<String>,
+        /// Metadata files; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
+        /// Load .winmd files directly inside this directory.
+        #[arg(long, value_name = "DIR")]
+        folder: Option<String>,
+        /// Target language for projected names and native support checks.
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
         #[arg(long, default_value = "all", value_parser = ["all", "winrt", "com", "win32"])]
         kind: String,
         #[arg(long, value_name = "PREFIX")]
@@ -193,9 +199,12 @@ enum Commands {
     /// Show a fully qualified metadata name, its signatures and projection status.
     Inspect {
         full_name: String,
-        /// Semicolon-separated metadata files (default: Windows SDK).
-        #[arg(long, value_name = "PATH")]
-        winmd: Option<String>,
+        /// Metadata files; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
+        /// Load .winmd files directly inside this directory.
+        #[arg(long, value_name = "DIR")]
+        folder: Option<String>,
         #[arg(long, default_value = "js", value_parser = ["js", "py"])]
         lang: String,
         #[arg(long)]
@@ -205,9 +214,9 @@ enum Commands {
     /// Measure complete safe Classic COM interface generation.
     #[command(hide = true)]
     ComCensus {
-        /// Path(s) to Windows.Win32.winmd metadata, separated by ';'.
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        /// Windows.Win32.winmd metadata; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
         /// Target language (`js` or `py`). Defaults to `js`.
         #[arg(long, default_value = "js", value_parser = ["js", "py"])]
@@ -221,8 +230,8 @@ enum Commands {
     /// Measure flat Win32 coverage and verify JavaScript/Python projection parity.
     #[command(hide = true)]
     Win32Census {
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
         #[arg(long)]
         json: bool,
@@ -235,9 +244,9 @@ enum Commands {
     /// Generate exact per-target Classic COM raw/type capability reports.
     #[command(hide = true)]
     ComCapabilityCensus {
-        /// Path to Windows.Win32.winmd.
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        /// Paths must all identify the same pinned Windows.Win32.winmd.
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
         /// Directory receiving deterministic JSON, CSV, and Markdown reports.
         #[arg(long, alias = "output", value_name = "DIR")]
@@ -254,6 +263,8 @@ enum Commands {
 
     /// Generate bindings from .winmd files
     #[command(
+        group(clap::ArgGroup::new("bootstrap_paths").args(["spec", "winappsdk_bootstrap_path"]).multiple(true)),
+        group(clap::ArgGroup::new("bootstrap_version").args(["spec", "winappsdk_version"]).multiple(true)),
         long_about = "Parse .winmd metadata and generate typed binding files.\n\n\
         By default (`--lang js`) the tool emits CommonJS JavaScript (`.js`), ESM\n\
         facades (`.mjs`), and matching ambient TypeScript declarations (`.d.ts`) —\n\
@@ -265,11 +276,11 @@ enum Commands {
         - Filters out Windows.* system namespaces when --namespace is omitted"
     )]
     Generate {
-        /// Path(s) to .winmd metadata files, separated by ';'.
+        /// Metadata files; repeat or separate paths with ';'.
         /// Sibling .winmd files in the same directory are auto-discovered.
         /// If omitted, auto-detects Windows.winmd from Windows SDK.
-        #[arg(long, value_name = "PATH", help_heading = "Metadata inputs")]
-        winmd: Option<String>,
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append, help_heading = "Metadata inputs")]
+        winmd: Vec<String>,
 
         /// File containing newline-separated .winmd paths to emit (one path per line).
         /// Equivalent to --winmd but read from a file, avoiding command-line length
@@ -317,9 +328,9 @@ enum Commands {
         target: Vec<String>,
 
         /// Additional .winmd files for type resolution only (no code generated).
-        /// Paths separated by ';'. Sibling .winmd files are NOT auto-discovered.
-        #[arg(long = "ref", value_name = "PATH", help_heading = "Metadata inputs")]
-        ref_winmd: Option<String>,
+        /// Repeat or separate paths with ';'. Sibling .winmd files are NOT auto-discovered.
+        #[arg(long = "ref", value_name = "PATH", num_args = 1, action = clap::ArgAction::Append, help_heading = "Metadata inputs")]
+        ref_winmd: Vec<String>,
 
         /// File containing newline-separated .winmd paths for type resolution only
         /// (no code generated). Equivalent to --ref but read from a file. Merged with
@@ -392,7 +403,7 @@ enum Commands {
             long,
             help_heading = "Bundling and automation",
             value_name = "MAJOR.MINOR",
-            requires = "winappsdk_bootstrap_path"
+            requires = "bootstrap_paths"
         )]
         winappsdk_version: Option<String>,
 
@@ -403,7 +414,7 @@ enum Commands {
             help_heading = "Bundling and automation",
             value_name = "PATH",
             num_args = 1,
-            requires = "winappsdk_version"
+            requires = "bootstrap_version"
         )]
         winappsdk_bootstrap_path: Vec<String>,
 
@@ -544,6 +555,16 @@ struct GenerateBatchSpec {
     module_format: Option<CliModuleFormat>,
     runtime_classes: Option<CliRuntimeClassesMode>,
     import_name: Option<String>,
+    #[serde(default)]
+    no_pyi: Option<bool>,
+    #[serde(default)]
+    emit_wheel: Option<bool>,
+    #[serde(default)]
+    winappsdk_version: Option<String>,
+    #[serde(default)]
+    winappsdk_bootstrap_paths: Vec<String>,
+    #[serde(default)]
+    native_dll_paths: Vec<String>,
 }
 
 const GENERATE_BATCH_SPEC_VERSION: u32 = 1;
@@ -623,13 +644,21 @@ fn read_batch_spec_file(path: &str) -> Result<GenerateBatchSpec, String> {
         ));
     }
     let parent = Path::new(path).parent().unwrap_or(Path::new(""));
-    for input in spec.winmds.iter_mut().chain(&mut spec.refs) {
-        if input.trim().is_empty() || input.contains(';') {
-            return Err(format!(
-                "Invalid --spec metadata path `{input}` in '{path}'"
-            ));
+    for (label, inputs) in [
+        ("metadata", &mut spec.winmds),
+        ("metadata", &mut spec.refs),
+        (
+            "winappsdk_bootstrap_paths",
+            &mut spec.winappsdk_bootstrap_paths,
+        ),
+        ("native_dll_paths", &mut spec.native_dll_paths),
+    ] {
+        for input in inputs {
+            if input.trim().is_empty() || input.contains(';') {
+                return Err(format!("Invalid --spec {label} path `{input}` in '{path}'"));
+            }
+            *input = parent.join(&*input).to_string_lossy().into_owned();
         }
-        *input = parent.join(&*input).to_string_lossy().into_owned();
     }
     Ok(spec)
 }
@@ -767,15 +796,94 @@ fn parse_class_requests(
         .collect()
 }
 
-fn discovery_paths(winmd: Option<String>) -> Result<String, String> {
-    let paths = winmd
-        .or_else(find_windows_sdk_winmd)
-        .ok_or("Could not auto-detect Windows.winmd; provide --winmd")?;
-    validate_winmd_paths(
-        &paths.split(';').map(String::from).collect::<Vec<_>>(),
-        "winmd",
-    )?;
+fn split_paths(values: &[String]) -> impl Iterator<Item = String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(';'))
+        .filter(|path| !path.is_empty())
+        .map(String::from)
+}
+
+fn folder_winmds(dir: &str) -> Result<Vec<String>, String> {
+    if !Path::new(dir).is_dir() {
+        return Err(format!("--folder path is not a directory: {dir}"));
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("Failed to read --folder '{dir}': {error}"))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("Failed to read --folder entry: {error}"))?
+            .path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("winmd"))
+        {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    paths.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    if paths.is_empty() {
+        return Err(format!("No .winmd files found in folder: {dir}"));
+    }
     Ok(paths)
+}
+
+fn required_winmd_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("--winmd requires at least one metadata path".into());
+    }
+    if let Some(path) = paths.iter().find(|p| p.contains(';')) {
+        return Err(format!("A metadata file path cannot contain ';': {path}"));
+    }
+    validate_winmd_paths(&paths, "winmd")?;
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for path in paths {
+        let canonical = fs::canonicalize(&path)
+            .map_err(|error| format!("Failed to canonicalize winmd path '{path}': {error}"))?;
+        if seen.insert(canonical) {
+            unique.push(path);
+        }
+    }
+    Ok(unique)
+}
+
+fn discovery_paths(winmd: &[String], folder: Option<&str>, kind: &str) -> Result<String, String> {
+    let mut paths = Vec::new();
+    if !winmd.is_empty() || folder.is_some() {
+        if let Some(dir) = folder {
+            paths = folder_winmds(dir)?;
+        }
+        paths.extend(split_paths(winmd));
+    } else {
+        if matches!(kind, "all" | "winrt") {
+            paths.extend(find_windows_sdk_winmd());
+        }
+        if kind != "winrt"
+            && let Some(path) = std::env::var_os("DYNWINRT_WIN32_WINMD").filter(|p| !p.is_empty())
+        {
+            paths.push(
+                path.into_string()
+                    .map_err(|_| "Invalid DYNWINRT_WIN32_WINMD path")?,
+            );
+        }
+        if paths.is_empty() {
+            return Err(match kind {
+                "winrt" => "Could not auto-detect Windows.winmd; provide --winmd or --folder",
+                _ => "No metadata found; provide --winmd or --folder, or set DYNWINRT_WIN32_WINMD to Windows.Win32.winmd",
+            }.into());
+        }
+    }
+    Ok(required_winmd_paths(paths)?.join(";"))
+}
+
+fn census_paths(winmd: &[String]) -> Result<Vec<String>, String> {
+    required_winmd_paths(split_paths(winmd).collect())
 }
 
 fn run() -> Result<(), String> {
@@ -794,42 +902,51 @@ fn run() -> Result<(), String> {
         Commands::Search {
             query,
             winmd,
+            folder,
+            lang,
             kind,
             namespace,
             limit,
             json,
         } => {
-            return dynwinrt_codegen::discovery::search(
-                &discovery_paths(winmd)?,
+            return dynwinrt_codegen::discovery::search_with_lang(
+                &discovery_paths(&winmd, folder.as_deref(), &kind)?,
                 &query,
                 &kind,
                 namespace.as_deref(),
                 limit,
+                &lang,
                 json,
             );
         }
         Commands::Inspect {
             full_name,
             winmd,
+            folder,
             lang,
             json,
         } => {
             return dynwinrt_codegen::discovery::inspect(
-                &discovery_paths(winmd)?,
+                &discovery_paths(&winmd, folder.as_deref(), "all")?,
                 &full_name,
                 &lang,
                 json,
             );
         }
         Commands::ComCensus { winmd, lang, json } => {
-            run_com_census(&winmd, &lang, json)?;
+            // Match ComMetadataSession's list syntax before validating paths.
+            let paths = split_paths(&winmd)
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .collect();
+            run_com_census(&required_winmd_paths(paths)?.join(";"), &lang, json)?;
         }
         Commands::Win32Census {
             winmd,
             json,
             include_omissions,
         } => {
-            win32_census::run(&winmd, json, include_omissions)?;
+            win32_census::run(&census_paths(&winmd)?.join(";"), json, include_omissions)?;
         }
         Commands::ComCapabilityCensus {
             winmd,
@@ -838,8 +955,21 @@ fn run() -> Result<(), String> {
             large_json,
         } => {
             let census_lang = com::capability::CensusLang::from_cli(&lang)?;
+            let paths = census_paths(&winmd)?;
+            // The report records one pinned metadata identity, never a mixed inventory.
+            for path in &paths[1..] {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+                if format!("{:X}", Sha256::digest(bytes))
+                    != com::capability::OFFICIAL_METADATA_SHA256
+                {
+                    return Err(format!(
+                        "com-capability-census requires the pinned Windows.Win32.winmd for every --winmd path: {path}"
+                    ));
+                }
+            }
             let report = com::capability::generate_capability_report_for_lang(
-                Path::new(&winmd),
+                Path::new(&paths[0]),
                 Path::new(&output_dir),
                 large_json,
                 census_lang,
@@ -912,6 +1042,19 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| "@microsoft/dynwinrt".into());
             let module_format = module_format.or(defaults.module_format);
             let runtime_classes = runtime_classes.or(defaults.runtime_classes);
+            let no_pyi = no_pyi || (!pyi && defaults.no_pyi.unwrap_or(false));
+            let emit_wheel = emit_wheel || defaults.emit_wheel.unwrap_or(false);
+            let winappsdk_version = winappsdk_version.or(defaults.winappsdk_version);
+            let winappsdk_bootstrap_path = if winappsdk_bootstrap_path.is_empty() {
+                defaults.winappsdk_bootstrap_paths
+            } else {
+                winappsdk_bootstrap_path
+            };
+            let native_dll_path = if native_dll_path.is_empty() {
+                defaults.native_dll_paths
+            } else {
+                native_dll_path
+            };
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
             }
@@ -959,44 +1102,12 @@ fn run() -> Result<(), String> {
             let mut winmd_parts = defaults.winmds;
 
             if let Some(ref dir) = folder {
-                let dir_path = Path::new(dir);
-                if !dir_path.is_dir() {
-                    return Err(format!("--folder path is not a directory: {}", dir));
-                }
-                let entries = fs::read_dir(dir_path)
-                    .map_err(|error| format!("Failed to read --folder '{}': {error}", dir))?;
-                let mut folder_paths = entries
-                    .map(|entry| {
-                        entry
-                            .map(|entry| entry.path())
-                            .map_err(|error| format!("Failed to read --folder entry: {error}"))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-                    .into_iter()
-                    .filter(|path| {
-                        path.extension()
-                            .map_or(false, |ext| ext.eq_ignore_ascii_case("winmd"))
-                    })
-                    .collect::<Vec<_>>();
-                folder_paths.sort_by(|left, right| {
-                    let left = left.to_string_lossy();
-                    let right = right.to_string_lossy();
-                    left.to_ascii_lowercase()
-                        .cmp(&right.to_ascii_lowercase())
-                        .then_with(|| left.cmp(&right))
-                });
-                if folder_paths.is_empty() {
-                    return Err(format!("No .winmd files found in folder: {}", dir));
-                }
-                for path in folder_paths {
-                    eprintln!("Loading winmd from folder: {}", path.display());
-                    winmd_parts.push(path.to_string_lossy().to_string());
+                for path in folder_winmds(dir)? {
+                    eprintln!("Loading winmd from folder: {path}");
+                    winmd_parts.push(path);
                 }
             }
-
-            if let Some(ref w) = winmd {
-                winmd_parts.extend(w.split(';').filter(|s| !s.is_empty()).map(String::from));
-            }
+            winmd_parts.extend(split_paths(&winmd));
 
             if let Some(ref lf) = winmd_list {
                 winmd_parts.extend(read_path_list_file(lf)?);
@@ -1004,9 +1115,7 @@ fn run() -> Result<(), String> {
 
             // Collect ref winmd paths from --ref and --ref-list.
             let mut ref_paths = defaults.refs;
-            if let Some(ref r) = ref_winmd {
-                ref_paths.extend(r.split(';').filter(|s| !s.is_empty()).map(String::from));
-            }
+            ref_paths.extend(split_paths(&ref_winmd));
             if let Some(ref lf) = ref_list {
                 ref_paths.extend(read_path_list_file(lf)?);
             }
@@ -1031,7 +1140,7 @@ fn run() -> Result<(), String> {
                     winmd_parts.push(sdk_winmd);
                 } else if winmd_parts.is_empty()
                     && folder.is_none()
-                    && winmd.is_none()
+                    && winmd.is_empty()
                     && winmd_list.is_none()
                 {
                     return Err(
@@ -9784,6 +9893,42 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn metadata_flags_mix_repeated_and_semicolon_separated_values() {
+        for mut args in [
+            vec!["generate", "--ref", "x;;y;", "--ref", "z"],
+            vec!["search", "Uri"],
+            vec!["inspect", "Windows.Foundation.Uri"],
+            vec!["com-census"],
+            vec!["win32-census"],
+            vec!["com-capability-census", "--output-dir", "reports"],
+        ] {
+            args.insert(0, "dynwinrt-codegen");
+            if args[1].ends_with("-census") {
+                assert_eq!(
+                    Cli::try_parse_from(&args).err().unwrap().kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument
+                );
+            }
+            args.extend(["--winmd", "a;b;;", "--winmd", ";c"]);
+            let winmd = match Cli::try_parse_from(args).unwrap().command {
+                Commands::Generate {
+                    winmd, ref_winmd, ..
+                } => {
+                    assert_eq!(split_paths(&ref_winmd).collect::<Vec<_>>(), ["x", "y", "z"]);
+                    winmd
+                }
+                Commands::Search { winmd, .. }
+                | Commands::Inspect { winmd, .. }
+                | Commands::ComCensus { winmd, .. }
+                | Commands::Win32Census { winmd, .. }
+                | Commands::ComCapabilityCensus { winmd, .. } => winmd,
+                _ => unreachable!(),
+            };
+            assert_eq!(split_paths(&winmd).collect::<Vec<_>>(), ["a", "b", "c"]);
+        }
+    }
 
     #[test]
     fn capability_census_accepts_both_output_spellings() {
