@@ -5,9 +5,9 @@ namespace's `Apis` container, then read the `.d.ts` or `.pyi` before calling
 it. The wrapper may return an output parameter, manage a handle or replace a
 callback with a snapshot. Don't translate the C signature argument by argument.
 
-**Experimental:** use matching runtime and codegen builds and regenerate on
-upgrade. Run in a 64-bit Windows process (x64 or ARM64). A generated function
-still needs its DLL and export on the target Windows version.
+**Experimental:** this guide describes the current repository source. Run in
+a 64-bit Windows process (x64 or ARM64) and regenerate on upgrade. The target
+Windows version must provide the DLL and export.
 
 ## Choose a layer
 
@@ -25,18 +25,22 @@ On `Windows.Win32.winmd` from `Microsoft.Windows.SDK.Win32Metadata`
 `71.0.14-preview`, **9,524 / 18,321 eligible exports (51.98%)** have safe
 projections across **183 namespaces**, with JS/Python parity (9,520 synchronous
 functions and four async helpers). This measures generation, not live calls.
-Including hand-written `win32/unsafe` bindings and synchronous callbacks,
-**roughly 94%–96%** may be callable. That's an estimate, not a census result or a safety
-guarantee. Neither route covers C varargs, asynchronous or cross-thread native
-callbacks, or unmodeled aggregates passed by value.
+Hand-written `win32/unsafe` bindings can reach additional exports outside the
+safe count. Neither route covers C varargs, asynchronous or cross-thread
+native callbacks, or unmodeled aggregates passed by value.
 
 ## Discover and generate
 
+For the thread workflow, use **matching builds from this checkout** or a
+release with both features. Codegen must project `getCurrentProcess` /
+`get_current_process`, `getCurrentThread` / `get_current_thread` and
+`getThreadDescription` / `get_thread_description`. The runtime must export
+`getRuntimeDiagnostics` / `get_runtime_diagnostics`. The Registry example
+also works with npm `0.1.0-preview.27` and PyPI `0.1.0rc27`, which lack these APIs.
+
 Set `DYNWINRT_WIN32_WINMD` to the full path of the pinned `Windows.Win32.winmd`
 ([metadata setup](../troubleshooting.md#1-metadata-discovery-and-pinned-win32metadata)).
-Use `dynwinrt-codegen` on `PATH`, or prefix the JS commands with `npx` for a
-project-local `@microsoft/dynwinrt-codegen`. For Python, use the
-`dynwinrt-codegen` package from PyPI or a workspace build.
+Put the matching `dynwinrt-codegen` on `PATH`.
 
 ```powershell
 $w = $env:DYNWINRT_WIN32_WINMD
@@ -104,8 +108,10 @@ representative workflow, not a live test of every export in the row.
 | Fixed-IID COM factories (`UI.Shell`, `System.Com`) | `shCreateItemFromParsingName` / `sh_create_item_from_parsing_name`, `createItemMoniker` / `create_item_moniker` | [JS][js-com] · [Python][py-com] | Enter a COM apartment and release each returned interface before leaving. Don't adopt it as a Win32 handle. |
 | Unprojected DLL export | Look for a safe helper first. | [JS][js-runtime] · [Python][py-runtime] | Use `DynWin32Function.bind` for a verified fixed signature. Limit `DynWin32Callback` to 0–8 arguments and synchronous, same-thread calls. |
 
-For IOCP, open a managed handle with `FILE_FLAG_OVERLAPPED`. A directory
-watch also needs `FILE_FLAG_BACKUP_SEMANTICS` and `FILE_LIST_DIRECTORY`.
+For IOCP, open a managed handle with `FILE_FLAG_OVERLAPPED`. For directory
+watches, add `FILE_FLAG_BACKUP_SEMANTICS` and pass `0x0001` as
+`dwDesiredAccess` / `dw_desired_access`. `FILE_LIST_DIRECTORY` is the native
+name for that bit, not a generated `Storage.FileSystem` constant.
 Check `{ bytesTransferred, overflow }` in JS or unpack `(count, overflow)`
 in Python. On overflow, rescan the directory instead of parsing stale bytes.
 
