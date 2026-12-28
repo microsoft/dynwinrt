@@ -22,8 +22,8 @@ The npm generator supports `js` only (prefix commands with `npx`); PyPI supports
 - `dynwinrt-codegen -V`: check the installed version.
 - `dynwinrt-codegen capabilities --json`: check languages, features and runtime ABI.
 - `dynwinrt-codegen search Uri --namespace Windows.Foundation --json`: find matching names.
-- `dynwinrt-codegen inspect Windows.Foundation.Uri --json`: check signatures and projection support.
-- `dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated --json`: emit bindings in a dedicated directory and inspect the receipt. For COM and Win32, supply `--winmd` with `Windows.Win32.winmd`.
+- `dynwinrt-codegen inspect Windows.Foundation.Uri --json`: check signatures. COM and Win32 also report projection `status`.
+- `dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated --json`: emit bindings in a dedicated directory and check `exports[].status` in the receipt. For COM and Win32, supply `--winmd` with `Windows.Win32.winmd`.
 
 ## Docs & Guides
 

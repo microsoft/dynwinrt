@@ -41,7 +41,7 @@ support both; use `--lang py` consistently for Python (default: `js`).
    dynwinrt-codegen search Uri --namespace Windows.Foundation --json
    ```
 
-2. **Inspect** the fully qualified result for signatures and support.
+2. **Inspect** signatures by exact name. COM and Win32 also report projection `status`.
 
    ```powershell
    dynwinrt-codegen inspect Windows.Foundation.Uri --json
@@ -62,10 +62,10 @@ support both; use `--lang py` consistently for Python (default: `js`).
    python -m pip install .\generated_uri
    ```
 
-   Repeat `--target` or use a v1 `--spec` for a batch. Use `--ref` for
-   resolution-only metadata. Check the exit status before consuming JSON.
-   Review `warnings`, `entrypoints` and `exports`; `unsafe_companion_only`
-   is not a safe export. JS receipt examples run from the output directory.
+   Batch with repeated `--target` or a v1 `--spec`; `--ref` is resolution-only.
+   On success, check `warnings`, `entrypoints` and `exports[].status` in the
+   `generate --json` receipt, including for WinRT. `unsafe_companion_only` is
+   not a safe export. Run JS receipt examples from the output directory.
 
 4. **Call** the generated API. Check `.d.ts` or `.pyi` for names and overloads.
    Run on the target Windows version. Compare `getRuntimeDiagnostics()` /

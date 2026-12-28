@@ -42,8 +42,9 @@ with ComApartment(COINIT_APARTMENTTHREADED), ShellLink() as link:
         pass  # Use the persistence view here.
 ```
 
-Projection queries the interface without consuming the source. Use `tryAs(T)`
-/ `try_as(T)` for an optional view. Not every coclass has a constructor.
+Projection queries the interface without consuming the source. For an optional
+view, call `link.tryAs(IPersistFile)` / `link.try_as(IPersistFile)` on the
+generated wrapper. Not every coclass has a constructor.
 For a trusted moniker, `coGetObject(displayName, iid)` /
 `co_get_object(display_name, iid)` can activate a server. Never bind arbitrary
 page text. `clsid:00021401-0000-0000-C000-000000000046` with `IClassFactory.IID`

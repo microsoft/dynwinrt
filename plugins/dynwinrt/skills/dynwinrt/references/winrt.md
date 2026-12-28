@@ -8,44 +8,45 @@ Metadata describes APIs; it doesn't install implementations or grant permissions
 Import classes from the generated package. For factory-only types, use the
 generated static member instead of inventing a default constructor.
 
-Ordinary wrappers are released automatically. For a batch, a worker or an
-explicit apartment, use a projected lifetime scope to release tracked objects
-deterministically. Keep the scope inside the apartment and return plain data.
-Closing an `IClosable` resource and releasing a projection are distinct operations.
+## Native values and projected views
+
+Ordinary wrappers are released automatically. Neither unwrapping nor projection
+requires a lifetime scope. Unwrap only when you need an independent native
+value. To get a typed view back, project it using the generated class:
 
 ```js
-const { Uri, withProjectedLifetimeScope } = require('./generated');
+const { Uri, projectAs } = require('./generated');
 const { unwrapNativeValue } = require('@microsoft/dynwinrt');
 
-const className = withProjectedLifetimeScope(() => {
-  const uri = new Uri('https://example.com');
-  const copy = unwrapNativeValue(uri);
-  try {
-    return copy.getRuntimeClassName();
-  } finally {
-    copy.release();
-  }
-});
+const uri = new Uri('https://example.com');
+const raw = unwrapNativeValue(uri);
+try {
+  console.log(projectAs(raw, Uri).host);
+} finally {
+  raw.release();
+}
 ```
 
 ```python
 import dynwinrt as dw
 from generated_uri.windows.foundation import Uri
 
-with dw.projected_lifetime_scope():
-    uri = Uri("https://example.com")
-    copy = dw.unwrap_native_value(uri)
-    try:
-        class_name = copy.get_runtime_class_name()
-    finally:
-        copy.release()
+uri = Uri("https://example.com")
+raw = dw.unwrap_native_value(uri)
+try:
+    print(dw.project_as(raw, Uri).host)
+finally:
+    raw.release()
 ```
 
-Unwrapping creates an independent native value, not a borrowed pointer.
-Don't unwrap released values or single-shot async operations. Going the other
-way, `projectAs(raw, Type)` from the JS output or `dw.project_as(raw, Type)`
-requests a typed view, not a new instance. Release the original owned value
-in `finally` even if projection fails.
+Projection borrows its input; it doesn't consume the native copy. Release that
+copy even if projection fails. Don't unwrap released values or single-shot
+async operations.
+
+**Optional teardown boundary:** Use `withProjectedLifetimeScope` or
+`dw.projected_lifetime_scope()` only when tracked wrappers must be released
+before leaving an explicit apartment, exiting a worker or shutting down.
+Close `IClosable` resources separately.
 
 ## Object, references and buffers
 
@@ -94,8 +95,7 @@ box and `.raw` exposes the original map.
 
 ## Async and cancellation
 
-Keep parent resources and the apartment alive until work settles. In JS use
-`await withProjectedLifetimeScope(async () => { ... })` for scoped work.
+Keep parent resources and the apartment alive until work settles.
 Pass an `AbortSignal` last, e.g. `await writer.storeAsync(controller.signal)`.
 Call `controller.abort()` to request cancellation. In Python:
 
