@@ -1,6 +1,6 @@
 # dynwinrt
 
-**Typed Windows Runtime bindings for JavaScript and Python.**
+**Typed WinRT, Classic COM and flat Win32 bindings for JavaScript, TypeScript and Python.**
 
 [![@microsoft/dynwinrt](https://img.shields.io/npm/v/@microsoft/dynwinrt.svg?label=%40microsoft%2Fdynwinrt)](https://www.npmjs.com/package/@microsoft/dynwinrt)
 [![@microsoft/dynwinrt-codegen](https://img.shields.io/npm/v/@microsoft/dynwinrt-codegen.svg?label=%40microsoft%2Fdynwinrt-codegen)](https://www.npmjs.com/package/@microsoft/dynwinrt-codegen)
@@ -8,18 +8,11 @@
 [![dynwinrt-codegen on PyPI](https://img.shields.io/pypi/v/dynwinrt-codegen.svg?label=PyPI%20dynwinrt-codegen)](https://pypi.org/project/dynwinrt-codegen/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Use Windows Runtime (WinRT) APIs from Node.js, Electron, and Python without
-writing a native extension for each API. `dynwinrt-codegen` generates typed
-bindings from `.winmd` metadata, and `dynwinrt` provides the prebuilt native
-runtime that invokes those APIs.
-
-Codegen reads metadata from the Windows SDK, Windows App SDK, or custom WinRT
-components ahead of time. The generated JavaScript or Python wrappers register
-interface signatures with the shared Rust runtime. The runtime marshals values
-and invokes native methods dynamically, using direct-call fast paths where
-available and libffi for the general case. This avoids compiling a native
-extension for each API; published prebuilt packages let you generate and use
-bindings without Rust, MSBuild, or `node-gyp`.
+Call Windows Runtime (WinRT) APIs, Classic COM interfaces and flat Win32 DLL
+exports from Node.js, Electron or Python. `dynwinrt-codegen` reads `.winmd`
+metadata ahead of time and generates typed wrappers. The prebuilt `dynwinrt`
+runtime invokes native methods dynamically, so you don't need to compile a
+native extension for each API.
 
 ## Features
 
@@ -49,6 +42,11 @@ coverage and limitations.
 
 ## Getting started
 
+Follow the **[Step-by-step learning guide](docs/guides/getting-started.md)**
+from your first call to a desktop app, or browse
+**[samples by task and prerequisites](samples/README.md)**.
+For a quick start, choose one language below.
+
 ### Requirements
 
 - **Windows 10 or 11, x64 or ARM64.** Available APIs depend on your Windows version.
@@ -62,6 +60,8 @@ hardware may be needed for other APIs.
 
 Run the commands below in PowerShell from your project directory. Keep generated
 output in its own directory: codegen manages that directory's contents.
+These commands use the current CLI. With npm preview.27 or PyPI rc27, see
+the [older CLI instructions](docs/guides/getting-started.md#older-cli-versions).
 
 ### JavaScript / TypeScript
 
@@ -72,10 +72,7 @@ Install the runtime and generator, then generate a binding for
 npm install @microsoft/dynwinrt
 npm install -D @microsoft/dynwinrt-codegen
 
-npx dynwinrt-codegen generate `
-  --namespace Windows.Foundation `
-  --class-name Uri `
-  --output .\generated
+npx dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated
 ```
 
 Save this as `example.cjs`:
@@ -93,27 +90,23 @@ node .\example.cjs
 
 Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
 (MTA), and ordinary wrappers are released automatically when garbage-collected.
-Call `.close()` or use `using` for `IClosable` resources such as streams and
-files. For deterministic teardown, use `withProjectedLifetimeScope()` or
-`releaseProjected()` from `./generated`. For WinUI 3 or other STA threads,
-call `roInitialize(0)` or `enterRoApartment(0)` before making WinRT calls.
+Call `.close()` or use `using` for `IClosable` resources such as streams.
+For deterministic teardown, use `withProjectedLifetimeScope()` or
+`releaseProjected()` from `./generated`. For WinUI 3, enter an STA on the
+UI thread and [dispose it after cleanup](docs/guides/node/runtime-reference.md#apartments-and-cleanup).
 
 The generated `.js` files run directly; accompanying `.d.ts` files provide
 IntelliSense and TypeScript type checking.
 
 ### Python
 
-Install the generator in your Python environment, generate a package, and
-install it. The generated package installs its matching `dynwinrt` runtime:
+Install the PyPI generator in your Python environment. It defaults to Python.
+Installing the generated package pulls in a compatible `dynwinrt` runtime:
 
 ```powershell
 python -m pip install --pre dynwinrt-codegen
 
-dynwinrt-codegen generate `
-  --namespace Windows.Foundation `
-  --class-name Uri `
-  --lang py `
-  --output .\generated_uri
+dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated_uri
 
 python -m pip install .\generated_uri
 ```
@@ -133,21 +126,25 @@ python .\example.py
 
 Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
 (MTA), and CPython reference counting releases ordinary wrappers automatically
-(use `with` for `IClosable` resources such as streams and files). For WinUI 3,
-STA threads, or deterministic teardown boundaries, opt in to explicit
-`RoApartment(RO_INIT_SINGLETHREADED)` and `projected_lifetime_scope()`.
+(use `with` for `IClosable` resources such as streams). Use
+`projected_lifetime_scope()` for deterministic wrapper cleanup. For WinUI 3,
+place the scope inside `RoApartment(RO_INIT_SINGLETHREADED)` on the UI thread.
 
 ## Examples
 
+Browse **[samples by task and prerequisites](samples/README.md)** or jump
+to a specific example:
+
 | Build something with | Example |
 | --- | --- |
-| WinUI 3 controls and events (experimental) | [JavaScript Tic-Tac-Toe](samples/js/winui-tic-tac-toe/README.md), [Python Hello World](samples/python/winui-hello-world/README.md) |
-| Image OCR | [Windows AI in Node.js](samples/js/ocr/README.md), [Windows OCR in Python](samples/python/ocr-image/README.md) |
-| Local AI inference | [Aion Instruct chat in Electron](samples/js/electron-aion-chat/README.md) |
-| WinRT and Classic COM interop | [Windows Hello in Electron](samples/js/windows-hello/README.md) |
-| Async file operations | [Python file I/O](samples/python/async-file-io/README.md) |
+| Stock Windows APIs | [Node.js Uri, structs and async calls](samples/js/low-level/README.md), [Python file I/O](samples/python/async-file-io/README.md) |
+| Built-in OCR | [Windows OCR in Python](samples/python/ocr-image/README.md) with an installed OCR language |
 | Classic COM | [JavaScript](samples/js/com/README.md) and [Python](samples/python/com/README.md): inspect the desktop, query WMI and round-trip a Shell shortcut |
 | Flat Win32 APIs (experimental) | [JavaScript Win32 desktop workflows](samples/js/win32/README.md), [Python Win32 + Classic COM desktop sample](samples/python/win32/README.md) |
+| WinRT and Classic COM interop | [Windows Hello in Electron](samples/js/windows-hello/README.md) |
+| WinUI 3 controls and events (experimental) | [JavaScript Tic-Tac-Toe](samples/js/winui-tic-tac-toe/README.md), [Python Hello World](samples/python/winui-hello-world/README.md) |
+| Windows AI OCR | [TextRecognizer in Node.js](samples/js/ocr/README.md) on Windows 11 with a supported NPU and Windows App SDK 1.8 |
+| Local AI inference | [Aion Instruct chat in Electron](samples/js/electron-aion-chat/README.md) |
 
 Each sample documents its Windows version, SDK, package identity, and hardware
 requirements. Browse all [JavaScript/Electron samples](samples/js/README.md) or
@@ -165,6 +162,7 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 
 | Task | Guide |
 | --- | --- |
+| Learn by building | [Step-by-step learning guide](docs/guides/getting-started.md), [Samples by task and prerequisites](samples/README.md) |
 | Compare performance and package sizes | [Runtime](docs/benchmarks/BENCHMARK_ANALYSIS.md), [Code generation](docs/benchmarks/CODEGEN_BENCHMARKS.md) |
 | Generate typed bindings | [CLI reference](tools/dynwinrt-codegen/README.md), [JavaScript/TypeScript](tools/dynwinrt-codegen/npm/README.md), [Python](tools/dynwinrt-codegen/python/README.md) |
 | Use the runtime and manage object lifetimes | [JavaScript](docs/guides/node/runtime-reference.md), [Python](docs/guides/python/runtime-reference.md) |
