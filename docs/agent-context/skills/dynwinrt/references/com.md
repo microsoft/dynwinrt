@@ -83,7 +83,7 @@ with DynComDispatch(source) as dictionary:
 ```
 
 For activation without generated types, the lower-level **ABI** entry points
-are `DynCom.coCreateInstance(clsid, iid)` from `@microsoft/dynwinrt/com/abi`
+are `DynCom.coCreateInstance(clsid, WinGuid.parse(iidText))` from `@microsoft/dynwinrt/com/abi`
 and `co_create_instance(clsid, iid)` from `dynwinrt.com.abi`. The dictionary
 CLSID is `ee09b103-97e0-11cf-978f-00a02463e06f`; the `IDispatch` IID is
 `00020400-0000-0000-c000-000000000046`. Manage the source separately.

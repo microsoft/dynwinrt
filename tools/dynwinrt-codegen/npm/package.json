@@ -24,6 +24,7 @@
   "exports": {
     "./llms.txt": "./llms.txt",
     "./skill": "./skills/dynwinrt/SKILL.md",
+    "./cli": "./cli.js",
     "./cli.js": "./cli.js",
     "./package.json": "./package.json",
     "./bin/*": "./bin/*"

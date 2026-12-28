@@ -242,6 +242,48 @@ fn all_preflights_before_writing_and_preserves_unrelated_files() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn force_preflights_readonly_files_before_replacing_anything() {
+    let temp = TempDir::new("skill-readonly");
+    let root = temp.path();
+    receipt(install(root, &[]), "skill.install");
+    let dir = root.join(".agents/skills/dynwinrt");
+    let skill = dir.join("SKILL.md");
+    let reference = dir.join("references/winrt.md");
+    let original = fs::metadata(&reference).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+
+    fs::set_permissions(&reference, readonly.clone()).unwrap();
+    let identical = install(root, &["--force"]);
+    let preserved = fs::metadata(&reference).unwrap().permissions().readonly();
+    fs::set_permissions(&reference, original.clone()).unwrap();
+    assert!(preserved);
+    assert_eq!(
+        receipt(identical, "skill.install")["writtenFiles"],
+        serde_json::json!([])
+    );
+
+    fs::write(&skill, "local skill").unwrap();
+    fs::write(&reference, "local reference").unwrap();
+    for args in [&["--force", "--dry-run"][..], &["--force"]] {
+        fs::set_permissions(&reference, readonly.clone()).unwrap();
+        let out = install(root, args);
+        let preserved = fs::metadata(&reference).unwrap().permissions().readonly();
+        fs::set_permissions(&reference, original.clone()).unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("winrt.md") && error.contains("read-only"),
+            "{error}"
+        );
+        assert!(preserved);
+        assert_eq!(fs::read(&skill).unwrap(), b"local skill");
+        assert_eq!(fs::read(&reference).unwrap(), b"local reference");
+    }
+}
+
 fn link_directory(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     let created = Command::new("cmd")

@@ -184,13 +184,16 @@ enum Change {
 }
 
 fn plan(root: &Path, path: &Path, content: &str, force: bool) -> io::Result<Change> {
-    if !validate(root, path)? {
+    let Some(meta) = validate(root, path)? else {
         return Ok(Change::Create);
-    }
+    };
     if fs::read(fs_path(path))? == content.as_bytes() {
         return Ok(Change::Unchanged);
     }
     if force {
+        if meta.permissions().readonly() {
+            return Err(io::Error::other("cannot replace a read-only file"));
+        }
         return Ok(Change::Replace);
     }
     Err(io::Error::other("file differs; use --force to replace it"))
@@ -198,7 +201,7 @@ fn plan(root: &Path, path: &Path, content: &str, force: bool) -> io::Result<Chan
 
 // The caller selects the workspace, which may itself be reached through a junction.
 // Only the managed entries below it must be free of links and reparse points.
-fn validate(root: &Path, path: &Path) -> io::Result<bool> {
+fn validate(root: &Path, path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::metadata(fs_path(root)) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -207,7 +210,7 @@ fn validate(root: &Path, path: &Path) -> io::Result<bool> {
                 root.display()
             )));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     }
     let mut entry = root.to_path_buf();
@@ -215,7 +218,7 @@ fn validate(root: &Path, path: &Path) -> io::Result<bool> {
         entry.push(component);
         let metadata = match fs::symlink_metadata(fs_path(&entry)) {
             Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         if is_link_or_reparse_point(&metadata) {
@@ -225,7 +228,7 @@ fn validate(root: &Path, path: &Path) -> io::Result<bool> {
             )));
         }
         if entry == path && metadata.is_file() {
-            return Ok(true);
+            return Ok(Some(metadata));
         }
         if entry == path || !metadata.is_dir() {
             return Err(io::Error::other(format!(
@@ -234,7 +237,7 @@ fn validate(root: &Path, path: &Path) -> io::Result<bool> {
             )));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn write_file(root: &Path, path: &Path, content: &str, change: Change) -> io::Result<()> {
