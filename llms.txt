@@ -27,11 +27,11 @@ The npm generator supports `js` only (prefix commands with `npx`); PyPI supports
 
 ## Docs & Guides
 
-- [Getting started](https://github.com/microsoft/dynwinrt/blob/b5bd7c240b6f62adb64548221be81b431815e475/docs/guides/getting-started.md)
+- [Getting started](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/getting-started.md)
 - [Code generator](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md)
 - [Classic COM](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md)
 - [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md)
 - [Node.js runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md)
 - [Python runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md)
 - [Troubleshooting](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md)
-- [Samples](https://github.com/microsoft/dynwinrt/blob/b5bd7c240b6f62adb64548221be81b431815e475/samples/README.md)
+- [Samples](https://github.com/microsoft/dynwinrt/blob/main/samples/README.md)
