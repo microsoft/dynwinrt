@@ -1,6 +1,6 @@
 # dynwinrt — TODO / Roadmap
 
-Living document as of `3199b7d8`. Newest items first
+Living document as of Wave 22 (`main` at `5c864b8f`). Newest items first
 in each section. Remove shipped items after one release cycle.
 
 ## P0 — Release blockers
@@ -21,10 +21,54 @@ _No open items tracked here._
       still convert these elements individually. Add bulk conversion only if
       profiling shows a real workload would benefit.
 - [ ] **Python binding follow-ups.** See the [Python checklist](PYTHON_CHECKLIST.md)
-      for `winapp` orchestration, repeated Windows App SDK initialization,
-      ARM64 WinUI validation, live-object diagnostics, and internal distribution.
+      for `winapp` orchestration, interactive ARM64 WinUI validation, and
+      internal wheel distribution.
 
 ## Completed
+
+### Wave 22
+
+- [x] **[Codegen CLI](../../tools/dynwinrt-codegen/README.md).** Added
+      `--version` / `-V` and `-o` for `--output`. `generate --help` groups
+      options and top-level help hides internal census commands. npm defaults
+      to `js` and rejects `py`; PyPI defaults to `py` and rejects `js`.
+      Cargo supports both and defaults to `js`.
+- [x] **Metadata and packaging.** Repeat `--winmd` and `--ref` for multiple
+      inputs; canonical paths are deduplicated. `search` accepts `--lang`.
+      Read-only `search` and `inspect` accept `--folder` and can fall back to
+      `DYNWINRT_WIN32_WINMD` for COM and Win32; `generate` cannot. Version 1
+      `--spec` files can set stub, wheel, Windows App SDK, and native DLL defaults.
+
+### Wave 21
+
+- [x] **[Flat Win32](../guides/windows/flat-win32-usage.md).** Safe projections
+      cover 9,524 / 18,321 eligible exports across 183 namespaces, including
+      `GetCurrentProcess`, `GetCurrentThread`, and `GetThreadDescription`.
+      The [census](../architecture/flat-win32-contracts.md) reports typed
+      `OmissionCode` reasons. CI checks JS/Python parity across all 222 namespaces
+      with eligible exports.
+
+### Wave 20
+
+- [x] **[Classic COM](../architecture/classic-com-support.md).** JS and Python
+      generate complete safe bindings for 5,699 / 7,929 eligible interfaces.
+      Coverage includes every method on `IUIAutomation` through `IUIAutomation6`,
+      WMI queries, WIC metadata readers and writers, and Shell `IShellItem2`.
+- [x] **Teardown and documentation.** WinRT, Classic COM, and flat Win32 E2E
+      runners compare live-owner counts after teardown with their baselines.
+      Shorter npm and PyPI READMEs link to detailed guides. Markdown-only PRs
+      no longer trigger the [coverage workflow](../../.github/workflows/coverage.yml).
+
+### Wave 19
+
+- [x] **Runtime diagnostics and lifetime.** `getRuntimeDiagnostics()` and
+      `get_runtime_diagnostics()` report live owners across WinRT, Classic COM,
+      and flat Win32. JS drains Classic COM owners before final apartment exit.
+      Python shares compatible Windows App SDK bootstrap calls and rejects
+      conflicting settings.
+- [x] **WinRT performance.** JS factory handles combine lookup and dispatch.
+      Python uses fast paths for object-returning getters and caches return
+      types lazily.
 
 ### Wave 18
 

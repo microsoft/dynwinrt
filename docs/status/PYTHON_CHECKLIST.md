@@ -1,6 +1,6 @@
 # Python readiness checklist
 
-Status as of `v0.1.0-preview.27` (`6fb2ff11`). The `dynwinrt` runtime and
+Status as of Wave 22 (`main` at `5c864b8f`). The `dynwinrt` runtime and
 standalone `dynwinrt-codegen` command are published on PyPI for Windows x64
 and ARM64.
 
@@ -61,8 +61,8 @@ of a dynamic projection.
       rendering instead of installing thread-local module-layout state.
 - [x] Detect and reject namespace/type filename collisions.
 - [x] Add stage/swap generation and remove stale Python output.
-- [x] Emit a consumable Python package manifest with an exact runtime
-      dependency.
+- [x] Emit a [Python package manifest](../guides/python/generated-packages.md)
+      with a compatible `dynwinrt` version range.
 - [x] Emit one canonical module and Python class per WinRT struct instead of
       duplicating incompatible struct classes in every consumer module.
 - [x] Make root and namespace exports lazy, keep ABI helpers in type-specific
@@ -115,6 +115,11 @@ of a dynamic projection.
 - [x] Complete one-time ESRP/PyPI onboarding for `dynwinrt` and
       `dynwinrt-codegen`, including release owners and approvers.
 - [x] Provide a Python-native codegen CLI wheel using maturin binary bindings.
+- [x] Default the PyPI `dynwinrt-codegen` wheel to `--lang py` and reject
+      `--lang js`. Generate installable wheels directly with `--emit-wheel`.
+- [x] Accept [version 1 `--spec` packaging defaults](../../tools/dynwinrt-codegen/README.md#generate)
+      for `no_pyi`, `emit_wheel`, `winappsdk_version`, `winappsdk_bootstrap_paths`,
+      and `native_dll_paths`.
 - [x] Add clean, isolated wheel consumers that import/call stock WinRT and run
       codegen with Cargo/Rust unavailable.
 
@@ -234,16 +239,24 @@ of a dynamic projection.
 - [x] [Benchmark representative APIs](../../benchmarks/py/bench_vs_pywinrt.py)
       against static and dynamic PyWinRT and publish the
       [comparison](../benchmarks/BENCHMARK_ANALYSIS.md).
-- [x] Expose diagnostics for active COM wrappers, delegates, and async
-      operations with `get_runtime_diagnostics()`.
+- [x] Expose a read-only [snapshot of live owners](../guides/python/runtime-reference.md#inspecting-live-owners)
+      across WinRT, Classic COM, and flat Win32 with `get_runtime_diagnostics()`.
+      Compare counts against baseline after E2E teardown.
 
 ## Classic COM and flat Win32
 
 - [x] Ship [Classic COM](../guides/windows/classic-com-usage.md) through
       `dynwinrt.com`, `dynwinrt.com.abi`, and `dynwinrt.com.unsafe`, including
       typed POD views, branded handles, and late-bound Automation.
-- [x] Ship [flat Win32](../architecture/flat-win32-contracts.md) through
+- [x] Match the [JS safe-generation baseline](../architecture/classic-com-support.md):
+      complete bindings for 5,699 / 7,929 eligible COM interfaces. These include
+      `IUIAutomation` through `IUIAutomation6`, WMI `IWbemClassObject`, WIC
+      `IWICMetadataReader` and `IWICMetadataWriter`, and Shell `IShellItem2`.
+- [x] Ship [flat Win32](../guides/windows/flat-win32-usage.md) through
       `dynwinrt.win32`, `dynwinrt.win32.abi`, and `dynwinrt.win32.unsafe`,
       including managed resources, fixed-IID COM factories, and `asyncio` I/O.
+- [x] Safely project 9,524 / 18,321 eligible exports across 183 namespaces.
+      Check [JS/Python parity](../architecture/flat-win32-contracts.md) across
+      all 222 namespaces with eligible exports, including those with no safe exports.
 - [x] Run both generated projections against stock Windows on x64 and native
       ARM64 with `-Lang com-py,win32-py`.
