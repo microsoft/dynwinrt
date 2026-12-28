@@ -70,7 +70,7 @@ add `--lang py` for Python unless your generation spec selects it.
   `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview`
   (SHA-256 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`).
 - **Read-only discovery:** `search` and `inspect` accept repeatable `--winmd`
-  and `--folder` (direct children only). If you omit both, `inspect` and
+  and at most one `--folder` (direct children only). If you omit both, `inspect` and
   `search` with `--kind com`, `win32` or `all` (the default) use
   `DYNWINRT_WIN32_WINMD` when set. `search --kind winrt` ignores it.
 - **Generation:** `generate` **never** reads `DYNWINRT_WIN32_WINMD` implicitly.

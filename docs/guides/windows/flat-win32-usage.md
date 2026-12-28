@@ -35,11 +35,16 @@ For the thread workflow, use **matching builds from this checkout** or a
 release with both features. Codegen must project `getCurrentProcess` /
 `get_current_process`, `getCurrentThread` / `get_current_thread` and
 `getThreadDescription` / `get_thread_description`. The runtime must export
-`getRuntimeDiagnostics` / `get_runtime_diagnostics`. The Registry example
-also works with npm `0.1.0-preview.27` and PyPI `0.1.0rc27`, which lack these APIs.
+`getRuntimeDiagnostics` / `get_runtime_diagnostics`.
 
 Set `$env:DYNWINRT_WIN32_WINMD` to the full path of the pinned `Windows.Win32.winmd`
 ([metadata setup](../troubleshooting.md#1-metadata-discovery-and-pinned-win32metadata)).
+
+**Registry only:** With npm `0.1.0-preview.27` or PyPI `0.1.0rc27`, skip
+discovery and replace the `--target` and `-o` arguments below with
+`--class-name Windows.Win32.System.Registry.Apis --output .\generated`.
+Add `--lang py` for Python on those releases.
+
 For Win32 discovery, `search` and `inspect` read this variable when you omit
 both `--winmd` and `--folder`. Run the pair for your package:
 
