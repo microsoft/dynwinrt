@@ -1,0 +1,14 @@
+{
+  "name": "dynwinrt",
+  "description": "Generate typed bindings and call WinRT, Classic COM and flat Win32 APIs from Node.js, Electron, TypeScript or Python.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Microsoft",
+    "url": "https://github.com/microsoft/dynwinrt"
+  },
+  "license": "MIT",
+  "keywords": ["windows", "winrt", "com", "win32", "winui", "nodejs", "electron", "javascript", "typescript", "python", "dynwinrt-codegen"],
+  "category": "windows-development",
+  "tags": ["windows", "winrt", "com", "win32", "nodejs", "electron", "typescript", "python"],
+  "skills": "plugins/dynwinrt/skills/"
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dynwinrt",
+  "description": "Generate typed bindings and call WinRT, Classic COM and flat Win32 APIs from Node.js, Electron, TypeScript or Python.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Microsoft",
+    "url": "https://github.com/microsoft/dynwinrt"
+  },
+  "homepage": "https://github.com/microsoft/dynwinrt",
+  "repository": "https://github.com/microsoft/dynwinrt",
+  "license": "MIT",
+  "keywords": ["windows", "winrt", "com", "win32", "winui", "nodejs", "electron", "javascript", "typescript", "python", "dynwinrt-codegen"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "dynwinrt",
+        "shortDescription": "Call Windows APIs from JavaScript or Python",
+        "longDescription": "Use dynwinrt on Windows to choose between WinRT, Classic COM and flat Win32, generate typed bindings for Node.js, Electron, TypeScript or Python, manage native resources and diagnose errors.",
+        "developerName": "Microsoft",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://github.com/microsoft/dynwinrt",
+        "privacyPolicyURL": "https://go.microsoft.com/fwlink/?LinkId=521839",
+        "termsOfServiceURL": "https://github.com/microsoft/dynwinrt/blob/main/LICENSE",
+        "defaultPrompt": [
+          "Generate typed WinRT bindings for Windows OCR in my TypeScript app.",
+          "Read the local OS version from WMI in Python with dynwinrt.",
+          "Add a global hotkey to my Electron app and unregister it on exit."
+        ]
+      }
+    }
+  }
+}
