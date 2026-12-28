@@ -1,39 +1,70 @@
 # Python samples
 
-All Python samples use generated bindings and an installed `dynwinrt` runtime.
-Install `dynwinrt` and `dynwinrt-codegen` from PyPI, or build both from this
-checkout, then follow the sample's README. Most samples use `generate.ps1`, then
-`python -m pip install -e .\generated`, then `run.ps1` with the same interpreter;
-the async-events README provides direct generation and run commands.
-Sources are under `generated\src\generated`; installed imports
-remain `generated`. After upgrading from preview.23 or earlier, regenerate the
-complete project and reinstall it instead of adding the old output parent to
-the import path.
-Samples share the import name `generated`; install the selected sample again
-when switching samples in a shared interpreter.
+Start with the [step-by-step learning guide](../../docs/guides/getting-started.md)
+or compare the [progressive samples](../README.md) across languages. Use one
+virtual environment per sample: several install a package named `generated`.
 
-| Sample | Demonstrates |
+Install matching `dynwinrt` and `dynwinrt-codegen` builds. The PyPI CLI
+defaults to Python: `dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated`
+creates an installable project. The Cargo CLI defaults to JavaScript, so add
+`--lang py` when invoking that binary directly.
+
+For the samples, use **their own targets**. Most use `.\generate.ps1`, then
+`python -m pip install -e .\generated`, then `.\run.ps1` with the same
+interpreter. Follow each README for exceptions. Install the project root,
+not `generated\src\generated`. If sharing an environment, reinstall when
+switching samples. Upgrading from preview.23 or earlier? [Regenerate and reinstall](../../docs/guides/python/generated-packages.md).
+
+## Level 1: Stock Windows
+
+Start on Windows 10/11 with Windows SDK `Windows.winmd` (auto-detected).
+No Windows App SDK or package identity is needed.
+
+| Sample | What you learn |
 | --- | --- |
-| [`async-file-io`](async-file-io/) | Temporary files, storage interfaces, and native `asyncio` |
-| [`async-events`](async-events/) | Same-thread notifications, TaskGroup cleanup, and native async file I/O |
-| [`ocr-image`](ocr-image/) | Self-contained image creation, bitmap decoding, and Windows OCR |
-| [`app-lifecycle-single-instance`](app-lifecycle-single-instance/) | Multi-process activation redirection with Windows App SDK AppLifecycle |
-| [`cryptography`](cryptography/) | SHA-256, `IBuffer`, text encoding, and hex conversion |
-| [`interface-implementation`](interface-implementation/) | Standalone Python-backed WinRT interfaces, native IBackgroundTask calls, and multi-interface lifetime |
-| [`device-watcher`](device-watcher/) | Device enumeration and thread-safe typed event subscriptions |
-| [`text-to-speech`](text-to-speech/) | `asyncio`, speech synthesis, media playback, and typed events |
-| [`app-notification`](app-notification/) | Windows App SDK bootstrap, notification builder, display, activation, and cleanup |
-| [`winui-hello-world`](winui-hello-world/) | Minimal WinUI 3 XAML, controls, events, STA, and projected lifetime management |
-| [`custom-winmd-codegen`](custom-winmd-codegen/) | Generate, type, and import a Python package from an external WinMD |
-| [`winui-tic-tac-toe`](winui-tic-tac-toe/) | XAML, a Python-defined WinUI control, native layout overrides, and Fluent resources |
-| [`winui-tic-tac-toe-code-only`](winui-tic-tac-toe-code-only/) | A larger programmatic WinUI application without XAML |
-| [`com`](com/) | Classic COM: UI Automation desktop inspector, WMI system information and a temporary Shell shortcut with a property store |
-| [`win32`](win32/) | Stock-Windows Flat Win32 (Registry, typed POD + PEP 688 `memoryview`, DPAPI, piped process stdout, `FreeWith` known folder, `asyncio` overlapped I/O and tray icon events) and Classic COM (`IShellLinkW`, `IMalloc`) in one wheel |
+| [cryptography](cryptography/) | Convert `bytes` to `IBuffer`, compute SHA-256 and compare with `hashlib`. |
+| [async-file-io](async-file-io/) | Use `asyncio` to create, write, read and clean up a temporary file. |
+| [text-to-speech](text-to-speech/) | Synthesize speech and handle playback events. Use an active audio output device. |
 
-The Windows App SDK samples require matching metadata, runtime packages, and a
-bootstrap DLL. Their `winapp.yaml` configuration is already checked in, so
-`winapp restore` prepares those inputs and the sample `generate.ps1` creates
-Python bindings from the resulting metadata lockfile. The stock Windows samples
-auto-detect the newest installed Windows SDK `Windows.winmd`. For setup,
-metadata, apartment, bootstrap, or wheel errors, see the
-[Troubleshooting guide](../../docs/guides/troubleshooting.md).
+## Level 2: Events and OCR
+
+| Sample | What you learn |
+| --- | --- |
+| [async-events](async-events/) | Handle same-thread notifications and wait for `TaskGroup` cleanup. Follow its direct CLI commands with CPython 3.11–3.14 and `AsyncEventScope`. |
+| [device-watcher](device-watcher/) | Subscribe to device changes and hand Python data back to the event loop safely. |
+| [ocr-image](ocr-image/) | Decode a generated PNG and recognize text with `Windows.Media.Ocr`. Install an OCR language matching your profile; no Windows AI hardware is needed. |
+
+## Level 3: Classic COM and flat Win32
+
+Add `Windows.Win32.winmd` from `Microsoft.Windows.SDK.Win32Metadata`
+`71.0.14-preview`. No Windows App SDK is needed.
+
+| Sample | What you learn |
+| --- | --- |
+| [com](com/) | Inspect the UI Automation desktop, query WMI and round-trip a temporary Shell shortcut. The checkout setup uses PowerShell 7 and Rust; the query needs WMI access. |
+| [win32](win32/) | Combine DLL exports and Classic COM in one wheel. Explore Registry handles, structs, DPAPI, pipes, known folders, overlapped I/O and tray events. Use 64-bit CPython; `memoryview` on structs needs Python 3.12+. |
+
+## Level 4: Interfaces and custom WinMD
+
+| Sample | What you learn |
+| --- | --- |
+| [interface-implementation](interface-implementation/) | Use matching checkout builds and Windows SDK metadata to implement three WinRT interfaces on one object. Call `IBackgroundTask` without registering a system task. |
+| [custom-winmd-codegen](custom-winmd-codegen/) | Supply external metadata and references, then import and inspect the generated types. Activation also needs the implementing component. |
+
+## Level 5: Windows App SDK and WinUI 3
+
+Run `winapp restore` with WinApp CLI 0.6.2+ in the selected sample directory.
+The checked-in `winapp.yaml` pins SDK inputs; `generate.ps1` uses the restored
+metadata. Use the matching Windows App Runtime and bootstrap DLL.
+
+| Sample | What you learn |
+| --- | --- |
+| [winui-hello-world](winui-hello-world/) | Start a UI thread, load XAML, handle a click and release projected objects before leaving the apartment. |
+| [winui-tic-tac-toe](winui-tic-tac-toe/) | Add a Python-defined control, native layout overrides and Fluent resources. Both games target Windows 11 x64 and CPython 3.11–3.14. |
+| [winui-tic-tac-toe-code-only](winui-tic-tac-toe-code-only/) | Compare programmatic controls with the XAML version. |
+| [app-notification](app-notification/) | Register, display and handle a notification, then clean up. |
+| [app-lifecycle-single-instance](app-lifecycle-single-instance/) | Redirect activation from a second process to the first. |
+
+The [assets directory](assets/) contains the WinUI screenshot, not a runnable sample.
+For metadata, apartment, bootstrap or wheel errors, see
+[troubleshooting](../../docs/guides/troubleshooting.md).
