@@ -44,25 +44,42 @@ with ComApartment(COINIT_APARTMENTTHREADED), ShellLink() as link:
 
 Projection queries the interface without consuming the source. For an optional
 view, call `link.tryAs(IPersistFile)` / `link.try_as(IPersistFile)` on the
-generated wrapper. Not every coclass has a constructor.
+generated wrapper.
+
+## Choose CLSIDs and IIDs
+
+Prefer generated constructors (`new ShellLink()`, `new WbemLocator()`) and
+generated identifiers (`CLSID_*`, Python `.CLSID`, interface `.IID`). Never
+guess or hand-code GUIDs from memory. Fall back to `DynCom.coCreateInstance(clsid, iid)`
+/ `co_create_instance(clsid, iid)` only in these cases:
+
+1. **No projected default interface:** For a coclass in `Windows.Win32.winmd`
+   such as `CUIAutomation`, read `clsid` from
+   `dynwinrt-codegen inspect <Namespace.Coclass> --json` and request the
+   generated interface's `.IID`, such as `IUIAutomation.IID`.
+2. **External Automation server:** For `Scripting.Dictionary` or Office,
+   obtain the CLSID from the server's documentation or registration. Pass
+   `IDispatch.IID` when you've generated `IDispatch`.
+
 For a trusted moniker, `coGetObject(displayName, iid)` /
 `co_get_object(display_name, iid)` can activate a server. Never bind arbitrary
-page text. `clsid:00021401-0000-0000-C000-000000000046` with `IClassFactory.IID`
+page text. In JS, `'clsid:' + CLSID_ShellLink` with `IClassFactory.IID`
 requests the Shell Link factory, not a link. Release the returned JS value in
 `finally` or use `with` for the Python value, even if projection fails.
 
-## Late-bound Automation without codegen
+## Late-bound Automation (IDispatch)
 
-`DynComDispatch` takes an object supporting `IDispatch`, not a ProgID string.
-For Scripting.Dictionary, activate with the ABI helper and keep the source
-alive separately. For indexed properties `put` takes the value before the key.
+Use this path for Automation servers outside `Windows.Win32.winmd` whose
+typed bindings can't be generated from it. `DynComDispatch` takes an object
+supporting `IDispatch`, not a ProgID string. Manage the source separately.
+For indexed properties `put` takes the value before the key.
 
 ```js
 import { DynComDispatch, enterComApartment } from '@microsoft/dynwinrt/com';
 import { DynCom, WinGuid } from '@microsoft/dynwinrt/com/abi';
 
-const clsid = 'ee09b103-97e0-11cf-978f-00a02463e06f';
-const iidText = '00020400-0000-0000-c000-000000000046';
+const clsid = 'ee09b103-97e0-11cf-978f-00a02463e06f'; // Scripting.Dictionary (outside Win32.winmd)
+const iidText = '00020400-0000-0000-c000-000000000046'; // Standard IID_IDispatch (or use generated IDispatch.IID)
 using apartment = enterComApartment(0);
 const source = DynCom.coCreateInstance(clsid, WinGuid.parse(iidText));
 try {
@@ -88,8 +105,9 @@ there and keep its objects on that thread. Exchange plain records only.
 
 1. Generate `IUIAutomation`, `IUIAutomationElement`, `IUIAutomationCondition`
    and `IUIAutomationCacheRequest` under `Windows.Win32.UI.Accessibility`.
-   Activate `CUIAutomation` (CLSID `ff48dba4-60ef-4201-aa87-54103eef594e`)
-   with `IUIAutomation.IID` and project the result to `IUIAutomation`.
+   With `DYNWINRT_WIN32_WINMD` set, look up `clsid` using
+   `dynwinrt-codegen inspect Windows.Win32.UI.Accessibility.CUIAutomation --json`.
+   Activate with that CLSID and `IUIAutomation.IID`, then project to `IUIAutomation`.
    Safe declarations cover `IUIAutomation` through `IUIAutomation6`; query
    support before using a newer interface on a particular instance.
 2. Create a selective condition and cache request. Add only necessary properties
