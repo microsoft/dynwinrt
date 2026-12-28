@@ -22,7 +22,8 @@ python -m pip install --pre dynwinrt dynwinrt-codegen
 
 `dynwinrt` is the native runtime. The
 [generator](https://pypi.org/project/dynwinrt-codegen/) is only needed to
-create or update your bindings. Use `--pre` to include preview releases.
+create or update your bindings. The PyPI generator defaults to Python.
+Use `--pre` to include preview releases.
 
 ## Quick start
 
@@ -30,12 +31,7 @@ Generate and install a package for the built-in `Windows.Foundation.Uri`
 class:
 
 ```powershell
-dynwinrt-codegen generate `
-  --namespace Windows.Foundation `
-  --class-name Uri `
-  --lang py `
-  --output .\generated_uri
-
+dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated_uri
 python -m pip install .\generated_uri
 ```
 
@@ -78,7 +74,8 @@ For deterministic batch cleanup, STA/WinUI threads or worker threads, see
 ### Classic COM and flat Win32
 
 For these APIs, supply `Windows.Win32.winmd` from
-`Microsoft.Windows.SDK.Win32Metadata` with `--winmd` and keep `--lang py`.
+`Microsoft.Windows.SDK.Win32Metadata` with `--winmd`. Select an interface
+for Classic COM or a namespace's `Apis` container for flat Win32.
 The generator only exposes safe wrappers for supported signatures with
 known ownership and cleanup rules.
 

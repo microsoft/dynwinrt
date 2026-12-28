@@ -3,7 +3,7 @@ name = "dynwinrt-codegen"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "WinRT metadata reader and typed wrapper code generator for dynwinrt"
+description = "Generate typed JavaScript, TypeScript and Python bindings for WinRT, Classic COM and flat Win32 from Windows metadata (.winmd) for dynwinrt"
 repository = "https://github.com/microsoft/dynwinrt"
 authors = ["Microsoft"]
 

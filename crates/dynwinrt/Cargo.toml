@@ -3,7 +3,7 @@ name = "dynwinrt"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Dynamic WinRT API invocation — call any Windows Runtime method at runtime without native code generation"
+description = "Invoke Windows APIs (WinRT, Classic COM and flat Win32) dynamically without per-API native code generation"
 repository = "https://github.com/microsoft/dynwinrt"
 authors = ["Microsoft"]
 

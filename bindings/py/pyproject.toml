@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "dynwinrt"
-description = "Python bindings for dynamic WinRT API invocation"
+description = "Dynamic Windows API bindings for Python (WinRT, Classic COM and flat Win32) without writing your own native extensions"
+keywords = ["windows", "winrt", "com", "win32", "winmd"]
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11,<3.16"
 license = {text = "MIT"}

@@ -1,50 +1,39 @@
 # dynwinrt-codegen
 
-**Generate typed Python bindings for Windows Runtime (WinRT) APIs from `.winmd`
-metadata.**
+**Generate typed Python bindings for WinRT, Classic COM and flat Win32
+from Windows metadata (`.winmd`).**
 
-`dynwinrt-codegen` reads the metadata shipped by the Windows SDK, WinAppSDK, and
-other Windows components. It emits Python modules that use
-[`dynwinrt`](https://github.com/microsoft/dynwinrt/blob/main/bindings/py/README.md) to invoke those APIs at runtime.
-The generated API uses Python naming, values, collections, type annotations, and
-asyncio-compatible operations.
+The generator creates an installable Python package. Its modules use the
+[`dynwinrt` runtime](https://pypi.org/project/dynwinrt/) to call Windows
+APIs without requiring you to build a native extension.
 
-## Why use this?
+WinRT bindings include:
 
-Calling a WinRT API without an existing Python projection normally requires a
-native extension or handwritten metadata, COM ABI, and marshaling code.
-`dynwinrt-codegen` derives that information from `.winmd` files and generates:
-
-- Python classes with snake_case properties and methods
-- type-checked overloads and `.pyi` type stubs
-- asyncio-compatible WinRT operations
-- Python-native collections, GUIDs, dates, times, and byte arrays
-- enums, structs, delegates, and event helpers
-- a zero-dependency PEP 517 / PEP 660 package manifest with a compatible `dynwinrt` ABI range and import-time contract check
-
-The generator is a standalone Windows executable. Installing or running it does
-not require Cargo or Rust.
+- Classes with `snake_case` properties and methods
+- Type annotations, overloads and `.pyi` stubs
+- `asyncio`-compatible operations
+- Python collections, GUIDs, dates, times and byte arrays
+- Enums, structs, delegates and event helpers
 
 ## Install and generate
 
-The PyPI package defaults to Python (`--lang py` is optional) for generation,
-search, and inspection. For JavaScript and TypeScript, install
-[`@microsoft/dynwinrt-codegen`](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/npm/README.md) from npm instead.
+The PyPI CLI targets Python only. It defaults to Python for `generate`,
+`search` and `inspect`, so `--lang py` is optional. For JavaScript and
+TypeScript, use [@microsoft/dynwinrt-codegen on npm](https://www.npmjs.com/package/@microsoft/dynwinrt-codegen).
+
+Use CPython 3.11–3.15 on Windows x64 or ARM64. Install the Windows SDK so
+the generator can find `Windows.winmd`. Run these commands in PowerShell
+with your virtual environment active:
 
 ```powershell
 python -m pip install --pre dynwinrt-codegen
-
-# Generate one Windows SDK class.
-dynwinrt-codegen generate `
-  --namespace Windows.Foundation `
-  --class-name Uri `
-  --output .\generated_uri
-
-# Install the generated package (zero build dependencies; works offline) and a compatible dynwinrt runtime.
+dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated_uri
 python -m pip install .\generated_uri
 ```
 
-The generated package can then be imported normally:
+Installing the generated package also installs a compatible `dynwinrt`
+runtime. The output directory name determines the Python package name.
+Run this example to print `example.com`:
 
 ```python
 from generated_uri.windows.foundation import Uri
@@ -53,77 +42,85 @@ uri = Uri("https://example.com/path")
 print(uri.host)
 ```
 
-Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
-(MTA) and release wrappers via CPython reference counting (use `with` for
-`IClosable` resources). When you need STA initialization (such as WinUI 3) or
-deterministic bulk cleanup before an apartment exits, opt in to
-`with RoApartment(...), projected_lifetime_scope():`. Inside an active
-`projected_lifetime_scope()`, the runtime also tracks raw native `DynWinRTValue`
-results from generated factories and methods (for example,
-`PropertyValue.create_uint32(8080)`), releasing them before the scope exits.
+## Discover and select APIs
+
+Find a type with `search`, then use its exact metadata name with `inspect`:
+
+```powershell
+dynwinrt-codegen search Uri --namespace Windows.Foundation
+dynwinrt-codegen inspect Windows.Foundation.Uri
+```
+
+Repeat `--target` to mix individual types and whole namespaces in one package:
+
+```powershell
+dynwinrt-codegen generate `
+  --target Windows.Foundation:Uri,PropertyValue `
+  --target Windows.Data.Json -o .\bindings
+```
+
+To reuse the same selection, save it as `targets.json`:
+
+```json
+{
+  "version": 1,
+  "namespaces": ["Windows.Data.Json"],
+  "classes": ["Windows.Foundation.Uri", "Windows.Foundation.PropertyValue"]
+}
+```
+
+```powershell
+dynwinrt-codegen generate --spec .\targets.json --output .\bindings
+```
 
 ## CLI options
 
 | Option | Description |
 |---|---|
-| `--winmd PATH[;PATH...]` | Metadata file paths. Sibling `.winmd` files are discovered automatically. The Windows SDK is auto-detected when no input supplies `Windows.*` metadata. |
-| `--winmd-list FILE` | Newline-separated metadata paths to emit; blank lines and `#` comments are ignored. |
-| `--folder DIR` | Load every `.winmd` file directly inside a directory. |
-| `--namespace NS` | Generate one namespace. Without it, generate all non-`Windows.*` namespaces in the input. |
-| `--class-name NAME[,NAME...]` | Generate specific classes or public interfaces. Use fully qualified names, or unqualified names together with `--namespace`. |
-| `--ref PATH[;PATH...]` | Metadata used only for type resolution. Sibling discovery is disabled for references. |
-| `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
-| `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
-| `--dry-run` | Validate metadata and dependencies without writing files. |
-| `--pyi` | Explicitly request the default Python type stubs; retained for compatibility. |
+| `--target SPEC` | Repeat `Namespace` or `Namespace:Class1,Class2` to generate a batch. |
+| `--spec FILE` | Read a version 1 JSON selection and optional generation settings. |
+| `--namespace NS` | Select whole namespaces. Repeat or separate names with commas. |
+| `--class-name NAME[,NAME...]` | Select types or `Apis` containers by full name. Use at most one `--namespace`, required for short names. |
+| `--winmd PATH` | Repeat for multiple metadata inputs. The generator also discovers sibling `.winmd` files. |
+| `--folder DIR` | Load the `.winmd` files directly inside a directory. |
+| `--ref PATH` | Repeat for additional metadata used only to resolve dependencies. |
+| `-o DIR`, `--output DIR` | Set the generated project directory (default `.\generated`). |
+| `--dry-run` | Validate the request without publishing output. |
 | `--no-pyi` | Omit `.pyi` files and the `py.typed` marker. |
-| `--emit-wheel` | Also emit a ready-to-install PEP 427 `.whl` archive under `<output>/dist/` directly without invoking a Python build frontend. |
-| `--winappsdk-version MAJOR.MINOR` | Stable SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
-| `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
-| `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle in generated Python packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE header. |
+| `--emit-wheel` | Also write an installable wheel under `<output>/dist/`. |
+| `--version`, `-V` | Run `dynwinrt-codegen -V` without a subcommand to print the installed version. |
 
-Run `dynwinrt-codegen generate --help` for the complete command reference.
+Choose one selection style: `--target`, `--spec`, or the
+`--namespace` / `--class-name` flags. Run `dynwinrt-codegen generate --help`
+for all generation options.
 
-### More examples
+## Classic COM and flat Win32
 
-Generate two classes from the Windows SDK:
-
-```powershell
-dynwinrt-codegen generate `
-  --namespace Windows.Storage `
-  --class-name StorageFile,StorageFolder `
-  --output .\storage_bindings
-```
-
-Generate all non-system namespaces from a restored metadata folder:
+For these experimental bindings, set `DYNWINRT_WIN32_WINMD` to the full
+path of `Windows.Win32.winmd` from `Microsoft.Windows.SDK.Win32Metadata`.
+Select an interface for Classic COM or a namespace's `Apis` container for
+DLL exports. For example, generate registry functions:
 
 ```powershell
 dynwinrt-codegen generate `
-  --folder C:\path\to\metadata `
-  --output .\component_bindings
+  --winmd $env:DYNWINRT_WIN32_WINMD `
+  --class-name Windows.Win32.System.Registry.Apis `
+  -o .\registry
 ```
 
-Use explicit reference metadata for a reproducible generation:
+- [Classic COM](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md)
+  wrappers live in the `com` subpackage and use `dynwinrt.com`.
+- [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md)
+  wrappers live in the `win32` subpackage and use `dynwinrt.win32`.
 
-```powershell
-dynwinrt-codegen generate `
-  --winmd-list .\winmd-inputs.txt `
-  --ref-list .\winmd-references.txt `
-  --output .\component_bindings
-```
-
-Validate a request without changing its output directory:
-
-```powershell
-dynwinrt-codegen generate `
-  --folder C:\path\to\metadata `
-  --output .\component_bindings `
-  --dry-run
-```
+Safe wrappers require validated native signatures, ownership and cleanup
+rules. Check the generator diagnostics for unsupported APIs.
 
 ## Generated packages and upgrades
 
-`--output` is an installable project. Keep handwritten files outside it.
+Use a dedicated output directory. The generator can replace or remove files
+there, so keep handwritten code outside it. Install the directory containing
+`pyproject.toml`, not its `src` subdirectory.
 For development, use `python -m pip install -e .\generated_uri`.
 When changing generator versions, regenerate the complete selection in a
 fresh directory and reinstall it with a compatible runtime.
@@ -136,20 +133,17 @@ and [runtime initialization](https://github.com/microsoft/dynwinrt/blob/main/doc
 
 ## Platform and limitations
 
-- The standalone generator has `py3-none-win_amd64` and
-  `py3-none-win_arm64` wheels for Python 3.8+.
+- The standalone generator has Windows x64 and ARM64 wheels for Python 3.8+.
+  You don't need Cargo or Rust.
 - Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.15
   (including free-threaded 3.14t and 3.15t) on Windows x64 or ARM64.
-- Python generation supports WinRT metadata as well as experimental Classic COM
-  (`dynwinrt.com`, isolated under `com/`) and contract-driven flat Win32
-  DLL-export generation (`dynwinrt.win32`, isolated under `win32/`) from
-  `Windows.Win32.winmd` (including `--emit-wheel`).
 - Some APIs require their Windows component, package identity, or framework
   bootstrap to be present at runtime.
 
 ## Links
 
-- [`dynwinrt` runtime](https://github.com/microsoft/dynwinrt/blob/main/bindings/py/README.md)
+- [`dynwinrt` runtime on PyPI](https://pypi.org/project/dynwinrt/)
+- [Generator CLI reference](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md)
 - [Python runtime documentation](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md)
 - [Project overview](https://github.com/microsoft/dynwinrt/blob/main/README.md)
 
