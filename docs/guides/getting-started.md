@@ -29,7 +29,7 @@ at each level.
 Start with WinRT if it covers your task. COM and flat Win32 are experimental
 and only generate safe wrappers for supported signatures and ownership rules.
 
-## Step 1: Discover and generate your first API
+## Step 1: Generate and run your first API
 
 **About two minutes after setup.** Use PowerShell in a new project directory
 on Windows 10/11 (x64 or ARM64). Install the Windows SDK for `Windows.winmd`;
@@ -40,7 +40,7 @@ Rust or C++ compiler is needed with the prebuilt packages.
 
 The examples use this branch's CLI. If `generate --help` doesn't list `-o`
 (npm preview.27 or PyPI rc27), use `--output` instead. With PyPI rc27, also
-add `--lang py` to `inspect` and `generate`. For the newer diagnostics and
+add `--lang py` to `generate`. For the newer diagnostics and
 process handle APIs in step 4, use matching current builds.
 
 ### JavaScript / TypeScript
@@ -50,8 +50,6 @@ Use Node.js 18+ in an npm project (`npm init -y` in an empty directory).
 ```powershell
 npm install @microsoft/dynwinrt
 npm install -D @microsoft/dynwinrt-codegen
-npx dynwinrt-codegen search Uri --namespace Windows.Foundation
-npx dynwinrt-codegen inspect Windows.Foundation.Uri
 npx dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated
 ```
 
@@ -77,8 +75,6 @@ for the rest of the guide.
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --pre dynwinrt-codegen
-dynwinrt-codegen search Uri --namespace Windows.Foundation
-dynwinrt-codegen inspect Windows.Foundation.Uri
 dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated_uri
 python -m pip install .\generated_uri
 ```
@@ -96,10 +92,9 @@ print(page.path)
 Both programs print `example.com` and `/docs/start`. Try changing `start`
 to `/start`. The leading slash makes the path relative to the site root.
 
-**Reuse this workflow:** `search` finds the full name, `inspect` shows
-constructors and projected member names, and `--target Namespace:Type`
-selects what to generate. Give `-o` a dedicated directory: codegen manages
-its contents. The Python import name comes from that directory's name.
+`--target Namespace:Type` selects what to generate. Give `-o` a dedicated
+directory: codegen manages its contents. The Python import name comes from
+that directory's name.
 
 ## Step 2: Async operations, progress and cancellation
 
@@ -225,8 +220,15 @@ or [Python runtime reference](python/runtime-reference.md).
 
 Use a 64-bit process and [obtain Win32Metadata](troubleshooting.md#1-metadata-discovery-and-pinned-win32metadata)
 `71.0.14-preview`. Set `$env:DYNWINRT_WIN32_WINMD` to the full path of
-`Windows.Win32.winmd`, **not** `Windows.winmd`. Pass that path explicitly to
-`generate` with `--winmd`. Here one batch selects a COM interface (`IMalloc`)
+`Windows.Win32.winmd`, **not** `Windows.winmd`.
+
+**Not sure of the namespace?** Run `dynwinrt-codegen search GetThreadDescription --kind win32`.
+Use the full name from the results: `dynwinrt-codegen inspect Windows.Win32.System.Threading.GetThreadDescription`.
+Check for `safe-complete` before generating a COM or Win32 binding.
+For npm, prefix both commands with `npx`.
+
+Pass the metadata path explicitly to `generate` with `--winmd`.
+Here one batch selects a COM interface (`IMalloc`)
 and a container of DLL functions (`Apis`). Choose one block. Its last command
 prints the process ID reported by Windows.
 
