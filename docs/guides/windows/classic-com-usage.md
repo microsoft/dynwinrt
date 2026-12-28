@@ -114,7 +114,7 @@ npx dynwinrt-codegen generate --winmd $winmd `
 for additional files. `--dry-run` validates the selection without writing files;
 check for a safe projection, not just a successful exit (see [section 4.3](#43-automatic-generated-unsafe-v2-companions-js--python)).
 
-The Wave 20 [safe-complete baseline](../../architecture/classic-com-support.md)
+The current [safe-complete baseline](../../architecture/classic-com-support.md)
 is **5,699 / 7,929** eligible interfaces in both JS and Python. These include
 `IUIAutomation` through `IUIAutomation6`, `IUIAutomationAndCondition` and
 `IUIAutomationOrCondition`, WMI `IWbemClassObject` and `IEnumWbemClassObject`,
@@ -435,7 +435,7 @@ except (DynComUnsafeError, DynComUnsafeExceptionGroup) as err:
 
 #### JS `*Unsafe` v1 → v2 migration cheat-sheet
 
-| Legacy v1 (schema ≤ 12, removed) | Wave 8 v2 (schema 14, JS manifest 8) |
+| Legacy v1 (schema ≤ 12, removed) | Current v2 (schema 14, JS manifest 8) |
 | --- | --- |
 | `UnsafePointee.required(mem)` / `UnsafePointee.nullable(ptr)` | Pass `mem` (or `ptr` / `null` for `In` optional) directly |
 | `UnsafeCountedBuffer.required(mem)` / `.nullable(mem)` | Pass bounded `DynComRawMemory` (or `null` when optional) directly (`CountConst` min size checked automatically) |
