@@ -43,9 +43,9 @@ coverage and limitations.
 ## Getting started
 
 Follow the **[Step-by-step learning guide](docs/guides/getting-started.md)**
-from your first call to a desktop app, or pick a project from the
-**[Progressive samples](samples/README.md)**. For a quick start, choose
-one language below.
+from your first call to a desktop app, or browse
+**[samples by task and prerequisites](samples/README.md)**.
+For a quick start, choose one language below.
 
 ### Requirements
 
@@ -132,17 +132,18 @@ place the scope inside `RoApartment(RO_INIT_SINGLETHREADED)` on the UI thread.
 
 ## Examples
 
-Browse the **[Progressive samples](samples/README.md)** from stock Windows
-to Electron and WinUI 3, or jump to a specific task:
+Browse **[samples by task and prerequisites](samples/README.md)** or jump
+to a specific example:
 
 | Build something with | Example |
 | --- | --- |
 | Stock Windows APIs | [Node.js Uri, structs and async calls](samples/js/low-level/README.md), [Python file I/O](samples/python/async-file-io/README.md) |
-| Image OCR | [Windows AI in Node.js](samples/js/ocr/README.md), [Windows OCR in Python](samples/python/ocr-image/README.md) |
+| Built-in OCR | [Windows OCR in Python](samples/python/ocr-image/README.md) with an installed OCR language |
 | Classic COM | [JavaScript](samples/js/com/README.md) and [Python](samples/python/com/README.md): inspect the desktop, query WMI and round-trip a Shell shortcut |
 | Flat Win32 APIs (experimental) | [JavaScript Win32 desktop workflows](samples/js/win32/README.md), [Python Win32 + Classic COM desktop sample](samples/python/win32/README.md) |
 | WinRT and Classic COM interop | [Windows Hello in Electron](samples/js/windows-hello/README.md) |
 | WinUI 3 controls and events (experimental) | [JavaScript Tic-Tac-Toe](samples/js/winui-tic-tac-toe/README.md), [Python Hello World](samples/python/winui-hello-world/README.md) |
+| Windows AI OCR | [TextRecognizer in Node.js](samples/js/ocr/README.md) on Windows 11 with a supported NPU and Windows App SDK 1.8 |
 | Local AI inference | [Aion Instruct chat in Electron](samples/js/electron-aion-chat/README.md) |
 
 Each sample documents its Windows version, SDK, package identity, and hardware
@@ -161,7 +162,7 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 
 | Task | Guide |
 | --- | --- |
-| Learn by building | [Step-by-step learning guide](docs/guides/getting-started.md), [Progressive samples](samples/README.md) |
+| Learn by building | [Step-by-step learning guide](docs/guides/getting-started.md), [Samples by task and prerequisites](samples/README.md) |
 | Compare performance and package sizes | [Runtime](docs/benchmarks/BENCHMARK_ANALYSIS.md), [Code generation](docs/benchmarks/CODEGEN_BENCHMARKS.md) |
 | Generate typed bindings | [CLI reference](tools/dynwinrt-codegen/README.md), [JavaScript/TypeScript](tools/dynwinrt-codegen/npm/README.md), [Python](tools/dynwinrt-codegen/python/README.md) |
 | Use the runtime and manage object lifetimes | [JavaScript](docs/guides/node/runtime-reference.md), [Python](docs/guides/python/runtime-reference.md) |

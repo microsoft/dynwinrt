@@ -3,8 +3,8 @@
 First parse a URL without making a network request. Then write bytes to a
 stream, respond to a change and decide whether you need another Windows API
 or a desktop host. Pick **JavaScript / TypeScript** or **Python** throughout.
-The [progressive samples](../../samples/README.md) give you a project to try
-at each level.
+Browse the [samples by task and prerequisites](../../samples/README.md) to
+find a project you can run with your current setup.
 
 ## How dynwinrt works
 
