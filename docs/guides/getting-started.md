@@ -222,10 +222,11 @@ Use a 64-bit process and [obtain Win32Metadata](troubleshooting.md#1-metadata-di
 `71.0.14-preview`. Set `$env:DYNWINRT_WIN32_WINMD` to the full path of
 `Windows.Win32.winmd`, **not** `Windows.winmd`.
 
-**Not sure of the namespace?** Run `dynwinrt-codegen search GetThreadDescription --kind win32`.
-Use the full name from the results: `dynwinrt-codegen inspect Windows.Win32.System.Threading.GetThreadDescription`.
+**Not sure of the namespace?** Run `dynwinrt-codegen search GetCurrentProcessId --kind win32`.
+Use the full name from the results: `dynwinrt-codegen inspect Windows.Win32.System.Threading.GetCurrentProcessId`.
 Check for `safe-complete` before generating a COM or Win32 binding.
-For npm, prefix both commands with `npx`.
+For npm, prefix both commands with `npx`. On npm preview.27 or PyPI rc27, add
+`--winmd $env:DYNWINRT_WIN32_WINMD` to both commands; on PyPI rc27, also add `--lang py` to `inspect`.
 
 Pass the metadata path explicitly to `generate` with `--winmd`.
 Here one batch selects a COM interface (`IMalloc`)
