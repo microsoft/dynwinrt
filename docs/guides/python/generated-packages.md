@@ -24,6 +24,8 @@ PyPI `dynwinrt-codegen` defaults to Python. For Cargo workspace builds, add `--l
 }
 ```
 
+`no_pyi` and `emit_wheel` both default to `false`.
+
 Repeat `--target` for multiple selections, `--winmd` for inputs and `--ref` for
 dependencies. Don't combine `--spec` with `--target`.
 See the [CLI reference for all v1 fields and overrides](../../../tools/dynwinrt-codegen/README.md#generate).
@@ -91,9 +93,10 @@ generated_uri/
 <details>
 <summary>Objects, collections and JSON nulls</summary>
 
-- **WinRT `Object`:** Pass a `DynWinRTValue` or a wrapper whose `_obj` is one, including interface and `Like` views. Outputs are `DynWinRTValue | None`.
-- **Boxing:** Python objects and strings aren't boxed implicitly. For a null `Object`, pass `DynWinRTValue.null_value()`, not `None`.
-- **Mappings:** WinRT collections, including `IPropertySet`, implement `collections.abc`. Keys and values use input types: `properties["uri"] = uri` accepts a projected `Uri` without changing the read type.
+- **WinRT `Object` inputs:** Pass `str`, `bool`, `uuid.UUID`, timezone-aware `datetime.datetime`, `datetime.timedelta`, `DynWinRTValue` or projected wrappers directly. Use `None` for null.
+- **Numbers:** Bare `int` and `float` are ambiguous across WinRT numeric widths. [Box them explicitly](runtime-reference.md#explicit-boxing-and-unboxing-of-object-values) with `to_winrt_object(...)` or use a `dynwinrt.values` type tag.
+- **`Object` outputs:** By default, known runtime classes return generated wrappers and null returns `None`. Boxed primitives and unknown classes stay raw `DynWinRTValue` objects. Use `unbox_object(raw)` for boxes.
+- **Mappings:** WinRT collections, including `IPropertySet`, implement `collections.abc`. When `PropertySet` and `Uri` are generated together, a stored `Uri` reads back as a `Uri` wrapper.
 - **Sequences:** Assignment and `insert` accept projected inputs without changing read types. An index takes one item; a slice takes an iterable.
 - **JSON:** `JsonArray` and `JsonObject` require non-null `IJsonValue` in stubs and in runtime annotations (also with `--no-pyi`). Native calls reject `None` before mutation, including through generic views.
 - **JSON null:** Use `JsonValue.create_null_value()`. Custom `IVector<IJsonValue>` and `IMap<String, IJsonValue>` implementations can still allow native nulls.
