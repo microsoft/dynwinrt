@@ -2,16 +2,16 @@
 
 For CLI time, generated files and package sizes, see [Codegen benchmarks](CODEGEN_BENCHMARKS.md).
 
-## Perf Wave (December 2026)
+## Runtime optimizations (December 2026)
 
-**Before** is pre-Perf `main` (`38885356`); **Perf Wave** is P0–P8 (`7064a869`).
+**Before** is `main` at `38885356`; **After** is the optimized build at `7064a869`.
 These are recorded snapshots, not predictions for current builds.
 
 | Environment | Details |
 |---|---|
 | Host | Xeon Platinum 8370C, Windows 11 x64 build 26300 |
 | Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit |
-| Perf Wave | Node.js 26.13.0, CPython 3.13.17, Windows SDK 10.0.26100.0, Win32Metadata 71.0.14-preview |
+| Runtimes and SDKs | Node.js 26.13.0, CPython 3.13.17, Windows SDK 10.0.26100.0, Win32Metadata 71.0.14-preview |
 
 The recorded Node.js and Python loops checked live results, warmed up 500 times and timed 10,000 calls. Startup is the median of five fresh processes.
 
@@ -19,7 +19,7 @@ The recorded Node.js and Python loops checked live results, warmed up 500 times 
 
 CommonJS getters sped up **3.24x–6.62x**. ESM showed the same trend (3.26x–7.54x); loading `Uri` barely changed in either format.
 
-| Getter | Before | Perf Wave | Speedup |
+| Getter | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.port` | 3,311.5 ns | 762.4 ns | **4.34x** |
 | `uri.host` | 3,923.8 ns | 823.7 ns | **4.76x** |
@@ -27,12 +27,12 @@ CommonJS getters sped up **3.24x–6.62x**. ESM showed the same trend (3.26x–7
 | `uri.queryParsed (no scope)` | 9,759.3 ns | 3,010.2 ns | **3.24x** |
 | `uri.absoluteCanonicalUri` | 7,801.5 ns | 1,179.1 ns | **6.62x** |
 
-| Method | Before | Perf Wave | Speedup |
+| Method | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.equals(uri2)` | 15,562.1 ns | 5,106.5 ns | **3.05x** |
 | `uri.combineUri("/sub")` | 21,458.7 ns | 8,867.8 ns | **2.42x** |
 
-| Factory | Before | Perf Wave | Speedup |
+| Factory | Before | After | Speedup |
 |---|---:|---:|---:|
 | `Uri.createUri (no scope)` | 19,895.0 ns | 7,062.5 ns | **2.82x** |
 | `PropertyValue.createInt32` | 11,129.2 ns | 4,766.0 ns | **2.34x** |
@@ -41,14 +41,14 @@ CommonJS getters sped up **3.24x–6.62x**. ESM showed the same trend (3.26x–7
 | `Geopoint.create` | 20,738.7 ns | 12,038.6 ns | **1.72x** |
 | `Buffer.create(64) + length` | 17,488.7 ns | 3,997.1 ns | **4.38x** |
 
-| Lifetime scope | Before | Perf Wave | Speedup |
+| Lifetime scope | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.port (active scope)` | 3,676.0 ns | 709.1 ns | **5.18x** |
 | `uri.queryParsed (active scope)` | 10,394.2 ns | 4,650.4 ns | **2.24x** |
 | `Uri.createUri (active scope)` | 22,474.5 ns | 8,512.4 ns | **2.64x** |
 | `withProjectedLifetimeScope(Uri.createUri)` | 29,706.8 ns | 16,929.8 ns | **1.75x** |
 
-| Startup | Before | Perf Wave | Speedup |
+| Startup | Before | After | Speedup |
 |---|---:|---:|---:|
 | `cold_require_runtime` (CJS run) | 26.39 ms | 25.90 ms | 1.02x |
 | `cold_load_uri_cjs` | 30.82 ms | 30.72 ms | 1.00x |
@@ -57,9 +57,9 @@ CommonJS getters sped up **3.24x–6.62x**. ESM showed the same trend (3.26x–7
 
 ### Node.js · Flat Win32
 
-The generated PID call improved **17.86x**. The generic plan includes `DynWin32.toNumber`; `invokeU32` arrived in P2.
+The generated PID call improved **17.86x**. The generic plan includes `DynWin32.toNumber`; only the optimized build provides `invokeU32`.
 
-| Call | Before | Perf Wave | Speedup |
+| Call | Before | After | Speedup |
 |---|---:|---:|---:|
 | Generated `getCurrentProcessId()` | 4,771.5 ns | 267.1 ns | **17.86x** |
 | PID via `plan.invoke([])` | 4,097.2 ns | 3,647.7 ns | **1.12x** |
@@ -70,7 +70,7 @@ The generated PID call improved **17.86x**. The generic plan includes `DynWin32.
 
 With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction plus a length assignment improved **5.21x**.
 
-| Getter | Before | Perf Wave | Speedup |
+| Getter | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.port` | 1,406.2 ns | 258.9 ns | **5.43x** |
 | `uri.host` | 1,314.0 ns | 317.9 ns | **4.13x** |
@@ -78,12 +78,12 @@ With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction pl
 | `uri.query_parsed` | 4,482.9 ns | 1,884.2 ns | **2.38x** |
 | `uri.absolute_canonical_uri` | 2,109.2 ns | 361.7 ns | **5.83x** |
 
-| Method | Before | Perf Wave | Speedup |
+| Method | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.equals(uri2)` | 5,864.7 ns | 4,434.5 ns | **1.32x** |
 | `uri.combine_uri('/sub')` | 14,722.6 ns | 6,881.8 ns | **2.14x** |
 
-| Factory | Before | Perf Wave | Speedup |
+| Factory | Before | After | Speedup |
 |---|---:|---:|---:|
 | `Uri.create_uri` | 18,146.2 ns | 6,778.9 ns | **2.68x** |
 | `PropertyValue.create_int32` | 6,327.9 ns | 2,287.3 ns | **2.77x** |
@@ -94,7 +94,7 @@ With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction pl
 
 #### Managed: `RoApartment()` + `projected_lifetime_scope()`
 
-| Operation | Before | Perf Wave | Speedup |
+| Operation | Before | After | Speedup |
 |---|---:|---:|---:|
 | `uri.port` | 1,024.1 ns | 246.9 ns | **4.15x** |
 | `uri.host` | 1,251.4 ns | 286.4 ns | **4.37x** |
@@ -102,7 +102,7 @@ With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction pl
 | `Uri.create_uri` | 34,919.4 ns | 7,391.1 ns | **4.72x** |
 | `projected_lifetime_scope(Uri.create_uri)` | 59,153.2 ns | 14,142.8 ns | **4.18x** |
 
-| Startup | Before | Perf Wave | Speedup |
+| Startup | Before | After | Speedup |
 |---|---:|---:|---:|
 | Import `dynwinrt` | 241.11 ms | 145.79 ms | **1.65x** |
 | Import `Uri` | 261.20 ms | 156.57 ms | **1.67x** |
@@ -112,7 +112,7 @@ With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction pl
 
 Stock Windows objects in a single-threaded apartment. `IStream.seek` saw the largest gain (**4.37x**).
 
-| Method | Before | Perf Wave | Speedup |
+| Method | Before | After | Speedup |
 |---|---:|---:|---:|
 | `IStream.revert()` | 970.7 ns | 472.2 ns | **2.06x** |
 | `IStream.commit(0)` | 1,980.2 ns | 751.5 ns | **2.64x** |
@@ -130,7 +130,7 @@ Stock Windows objects in a single-threaded apartment. `IStream.seek` saw the lar
 
 Criterion point estimates. Caching the `IVector<String>` IID cut lookup time from **1,907.20 ns to 19.27 ns**.
 
-| Benchmark | Before | Perf Wave | Speedup |
+| Benchmark | Before | After | Speedup |
 |---|---:|---:|---:|
 | Bind `Port` | 183.63 ns | 48.52 ns | **3.78x** |
 | Bind `CombineUri` | 207.76 ns | 48.35 ns | **4.30x** |
@@ -148,11 +148,11 @@ Criterion point estimates. Caching the `IVector<String>` IID cut lookup time fro
 | Create geopoint | 1,658.70 ns | 600.41 ns | **2.76x** |
 | Win32 PID call plan | 197.16 ns | 27.61 ns | **7.14x** |
 
-The baseline used P0’s `core_micro` harness (`10b79277`). Perf Wave used typed URI signatures and a QueryInterface-verified inspectable, so the URI and inspectable rows compare different call paths.
+The baseline used the `core_micro` harness from `10b79277`. The optimized build used typed URI signatures and a QueryInterface-verified inspectable, so the URI and inspectable rows compare different call paths.
 
-## Waves 17 and 18 (December 25, 2026)
+## Factory calls, object release and struct marshaling (December 25, 2026)
 
-We rebuilt each revision with its own release generator and bindings. The benchmark scripts were unchanged across revisions. All measurements below are from the same host, not the Perf Wave snapshot above.
+We rebuilt each revision with its own release generator and bindings. The benchmark scripts were unchanged across revisions. We measured all three revisions on the same host in a separate run from the earlier comparison.
 
 | Environment | Details |
 |---|---|
@@ -160,9 +160,9 @@ We rebuilt each revision with its own release generator and bindings. The benchm
 | Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit, Windows SDK 10.0.26100.0 |
 | Runtimes | Node.js 26.15.1 x64, CPython 3.13.17 x64 |
 | PyWinRT | Static: runtime and projections 3.2.1. Dynamic: runtime 4.2.1, projections `4!10.0.28000.3231` |
-| Pre-Wave 17 | `eee1f1c7` |
-| Pre-struct | `b38082e1` (Wave 17 plus the subsequent JS apartment fix and documentation changes) |
-| Wave 18 | `3199b7d8` (includes both struct changes) |
+| Baseline | `eee1f1c7` |
+| Factory and release optimizations | `b38082e1` (also includes the subsequent JS apartment fix and documentation changes) |
+| With struct marshaling | `3199b7d8` (includes both JS and Python struct changes) |
 
 ### Python vs PyWinRT (December 2026)
 
@@ -170,7 +170,7 @@ We ran each projection in a separate CPython 3.13 environment on the same host. 
 
 All five columns include release of owned results inside the timed loop (`release_projected` for dynwinrt, dropping the last reference for PyWinRT). Each `Geopoint` call constructs a fresh `BasicGeoposition`. The position read checks the result outside the timer.
 
-| API (ns/call) | PyWinRT v3 (static) | PyWinRT v4 (dynamic) | Pre-Wave 17 | Pre-struct | Wave 18 |
+| API (ns/call) | PyWinRT v3 (static) | PyWinRT v4 (dynamic) | Baseline | Factory and release optimizations | With struct marshaling |
 |---|---:|---:|---:|---:|---:|
 | `uri.port` | 197.1 | 222.0 | 287.2 | 299.6 | 309.8 |
 | `uri.host` | 241.6 | 260.4 | 340.7 | 354.9 | 367.8 |
@@ -185,11 +185,11 @@ All five columns include release of owned results inside the timed loop (`releas
 | `Geopoint(BasicGeoposition(...))` | 917.4 | 1,104.2 | 5,200.0 | 3,853.3 | 3,255.4 |
 | `Buffer(64)` + `length = 16` | 611.5 | 1,077.6 | 3,579.8 | 2,190.3 | 2,230.8 |
 
-Wave 17 moved `release_projected` to Rust ([#424](https://github.com/microsoft/dynwinrt/pull/424)) and fused factory lookup and dispatch in `DynWinRTFactoryMethodHandle` ([#425](https://github.com/microsoft/dynwinrt/pull/425)). From `eee1f1c7` to `b38082e1`, the three `PropertyValue` calls took **40–42% less time** and `query_parsed` took **36% less**. The latter returns an object but calls no factory. Scalar getters did not improve.
+The Python binding moved `release_projected` to Rust ([#424](https://github.com/microsoft/dynwinrt/pull/424)) and fused factory lookup and dispatch in `DynWinRTFactoryMethodHandle` ([#425](https://github.com/microsoft/dynwinrt/pull/425)). From `eee1f1c7` to `b38082e1`, the three `PropertyValue` calls took **40–42% less time** and `query_parsed` took **36% less**. The latter returns an object but calls no factory. Scalar getters did not improve.
 
 Generated Python factories now pass field tuples directly to native dispatch ([#433](https://github.com/microsoft/dynwinrt/pull/433)). `Geopoint` time fell another **15.5%**. The largest remaining gap was `query_parsed`: **7.41x** the v3 time and **7.02x** the v4 time.
 
-| Import (ms) | PyWinRT v3 | PyWinRT v4 | Pre-Wave 17 | Pre-struct | Wave 18 |
+| Import (ms) | PyWinRT v3 | PyWinRT v4 | Baseline | Factory and release optimizations | With struct marshaling |
 |---|---:|---:|---:|---:|---:|
 | Runtime | 174.97 | 181.53 | 97.13 | 96.48 | 96.06 |
 | `Uri` | 176.71 | 178.61 | 125.43 | 126.28 | 123.89 |
@@ -213,7 +213,7 @@ Each case warms up 500 times before the first of five 10,000-call rounds. Unlike
 
 ## How to reproduce
 
-From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). For the Wave 17/18 tables, repeat the two Node.js `bench_generated.mjs` commands and the Python `bench_vs_pywinrt.py` comparison in separate checkouts of the indicated revisions. Install each checkout’s wheel in its own clean venv. The other commands exercise the older Perf Wave workloads.
+From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). For the December 25 tables, repeat the two Node.js `bench_generated.mjs` commands and the Python `bench_vs_pywinrt.py` comparison in separate checkouts of the indicated revisions. Install each checkout’s wheel in its own clean venv. The other commands exercise the earlier runtime benchmarks.
 
 ```powershell
 $cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
@@ -227,7 +227,7 @@ python benchmarks\py\bench_com.py
 python benchmarks\py\bench_vs_pywinrt.py dynwinrt --rounds 5
 ```
 
-Append `--xaml` to the dynwinrt comparison to also run the Perf Wave `FrameworkElement` import probe.
+Append `--xaml` to the dynwinrt comparison to also run the earlier `FrameworkElement` import probe.
 
 For PyWinRT, run the following in **two separate clean venvs**, selecting one version pair per environment. The comparison script generates Foundation, Devices.Geolocation and Storage.Streams only for dynwinrt.
 
@@ -246,7 +246,7 @@ python benchmarks\py\bench_vs_pywinrt.py pywinrt --rounds 5
 
 > **Archived recorded benchmark snapshot (August 2026).** Retained for
 > historical reference on raw N-API vs napi-rs overhead decomposition prior to
-> the December 2026 Perf Wave.
+> the December 2026 runtime optimizations.
 
 Benchmark for direct napi calls (no Electron IPC). Measures the actual overhead of dynwinrt's dynamic dispatch compared to static C++/WinRT projections.
 
