@@ -1,0 +1,37 @@
+# dynwinrt
+
+> Call WinRT, Classic COM and flat Win32 APIs from Node.js, Electron, TypeScript or Python on Windows. Use built-in helpers or generate typed bindings from Windows metadata.
+
+## AI Coding Agents
+
+- [dynwinrt skill](plugins/dynwinrt/skills/dynwinrt/SKILL.md): choose an API, generate bindings, manage lifetimes and diagnose failures.
+- GitHub Copilot CLI: `copilot plugin marketplace add microsoft/dynwinrt`, then `copilot plugin install dynwinrt@dynwinrt`.
+- Claude Code: `claude plugin marketplace add microsoft/dynwinrt`, then `claude plugin install dynwinrt@dynwinrt`.
+- Codex: `codex plugin marketplace add microsoft/dynwinrt`, then `codex plugin add dynwinrt@dynwinrt`.
+
+## Runtime entry points
+
+- WinRT: `@microsoft/dynwinrt` or `dynwinrt`. Import generated types from your output package.
+- Classic COM: `@microsoft/dynwinrt/com` or `dynwinrt.com`.
+- Flat Win32: `@microsoft/dynwinrt/win32` or `dynwinrt.win32`.
+
+## CLI
+
+The npm generator supports `js` only (prefix commands with `npx`); PyPI supports `py` only. Cargo builds support both and default to `js`.
+
+- `dynwinrt-codegen -V`: check the installed version.
+- `dynwinrt-codegen capabilities --json`: check languages, features and runtime ABI.
+- `dynwinrt-codegen search Uri --namespace Windows.Foundation --json`: find matching names.
+- `dynwinrt-codegen inspect Windows.Foundation.Uri --json`: check signatures and projection support.
+- `dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated --json`: emit bindings in a dedicated directory and inspect the receipt. For COM and Win32, supply `--winmd` with `Windows.Win32.winmd`.
+
+## Docs & Guides
+
+- [Getting started](https://github.com/microsoft/dynwinrt/blob/b5bd7c240b6f62adb64548221be81b431815e475/docs/guides/getting-started.md)
+- [Code generator](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md)
+- [Classic COM](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md)
+- [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md)
+- [Node.js runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md)
+- [Python runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md)
+- [Troubleshooting](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md)
+- [Samples](https://github.com/microsoft/dynwinrt/blob/b5bd7c240b6f62adb64548221be81b431815e475/samples/README.md)

@@ -1,0 +1,26 @@
+{
+  "name": "dynwinrt",
+  "owner": {
+    "name": "Microsoft",
+    "url": "https://github.com/microsoft/dynwinrt"
+  },
+  "description": "Skills for calling Windows APIs with dynwinrt.",
+  "version": "0.1.0",
+  "plugins": [
+    {
+      "name": "dynwinrt",
+      "description": "Generate typed bindings and call WinRT, Classic COM and flat Win32 APIs from Node.js, Electron, TypeScript or Python.",
+      "version": "0.1.0",
+      "source": "./plugins/dynwinrt",
+      "category": "windows-development",
+      "tags": ["windows", "winrt", "com", "win32", "nodejs", "electron", "typescript", "python"],
+      "author": {
+        "name": "Microsoft",
+        "url": "https://github.com/microsoft/dynwinrt"
+      },
+      "homepage": "https://github.com/microsoft/dynwinrt",
+      "repository": "https://github.com/microsoft/dynwinrt",
+      "license": "MIT"
+    }
+  ]
+}

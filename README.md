@@ -172,6 +172,17 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 | Configure package identity and deployment | [Node.js development](docs/guides/node/dev-mode.md), [MSIX packaging](docs/guides/windows/msix-packaging.md) |
 | Troubleshoot metadata, apartments, bootstrap, and wheels | [Troubleshooting guide](docs/guides/troubleshooting.md) |
 
+## Using with AI coding agents
+
+Install the [dynwinrt skill](plugins/dynwinrt/skills/dynwinrt/SKILL.md) for
+your client, or use [llms.txt](llms.txt) as a guide to the APIs and CLI.
+
+| Client | Add the marketplace | Install the plugin |
+| --- | --- | --- |
+| GitHub Copilot CLI | `copilot plugin marketplace add microsoft/dynwinrt` | `copilot plugin install dynwinrt@dynwinrt` |
+| Claude Code | `claude plugin marketplace add microsoft/dynwinrt` | `claude plugin install dynwinrt@dynwinrt` |
+| Codex | `codex plugin marketplace add microsoft/dynwinrt` | `codex plugin add dynwinrt@dynwinrt` |
+
 ## Development
 
 The [core runtime](crates/dynwinrt/) is written in Rust, with

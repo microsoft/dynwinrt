@@ -114,6 +114,7 @@ describes the current source, which may be newer than your installed version.
 
 | Guide | Topics |
 | --- | --- |
+| [AI coding agent skill](https://github.com/microsoft/dynwinrt/blob/main/plugins/dynwinrt/skills/dynwinrt/SKILL.md) | Choose a Windows API, generate bindings and diagnose errors |
 | [Node.js runtime reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md) | Values, lifetimes, async, callbacks, WinUI, Electron and Node SEA |
 | [Code generator](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md) | Metadata inputs, CLI options and generated output |
 | [Classic COM usage](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md) | Activation, interfaces and ownership |
