@@ -1,6 +1,6 @@
 # Python readiness checklist
 
-Status as of Wave 22 (`main` at `5c864b8f`). The `dynwinrt` runtime and
+Status on `main` (`5c864b8f`). The `dynwinrt` runtime and
 standalone `dynwinrt-codegen` command are published on PyPI for Windows x64
 and ARM64.
 
