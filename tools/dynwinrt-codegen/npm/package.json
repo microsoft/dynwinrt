@@ -1,7 +1,7 @@
 {
   "name": "@microsoft/dynwinrt-codegen",
   "version": "0.1.0",
-  "description": "Generate typed bindings from WinRT metadata (.winmd) files for use with @microsoft/dynwinrt",
+  "description": "Generate typed JavaScript and TypeScript bindings for Windows APIs (WinRT, Classic COM and flat Win32) from .winmd metadata for @microsoft/dynwinrt",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -9,8 +9,11 @@
   },
   "keywords": [
     "winrt",
+    "com",
+    "win32",
     "winmd",
     "codegen",
+    "javascript",
     "typescript",
     "windows",
     "winappsdk"

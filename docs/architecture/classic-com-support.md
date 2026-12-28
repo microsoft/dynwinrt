@@ -971,7 +971,7 @@ Implementation descriptor identity, pending JS references and lazy interface
 caches remain package-local. Upgrade the runtime alongside regenerated
 bindings; older packages with inline helpers still work.
 
-Wave 8 clean-regeneration version gates are:
+Current clean-regeneration version gates are:
 - JS COM manifest (`com/.dynwinrt-com-manifest.json`): **`COM_MANIFEST_VERSION = 8`** (raised through v3 `projectAs`, v4 audio context effects, v5 borrowed-copy recipes, v6 shared `_com_runtime.js` + canonical POD modules, v7 `/com/abi` 3-layer split + POD wrappers, and v8 `*Unsafe` v2 companion integration).
 - Python COM manifest (`com/.dynwinrt-com-py-manifest.json`): **`COM_PY_MANIFEST_VERSION = 2`** (POD wrapper classes, branded `NewType` handles, and isolated `com/unsafe/` companions + PEP 517 wheel `support.json`).
 - Unsafe companion support manifest (`com/unsafe/support.json`): **`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`** (shared byte-for-byte between JS and Python).

@@ -24,21 +24,20 @@ npm install -D @microsoft/dynwinrt-codegen
 Keep the runtime in your app's dependencies. The
 [generator](https://www.npmjs.com/package/@microsoft/dynwinrt-codegen)
 is a development tool; you don't need to ship it with your app.
-Use matching runtime and generator versions.
+Use matching runtime and generator versions. The npm generator defaults
+to JavaScript with TypeScript declarations.
 
 ## Quick start
 
 Generate a wrapper for the built-in `Windows.Foundation.Uri` class:
 
 ```powershell
-npx dynwinrt-codegen generate `
-  --namespace Windows.Foundation `
-  --class-name Uri `
-  --output .\generated
+npx dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated
 ```
 
 Use a dedicated output directory. The generator manages its contents,
-including the dependencies of the types you select.
+including the dependencies of the types you select. To add more types,
+repeat `--target` in the same command.
 
 Save this as `example.cjs` beside `generated`:
 
@@ -74,9 +73,9 @@ For deterministic batch cleanup, STA/WinUI threads or Node.js Workers, see
 ### Classic COM and flat Win32
 
 For these APIs, supply `Windows.Win32.winmd` from
-`Microsoft.Windows.SDK.Win32Metadata` with `--winmd` instead of using the
-WinRT metadata above. Availability depends on the native signatures and
-ownership rules the generator can validate.
+`Microsoft.Windows.SDK.Win32Metadata` with `--winmd`. Select an interface
+for Classic COM or a namespace's `Apis` container for flat Win32. Safe
+wrappers require known native signatures, ownership and cleanup rules.
 
 - [Classic COM examples](https://github.com/microsoft/dynwinrt/blob/main/samples/js/com/README.md):
   query WMI or create a Shell shortcut.

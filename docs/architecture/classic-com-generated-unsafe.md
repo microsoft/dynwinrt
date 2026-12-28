@@ -94,7 +94,11 @@ Rules:
 - Safe generated modules import `@microsoft/dynwinrt/com/abi` (JS) or `dynwinrt.com` + `dynwinrt.com.abi` (Python); unsafe companions import `@microsoft/dynwinrt/com/unsafe` (JS) or `dynwinrt.com.unsafe` (Python).
 - The WinRT roots (`@microsoft/dynwinrt`, `dynwinrt`) and Tier-1 safe COM surfaces (`@microsoft/dynwinrt/com`, `dynwinrt.com`) remain free of unsafe companion symbols.
 - Both JS and Python companions are rendered from the same language-neutral IR in `tools/dynwinrt-codegen/src/codegen/com/unsafe_ir/{mod,plan}.rs` (`javascript.rs` and `python.rs` serialize validated plans without inferring ABI semantics).
-- Wave 8 classifier fixes (`effective_pointer_depth >= 2` for `PWSTR*`/`LPVOID*` outputs, eliminating `nested_pointer_lifetime` leakage on 1-field Win32 handle structs, and modeling direct pointer/handle returns) eliminate all unmodeled raw fallbacks (`unmodeledManualContract` / legacy `UnsafeRawCall` = 0 across pinned Win32Metadata 71.0.14-preview).
+- The classifier recognizes `PWSTR*` and `LPVOID*` output slots by their
+  `effective_pointer_depth >= 2`, excludes confirmed single-field Win32 handles
+  from `nested_pointer_lifetime`, and models direct pointer and handle returns.
+  With pinned Win32Metadata 71.0.14-preview, there are no unmodeled raw
+  fallbacks (`unmodeledManualContract` / legacy `UnsafeRawCall` = 0).
 - a safe-complete interface does not need a duplicate unsafe companion unless a
   future explicit diagnostic feature requests one.
 - safe and unsafe module paths use the same lowercase/kebab (JS) or snake_case (Python) namespace mapping
