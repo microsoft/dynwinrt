@@ -28,13 +28,20 @@ repeat a native call that may already have taken effect.
 
 ## 1. Metadata discovery and pinned Win32Metadata
 
+Check the generator version against your runtime release with
+`npx dynwinrt-codegen --version` (npm) or `dynwinrt-codegen -V` (PyPI).
+For `search`, `inspect` and `generate`, npm supports only `js` (JavaScript
+with TypeScript declarations) and PyPI only `py` (Python). Each defaults to
+its own language. Cargo workspace builds support both and default to `js`;
+add `--lang py` for Python unless your generation spec selects it.
+
 ### `Could not auto-detect Windows.winmd` or wrong SDK version selected
 
 - **Root cause:** `dynwinrt-codegen` auto-detects the newest installed Windows
   SDK `Windows.winmd` under
   `C:\Program Files (x86)\Windows Kits\10\UnionMetadata` only when no explicit
   `Windows.*` metadata is provided via `--winmd`, `--winmd-list`, `--folder`,
-  `--ref`, or `--ref-list`.
+  `--ref`, `--ref-list`, or the `winmds` / `refs` lists in `--spec`.
 - **Fix:** Install a Windows 10/11 SDK, or pass an explicit path for
   reproducible builds:
 
@@ -46,13 +53,13 @@ repeat a native call that may already have taken effect.
 
 ### Type resolution errors when generating third-party or Windows App SDK WinMDs
 
-- **Root cause:** Types referenced from sibling SDKs or base Windows metadata
-  are not in the emitted WinMD set, or sibling `.winmd` files were expected to
-  auto-discover from a `--ref` directory. `--winmd` auto-discovers sibling
-  `.winmd` files in the same directory; `--ref` and `--ref-list` disable
-  sibling discovery and resolve types without emitting code.
-- **Fix:** Pass dependency WinMDs explicitly with `--ref` (semicolon-separated)
-  or `--ref-list` (newline-separated file). See the
+- **Root cause:** A referenced SDK or component is missing. With `--target`
+  or nonempty `--spec` metadata lists, only generation inputs discover sibling
+  `.winmd` files. References resolve types but cannot be selected as roots.
+- **Fix:** Repeat `--winmd` for generation inputs and `--ref` for dependencies,
+  or use `--winmd-list` and `--ref-list` (one path per line). In PowerShell,
+  prefer `--ref a.winmd --ref b.winmd` or quote `"a.winmd;b.winmd"`: an
+  unquoted `;` ends the command. See the
   [CLI reference](../../tools/dynwinrt-codegen/README.md#generate).
 
 ### Classic COM or Flat Win32 target not found or metadata provenance mismatch
@@ -62,14 +69,14 @@ repeat a native call that may already have taken effect.
   contracts validate metadata provenance against the pinned
   `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview`
   (SHA-256 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`).
-  Without an explicit `--winmd` flag, `dynwinrt-codegen generate` auto-detects
-  only the WinRT `Windows.winmd` and does **not** implicitly read
-  `DYNWINRT_WIN32_WINMD`.
-- **Fix:** Restore the pinned package, verify its SHA-256, and pass it
-  explicitly to `dynwinrt-codegen` via `--winmd <path>` (for example
-  `--winmd $env:DYNWINRT_WIN32_WINMD`). Setting `DYNWINRT_WIN32_WINMD` is read
-  by this repository's sample `generate.ps1` scripts and E2E/test harnesses,
-  not implicitly by `dynwinrt-codegen` itself:
+- **Read-only discovery:** `search` and `inspect` accept repeatable `--winmd`
+  and `--folder` (direct children only). If you omit both, `inspect` and
+  `search` with `--kind com`, `win32` or `all` (the default) use
+  `DYNWINRT_WIN32_WINMD` when set. `search --kind winrt` ignores it.
+- **Generation:** `generate` **never** reads `DYNWINRT_WIN32_WINMD` implicitly.
+  SDK auto-detection finds WinRT `Windows.winmd`, not `Windows.Win32.winmd`.
+- **Fix:** Restore the pinned package, verify its SHA-256 and pass the Win32
+  metadata explicitly to `generate`:
 
   ```powershell
   $metadataRoot = Join-Path $env:TEMP "dynwinrt-win32metadata"
@@ -84,25 +91,34 @@ repeat a native call that may already have taken effect.
   (Get-FileHash $winmd -Algorithm SHA256).Hash
   # Expected: B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
 
-  # Used by sample generate.ps1 scripts and E2E harnesses, or passed via --winmd:
   $env:DYNWINRT_WIN32_WINMD = $winmd
   dynwinrt-codegen generate --winmd $env:DYNWINRT_WIN32_WINMD `
-    --namespace Windows.Win32.System.Registry --class-name Apis --output .\generated
+    --target Windows.Win32.System.Registry:Apis -o .\generated
   ```
 
 ### Checking whether a COM interface or Win32 function is supported before generating
 
 - **Root cause:** Classic COM and Flat Win32 fail closed when a target lacks
   complete ABI, layout, ownership, or cleanup evidence.
-- **Fix:** Run `--dry-run` or inspect deterministic coverage inventories:
+- **Fix:** With the variable set above, use `search` to find the full name and
+  `inspect` to check its projection status. Then validate your selected roots
+  with `generate --dry-run`:
 
   ```powershell
+  dynwinrt-codegen search IShellItem2 --kind com
+  dynwinrt-codegen inspect Windows.Win32.UI.Shell.IShellItem2
+  dynwinrt-codegen search RegOpenKeyExW --kind win32
+  dynwinrt-codegen inspect Windows.Win32.System.Registry.RegOpenKeyExW
   dynwinrt-codegen generate --winmd $env:DYNWINRT_WIN32_WINMD `
-    --namespace Windows.Win32.System.Registry --class-name Apis --dry-run
+    --target Windows.Win32.System.Registry:Apis --dry-run
+  ```
 
+  For full coverage inventories, the hidden diagnostic commands remain
+  callable and require explicit `--winmd`:
+
+  ```powershell
   dynwinrt-codegen win32-census --winmd $env:DYNWINRT_WIN32_WINMD --json
   dynwinrt-codegen com-census --winmd $env:DYNWINRT_WIN32_WINMD --json
-  dynwinrt-codegen com-census --winmd $env:DYNWINRT_WIN32_WINMD --lang py --json
   ```
 
 ---
@@ -254,12 +270,13 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
      `initWinappsdk({ major: 2, minor: 5, bootstrapDllPath })`.
   2. **Bundled, SHA-256-verified generated package** (recommended for packaged
      apps): restore SDK inputs with `winapp restore`, then generate bindings
-     with paired bootstrap flags:
+     with paired bootstrap flags. This example uses PyPI's Python default;
+     add `--lang py` for a Cargo workspace build:
 
      ```powershell
      dynwinrt-codegen generate `
        --winmd-list .\winmd-inputs.txt --ref-list .\winmd-references.txt `
-       --lang py --output .\generated `
+       -o .\generated `
        --winappsdk-version 2.5 `
        --winappsdk-bootstrap-path .\.winapp\bin
      ```
@@ -448,11 +465,13 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
     [`tools/dynwinrt-codegen/contracts/win32/policy-domains.json`](../../tools/dynwinrt-codegen/contracts/win32/policy-domains.json))
     only emit functions backed by an audited function-level contract.
   - In Classic COM, interfaces that cannot pass complete safe projection
-    automatically emit an isolated `*Unsafe` v2 companion under
+    but have eligible raw methods emit an isolated `*Unsafe` v2 companion under
     `generated/com/unsafe/` together with `support.json` describing every
     method's status.
-- **Fix:** Run `dynwinrt-codegen generate ... --dry-run` or `win32-census` /
-  `com-census` to inspect why an API was omitted. For Classic COM interfaces
+- **Fix:** Start with [`search` and `inspect`](#checking-whether-a-com-interface-or-win32-function-is-supported-before-generating)
+  for the target language, then run `generate --dry-run` with explicit metadata.
+  The hidden `com-census` and `win32-census` diagnostics remain available for
+  full inventories. For Classic COM interfaces
   with a generated companion, import explicitly from `generated/com/unsafe/`
   (see the [Classic COM usage guide](windows/classic-com-usage.md#43-automatic-generated-unsafe-v2-companions-js--python)).
   See [Flat Win32 contract architecture](../architecture/flat-win32-contracts.md)

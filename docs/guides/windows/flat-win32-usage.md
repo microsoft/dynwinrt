@@ -38,32 +38,43 @@ release with both features. Codegen must project `getCurrentProcess` /
 `getRuntimeDiagnostics` / `get_runtime_diagnostics`. The Registry example
 also works with npm `0.1.0-preview.27` and PyPI `0.1.0rc27`, which lack these APIs.
 
-Set `DYNWINRT_WIN32_WINMD` to the full path of the pinned `Windows.Win32.winmd`
+Set `$env:DYNWINRT_WIN32_WINMD` to the full path of the pinned `Windows.Win32.winmd`
 ([metadata setup](../troubleshooting.md#1-metadata-discovery-and-pinned-win32metadata)).
-Put the matching `dynwinrt-codegen` on `PATH`.
+For Win32 discovery, `search` and `inspect` read this variable when you omit
+both `--winmd` and `--folder`. Run the pair for your package:
 
 ```powershell
-$w = $env:DYNWINRT_WIN32_WINMD
-dynwinrt-codegen search GetThreadDescription --kind win32 --winmd $w
-dynwinrt-codegen inspect --winmd $w Windows.Win32.System.Threading.GetThreadDescription --lang js
-dynwinrt-codegen inspect --winmd $w Windows.Win32.System.Threading.GetThreadDescription --lang py
+# npm (JavaScript / TypeScript)
+npx dynwinrt-codegen search GetThreadDescription --kind win32
+npx dynwinrt-codegen inspect Windows.Win32.System.Threading.GetThreadDescription
+
+# PyPI (Python)
+dynwinrt-codegen search GetThreadDescription --kind win32
+dynwinrt-codegen inspect Windows.Win32.System.Threading.GetThreadDescription
 ```
 
-`search` reports JS projection status. `inspect` takes the exact full name and
-shows the DLL, native signature, projected name and status for the chosen host.
-Here both say `safe-complete`. For `safe-incomplete`, read the reason: for
+`search` and `inspect` accept `--lang js|py` and report projection status for
+the selected language. npm and PyPI default to their only supported language:
+`js` and `py`, respectively. Cargo workspace builds support both and default to
+`js`; add `--lang py` for Python. `inspect` takes the exact full name and
+shows the DLL, native signature and projected name.
+Here both hosts report `safe-complete`. For `safe-incomplete`, read the reason: for
 example, `Windows.Win32.System.Console.GetStdHandle` lacks a verified handle
 return contract. Generating the namespace won't make that export safe.
 
-From each application's directory, set `$apis` and run the command for that
-language. These two containers cover both examples below.
+`generate` **never** reads `DYNWINRT_WIN32_WINMD` implicitly. Pass the file
+explicitly and repeat `--target` to generate both `Apis` containers in one
+batch. Run only your language's commands in each application directory:
 
 ```powershell
-$apis = 'Windows.Win32.System.Threading.Apis,Windows.Win32.System.Registry.Apis'
-# JavaScript / TypeScript
-dynwinrt-codegen generate --winmd $w --class-name $apis --lang js --output .\generated
-# Python
-dynwinrt-codegen generate --winmd $w --class-name $apis --lang py --output .\generated
+# npm
+npx dynwinrt-codegen generate --winmd $env:DYNWINRT_WIN32_WINMD `
+  --target Windows.Win32.System.Threading:Apis --target Windows.Win32.System.Registry:Apis -o .\generated
+
+# PyPI
+dynwinrt-codegen generate --winmd $env:DYNWINRT_WIN32_WINMD `
+  --target Windows.Win32.System.Threading:Apis --target Windows.Win32.System.Registry:Apis -o .\generated
+python -m pip install -e .\generated
 ```
 
 For larger selections see the [JS generation script](../../../samples/js/win32/generate.ps1)
@@ -262,7 +273,7 @@ Prefer `enumWindows` / `enum_windows` if a snapshot suffices.
   `message_windows` and `callbacks`. These runtime-wide counts cannot detect
   arbitrary raw handles or prove that a native operation succeeded.
 - **Upgrade or change a contract:** verify the [pin and contract boundaries](../../architecture/flat-win32-contracts.md),
-  rerun `dynwinrt-codegen win32-census --winmd $w --json`, regenerate both
+  rerun `dynwinrt-codegen win32-census --winmd $env:DYNWINRT_WIN32_WINMD --json`, regenerate both
   hosts and check the declarations and cleanup on success and failure. From
   a built checkout with `DYNWINRT_WIN32_WINMD` set, run
   `.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32,win32-py`.

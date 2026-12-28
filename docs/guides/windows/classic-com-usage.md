@@ -94,49 +94,43 @@ Important:
 
 ## 4. Generate safe bindings with codegen
 
-### 4.1 Run a dry run first
+### 4.1 Discover and validate a target
+
+Set `$env:DYNWINRT_WIN32_WINMD` using the [metadata setup](../troubleshooting.md#1-metadata-discovery-and-pinned-win32metadata).
+Use npm for JS/TS (`js` only) or PyPI for Python (`py` only). Each defaults
+to its own language. Cargo workspace builds support both and default to `js`;
+add `--lang py` for Python.
 
 ```powershell
-$winmd = "Q:\.tools\.nuget\packages\microsoft.windows.sdk.win32metadata\71.0.14-preview\Windows.Win32.winmd"
-
-npx dynwinrt-codegen generate `
-  --winmd $winmd `
-  --namespace Windows.Win32.UI.Shell `
-  --class-name TaskbarList `
-  --output .\generated `
-  --dry-run
+$winmd = $env:DYNWINRT_WIN32_WINMD
+npx dynwinrt-codegen search TaskbarList --kind com
+npx dynwinrt-codegen inspect Windows.Win32.UI.Shell.TaskbarList
+npx dynwinrt-codegen generate --winmd $winmd `
+  --target Windows.Win32.UI.Shell:TaskbarList -o .\generated --dry-run
 ```
 
-`--dry-run` performs metadata, dependency, ABI, ownership, and layout validation without writing files. If
-validation fails, the complete interface still contains an unmodeled native contract. The generator fails closed
-instead of emitting code that appears usable but might corrupt memory.
+`search` and `inspect` use `DYNWINRT_WIN32_WINMD` when neither `--winmd` nor
+`--folder` is given. `generate` never reads it implicitly. Repeat `--winmd`
+for additional files. `--dry-run` validates the selection without writing files;
+check for a safe projection, not just a successful exit (see [section 4.3](#43-automatic-generated-unsafe-v2-companions-js--python)).
 
-To reproduce the complete-interface coverage census:
-
-```powershell
-npx dynwinrt-codegen com-census --winmd $winmd --json
-```
-
-The command prints stable JSON containing eligible, complete, and incomplete
-interface counts plus the exact percentage.
+The Wave 20 [safe-complete baseline](../../architecture/classic-com-support.md)
+is **5,699 / 7,929** eligible interfaces in both JS and Python. These include
+`IUIAutomation` through `IUIAutomation6`, `IUIAutomationAndCondition` and
+`IUIAutomationOrCondition`, WMI `IWbemClassObject` and `IEnumWbemClassObject`,
+WIC `IWICMetadataReader`, `IWICMetadataWriter` and `IWICBitmapFrameEncode`,
+and Shell `IShellItem2`. For WMI, use `setProxyImpersonation` /
+`set_proxy_impersonation` on the services proxy. To reproduce the counts,
+run the hidden diagnostic `npx dynwinrt-codegen com-census --winmd $winmd --json`.
 
 ### 4.2 Generate files
 
-```powershell
-npx dynwinrt-codegen generate `
-  --winmd $winmd `
-  --namespace Windows.Win32.UI.Shell `
-  --class-name TaskbarList `
-  --output .\generated
-```
-
-You can also generate multiple fully qualified names at once:
+Remove `--dry-run` to write files. Repeat `--target` to combine selections:
 
 ```powershell
-npx dynwinrt-codegen generate `
-  --winmd $winmd `
-  --class-name "Windows.Win32.UI.Shell.TaskbarList,Windows.Win32.System.Com.ISequentialStream" `
-  --output .\generated
+npx dynwinrt-codegen generate --winmd $winmd `
+  --target Windows.Win32.UI.Shell:TaskbarList `
+  --target Windows.Win32.System.Com:ISequentialStream -o .\generated
 ```
 
 Generated output is placed in `generated/com/`. Internally, safe generated `.js`
@@ -144,16 +138,12 @@ files import `@microsoft/dynwinrt/com/abi` (never `/com/unsafe`) to execute the
 validated ABI plan, and public `.d.ts` files reference only the safe value and
 branded-handle types from `@microsoft/dynwinrt/com`.
 
-For Python, pass `--lang py` (and optionally `--emit-wheel` to build an
-offline-installable PEP 517 wheel):
+For Python, optionally add `--emit-wheel` to build an installable wheel:
 
 ```powershell
-dynwinrt-codegen generate `
-  --winmd $winmd `
-  --class-name "Windows.Win32.UI.Shell.TaskbarList,Windows.Win32.System.Com.IBindCtx" `
-  --lang py `
-  --emit-wheel `
-  --output .\generated_py
+dynwinrt-codegen generate --winmd $winmd `
+  --target Windows.Win32.UI.Shell:TaskbarList `
+  --target Windows.Win32.System.Com:IBindCtx --emit-wheel -o .\generated_py
 ```
 
 Safe generated Python COM modules import only `dynwinrt.com` and
@@ -193,7 +183,6 @@ dynwinrt-codegen generate `
   --winmd $winmd `
   --namespace Windows.Win32.AI.MachineLearning.WinML `
   --class-name IWinMLEvaluationContext `
-  --lang py `
   --emit-wheel `
   --output .\generated_py
 ```
@@ -1783,15 +1772,22 @@ keeping the root `dynwinrt` module strictly WinRT-only:
 | `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, `co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_alloc`, `malloc_get_size`, `malloc_realloc`, `create_sink_handle`, `create_object_handle`, `copy_callback_wide_string`, `copy_callback_ansi_string`, `copy_callback_guid`, `copy_callback_bstr`, `register_projection`, and `projection_iid`. Safe generated Python COM modules import only `dynwinrt.com` and `dynwinrt.com.abi` (never `dynwinrt.com.unsafe`). |
 | `dynwinrt.com.unsafe` | Strictly unsafe ownership adoption (`adopt_owned_handle`) and future raw-memory / `*Unsafe` primitives. |
 
-Generate typed `.py` + `.pyi` modules (with optional `--emit-wheel` packaging)
-from `Windows.Win32.winmd`:
+With the [metadata setup from section 4](#4-generate-safe-bindings-with-codegen),
+check the Python projection before generating `.py` + `.pyi` modules in a
+separate Python project.
+`--lang py` is optional on PyPI and required for these commands with a Cargo
+workspace build:
 
 ```powershell
-dynwinrt-codegen generate `
-  --winmd $winmd `
-  --class-name "Windows.Win32.UI.Shell.FileOpenDialog,Windows.Win32.UI.Shell.IFileDialogEvents,Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmap,Windows.Win32.Media.Audio.IAudioClient,Windows.Win32.Media.Audio.IAudioRenderClient,Windows.Win32.Media.Audio.IAudioCaptureClient,Windows.Win32.Media.MediaFoundation.IMFMediaBuffer,Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync" `
-  --lang py `
-  --output .\generated
+dynwinrt-codegen search IFileDialogEvents --kind com
+dynwinrt-codegen inspect Windows.Win32.UI.Shell.IFileDialogEvents
+dynwinrt-codegen generate --winmd $winmd `
+  --target "Windows.Win32.UI.Shell:FileOpenDialog,IFileDialogEvents" `
+  --target Windows.Win32.System.Ole:IDropTarget `
+  --target Windows.Win32.Graphics.Imaging:IWICBitmap `
+  --target "Windows.Win32.Media.Audio:IAudioClient,IAudioRenderClient,IAudioCaptureClient,ActivateAudioInterfaceAsync" `
+  --target Windows.Win32.Media.MediaFoundation:IMFMediaBuffer -o .\generated
+python -m pip install -e .\generated
 ```
 
 Key Python COM conventions:

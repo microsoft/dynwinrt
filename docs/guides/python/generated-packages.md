@@ -3,10 +3,56 @@
 Start with the [Python generator quick start](../../../tools/dynwinrt-codegen/python/README.md#install-and-generate).
 Use this guide when packaging bindings or upgrading an existing project.
 
-- [Generated output](#generated-output) and [regeneration rules](#producer-version-and-regeneration)
+- [Generate a package](#generate-a-package), [generated output](#generated-output) and [regeneration rules](#producer-version-and-regeneration)
 - [Layout migration](#breaking-layout-upgrade-from-preview23-and-earlier) and [closed-generic stubs](#closed-generic-stub-migration)
 - [Windows App SDK configuration](#windows-app-sdk-configuration) and [third-party DLLs](#bundling-third-party-component-dlls)
 - [Windows path length](#windows-path-length)
+
+## Generate a package
+
+The PyPI `dynwinrt-codegen` defaults to Python (`--lang py` is optional).
+With a Cargo workspace build, add `--lang py` unless your spec sets `"lang": "py"`.
+The npm package supports JavaScript/TypeScript only.
+
+Repeat `--target` to select whole namespaces or `Namespace:Class1,Class2`
+in one batch. `-o` is short for `--output`. With the Windows SDK installed:
+
+```powershell
+dynwinrt-codegen generate --target Windows.Foundation:Uri `
+  --target Windows.Storage.Streams:Buffer -o .\generated_uri
+```
+
+For custom metadata, repeat `--winmd` for generation inputs and `--ref` for
+resolution-only dependencies. This avoids unquoted `;` separators in PowerShell.
+Do not combine `--target` with `--namespace`, `--class-name` or `--spec`.
+
+For a repeatable build, save the selection and packaging defaults as
+`targets.json` and run `dynwinrt-codegen generate --spec .\targets.json`:
+
+```json
+{
+  "version": 1,
+  "classes": ["Windows.Foundation.Uri", "Windows.Storage.Streams.Buffer"],
+  "lang": "py",
+  "output": "generated_uri",
+  "no_pyi": false,
+  "emit_wheel": true
+}
+```
+
+This keeps the stubs and adds a wheel under `generated_uri/dist/`. Both
+booleans default to `false`. Set `no_pyi` to `true` to omit `.pyi` and
+`py.typed`, or override it with `--pyi` to restore them.
+
+Version 1 also accepts `winappsdk_version` (for example `"2.5"`) paired with
+`winappsdk_bootstrap_paths` for [Bootstrap](#windows-app-sdk-configuration),
+and an independent `native_dll_paths` array for [component DLLs](#bundling-third-party-component-dlls).
+Use one nonempty path per array entry (no `;`), relative to the spec or absolute.
+`--winappsdk-version` overrides `winappsdk_version`. Repeated
+`--winappsdk-bootstrap-path` or `--native-dll-path` flags **replace** the
+corresponding array. In contrast, `winmds` and `refs` use the same path rules
+but **add to** CLI metadata inputs. Relative `output` and command-line paths
+use the working directory.
 
 ## Generated output
 
@@ -20,7 +66,10 @@ package validates the installed runtime against
 mismatches fail fast. `.pyi` files (with XML docstrings) and a `py.typed` marker
 are emitted by default.
 
-`--output` is the **installable project root**, not the import package directory:
+`--output` is the **installable project root**, not the import package directory.
+The layout below is for WinRT. [Classic COM](../windows/classic-com-usage.md#4-generate-safe-bindings-with-codegen)
+and [Flat Win32](../windows/flat-win32-usage.md#discover-and-generate) use
+`com/` and `win32/` directly under the project root.
 
 ```text
 generated_uri/
@@ -47,7 +96,7 @@ The zero-dependency PEP 517 / PEP 660 backend (`_dynwinrt_build.py`) packages
 `src/<import_name>` directly without downloading `setuptools` or `wheel`, so
 standard installs, editable installs (`pip install -e`), and sdist builds work
 offline in ~1–3 seconds. Pass `--emit-wheel` to also emit a ready-to-install
-`.whl` under `<output>/dist/` directly from `dynwinrt-codegen`. A default
+`.whl` under `<output>/dist/` directly from `dynwinrt-codegen`. A WinRT-only
 editable install adds the source directory through an ordinary path `.pth`;
 no dynamic editable finder, custom import hook, or strict/compat mode is needed.
 Use `python -m pip install -e .\generated_uri` for development. uv supports
@@ -198,7 +247,7 @@ Windows App SDK inputs:
 ```powershell
 dynwinrt-codegen generate `
   --winmd-list .\winmd-inputs.txt --ref-list .\winmd-references.txt `
-  --lang py --output .\app_bindings `
+  -o .\app_bindings `
   --winappsdk-version 2.5 `
   --winappsdk-bootstrap-path '.winapp\bin'
 python -m pip install .\app_bindings
@@ -256,7 +305,7 @@ and their sibling dependencies inside a generated Python package:
 ```powershell
 dynwinrt-codegen generate `
   --winmd .\Contoso.Widgets.winmd `
-  --lang py --output .\contoso_bindings `
+  -o .\contoso_bindings `
   --native-dll-path .\bin\x64\Contoso.Widgets.dll `
   --native-dll-path .\bin\arm64\Contoso.Widgets.dll
 python -m pip install .\contoso_bindings
@@ -317,8 +366,7 @@ Prefer a shorter checkout such as `C:\src\dynwinrt`, or generate directly into
 a short root and run consumers there:
 
 ```powershell
-dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
-  --lang py --output C:\g\generated_uri
+dynwinrt-codegen generate --target Windows.Foundation:Uri -o C:\g\generated_uri
 Set-Location C:\g
 python -m pip install .\generated_uri
 python -c "from generated_uri.windows.foundation import Uri; print(Uri)"
@@ -338,8 +386,7 @@ expose the **same generated bytes** without renaming modules or copying code:
 New-Item -ItemType Directory -Path C:\g -Force | Out-Null
 New-Item -ItemType Junction -Path C:\g\project -Target C:\src\deep\project
 Set-Location C:\g\project
-dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
-  --lang py --output .\generated
+dynwinrt-codegen generate --target Windows.Foundation:Uri -o .\generated
 python -m pip install .\generated
 python -c "from generated.windows.foundation import Uri; print(Uri)"
 python -m mypy --strict .\consumer.py
