@@ -203,7 +203,7 @@ generation with real runtime coverage.
 | JavaScript COM sinks | `IFileDialogEvents`, `IDropTarget`                                    | Generated JavaScript implementations, real `Advise`/`Unadvise`, static and libffi callbacks, POD/InOut arguments, multiple interfaces, and canonical IUnknown identity. |
 
 The live Classic COM suite currently contains **19 JS runners** (`-Lang com`)
-and **14 Python runners** (`-Lang com-py`) — including Wave 8 cross-language
+and **14 Python runners** (`-Lang com-py`) — including cross-language
 parity for POD named fields/live sub-views/readonly `cbStruct`, branded Win32
 handles (`HWND`/`HICON`/`HBITMAP`), `using`/`with` disposal (including
 `DynComDispatchInvokeResult`), and live stock-Windows `*Unsafe` v2 companions
@@ -383,7 +383,7 @@ alongside JS **`COM_MANIFEST_VERSION = 8`** and Python **`COM_PY_MANIFEST_VERSIO
 Safe barrels (`generated/com/index.*` and `generated/com/__init__.*`) and Tier-1
 surfaces never export `*Unsafe` symbols.
 
-Wave 8 v2 replaces legacy v1 wrapper classes (`UnsafePointee`,
+The v2 unsafe contract replaces legacy v1 wrapper classes (`UnsafePointee`,
 `UnsafeCountedBuffer`, `UnsafePointerOutput`, `UnsafeHandleOutput`,
 `UnsafeInterfaceReplacement`, `UnsafeRawCall`) with direct pointee and
 `CountConst` counted-buffer inputs, required trailing options (JS
@@ -553,7 +553,7 @@ Including safe-complete interfaces, x64 and ARM64 have 6,110
 metadata-complete, 1,430 manual, and 389 blocked interfaces. i686 has 6,109
 metadata-complete, 1,407 manual, and 413 blocked interfaces.
 
-Wave 8's classifier fix for 1-field Win32 handle structs (preventing spurious
+The classifier fix for single-field Win32 handle structs (preventing spurious
 `nested_pointer_lifetime` flags) moved 5 safe-incomplete interfaces from
 `raw_manual_contract` to `raw_metadata_complete` on every target (x64/ARM64
 388→393, i686 387→392) without altering safe-complete totals (5,721 / 7,929).

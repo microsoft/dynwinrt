@@ -14,6 +14,8 @@ Classic COM and flat Win32 have separate JavaScript/TypeScript and Python
 projections and isolated 3-layer runtime subpaths. Flat Win32 uses its own
 native ABI, resource, and contract model; see
 [the Win32 architecture](../docs/architecture/flat-win32-contracts.md).
+For examples, see [Classic COM](../docs/guides/windows/classic-com-usage.md)
+and [flat Win32](../docs/guides/windows/flat-win32-usage.md).
 
 ## Published package documentation
 
@@ -62,13 +64,25 @@ cd bindings/js
 npm install
 npm run build
 
-# Code generation (JS + .d.ts is the default; --lang py for Python)
-cargo run -p dynwinrt-codegen -- generate --namespace Windows.Foundation --class-name Uri --output ./generated
-cargo run -p dynwinrt-codegen -- generate --namespace Windows.Foundation --class-name Uri --lang py --output ./generated
+# Check the CLI version and generate JS and Python bindings from the repo root
+cargo run -p dynwinrt-codegen -- --version
+cargo run -p dynwinrt-codegen -- generate --target Windows.Foundation:Uri -o generated_js
+cargo run -p dynwinrt-codegen -- generate --target Windows.Foundation:Uri --lang py -o generated_py
 
 # E2E test (full pipeline: winmd → generate → call real WinRT APIs)
 .\tests\e2e\e2e_test.ps1 -SkipBuild -Lang py
 ```
+
+The [codegen CLI](../tools/dynwinrt-codegen/README.md) supports both languages
+under Cargo (default `js`). npm `@microsoft/dynwinrt-codegen` defaults to `js`
+and rejects `py`; the PyPI `dynwinrt-codegen` wheel (`package-py`) defaults
+to `py` and rejects `js`.
+
+Repeat `--target` or use a v1 JSON `--spec` for batch generation. Repeat
+`--winmd` for generation inputs and `--ref` for resolution-only metadata.
+Use `search --lang py <query>` for Python support checks. `search` and `inspect`
+accept `--folder` and can fall back to `DYNWINRT_WIN32_WINMD` for COM and
+Win32; `generate` requires explicit Win32 metadata.
 
 ## Testing Layers
 
@@ -153,7 +167,7 @@ output, runtime behavior, and the `@microsoft/dynwinrt` root API.
 - `src/codegen/winrt/javascript/generator.rs` — Index-file generation and ESM/CommonJS facades
 - `src/codegen/winrt/python/generator/` + `stubs.rs` — Python `.py` and `.pyi` generation
 - `src/codegen/winrt/shared/` — Shared WinRT dependency, import, and documentation helpers
-- `--lang js` (default) generates CommonJS `.js`, ESM index facades, and `.d.ts` with the `DynWinRtType`/`DynWinRtValue` API (camelCase)
+- `--lang js` generates CommonJS `.js`, ESM index facades, and `.d.ts` with the `DynWinRtType`/`DynWinRtValue` API (camelCase)
 - `--lang py` generates `.py`, `.pyi`, and a `py.typed` marker by default using the `DynWinRTType`/`DynWinRTValue` API (snake_case); `--no-pyi` opts out
 
 ### Python Binding API Names

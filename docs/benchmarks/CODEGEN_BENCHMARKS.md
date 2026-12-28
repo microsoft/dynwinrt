@@ -1,6 +1,6 @@
 # Code generation: time and size
 
-December 2026, `dev/wave-16` (`a2fc1742`). For call latency and import times, see [Runtime performance](BENCHMARK_ANALYSIS.md).
+December 2026, revision `a2fc1742`. For call latency and import times, see [Runtime performance](BENCHMARK_ANALYSIS.md).
 
 **Host:** Xeon Platinum 8370C, Windows 11 x64 build 26300, Rust 1.99.1. Release builds use opt-level 3, LTO and one codegen unit.
 
@@ -72,17 +72,17 @@ For the full Windows App SDK, `--no-pyi` reduced total Python output by **26.6%*
 
 ## Output size history
 
-| Target | Earlier release build | Wave 16 | Reduction |
+| Target | Earlier release build | `a2fc1742` | Reduction |
 |---|---:|---:|---:|
 | `Uri` CJS | 141,001 B | 73,311 B | 48.0% |
 | `Uri` Python with stubs | 156,259 B | 112,782 B | 27.8% |
 | `Windows.UI.Xaml` CJS | 20,392,899 B | 14,025,764 B | 31.2% |
 
-`Uri` was regenerated at `b810c68a`, before the Wave 11 support shims ([#376](https://github.com/microsoft/dynwinrt/pull/376), [#377](https://github.com/microsoft/dynwinrt/pull/377)). The XAML baseline is the recorded pre-Perf `38885356` build. These are net changes, not savings attributed to a single PR.
+`Uri` was regenerated at `b810c68a`, before the support shims ([#376](https://github.com/microsoft/dynwinrt/pull/376), [#377](https://github.com/microsoft/dynwinrt/pull/377)). The XAML baseline is the recorded `38885356` build. These are net changes, not savings attributed to a single PR.
 
-Waves 11–14 also moved shared [COM helpers](https://github.com/microsoft/dynwinrt/pull/399) and [Win32 plans](https://github.com/microsoft/dynwinrt/pull/400) out of individual wrappers. Runtime binaries are counted separately below.
+The generator also moved shared [COM helpers](https://github.com/microsoft/dynwinrt/pull/399) and [Win32 plans](https://github.com/microsoft/dynwinrt/pull/400) out of individual wrappers. Runtime binaries are counted separately below.
 
-### Recorded Perf Wave snapshot
+### December 2026 performance snapshot
 
 `38885356` → `7064a869`, one warmup and three timed runs. XAML CJS shrank **28.7%**, while Python with stubs grew. The COM census checks contracts without emitting bindings.
 
@@ -151,7 +151,7 @@ $cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:
 
 Use `-MatrixTarget 'Foundation:Uri'` with `-Targets namespaces` for a quick run. JSON includes samples, file counts, `total_bytes`, `bytes_by_extension` and `namespace_count`.
 
-Use `-Targets all` for the original Perf Wave workloads. For the pre-shim `Uri` totals, run this with each release executable (`b810c68a` and `a2fc1742`). Keep the leaf name `generated` because Python embeds the package name.
+Use `-Targets all` for the workloads in the December 2026 performance snapshot. For the pre-shim `Uri` totals, run this with each release executable (`b810c68a` and `a2fc1742`). Keep the leaf name `generated` because Python embeds the package name.
 
 ```powershell
 $exe = '.\target\release\dynwinrt-codegen.exe'
