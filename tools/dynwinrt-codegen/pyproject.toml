@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dynwinrt-codegen"
-description = "WinRT metadata reader and typed wrapper code generator for dynwinrt"
+description = "Generate typed Python bindings for Windows APIs (WinRT, Classic COM and flat Win32) from .winmd metadata for dynwinrt"
 readme = { file = "python/README.md", content-type = "text/markdown" }
 requires-python = ">=3.8"
 license = {text = "MIT"}
