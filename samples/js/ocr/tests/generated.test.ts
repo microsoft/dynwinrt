@@ -38,7 +38,7 @@ test('StorageFile.OpenAsync has the closed IAsyncOperation<IRandomAccessStream> 
 test('decoder and ImageBuffer dispatch match the pinned complete metadata tables', () => {
     const decoder = generated('windows', 'graphics', 'imaging', 'BitmapDecoder.js')
     assert.match(decoder, /\.addMethod\("GetDecoderInformationEnumerator"/)
-    assert.match(decoder, /_mIBitmapDecoderStatics\(14\)\.invokeObj\(__factory, \(stream /)
+    assert.match(decoder, /_fb\$BitmapDecoder\$s_IBitmapDecoderStatics\(14\)\.invokeObj\(\(stream /)
     assert.match(decoder, /const _rt_BitmapDecoder = .*DynWinRtType\.runtimeClass\('Windows\.Graphics\.Imaging\.BitmapDecoder'/)
     assert.match(decoder, /\.addMethod\("CreateAsync", .*\.addOut\(_T\.iAsyncOperation\(_rt_BitmapDecoder\(\)\)\)/)
     const frame = generated('windows', 'graphics', 'imaging', 'IBitmapFrameWithSoftwareBitmap.js')
@@ -51,7 +51,7 @@ test('decoder and ImageBuffer dispatch match the pinned complete metadata tables
     const image = generated('microsoft', 'graphics', 'imaging', 'ImageBuffer.js')
     assert.match(image, /\.addMethod\("CreateForBuffer"/)
     assert.match(image, /\.addMethod\("CreateForSoftwareBitmap", .*\.addIn\(_rt_SoftwareBitmap\(\)\)\.addOut\(_rt_ImageBuffer\(\)\)/)
-    assert.match(image, /_mIImageBufferStatics\(7\)\.invokeObj\(__factory, \(softwareBitmap /)
+    assert.match(image, /_fb\$ImageBuffer\$s_IImageBufferStatics\(7\)\.invokeObj\(\(softwareBitmap /)
 })
 
 test('the picker uses a metadata-defined WindowId and typed nullable-result conversion', () => {
