@@ -1,7 +1,7 @@
 {
   "name": "@microsoft/dynwinrt",
   "version": "0.1.0",
-  "description": "Dynamic WinRT bindings for Node.js — call any Windows Runtime API without native code generation",
+  "description": "Dynamic Windows API bindings for Node.js and Electron (WinRT, Classic COM and flat Win32) without native compilation",
   "main": "dist/winrt.js",
   "types": "dist/winrt.d.ts",
   "exports": {
@@ -125,6 +125,8 @@
   "license": "MIT",
   "keywords": [
     "winrt",
+    "com",
+    "win32",
     "windows",
     "winappsdk",
     "winui",
