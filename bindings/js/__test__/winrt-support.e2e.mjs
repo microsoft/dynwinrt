@@ -3,13 +3,13 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildSync } from 'esbuild'
+import { build, buildSync } from 'esbuild'
 import * as esm from '../dist/winrt-support-v1.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -20,15 +20,15 @@ const create = () => cjs.createWinrtSupport(runtime, 1)
 
 test('support is not part of the runtime root', () => {
   const baseline = `
-    AsyncStatus DynWinRTArray DynWinRTMethodHandle DynWinRTMethodSig DynWinRTStruct DynWinRTType DynWinRTValue
+    AsyncStatus DynWinRTArray DynWinRTFactoryMethodHandle DynWinRTMethodHandle DynWinRTMethodSig DynWinRTStruct DynWinRTType DynWinRTValue
     DynWinRtApartment DynWinRtArray DynWinRtCompositionOwner DynWinRtDelegate DynWinRtDelegateMethod
-    DynWinRtElementFactory DynWinRtImplementation DynWinRtImplementationHandle DynWinRtInterfacePlan
+    DynWinRtElementFactory DynWinRtFactoryMethodHandle DynWinRtImplementation DynWinRtImplementationHandle DynWinRtInterfacePlan
     DynWinRtMethodHandle DynWinRtMethodSig DynWinRtStruct DynWinRtType DynWinRtValue DynWinRtWinAppSdkContext
     MutableObjectValueView ObjectValueView PropertyType RO_INIT_MULTITHREADED RO_INIT_SINGLETHREADED RustStaticBench
     StaticObj StaticUri WINRT_EPOCH_OFFSET_TICKS WINRT_TICKS_PER_MILLISECOND WINRT_TICKS_PER_SECOND
     WinAppSdkInitializeOptions WinGUID WinGuid WinRtPropertyValue addComponentDllDirectory componentDllDirectories
     dateToWinrtDateTime enterRoApartment enterWinappsdk findWinappsdkBootstrapDll getComputerName getDisplayIdFromMonitor getIconFromIconId
-    getIconIdFromIcon getMonitorFromDisplayId getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
+    getIconIdFromIcon getMonitorFromDisplayId getRuntimeDiagnostics getWinappsdkResourcePriPath getWindowFromWindowId getWindowIdFromWindow
     getWindowsDirectory hasPackageIdentity initWinappsdk initializeWithWindow inspectError isTypedPropertyValue msToWinrtTimeSpan
     objectValueView rawGetI32 rawGetString registerWinuiDispatcherQueue roInitialize roUninitialize sameWinrtObject
     shutdownWinappsdk toWinrtObject toWinrtObjectWithOwnership typedPropertyValue unboxObject unregisterWinuiDispatcherQueue
@@ -36,6 +36,41 @@ test('support is not part of the runtime root', () => {
     getForWindow getSystemMediaTransportControlsForWindow getWindowNativeHandle showShareUiForWindow unwrapNativeValue
     winrtDateTimeToDate winrtDateTimeToEpochMs winrtTimeSpanToMs withByteView`
   assert.deepEqual(Object.keys(runtime).sort(), baseline.trim().split(/\s+/).sort())
+})
+
+test('bound factories survive cache eviction and balanced apartment exit on main and worker threads', () => {
+  const child = fileURLToPath(new URL('./fixtures/factory-handles.cjs', import.meta.url))
+  const output = execFileSync(process.execPath, [child], { encoding: 'utf8', timeout: 30000 })
+  assert.match(output, /worker completed/)
+  assert.match(output, /main completed/)
+})
+
+test('legacy factory adapter passes the receiver and releases it on failure', () => {
+  const support = create()
+  const receiver = {
+    release() {
+      released++
+    },
+  }
+  let released = 0
+  const Value = { _cachedActivationFactory: () => receiver }
+  const at = support.bindFactoryMethodHandle(
+    () => ({
+      invoke(obj, args) {
+        assert.equal(obj, receiver)
+        return args[0]
+      },
+      getBool() {
+        throw Error('failed')
+      },
+    }),
+    'Class',
+    null,
+    (fn) => support.withActivationFactory(Value, 'Class', null, fn),
+  )
+  assert.equal(at(6).invoke([42]), 42)
+  assert.throws(() => at(7).getBool(), /failed/)
+  assert.equal(released, 2)
 })
 
 test('both entries check the actual addon against the generated contract', () => {
@@ -55,6 +90,7 @@ test('both entries check the actual addon against the generated contract', () =>
     api.requireWinrtSupport(runtime, 1, [
       'arrays',
       'structs',
+      'struct-fields',
       'implementations',
       'array-release',
       'uncounted-fill',
@@ -206,6 +242,12 @@ test('capability checks name each missing dependency and leave unrelated feature
     'DynWinRtArray.prototype.toF32Vec',
     'DynWinRtArray.prototype.toValue',
     'DynWinRtArray.prototype.toValues',
+  )
+  rejects(
+    'struct-fields',
+    'DynWinRtStruct.fromFields',
+    'DynWinRtStruct.prototype.toFields',
+    'DynWinRtValue.prototype.toStructFields',
   )
   rejects(
     'structs',
@@ -489,7 +531,7 @@ test('Node SEA loads the external addon in the embedded entry and a bundled Work
   assert.match(execFileSync(exe, [], { cwd: tmpdir(), encoding: 'utf8', timeout: 30000 }), /sea-worker-ok/)
 })
 
-test('packed consumer resolves types, named ESM, bundled ESM and SEA-style CommonJS', (t) => {
+test('packed consumer resolves types, named ESM, bundled ESM and SEA-style CommonJS', async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'dynwinrt-support-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const pkg = join(cwd, 'node_modules', '@microsoft', 'dynwinrt')
@@ -533,7 +575,7 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
   typecheck('--declaration', '--emitDeclarationOnly')
   const entry = `import { createWinrtSupport, WINRT_SUPPORT_VERSION } from '@microsoft/dynwinrt/winrt-support/v1';
     import * as runtime from '@microsoft/dynwinrt';
-    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 43) throw Error('contract');`
+    if (WINRT_SUPPORT_VERSION !== 1 || Object.keys(createWinrtSupport(runtime, 1)).length !== 44) throw Error('contract');`
   run('--input-type=module', '-e', entry)
   const bundle = (contents, format = 'esm') =>
     buildSync({
@@ -550,7 +592,11 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     import { createRequire } from 'node:module';
     const runtime = createRequire(import.meta.url)('@microsoft/dynwinrt');
     const support = createWinrtSupport(runtime, 1);
-    await support.withProjectedLifetimeScope(async () => { await Promise.resolve() });`)
+    await support.withProjectedLifetimeScope(async () => {
+      await Promise.resolve();
+      if (runtime.getRuntimeDiagnostics().thread.activeProjectedScopes !== 1) throw Error('bundled scope missing');
+    });
+    if (runtime.getRuntimeDiagnostics().thread.activeProjectedScopes !== 0) throw Error('bundled scope still active');`)
   writeFileSync(join(cwd, 'bundle.mjs'), bundled)
   run('bundle.mjs')
   const unwrap = `import { unwrapNativeValue } from '@microsoft/dynwinrt/winrt-support/v1';
@@ -560,6 +606,42 @@ test('packed consumer resolves types, named ESM, bundled ESM and SEA-style Commo
     if (raw.toNumber() !== 42) throw Error('lost original value');`
   writeFileSync(join(cwd, 'unwrap.cjs'), bundle(unwrap, 'cjs'))
   run('unwrap.cjs')
+  const check = `const raw = runtime.DynWinRtValue.i32(42);
+    support.unwrapNativeValue(raw).release();
+    if (raw.toNumber() !== 42) throw Error('lost original value');`
+  run(
+    '--input-type=module',
+    '-e',
+    `import * as support from '@microsoft/dynwinrt/winrt-support/v1';
+    import * as runtime from '@microsoft/dynwinrt'; ${check}`,
+  )
+  const consumer = `const support = require('@microsoft/dynwinrt/winrt-support/v1');
+    const runtime = require('@microsoft/dynwinrt'); ${check}`
+  run('-e', consumer)
+  assert.doesNotMatch(
+    readFileSync(join(pkg, 'dist', 'winrt-support-v1.cjs'), 'utf8'),
+    /require\(['"]\.\/(?:winrt|index)\.js['"]\)/,
+  )
+  const { metafile } = await build({
+    stdin: { contents: consumer, resolveDir: cwd },
+    platform: 'node',
+    bundle: true,
+    metafile: true,
+    outfile: join(cwd, 'external.cjs'),
+    // esbuild's external array also excludes subpaths, which would skip the shim.
+    plugins: [
+      {
+        name: 'external-runtime-only',
+        setup(build) {
+          build.onResolve({ filter: /^@microsoft\/dynwinrt$/ }, ({ path }) => ({ path, external: true }))
+        },
+      },
+    ],
+  })
+  const inputs = Object.keys(metafile.inputs).join('\n')
+  assert.match(inputs, /dist\/winrt-support-v1\.cjs/)
+  assert.doesNotMatch(inputs, /dist\/(?:winrt\.js|native-loader\.cjs)|\.node$/m)
+  run('external.cjs')
   run(
     '--input-type=module',
     '-e',

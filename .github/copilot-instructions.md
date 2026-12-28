@@ -15,6 +15,15 @@ projections and isolated 3-layer runtime subpaths. Flat Win32 uses its own
 native ABI, resource, and contract model; see
 [the Win32 architecture](../docs/architecture/flat-win32-contracts.md).
 
+## Published package documentation
+
+Keep runtime and codegen READMEs on npm and PyPI short (roughly 150–250 lines).
+Use absolute `https://github.com/microsoft/dynwinrt/blob/main/...` repository
+links. Put detailed contracts, matrices and migrations in the
+[Node.js](../docs/guides/node/runtime-reference.md) or
+[Python](../docs/guides/python/runtime-reference.md) runtime reference or a
+topic guide under `docs/guides/`, then link to it from the package page.
+
 ## Pull request writing
 
 When preparing, writing, or revising a PR title or body, follow

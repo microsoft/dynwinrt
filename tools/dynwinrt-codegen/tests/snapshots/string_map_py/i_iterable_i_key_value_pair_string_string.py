@@ -3,13 +3,15 @@ from __future__ import annotations
 from ._runtime import (
     Iterator, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig,
     _UnsupportedInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
-    _dynwinrt_lazy_reg, _dynwinrt_symbol,
+    _dynwinrt_lazy_reg,
 )
 from dynwinrt.dynwinrt import _WinRTIterableMixin
 
 if TYPE_CHECKING:
-    from .i_iterator_i_key_value_pair_string_string import IIterator_IKeyValuePair_String_String  # noqa: F401
     from .i_key_value_pair_string_string import IKeyValuePair_String_String  # noqa: F401
+
+from ._runtime import _dynwinrt_lazy_type
+_dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String = _dynwinrt_lazy_type('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')
 
 IID_IIterable_IKeyValuePair_String_String = DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()])]).iid()
 
@@ -40,7 +42,7 @@ class IIterable_IKeyValuePair_String_String(_WinRTIterableMixin, _UnsupportedInt
         return (DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()]),)
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')(value))((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj(self._obj))
+        return None if (_value := (_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_41_i_iterator_i_key_value_pair_string_string_IIterator_IKeyValuePair_String_String()(_value)
 
 if not TYPE_CHECKING:
     __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={

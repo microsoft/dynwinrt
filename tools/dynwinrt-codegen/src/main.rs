@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use dynwinrt_codegen::codegen::com;
@@ -49,15 +49,91 @@ use dynwinrt_codegen::meta;
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 use dynwinrt_codegen::xml_doc::DocTable;
 
+#[derive(Clone, Copy)]
+enum PackageTarget {
+    Workspace,
+    NpmJs,
+    PypiPy,
+}
+
+impl PackageTarget {
+    fn current() -> Self {
+        if cfg!(feature = "package-py") {
+            Self::PypiPy
+        } else if std::env::var("DYNWINRT_CODEGEN_PACKAGE_TARGET").as_deref() == Ok("npm-js") {
+            Self::NpmJs
+        } else {
+            Self::Workspace
+        }
+    }
+
+    fn default_lang(&self) -> &'static str {
+        match self {
+            Self::Workspace | Self::NpmJs => "js",
+            Self::PypiPy => "py",
+        }
+    }
+
+    fn validate_lang(&self, lang: &str) -> Result<(), String> {
+        match (self, lang) {
+            (Self::NpmJs, "py") => Err(
+                "The npm package supports only JavaScript/TypeScript. For --lang py, install \
+                 dynwinrt-codegen from PyPI: pip install dynwinrt-codegen"
+                    .into(),
+            ),
+            (Self::PypiPy, "js") => Err(
+                "The PyPI package supports only Python. For --lang js, install the npm package: \
+                 npm install -D @microsoft/dynwinrt-codegen"
+                    .into(),
+            ),
+            (_, "js" | "py") => Ok(()),
+            _ => Err(format!("Invalid --spec lang `{lang}`; expected js or py")),
+        }
+    }
+
+    fn resolve_lang(&self, lang: Option<String>) -> Result<String, String> {
+        let lang = lang.unwrap_or_else(|| self.default_lang().into());
+        self.validate_lang(&lang)?;
+        Ok(lang)
+    }
+
+    fn lang_help(&self) -> String {
+        let languages = match self {
+            Self::Workspace => "js or py",
+            Self::NpmJs => "JavaScript/TypeScript only",
+            Self::PypiPy => "Python only",
+        };
+        format!(
+            "Target language ({languages}) [default: {}]",
+            self.default_lang()
+        )
+    }
+}
+
+#[cfg(feature = "package-py")]
+fn cli_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(not(feature = "package-py"))]
+fn cli_version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::var("DYNWINRT_CODEGEN_NPM_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+    });
+    &VERSION
+}
+
 #[derive(Parser)]
-#[command(name = "dynwinrt-codegen")]
+#[command(name = "dynwinrt-codegen", version = cli_version())]
 #[command(about = "Generate typed language bindings from Windows metadata (.winmd) files")]
 #[command(
     long_about = "dynwinrt-codegen reads .winmd metadata and generates typed bindings\n\
     for dynamic Windows API invocation. JavaScript and TypeScript output uses\n\
-    @microsoft/dynwinrt; Python output uses dynwinrt. Supported Classic COM APIs\n\
-    from Windows.Win32 metadata are available for JavaScript and TypeScript.\n\
-    An initial contract-audited flat Win32 slice emits isolated JavaScript bindings.\n\n\
+    @microsoft/dynwinrt; Python output uses dynwinrt. Both targets support\n\
+    Classic COM interfaces and flat Win32 exports from Windows.Win32.winmd.\n\n\
     It auto-detects Windows SDK metadata and discovers sibling .winmd files\n\
     in the same directory, so you typically only need to point at one file."
 )]
@@ -68,6 +144,8 @@ use dynwinrt_codegen::xml_doc::DocTable;
     dynwinrt-codegen generate --winmd path\\to\\Microsoft.Windows.AI.Imaging.winmd --namespace Microsoft.Windows.AI.Imaging\n\n\
     # Generate multiple namespaces in one invocation\n\
     dynwinrt-codegen generate --namespace Windows.Foundation --namespace Windows.Storage --output ./generated\n\n\
+    # Select classes across namespaces\n\
+    dynwinrt-codegen generate --target Windows.Foundation:Uri --target Windows.Storage.Streams:Buffer -o ./generated\n\n\
     # Generate a batch from a JSON specification file\n\
     dynwinrt-codegen generate --spec ./targets.json --output ./generated\n\n\
     # Generate a single class\n\
@@ -155,6 +233,13 @@ impl CliRuntimeClassesMode {
     }
 }
 
+#[derive(clap::Args)]
+struct LanguageArgs {
+    // A clap default here would override the language in --spec.
+    #[arg(long, value_parser = ["js", "py"], hide_possible_values = true, help = PackageTarget::current().lang_help())]
+    lang: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Read or install the bundled dynwinrt agent skill.
@@ -171,9 +256,14 @@ enum Commands {
     /// Find metadata names by case-insensitive substring.
     Search {
         query: String,
-        /// Semicolon-separated metadata files (default: Windows SDK).
-        #[arg(long, value_name = "PATH")]
-        winmd: Option<String>,
+        /// Metadata files; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
+        /// Load .winmd files directly inside this directory.
+        #[arg(long, value_name = "DIR")]
+        folder: Option<String>,
+        #[command(flatten)]
+        language: LanguageArgs,
         #[arg(long, default_value = "all", value_parser = ["all", "winrt", "com", "win32"])]
         kind: String,
         #[arg(long, value_name = "PREFIX")]
@@ -187,52 +277,60 @@ enum Commands {
     /// Show a fully qualified metadata name, its signatures and projection status.
     Inspect {
         full_name: String,
-        /// Semicolon-separated metadata files (default: Windows SDK).
-        #[arg(long, value_name = "PATH")]
-        winmd: Option<String>,
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        /// Metadata files; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
+        /// Load .winmd files directly inside this directory.
+        #[arg(long, value_name = "DIR")]
+        folder: Option<String>,
+        #[command(flatten)]
+        language: LanguageArgs,
         #[arg(long)]
         json: bool,
     },
 
     /// Measure complete safe Classic COM interface generation.
+    #[command(hide = true)]
     ComCensus {
-        /// Path(s) to Windows.Win32.winmd metadata, separated by ';'.
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        /// Windows.Win32.winmd metadata; repeat or separate paths with ';'.
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
-        /// Target language (`js` or `py`). Defaults to `js`.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
 
         /// Emit one machine-readable JSON object.
         #[arg(long)]
         json: bool,
     },
 
-    /// Measure complete flat Win32 generation from native metadata and contracts.
+    /// Measure flat Win32 coverage and verify JavaScript/Python projection parity.
+    #[command(hide = true)]
     Win32Census {
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
         #[arg(long)]
         json: bool,
+
+        /// Include each omitted export's identity, first reason code and diagnostic.
+        #[arg(long, requires = "json")]
+        include_omissions: bool,
     },
 
     /// Generate exact per-target Classic COM raw/type capability reports.
+    #[command(hide = true)]
     ComCapabilityCensus {
-        /// Path to Microsoft Windows.Win32.winmd 71.0.14-preview.
-        #[arg(long, value_name = "PATH")]
-        winmd: String,
+        /// Paths must all identify the same pinned Windows.Win32.winmd.
+        #[arg(long, value_name = "PATH", required = true, num_args = 1, action = clap::ArgAction::Append)]
+        winmd: Vec<String>,
 
         /// Directory receiving deterministic JSON, CSV, and Markdown reports.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, alias = "output", value_name = "DIR")]
         output_dir: String,
 
-        /// Target language (`js` or `py`). Defaults to `js`.
-        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
-        lang: String,
+        #[command(flatten)]
+        language: LanguageArgs,
 
         /// Also emit large JSON duplicates of interface/type/shape CSV datasets.
         #[arg(long)]
@@ -241,10 +339,11 @@ enum Commands {
 
     /// Generate bindings from .winmd files
     #[command(
+        group(clap::ArgGroup::new("bootstrap_paths").args(["spec", "winappsdk_bootstrap_path"]).multiple(true)),
+        group(clap::ArgGroup::new("bootstrap_version").args(["spec", "winappsdk_version"]).multiple(true)),
         long_about = "Parse .winmd metadata and generate typed binding files.\n\n\
-        By default (`--lang js`) the tool emits CommonJS JavaScript (`.js`), ESM\n\
-        facades (`.mjs`), and matching ambient TypeScript declarations (`.d.ts`) —\n\
-        no TypeScript compiler or SWC step is involved.\n\n\
+        JavaScript output includes TypeScript declarations. Python output\n\
+        includes type stubs and a py.typed marker by default.\n\n\
         The tool automatically:\n\
         - Detects Windows.winmd from the Windows SDK install path\n\
         - Discovers sibling .winmd files in the same directory as --winmd\n\
@@ -252,110 +351,132 @@ enum Commands {
         - Filters out Windows.* system namespaces when --namespace is omitted"
     )]
     Generate {
-        /// Path(s) to .winmd metadata files, separated by ';'.
+        /// Metadata files; repeat or separate paths with ';'.
         /// Sibling .winmd files in the same directory are auto-discovered.
         /// If omitted, auto-detects Windows.winmd from Windows SDK.
-        #[arg(long, value_name = "PATH")]
-        winmd: Option<String>,
+        #[arg(long, value_name = "PATH", num_args = 1, action = clap::ArgAction::Append, help_heading = "Metadata inputs")]
+        winmd: Vec<String>,
 
         /// File containing newline-separated .winmd paths to emit (one path per line).
         /// Equivalent to --winmd but read from a file, avoiding command-line length
         /// limits when many winmds are involved. Blank lines and '#' comments are ignored.
-        #[arg(long = "winmd-list", value_name = "FILE")]
+        #[arg(
+            long = "winmd-list",
+            value_name = "FILE",
+            help_heading = "Metadata inputs"
+        )]
         winmd_list: Option<String>,
 
         /// Directory containing .winmd files.
         /// All .winmd files in this directory will be loaded.
         /// When --namespace is omitted, generates all non-Windows namespaces.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Metadata inputs")]
         folder: Option<String>,
 
         /// Generate one or more namespaces (e.g. "Microsoft.Windows.AI.Imaging").
         /// Repeat `--namespace` (or pass a comma-separated list) to generate multiple
         /// namespaces in a single batch invocation. If omitted (along with `--class-name`
         /// `--target` and `--spec`), generates all non-Windows namespaces found in the winmd files.
-        #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append)]
+        #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append, help_heading = "Target selection")]
         namespace: Vec<String>,
 
         /// Generate specific classes, public interfaces, or non-generic WinRT delegates,
         /// comma-separated.
         /// Names may be qualified, or unqualified when a single --namespace is supplied.
         /// E.g. --class-name Uri or --class-name Windows.Foundation.Uri
-        #[arg(long, name = "class", value_name = "NAME")]
+        #[arg(
+            long,
+            name = "class",
+            value_name = "NAME",
+            help_heading = "Target selection"
+        )]
         class_name: Option<String>,
 
         /// Path to a JSON batch specification file selecting multiple namespaces and/or
         /// fully qualified classes in one invocation.
         /// Version 1 also accepts winmds, refs and generation defaults. Explicit flags override defaults.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"], help_heading = "Target selection")]
         spec: Option<String>,
 
         /// Repeat to mix entire namespaces with Namespace:Class1,Class2 selections.
-        #[arg(long, value_name = "SPEC", conflicts_with_all = ["spec", "namespace", "class"])]
+        #[arg(long, value_name = "SPEC", conflicts_with_all = ["spec", "namespace", "class"], help_heading = "Target selection")]
         target: Vec<String>,
 
         /// Additional .winmd files for type resolution only (no code generated).
-        /// Paths separated by ';'. Sibling .winmd files are NOT auto-discovered.
-        #[arg(long = "ref", value_name = "PATH")]
-        ref_winmd: Option<String>,
+        /// Repeat or separate paths with ';'. Sibling .winmd files are NOT auto-discovered.
+        #[arg(long = "ref", value_name = "PATH", num_args = 1, action = clap::ArgAction::Append, help_heading = "Metadata inputs")]
+        ref_winmd: Vec<String>,
 
         /// File containing newline-separated .winmd paths for type resolution only
         /// (no code generated). Equivalent to --ref but read from a file. Merged with
         /// --ref when both are given. Blank lines and '#' comments are ignored.
-        #[arg(long = "ref-list", value_name = "FILE")]
+        #[arg(
+            long = "ref-list",
+            value_name = "FILE",
+            help_heading = "Metadata inputs"
+        )]
         ref_list: Option<String>,
 
-        /// Target language. `js` (default) emits .js + .d.ts (recommended for Node consumers).
-        /// `py` emits .py + .pyi and a py.typed marker.
-        #[arg(long, value_parser = ["js", "py"])]
-        lang: Option<String>,
+        #[command(flatten, next_help_heading = "Output and language")]
+        language: LanguageArgs,
 
         /// Dedicated codegen-owned output directory (default: ./generated).
         /// For Python, this is the installable project root; package sources are in src/<import_name>.
         /// Existing contents may be replaced or removed; do not store handwritten files here.
-        #[arg(long, value_name = "DIR")]
+        #[arg(
+            short = 'o',
+            long,
+            value_name = "DIR",
+            help_heading = "Output and language"
+        )]
         output: Option<String>,
 
-        /// Custom import name for the dynwinrt runtime package in generated JS/TS files.
+        /// Custom runtime package import name for generated JS/TS files (--lang js).
         /// Defaults to "@microsoft/dynwinrt".
         /// Bootstrap bundling requires an npm package name, not a file path or package subpath.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help_heading = "Output and language")]
         import_name: Option<String>,
 
         /// Validate metadata and resolve dependencies without writing files
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         dry_run: bool,
 
         /// Print one JSON generation receipt to stdout; send progress to stderr.
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         json: bool,
 
         /// Include the generated file list in --json or --manifest.
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         json_verbose: bool,
 
         /// Atomically write the JSON receipt outside the managed output directory.
-        #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "dry_run",
+            help_heading = "Bundling and automation"
+        )]
         manifest: Option<PathBuf>,
 
         /// Emit Python type stubs (the default for --lang py; retained for compatibility).
-        #[arg(long, conflicts_with = "no_pyi")]
+        #[arg(long, conflicts_with = "no_pyi", hide = true)]
         pyi: bool,
 
         /// Skip .pyi type stubs and the py.typed marker (requires --lang py).
-        #[arg(long, conflicts_with = "pyi")]
+        #[arg(long, conflicts_with = "pyi", help_heading = "Output and language")]
         no_pyi: bool,
 
         /// Emit a ready-to-install PEP 427 .whl archive under <output>/dist/ (requires --lang py).
-        #[arg(long)]
+        #[arg(long, help_heading = "Bundling and automation")]
         emit_wheel: bool,
 
         /// Stable Windows App SDK product MAJOR.MINOR for an explicit initializer configuration.
         /// For example, 2.5, not a full NuGet servicing version.
         #[arg(
             long,
+            help_heading = "Bundling and automation",
             value_name = "MAJOR.MINOR",
-            requires = "winappsdk_bootstrap_path"
+            requires = "bootstrap_paths"
         )]
         winappsdk_version: Option<String>,
 
@@ -363,29 +484,40 @@ enum Commands {
         /// Directories match Microsoft.WindowsAppRuntime.Bootstrap.dll; architecture comes from PE.
         #[arg(
             long,
+            help_heading = "Bundling and automation",
             value_name = "PATH",
             num_args = 1,
-            requires = "winappsdk_version"
+            requires = "bootstrap_version"
         )]
         winappsdk_bootstrap_path: Vec<String>,
 
         /// Third-party WinRT component DLL file or directory to bundle in generated
         /// JavaScript or Python packages; repeat for multiple inputs. Architecture
         /// (x64/arm64) comes from each PE.
-        #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
+        #[arg(
+            long = "native-dll-path",
+            value_name = "PATH",
+            num_args = 1,
+            help_heading = "Bundling and automation"
+        )]
         native_dll_path: Vec<String>,
 
         /// [DEPRECATED] Disable `IInspectable::GetRuntimeClassName()` auto-projection on
         /// both WinRT `Object` returns (keeping raw `DynWinRtValue`/`DynWinRTValue`) and
         /// unsealed base-class returns (always wrapping as the declared base class)
         /// (requires --lang js or --lang py). Transitional escape hatch for legacy callers.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         raw_object_returns: bool,
 
         /// JavaScript module format for WinRT bindings (`cjs` default, or `esm` for pure
         /// tree-shakable native ES modules with `"type": "module"` and `"sideEffects": false`).
         /// Requires --lang js; defaults --runtime-classes to `on-demand` when set to `esm`.
-        #[arg(long = "module-format", value_enum, value_name = "FORMAT")]
+        #[arg(
+            long = "module-format",
+            value_enum,
+            value_name = "FORMAT",
+            help_heading = "Output and language"
+        )]
         module_format: Option<CliModuleFormat>,
 
         /// Runtime-class auto-projection registration strategy for JavaScript WinRT bindings
@@ -393,7 +525,12 @@ enum Commands {
         /// `on-demand` avoids static class references so bundlers can tree-shake unused classes,
         /// self-registering imported classes and exporting `registerRuntimeClasses`).
         /// Defaults to `eager` for `cjs` and `on-demand` for `esm`. Requires --lang js.
-        #[arg(long = "runtime-classes", value_enum, value_name = "MODE")]
+        #[arg(
+            long = "runtime-classes",
+            value_enum,
+            value_name = "MODE",
+            help_heading = "Output and language"
+        )]
         runtime_classes: Option<CliRuntimeClassesMode>,
     },
 }
@@ -491,6 +628,16 @@ struct GenerateBatchSpec {
     module_format: Option<CliModuleFormat>,
     runtime_classes: Option<CliRuntimeClassesMode>,
     import_name: Option<String>,
+    #[serde(default)]
+    no_pyi: Option<bool>,
+    #[serde(default)]
+    emit_wheel: Option<bool>,
+    #[serde(default)]
+    winappsdk_version: Option<String>,
+    #[serde(default)]
+    winappsdk_bootstrap_paths: Vec<String>,
+    #[serde(default)]
+    native_dll_paths: Vec<String>,
 }
 
 const GENERATE_BATCH_SPEC_VERSION: u32 = 1;
@@ -570,13 +717,21 @@ fn read_batch_spec_file(path: &str) -> Result<GenerateBatchSpec, String> {
         ));
     }
     let parent = Path::new(path).parent().unwrap_or(Path::new(""));
-    for input in spec.winmds.iter_mut().chain(&mut spec.refs) {
-        if input.trim().is_empty() || input.contains(';') {
-            return Err(format!(
-                "Invalid --spec metadata path `{input}` in '{path}'"
-            ));
+    for (label, inputs) in [
+        ("metadata", &mut spec.winmds),
+        ("metadata", &mut spec.refs),
+        (
+            "winappsdk_bootstrap_paths",
+            &mut spec.winappsdk_bootstrap_paths,
+        ),
+        ("native_dll_paths", &mut spec.native_dll_paths),
+    ] {
+        for input in inputs {
+            if input.trim().is_empty() || input.contains(';') {
+                return Err(format!("Invalid --spec {label} path `{input}` in '{path}'"));
+            }
+            *input = parent.join(&*input).to_string_lossy().into_owned();
         }
-        *input = parent.join(&*input).to_string_lossy().into_owned();
     }
     Ok(spec)
 }
@@ -714,70 +869,190 @@ fn parse_class_requests(
         .collect()
 }
 
-fn discovery_paths(winmd: Option<String>) -> Result<String, String> {
-    let paths = winmd
-        .or_else(find_windows_sdk_winmd)
-        .ok_or("Could not auto-detect Windows.winmd; provide --winmd")?;
-    validate_winmd_paths(
-        &paths.split(';').map(String::from).collect::<Vec<_>>(),
-        "winmd",
-    )?;
+fn split_paths(values: &[String]) -> impl Iterator<Item = String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(';'))
+        .filter(|path| !path.is_empty())
+        .map(String::from)
+}
+
+fn folder_winmds(dir: &str) -> Result<Vec<String>, String> {
+    if !Path::new(dir).is_dir() {
+        return Err(format!("--folder path is not a directory: {dir}"));
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("Failed to read --folder '{dir}': {error}"))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("Failed to read --folder entry: {error}"))?
+            .path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("winmd"))
+        {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    paths.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    if paths.is_empty() {
+        return Err(format!("No .winmd files found in folder: {dir}"));
+    }
     Ok(paths)
 }
 
+fn required_winmd_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("--winmd requires at least one metadata path".into());
+    }
+    if let Some(path) = paths.iter().find(|p| p.contains(';')) {
+        return Err(format!("A metadata file path cannot contain ';': {path}"));
+    }
+    validate_winmd_paths(&paths, "winmd")?;
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for path in paths {
+        let canonical = fs::canonicalize(&path)
+            .map_err(|error| format!("Failed to canonicalize winmd path '{path}': {error}"))?;
+        if seen.insert(canonical) {
+            unique.push(path);
+        }
+    }
+    Ok(unique)
+}
+
+fn discovery_paths(winmd: &[String], folder: Option<&str>, kind: &str) -> Result<String, String> {
+    let mut paths = Vec::new();
+    if !winmd.is_empty() || folder.is_some() {
+        if let Some(dir) = folder {
+            paths = folder_winmds(dir)?;
+        }
+        paths.extend(split_paths(winmd));
+    } else {
+        if matches!(kind, "all" | "winrt") {
+            paths.extend(find_windows_sdk_winmd());
+        }
+        if kind != "winrt"
+            && let Some(path) = std::env::var_os("DYNWINRT_WIN32_WINMD").filter(|p| !p.is_empty())
+        {
+            paths.push(
+                path.into_string()
+                    .map_err(|_| "Invalid DYNWINRT_WIN32_WINMD path")?,
+            );
+        }
+        if paths.is_empty() {
+            return Err(match kind {
+                "winrt" => "Could not auto-detect Windows.winmd; provide --winmd or --folder",
+                _ => "No metadata found; provide --winmd or --folder, or set DYNWINRT_WIN32_WINMD to Windows.Win32.winmd",
+            }.into());
+        }
+    }
+    Ok(required_winmd_paths(paths)?.join(";"))
+}
+
+fn census_paths(winmd: &[String]) -> Result<Vec<String>, String> {
+    required_winmd_paths(split_paths(winmd).collect())
+}
+
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let package_target = PackageTarget::current();
+    // Build first so clap's implicit `help` command can stay callable but unlisted.
+    let mut command = Cli::command();
+    command.build();
+    let mut matches = command
+        .mut_subcommand("help", |cmd| cmd.hide(true))
+        .get_matches();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit());
 
     match cli.command {
         Commands::Skill(command) => command.run()?,
         Commands::Capabilities { json } => {
-            print_capabilities(json);
+            print_capabilities(package_target, json);
         }
         Commands::Search {
             query,
             winmd,
+            folder,
+            language,
             kind,
             namespace,
             limit,
             json,
         } => {
-            return dynwinrt_codegen::discovery::search(
-                &discovery_paths(winmd)?,
+            let lang = package_target.resolve_lang(language.lang)?;
+            return dynwinrt_codegen::discovery::search_with_lang(
+                &discovery_paths(&winmd, folder.as_deref(), &kind)?,
                 &query,
                 &kind,
                 namespace.as_deref(),
                 limit,
+                &lang,
                 json,
             );
         }
         Commands::Inspect {
             full_name,
             winmd,
-            lang,
+            folder,
+            language,
             json,
         } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             return dynwinrt_codegen::discovery::inspect(
-                &discovery_paths(winmd)?,
+                &discovery_paths(&winmd, folder.as_deref(), "all")?,
                 &full_name,
                 &lang,
                 json,
             );
         }
-        Commands::ComCensus { winmd, lang, json } => {
-            run_com_census(&winmd, &lang, json)?;
+        Commands::ComCensus {
+            winmd,
+            language,
+            json,
+        } => {
+            let lang = package_target.resolve_lang(language.lang)?;
+            // Match ComMetadataSession's list syntax before validating paths.
+            let paths = split_paths(&winmd)
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .collect();
+            run_com_census(&required_winmd_paths(paths)?.join(";"), &lang, json)?;
         }
-        Commands::Win32Census { winmd, json } => {
-            win32_census::run(&winmd, json)?;
+        Commands::Win32Census {
+            winmd,
+            json,
+            include_omissions,
+        } => {
+            win32_census::run(&census_paths(&winmd)?.join(";"), json, include_omissions)?;
         }
         Commands::ComCapabilityCensus {
             winmd,
             output_dir,
-            lang,
+            language,
             large_json,
         } => {
+            let lang = package_target.resolve_lang(language.lang)?;
             let census_lang = com::capability::CensusLang::from_cli(&lang)?;
+            let paths = census_paths(&winmd)?;
+            // The report records one pinned metadata identity, never a mixed inventory.
+            for path in &paths[1..] {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+                if format!("{:X}", Sha256::digest(bytes))
+                    != com::capability::OFFICIAL_METADATA_SHA256
+                {
+                    return Err(format!(
+                        "com-capability-census requires the pinned Windows.Win32.winmd for every --winmd path: {path}"
+                    ));
+                }
+            }
             let report = com::capability::generate_capability_report_for_lang(
-                Path::new(&winmd),
+                Path::new(&paths[0]),
                 Path::new(&output_dir),
                 large_json,
                 census_lang,
@@ -799,7 +1074,7 @@ fn run() -> Result<(), String> {
             target,
             ref_winmd,
             ref_list,
-            lang,
+            language,
             output,
             import_name,
             dry_run,
@@ -816,6 +1091,16 @@ fn run() -> Result<(), String> {
             module_format,
             runtime_classes,
         } => {
+            let mut defaults = match &spec {
+                Some(path) => {
+                    if let Some(lang) = &language.lang {
+                        package_target.validate_lang(lang)?;
+                    }
+                    read_batch_spec_file(path)?
+                }
+                None => parse_targets(&target)?,
+            };
+            let lang = package_target.resolve_lang(language.lang.or(defaults.lang.take()))?;
             if json_verbose && !json && manifest.is_none() {
                 return Err("--json-verbose requires --json or --manifest".into());
             }
@@ -829,19 +1114,11 @@ fn run() -> Result<(), String> {
             // A JSON preview renders into a disposable overlay, so file counts
             // include all packaging, indexes, and optional artifacts.
             let dry_run = dry_run && !preview;
-            let defaults = match &spec {
-                Some(path) => read_batch_spec_file(path)?,
-                None => parse_targets(&target)?,
-            };
             let batch_selection = if spec.is_some() || !target.is_empty() {
                 spec_selection(&defaults, spec.as_deref().unwrap_or("--target"))?
             } else {
                 resolve_batch_selection(&namespace, class_name.as_deref())?
             };
-            let lang = lang.or(defaults.lang).unwrap_or_else(|| "js".into());
-            if !matches!(lang.as_str(), "js" | "py") {
-                return Err(format!("Invalid --spec lang `{lang}`; expected js or py"));
-            }
             let output = output
                 .or(defaults.output)
                 .unwrap_or_else(|| "./generated".into());
@@ -850,6 +1127,19 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| "@microsoft/dynwinrt".into());
             let module_format = module_format.or(defaults.module_format);
             let runtime_classes = runtime_classes.or(defaults.runtime_classes);
+            let no_pyi = no_pyi || (!pyi && defaults.no_pyi.unwrap_or(false));
+            let emit_wheel = emit_wheel || defaults.emit_wheel.unwrap_or(false);
+            let winappsdk_version = winappsdk_version.or(defaults.winappsdk_version);
+            let winappsdk_bootstrap_path = if winappsdk_bootstrap_path.is_empty() {
+                defaults.winappsdk_bootstrap_paths
+            } else {
+                winappsdk_bootstrap_path
+            };
+            let native_dll_path = if native_dll_path.is_empty() {
+                defaults.native_dll_paths
+            } else {
+                native_dll_path
+            };
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
             }
@@ -897,44 +1187,12 @@ fn run() -> Result<(), String> {
             let mut winmd_parts = defaults.winmds;
 
             if let Some(ref dir) = folder {
-                let dir_path = Path::new(dir);
-                if !dir_path.is_dir() {
-                    return Err(format!("--folder path is not a directory: {}", dir));
-                }
-                let entries = fs::read_dir(dir_path)
-                    .map_err(|error| format!("Failed to read --folder '{}': {error}", dir))?;
-                let mut folder_paths = entries
-                    .map(|entry| {
-                        entry
-                            .map(|entry| entry.path())
-                            .map_err(|error| format!("Failed to read --folder entry: {error}"))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-                    .into_iter()
-                    .filter(|path| {
-                        path.extension()
-                            .map_or(false, |ext| ext.eq_ignore_ascii_case("winmd"))
-                    })
-                    .collect::<Vec<_>>();
-                folder_paths.sort_by(|left, right| {
-                    let left = left.to_string_lossy();
-                    let right = right.to_string_lossy();
-                    left.to_ascii_lowercase()
-                        .cmp(&right.to_ascii_lowercase())
-                        .then_with(|| left.cmp(&right))
-                });
-                if folder_paths.is_empty() {
-                    return Err(format!("No .winmd files found in folder: {}", dir));
-                }
-                for path in folder_paths {
-                    eprintln!("Loading winmd from folder: {}", path.display());
-                    winmd_parts.push(path.to_string_lossy().to_string());
+                for path in folder_winmds(dir)? {
+                    eprintln!("Loading winmd from folder: {path}");
+                    winmd_parts.push(path);
                 }
             }
-
-            if let Some(ref w) = winmd {
-                winmd_parts.extend(w.split(';').filter(|s| !s.is_empty()).map(String::from));
-            }
+            winmd_parts.extend(split_paths(&winmd));
 
             if let Some(ref lf) = winmd_list {
                 winmd_parts.extend(read_path_list_file(lf)?);
@@ -942,9 +1200,7 @@ fn run() -> Result<(), String> {
 
             // Collect ref winmd paths from --ref and --ref-list.
             let mut ref_paths = defaults.refs;
-            if let Some(ref r) = ref_winmd {
-                ref_paths.extend(r.split(';').filter(|s| !s.is_empty()).map(String::from));
-            }
+            ref_paths.extend(split_paths(&ref_winmd));
             if let Some(ref lf) = ref_list {
                 ref_paths.extend(read_path_list_file(lf)?);
             }
@@ -969,7 +1225,7 @@ fn run() -> Result<(), String> {
                     winmd_parts.push(sdk_winmd);
                 } else if winmd_parts.is_empty()
                     && folder.is_none()
-                    && winmd.is_none()
+                    && winmd.is_empty()
                     && winmd_list.is_none()
                 {
                     return Err(
@@ -9607,7 +9863,7 @@ fn normalize_python_package_name(name: &str) -> String {
     normalized
 }
 
-fn print_capabilities(json: bool) {
+fn print_capabilities(target: PackageTarget, json: bool) {
     let capabilities = [
         "generate",
         "lang.js",
@@ -9634,13 +9890,20 @@ fn print_capabilities(json: bool) {
         "capabilities.json",
         "generate.json",
         "skill",
-    ];
+    ]
+    .into_iter()
+    .filter(|&name| match target {
+        PackageTarget::Workspace => true,
+        PackageTarget::NpmJs => name != "lang.py" && !name.starts_with("python."),
+        PackageTarget::PypiPy => name != "lang.js" && !name.starts_with("javascript."),
+    })
+    .collect::<Vec<_>>();
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "schemaVersion": 1,
-                "codegenVersion": env!("CARGO_PKG_VERSION"),
+                "codegenVersion": cli_version(),
                 "capabilities": capabilities,
                 "runtimeAbi": {
                     "jsWinrtSupportVersion": javascript::lifetime::WINRT_SUPPORT_VERSION,
@@ -9723,6 +9986,92 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn language_help_reports_the_package_default_without_overriding_spec() {
+        let default = if cfg!(feature = "package-py") {
+            "py"
+        } else {
+            "js"
+        };
+        for command in [
+            "generate",
+            "search",
+            "inspect",
+            "com-census",
+            "com-capability-census",
+        ] {
+            let help = Cli::try_parse_from(["dynwinrt-codegen", command, "--help"])
+                .err()
+                .unwrap();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            assert!(
+                help.to_string().contains(&format!("[default: {default}]")),
+                "{command}"
+            );
+        }
+        let cli = Cli::try_parse_from(["dynwinrt-codegen", "generate", "--spec", "targets.json"])
+            .unwrap();
+        let Commands::Generate { language, .. } = cli.command else {
+            unreachable!()
+        };
+        assert!(language.lang.is_none());
+    }
+
+    #[test]
+    fn metadata_flags_mix_repeated_and_semicolon_separated_values() {
+        for mut args in [
+            vec!["generate", "--ref", "x;;y;", "--ref", "z"],
+            vec!["search", "Uri"],
+            vec!["inspect", "Windows.Foundation.Uri"],
+            vec!["com-census"],
+            vec!["win32-census"],
+            vec!["com-capability-census", "--output-dir", "reports"],
+        ] {
+            args.insert(0, "dynwinrt-codegen");
+            if args[1].ends_with("-census") {
+                assert_eq!(
+                    Cli::try_parse_from(&args).err().unwrap().kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument
+                );
+            }
+            args.extend(["--winmd", "a;b;;", "--winmd", ";c"]);
+            let winmd = match Cli::try_parse_from(args).unwrap().command {
+                Commands::Generate {
+                    winmd, ref_winmd, ..
+                } => {
+                    assert_eq!(split_paths(&ref_winmd).collect::<Vec<_>>(), ["x", "y", "z"]);
+                    winmd
+                }
+                Commands::Search { winmd, .. }
+                | Commands::Inspect { winmd, .. }
+                | Commands::ComCensus { winmd, .. }
+                | Commands::Win32Census { winmd, .. }
+                | Commands::ComCapabilityCensus { winmd, .. } => winmd,
+                _ => unreachable!(),
+            };
+            assert_eq!(split_paths(&winmd).collect::<Vec<_>>(), ["a", "b", "c"]);
+        }
+    }
+
+    #[test]
+    fn capability_census_accepts_both_output_spellings() {
+        for flag in ["--output-dir", "--output"] {
+            let cli = Cli::try_parse_from([
+                "dynwinrt-codegen",
+                "com-capability-census",
+                "--winmd",
+                "Windows.Win32.winmd",
+                flag,
+                "reports",
+            ])
+            .unwrap();
+            let Commands::ComCapabilityCensus { output_dir, .. } = cli.command else {
+                panic!("expected capability census")
+            };
+            assert_eq!(output_dir, "reports");
+        }
+    }
 
     #[test]
     fn targets_use_batch_deduplication_and_reject_empty_segments() {

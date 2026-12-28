@@ -54,6 +54,21 @@ fn projected_handles_release_before_apartment_teardown() {
     fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
     link_runtime(&runtime, &root.join("node_modules/@microsoft/dynwinrt"));
     link_runtime(&runtime, &root.join("node_modules/custom-runtime"));
+    if let Some(winmd) = support::resolve_win32_winmd() {
+        let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--class-name",
+                "Windows.Win32.System.Com.Apis",
+                "--winmd",
+            ])
+            .arg(winmd)
+            .arg("--output")
+            .arg(root.join("factories"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "COM factories: {output:?}");
+    }
     fs::write(
         root.join("owners.cjs"),
         include_str!("apartment_owners.cjs"),
@@ -119,6 +134,13 @@ fn projected_handles_release_before_apartment_teardown() {
                         "array-getters",
                         "guards",
                         "mixed",
+                        "com-cache",
+                        "com-values",
+                        "com-manual",
+                        "com-owners",
+                        "com-async",
+                        "com-mixed",
+                        "com-guards",
                         "gc",
                     ] {
                         for host in ["main", "worker"] {
@@ -192,7 +214,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     .unwrap();
     let roots = concat!(
         "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
-        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
+        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,Windows.Devices.Geolocation.Geopoint,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
         "Windows.Networking.XboxLive.XboxLiveDeviceAddress,Tests.Callbacks.IRead,",

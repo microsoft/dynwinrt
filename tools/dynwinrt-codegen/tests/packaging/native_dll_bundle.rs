@@ -421,6 +421,96 @@ fn native_dll_path_validates_inputs_and_rejects_conflicts() {
 }
 
 #[test]
+fn spec_packaging_resolves_relative_paths_and_allows_individual_cli_overrides() {
+    let fixture = Fixture::new();
+    let spec = fixture.root.join("targets.json");
+    let mut defaults = serde_json::json!({
+        "version": 1, "lang": "py", "namespaces": ["Contoso.ComponentTest"],
+        "winmds": ["ComponentTest.winmd"], "no_pyi": true, "emit_wheel": true,
+        "winappsdk_version": "2.5", "winappsdk_bootstrap_paths": ["bootstrap/x64"],
+        "native_dll_paths": ["dlls/x64"]
+    });
+    let generate = |defaults: &serde_json::Value, name: &str, args: &[&str]| {
+        fs::write(&spec, defaults.to_string()).unwrap();
+        let output = fixture.root.join(name);
+        succeeded(
+            Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+                .args(["generate", "--spec"])
+                .arg(&spec)
+                .arg("--output")
+                .arg(&output)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        assert!(fs::read_dir(output.join("dist")).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "whl")
+        }));
+        common::python_fixture_package(&output)
+    };
+    let pkg = generate(&defaults, "from_spec", &[]);
+    assert!(!pkg.join("py.typed").exists());
+    assert!(
+        !files(&pkg)
+            .keys()
+            .any(|p| p.extension().is_some_and(|ext| ext == "pyi"))
+    );
+    assert!(
+        pkg.join("_native/winappsdk/x64")
+            .join(BOOTSTRAP_DLL)
+            .is_file()
+    );
+    assert!(
+        pkg.join("_native/components/x64/Contoso.ComponentTest.dll")
+            .is_file()
+    );
+
+    defaults["emit_wheel"] = false.into();
+    let pkg = generate(
+        &defaults,
+        "version_override",
+        &["--pyi", "--emit-wheel", "--winappsdk-version", "2.6"],
+    );
+    assert!(pkg.join("py.typed").is_file() && pkg.join("__init__.pyi").is_file());
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(pkg.join("_winappsdk.json")).unwrap()).unwrap();
+    assert_eq!(config["minor"], 6);
+
+    defaults["no_pyi"] = false.into();
+    defaults["winappsdk_bootstrap_paths"] = serde_json::json!(["missing-bootstrap"]);
+    defaults["native_dll_paths"] = serde_json::json!(["missing-dll"]);
+    let pkg = generate(
+        &defaults,
+        "path_overrides",
+        &[
+            "--no-pyi",
+            "--emit-wheel",
+            "--winappsdk-bootstrap-path",
+            fixture.bootstrap_dll("arm64").to_str().unwrap(),
+            "--native-dll-path",
+            fixture
+                .dll("arm64", "Contoso.ComponentTest.dll")
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    assert!(!pkg.join("py.typed").exists());
+    assert!(
+        pkg.join("_native/winappsdk/arm64")
+            .join(BOOTSTRAP_DLL)
+            .is_file()
+    );
+    assert!(
+        pkg.join("_native/components/arm64/Contoso.ComponentTest.dll")
+            .is_file()
+    );
+}
+
+#[test]
 fn native_dll_bundle_combines_with_winappsdk_and_intersects_architectures() {
     let fixture = Fixture::new();
 

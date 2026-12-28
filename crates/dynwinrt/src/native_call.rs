@@ -414,7 +414,12 @@ impl ParameterType {
                 | Self::NativeStructPointer { .. }
                 | Self::NativeUnion(_)
                 | Self::StgMedium
-        ) || matches!(
+        ) || self.is_in_out_scalar()
+            || self.is_struct()
+    }
+
+    pub(crate) fn is_in_out_scalar(&self) -> bool {
+        matches!(
             self,
             Self::WinRT(typ)
                 if matches!(
@@ -433,7 +438,7 @@ impl ParameterType {
                         | TypeKind::F64
                         | TypeKind::HResult
                         | TypeKind::Enum(_)
-                        | TypeKind::Struct(_)
+                        | TypeKind::Guid
                 )
         )
     }
@@ -635,7 +640,9 @@ pub enum ParamKind {
     /// Optional output pointer. The logical input is a Boolean request flag;
     /// the native ABI receives either stable output storage or null.
     OptionalOut,
-    InOut,
+    InOut {
+        nullable: bool,
+    },
     /// FillArray: caller allocates buffer, callee fills it.
     /// ABI expands to 2 params: (u32 capacity, T* items).
     OutFillArray,
@@ -660,19 +667,26 @@ impl Parameter {
     pub fn is_input(&self) -> bool {
         matches!(
             self.kind,
-            ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut
+            ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut { .. }
         )
     }
 
     pub fn is_out(&self) -> bool {
         matches!(
             self.kind,
-            ParamKind::Out | ParamKind::OptionalOut | ParamKind::InOut | ParamKind::OutFillArray
+            ParamKind::Out
+                | ParamKind::OptionalOut
+                | ParamKind::InOut { .. }
+                | ParamKind::OutFillArray
         )
     }
 
     pub fn is_in_out(&self) -> bool {
-        self.kind == ParamKind::InOut
+        matches!(self.kind, ParamKind::InOut { .. })
+    }
+
+    pub(crate) fn is_nullable_in_out(&self) -> bool {
+        matches!(self.kind, ParamKind::InOut { nullable: true })
     }
 
     pub fn is_optional_out(&self) -> bool {
@@ -705,6 +719,9 @@ pub(crate) struct AbiMethodSignature {
 pub(crate) enum MethodReturn {
     HResult,
     SemanticHResult,
+    OutputsOnSuccess {
+        empty_status: i32,
+    },
     PreservedHResult,
     CapturedHResult(CapturedHResultPlan),
     Void,
@@ -719,6 +736,7 @@ impl MethodReturn {
         match self {
             Self::HResult
             | Self::SemanticHResult
+            | Self::OutputsOnSuccess { .. }
             | Self::PreservedHResult
             | Self::CapturedHResult(_) => libffi::middle::Type::i32(),
             Self::Void => libffi::middle::Type::void(),
@@ -810,13 +828,14 @@ impl AbiMethodSignature {
     #[cfg(test)]
     pub(crate) fn add_in_out_type(self, typ: ParameterType) -> Self {
         let cleanup = typ.default_output_cleanup();
-        self.add_in_out_type_with_cleanup(typ, cleanup)
+        self.add_in_out_type_with_cleanup(typ, cleanup, false)
     }
 
     pub(crate) fn add_in_out_type_with_cleanup(
         mut self,
         typ: ParameterType,
         output_cleanup: OutputCleanup,
+        nullable: bool,
     ) -> Self {
         assert!(
             typ.supports_in_out(),
@@ -826,7 +845,7 @@ impl AbiMethodSignature {
         self.input_count += 1;
         let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
-            kind: ParamKind::InOut,
+            kind: ParamKind::InOut { nullable },
             fill_count_output: None,
             typ,
             expected_iid,
@@ -992,9 +1011,9 @@ impl AbiMethodSignature {
             {
                 DirectReturnSupport::ScalarValue
             }
-            MethodReturn::CapturedHResult(_) | MethodReturn::Value { .. } => {
-                DirectReturnSupport::LibffiOnly
-            }
+            MethodReturn::CapturedHResult(_)
+            | MethodReturn::OutputsOnSuccess { .. }
+            | MethodReturn::Value { .. } => DirectReturnSupport::LibffiOnly,
         };
 
         let out_is_last = self.out_count == 0
@@ -1235,7 +1254,9 @@ pub(crate) fn lower_completed_method(
             }
             ParamKind::Out => signature.add_out_type_with_cleanup(typ, cleanup),
             ParamKind::OptionalOut => signature.add_optional_out_type_with_cleanup(typ, cleanup),
-            ParamKind::InOut => signature.add_in_out_type_with_cleanup(typ, cleanup),
+            ParamKind::InOut { nullable } => {
+                signature.add_in_out_type_with_cleanup(typ, cleanup, nullable)
+            }
             ParamKind::OutFillArray => {
                 assert_eq!(cleanup, OutputCleanup::None);
                 signature.add_out_fill_type(typ)
@@ -2508,6 +2529,7 @@ impl Method {
             MethodReturn::Value { typ, .. } => Some(typ),
             MethodReturn::HResult
             | MethodReturn::SemanticHResult
+            | MethodReturn::OutputsOnSuccess { .. }
             | MethodReturn::PreservedHResult
             | MethodReturn::CapturedHResult(_)
             | MethodReturn::Void => None,
@@ -2779,6 +2801,7 @@ impl Method {
         let total_outputs = match &self.info.return_kind {
             MethodReturn::HResult | MethodReturn::Void => self.info.out_count,
             MethodReturn::SemanticHResult
+            | MethodReturn::OutputsOnSuccess { .. }
             | MethodReturn::PreservedHResult
             | MethodReturn::Value { .. } => self.info.out_count + 1,
             MethodReturn::CapturedHResult(_) => {
@@ -2829,6 +2852,9 @@ impl Method {
             }
             let input_index = parameter.input_index.expect("input parameter index");
             let value = args.get_value(input_index);
+            if parameter.is_nullable_in_out() && matches!(value, WinRTValue::Null) {
+                continue;
+            }
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
@@ -2985,7 +3011,9 @@ impl Method {
                     let raw = call::call_0in_value(self.info.index, obj, typ.abi_type());
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct0In1Out => {
                 let param = &self.info.parameters[0];
@@ -3013,7 +3041,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct1In0Out => match &self.info.return_kind {
@@ -3039,7 +3069,9 @@ impl Method {
                     );
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct1In1Out => {
                 let out_param = self.info.parameters.last().unwrap();
@@ -3078,7 +3110,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct2In0Out => match &self.info.return_kind {
@@ -3106,7 +3140,9 @@ impl Method {
                     );
                     self.finalize_direct_value_0out(typ, raw)
                 }
-                MethodReturn::CapturedHResult(_) => unreachable!(),
+                MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                    unreachable!()
+                }
             },
             CallStrategy::Direct2In1Out => {
                 let out_param = self.info.parameters.last().unwrap();
@@ -3148,7 +3184,9 @@ impl Method {
                         );
                         self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
-                    MethodReturn::CapturedHResult(_) => unreachable!(),
+                    MethodReturn::CapturedHResult(_) | MethodReturn::OutputsOnSuccess { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             CallStrategy::Direct3In0Out => match &self.info.return_kind {
@@ -3509,6 +3547,16 @@ impl Method {
                 continue;
             }
 
+            // ComCallPlan has already rejected null for required inputs. A null
+            // Automation pointer is distinct from a pointer to VT_NULL/VT_EMPTY.
+            if (parameter.typ.is_variant() || parameter.typ.is_prop_variant())
+                && matches!(
+                    args[input_index],
+                    crate::com::Value::WinRt(WinRTValue::Null)
+                )
+            {
+                continue;
+            }
             if parameter.typ.is_variant() {
                 let crate::com::Value::Variant(value) = &args[input_index] else {
                     return Err(invalid_argument("Argument type mismatch: expected VARIANT"));
@@ -3627,6 +3675,9 @@ impl Method {
                     "COM-local value passed to a scalar or pointer parameter",
                 ));
             };
+            if parameter.is_nullable_in_out() && matches!(value, WinRTValue::Null) {
+                continue;
+            }
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?

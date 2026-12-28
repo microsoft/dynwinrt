@@ -34,10 +34,12 @@ function capture(target, method, before) {
   return calls;
 }
 const factories = capture(Value, '_cachedActivationFactory');
+const factoryWrappersPerCall = typeof runtime.DynWinRtMethodHandle.prototype.bindFactory === 'function' ? 0 : 1;
 const boxes = capture(Value, 'boxReference');
 const arrays = capture(ArrayHandle, 'fromObjectValues');
 const arrayValues = capture(ArrayHandle.prototype, 'toValue');
 const structs = capture(Struct, 'create');
+const fieldStructs = capture(Struct, 'fromFields');
 const structValues = capture(Struct.prototype, 'toValue');
 let g, releaseProjected;
 
@@ -53,6 +55,7 @@ function checkTemps() {
     released(result);
   }
   for (const { result } of structs.splice(0)) assert.ok(result.isReleased());
+  for (const { result } of fieldStructs.splice(0)) assert.ok(result.isReleased());
   for (const { result } of structValues.splice(0)) released(result);
 }
 
@@ -584,16 +587,16 @@ const scenarios = {
     const map = new g.StringMap();
     map.insert('key', 'value');
     assert.equal(map.lookup('key'), 'value');
-    assert.ok(factories.length > 0);
+    assert.equal(factories.length, factoryWrappersPerCall);
     releaseProjected(map);
   },
   uri() {
     const uri = g.Uri.createUri('https://example.com/path');
     assert.equal(uri.host, 'example.com');
-    assert.equal(factories.length, 1);
+    assert.equal(factories.length, factoryWrappersPerCall);
     checkTemps();
     assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
-    assert.equal(factories.length, 1);
+    assert.equal(factories.length, factoryWrappersPerCall);
     releaseProjected(uri);
   },
   vector() {
@@ -699,8 +702,15 @@ const scenarios = {
       { latitude: 10, longitude: 20, altitude: 30 },
       { latitude: 11, longitude: 21, altitude: 40 },
     ];
+    const reads = capture(Value.prototype, 'toStructFields');
+    const point = g.Geopoint.create(positions[0]);
+    assert.deepEqual(point.position, positions[0]);
+    assert.equal(reads.length, 1);
+    assert.equal(structs.length + fieldStructs.length + structValues.length, 0);
+    releaseProjected(point);
+    checkTemps();
     const path = g.Geopath.create(positions);
-    assert.equal(structs.length, 2);
+    assert.equal(fieldStructs.length, 2);
     assert.equal(structValues.length, 2);
     checkTemps();
     const view = path.positions;

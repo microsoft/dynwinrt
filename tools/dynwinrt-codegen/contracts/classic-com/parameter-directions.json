@@ -203,6 +203,102 @@
           "version": "71.0.14-preview"
         }
       ]
+    },
+    {
+      "contract": {
+        "direction": "inout",
+        "parameterIndex": 0
+      },
+      "entryId": "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapframeencode.00000105a8f24877ba0afd2b6645fb94.setpixelformat.slot-6.param-0-ppixelformat.v1",
+      "evidence": [
+        {
+          "file": null,
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapframeencode-setpixelformat"
+        }
+      ],
+      "familyId": "com.parameter-direction.v1",
+      "kind": "parameter-direction",
+      "reason": "IWICBitmapFrameEncode::SetPixelFormat replaces the requested format with the closest supported format in the same GUID slot.",
+      "selector": {
+        "absoluteSlot": 6,
+        "declaringIid": "00000105-a8f2-4877-ba0a-fd2b6645fb94",
+        "interface": {
+          "iid": "00000105-a8f2-4877-ba0a-fd2b6645fb94",
+          "name": "IWICBitmapFrameEncode",
+          "namespace": "Windows.Win32.Graphics.Imaging"
+        },
+        "method": "SetPixelFormat",
+        "parameterCount": 1,
+        "parameters": [
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "inout",
+            "index": 0,
+            "name": "pPixelFormat",
+            "nativeType": "System.Guid",
+            "optional": false,
+            "pointerDepth": 1
+          }
+        ],
+        "sourceFingerprint": "5C7081E3B52847697BC9F664930F8F68FB9CB187AC3F33C20D7A0B59090B6A64"
+      },
+      "validatedMetadata": [
+        {
+          "package": "Microsoft.Windows.SDK.Win32Metadata",
+          "sha256": "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D",
+          "version": "71.0.14-preview"
+        }
+      ]
+    },
+    {
+      "contract": {
+        "direction": "inout",
+        "parameterIndex": 0
+      },
+      "entryId": "com.parameter-direction.entry.windows-win32-graphics-imaging.iwicbitmapsourcetransform.3b16811b6a434ec9b7133d5a0c13b940.getclosestpixelformat.slot-5.param-0-pguiddstformat.v1",
+      "evidence": [
+        {
+          "file": null,
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapsourcetransform-getclosestpixelformat"
+        }
+      ],
+      "familyId": "com.parameter-direction.v1",
+      "kind": "parameter-direction",
+      "reason": "IWICBitmapSourceTransform::GetClosestPixelFormat takes a desired format and writes the closest supported format into that GUID.",
+      "selector": {
+        "absoluteSlot": 5,
+        "declaringIid": "3b16811b-6a43-4ec9-b713-3d5a0c13b940",
+        "interface": {
+          "iid": "3b16811b-6a43-4ec9-b713-3d5a0c13b940",
+          "name": "IWICBitmapSourceTransform",
+          "namespace": "Windows.Win32.Graphics.Imaging"
+        },
+        "method": "GetClosestPixelFormat",
+        "parameterCount": 1,
+        "parameters": [
+          {
+            "constAttribute": false,
+            "constness": "mutable",
+            "direction": "inout",
+            "index": 0,
+            "name": "pguidDstFormat",
+            "nativeType": "System.Guid",
+            "optional": false,
+            "pointerDepth": 1
+          }
+        ],
+        "sourceFingerprint": "42F35012B2DE43283F09620CA9027D85918BAF1E9D09300CA9AF9B6B7DC9171F"
+      },
+      "validatedMetadata": [
+        {
+          "package": "Microsoft.Windows.SDK.Win32Metadata",
+          "sha256": "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D",
+          "version": "71.0.14-preview"
+        }
+      ]
     }
   ],
   "schemaVersion": 2

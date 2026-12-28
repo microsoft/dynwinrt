@@ -28,6 +28,8 @@ import traceback
 from uuid import UUID
 import weakref
 
+from runtime_diagnostics import watch_diagnostics
+
 
 RESULT_PREFIX = "DYNWINRT_IMPLEMENTATION_RESULT="
 RO_E_CLOSED = 0x80000013
@@ -686,7 +688,8 @@ def memory_buffer_event(g, dw, own):
 
         def remove_closed(self, token):
             assert isinstance(token, g.EventRegistrationToken)
-            del callbacks[token.value]
+            # Invalid-call tracebacks can still hold the received delegate view.
+            dw.release_projected(callbacks.pop(token.value))
             self.removed += 1
 
         def close(self):
@@ -1301,7 +1304,11 @@ def run_one(case_id, generated):
         sys.path.insert(0, import_search_path(generated / "src"))
         name = json.loads((generated / ".dynwinrt-generator.json").read_text())["layout"]["import_name"]
         g = importlib.import_module(name)
-        with dw.RoApartment(1), ExitStack() as cleanup:
+        with (
+            watch_diagnostics("winrt", dw.get_runtime_diagnostics),
+            dw.RoApartment(1),
+            ExitStack() as cleanup,
+        ):
             if case_id not in PUBLIC_VIEW_GC_CASES:
                 cleanup.enter_context(dw.projected_lifetime_scope())
 

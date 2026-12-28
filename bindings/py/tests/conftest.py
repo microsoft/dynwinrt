@@ -16,7 +16,7 @@ def storage_sdk(tmp_path_factory):
     command = [codegen] if codegen else ["cargo", "run", "-q", "-p", "dynwinrt-codegen", "--"]
     subprocess.run(
         [*command, "generate", "--lang", "py", "--no-pyi", "--class-name",
-         "Windows.Storage.FileIO,Windows.Storage.StorageFile,Windows.Storage.Streams.DataWriter,"
+         "Windows.Storage.FileIO,Windows.Storage.PathIO,Windows.Storage.StorageFile,Windows.Storage.Streams.DataWriter,"
          "Windows.Foundation.Uri,Windows.Foundation.PropertyValue,Windows.Foundation.Collections.StringMap,"
          "Windows.Foundation.Collections.PropertySet,Windows.Foundation.Collections.ValueSet",
          "--output", str(root / "storage_sdk")],

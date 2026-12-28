@@ -6,7 +6,7 @@
 Generates real WinRT Python bindings (Uri, PropertyValue, Geopoint, Buffer) into
 an auto-cleaned temporary directory, verifies exact WinRT return values before
 every timing loop, compares implicit MTA vs RoApartment + projected_lifetime_scope,
-measures cold `import dynwinrt` subprocess startup, and outputs both a clean
+measures fresh-process imports after a .pyc warmup, and outputs both a clean
 table and structured JSON.
 
 Environment variables:
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
 import importlib
 import json
 import os
@@ -52,7 +53,13 @@ def parse_args() -> argparse.Namespace:
         "--iterations",
         type=int,
         default=10000,
-        help="Timed iterations per benchmark (default: 10000)",
+        help="Timed iterations per round (default: 10000)",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=5,
+        help="Timed rounds per benchmark (default: 5)",
     )
     parser.add_argument(
         "--warmup",
@@ -64,7 +71,7 @@ def parse_args() -> argparse.Namespace:
         "--startup-runs",
         type=int,
         default=3,
-        help="Cold-startup subprocess runs (default: 3, 0 to skip)",
+        help="Fresh subprocess runs after .pyc warmup (default: 3, 0 to skip)",
     )
     parser.add_argument(
         "--codegen",
@@ -98,6 +105,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error("--iterations must be >= 1")
+    if args.rounds < 1:
+        parser.error("--rounds must be >= 1")
     if args.warmup < 0:
         parser.error("--warmup must be >= 0")
     if args.startup_runs < 0:
@@ -243,7 +252,17 @@ def run_codegen(
     return elapsed_ms
 
 
-def make_result(name: str, category: str, iterations: int, total_ns: int) -> dict[str, Any]:
+def benchmark(
+    timer: Callable[..., int],
+    rounds: int,
+    name: str,
+    category: str,
+    iterations: int,
+    warmup: int,
+    *args: Any,
+) -> dict[str, Any]:
+    samples = [timer(iterations, warmup if i == 0 else 0, *args) for i in range(rounds)]
+    total_ns = statistics.median(samples)
     ns_per_op = total_ns / iterations
     us_per_op = ns_per_op / 1000.0
     ops_per_sec = int(round(1e9 / ns_per_op)) if ns_per_op > 0 else 0
@@ -251,6 +270,10 @@ def make_result(name: str, category: str, iterations: int, total_ns: int) -> dic
         "name": name,
         "category": category,
         "iterations": iterations,
+        "rounds": rounds,
+        "median_ns_per_op": round(ns_per_op, 2),
+        "min_ns_per_op": round(min(samples) / iterations, 2),
+        "max_ns_per_op": round(max(samples) / iterations, 2),
         "ns_per_op": round(ns_per_op, 2),
         "us_per_op": round(us_per_op, 3),
         "ops_per_sec": ops_per_sec,
@@ -258,27 +281,22 @@ def make_result(name: str, category: str, iterations: int, total_ns: int) -> dic
     }
 
 
-def bench_tight(
-    name: str, category: str, iterations: int, warmup: int, fn: Callable[[], Any]
-) -> dict[str, Any]:
+def time_tight(iterations: int, warmup: int, fn: Callable[[], Any]) -> int:
     for _ in range(warmup):
         fn()
     t0 = time.perf_counter_ns()
     for _ in range(iterations):
         fn()
-    elapsed_ns = time.perf_counter_ns() - t0
-    return make_result(name, category, iterations, elapsed_ns)
+    return time.perf_counter_ns() - t0
 
 
-def bench_chunked(
-    name: str,
-    category: str,
+def time_chunked(
     iterations: int,
     warmup: int,
     fn: Callable[[], Any],
     release_fn: Callable[[Any], None],
     batch_size: int = 500,
-) -> dict[str, Any]:
+) -> int:
     warm_remaining = warmup
     while warm_remaining > 0:
         count = min(warm_remaining, batch_size)
@@ -300,18 +318,16 @@ def bench_chunked(
             release_fn(item)
         remaining -= count
 
-    return make_result(name, category, iterations, total_ns)
+    return total_ns
 
 
-def bench_scoped_chunked(
-    name: str,
-    category: str,
+def time_scoped_chunked(
     iterations: int,
     warmup: int,
     scope_factory: Callable[[], Any],
     fn: Callable[[], Any],
     batch_size: int = 500,
-) -> dict[str, Any]:
+) -> int:
     warm_remaining = warmup
     while warm_remaining > 0:
         count = min(warm_remaining, batch_size)
@@ -331,7 +347,7 @@ def bench_scoped_chunked(
             total_ns += time.perf_counter_ns() - t0
         remaining -= count
 
-    return make_result(name, category, iterations, total_ns)
+    return total_ns
 
 
 def measure_cold_import(
@@ -351,7 +367,8 @@ def measure_cold_import(
 
     samples_ms: list[float] = []
     extra_meta: dict[str, Any] = {}
-    for _ in range(runs):
+    # Prime bytecode with the same interpreter and import path as the timed probes.
+    for i in range(runs + 1):
         proc = subprocess.run(
             [python_exe, "-c", snippet],
             cwd=str(REPO_ROOT),
@@ -366,6 +383,9 @@ def measure_cold_import(
                 f"{proc.stderr or proc.stdout}"
             )
         payload = json.loads(proc.stdout.strip())
+        if i == 0:
+            extra_meta["pyc_state"] = "warm" if payload["pyc_cached"] else "uncached"
+            continue
         samples_ms.append(round(payload["elapsed_ns"] / 1e6, 3))
         if "asyncio_loaded" in payload:
             extra_meta["asyncio_loaded"] = bool(payload["asyncio_loaded"])
@@ -394,7 +414,7 @@ def print_table(report: dict[str, Any]) -> None:
     print(
         f"\ndynwinrt Python Generated Benchmark "
         f"(Python {report['host']['python_version']}, "
-        f"{report['config']['iterations']} iters, "
+        f"median of {report['config']['rounds']} rounds × {report['config']['iterations']} iters, "
         f"codegen {report['codegen_ms']:.1f} ms)\n"
     )
     rows = report["benchmarks"]
@@ -417,9 +437,9 @@ def print_table(report: dict[str, Any]) -> None:
     if report["startup"]:
         print("\nCold Startup (fresh Python subprocesses):")
         for s in report["startup"]:
-            suffix = ""
+            suffix = f", .pyc={s['pyc_state']}"
             if "asyncio_loaded" in s:
-                suffix = f", asyncio_loaded={s['asyncio_loaded']}"
+                suffix += f", asyncio_loaded={s['asyncio_loaded']}"
             print(
                 f"  {s['name']:<26} median {s['median_ms']:.2f} ms  "
                 f"(min {s['min_ms']:.2f} ms, max {s['max_ms']:.2f} ms, n={s['runs']}{suffix})"
@@ -540,6 +560,9 @@ def main() -> None:
 
             N = args.iterations
             W = args.warmup
+            bench_tight = partial(benchmark, time_tight, args.rounds)
+            bench_chunked = partial(benchmark, time_chunked, args.rounds)
+            bench_scoped_chunked = partial(benchmark, time_scoped_chunked, args.rounds)
             benchmarks: list[dict[str, Any]] = []
 
             # --- Mode 1: Implicit MTA (no RoApartment, no projected_lifetime_scope) ---
@@ -719,11 +742,12 @@ def main() -> None:
                     "cold_import_dynwinrt",
                     args.startup_runs,
                     (
-                        "import json, sys, time; "
+                        "import json, os, sys, time; "
                         "t0 = time.perf_counter_ns(); "
                         "import dynwinrt; "
                         "dt = time.perf_counter_ns() - t0; "
-                        "print(json.dumps({'elapsed_ns': dt, 'asyncio_loaded': 'asyncio' in sys.modules}))"
+                        "print(json.dumps({'elapsed_ns': dt, 'asyncio_loaded': 'asyncio' in sys.modules, "
+                        "'pyc_cached': os.path.isfile(dynwinrt.__spec__.cached or '')}))"
                     ),
                     python_exe=python_exe,
                 )
@@ -733,12 +757,13 @@ def main() -> None:
                     "cold_import_uri",
                     args.startup_runs,
                     (
-                        "import json, time; "
+                        "import json, os, sys, time; "
                         "t0 = time.perf_counter_ns(); "
                         "from bench_pkg.windows.foundation import Uri; "
                         "dt = time.perf_counter_ns() - t0; "
                         "assert Uri is not None; "
-                        "print(json.dumps({'elapsed_ns': dt}))"
+                        "print(json.dumps({'elapsed_ns': dt, "
+                        "'pyc_cached': os.path.isfile(sys.modules[Uri.__module__].__spec__.cached or '')}))"
                     ),
                     python_exe=python_exe,
                     extra_pythonpath=src_dir,
@@ -758,6 +783,7 @@ def main() -> None:
             },
             "config": {
                 "iterations": args.iterations,
+                "rounds": args.rounds,
                 "warmup": args.warmup,
                 "startup_runs": args.startup_runs,
                 "codegen": codegen_label,

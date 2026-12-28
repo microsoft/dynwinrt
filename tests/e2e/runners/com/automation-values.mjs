@@ -2,17 +2,19 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import {
   DynComPropVariant,
   DynComSafeArray,
   DynComVariant,
   WinGuid,
-  initializeCom,
+  enterComApartment,
 } from "../../../../bindings/js/dist/com.js";
 import { DynComUnsafe } from "../../../../bindings/js/dist/com-unsafe.js";
 import { IWbemContext } from "../../e2e_generated/com/automation/com/windows/win32/system/wmi/IWbemContext.js";
 
-initializeCom(1);
+using diagnostics = watchDiagnostics("com");
+using apartment = enterComApartment(1);
 
 // In-memory WbemContext: no WMI service connection or provider required.
 const raw = DynComUnsafe.coCreateInstance(

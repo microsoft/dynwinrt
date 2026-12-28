@@ -26,7 +26,7 @@ use super::model::abi::{
     ComTypeDefinition, Constness, ScalarType, StringEncoding as SemanticStringEncoding,
 };
 use super::model::contract::{
-    BufferSizing, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
+    BufferSizing, CalleeRange, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
 };
 use super::model::layout::Architecture;
 use super::model::method::{ComMethodContract, ComMethodSpecialContract, ComReturnKind};
@@ -159,8 +159,8 @@ fn project_validated_interface(
                 &semantic.methods()[index],
                 meta.interface.methods[index].doc.clone(),
                 interop_target.as_ref(),
-                &meta.interface.namespace,
-                &meta.interface.name,
+                &meta.raw_methods.as_ref().expect("validated raw methods")[index],
+                &meta.interface,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -323,7 +323,8 @@ fn project_sink_plan(
                             || !callback_output_type_supported(&param.typ)
                     }
                     ComParamDirection::InOut => {
-                        !param.surface_input
+                        param.nullable
+                            || !param.surface_input
                             || !param.surface_result
                             || !callback_input_type_supported(&param.typ)
                             || !callback_inout_type_supported(&param.typ)
@@ -606,6 +607,7 @@ fn diagnostic_compatibility(
         || semantic_error.contains("STATSTG")
         || semantic_error.contains("IDispatch::Invoke")
         || semantic_error.contains("optional COM outputs")
+        || semantic_error.contains("counted character input")
         || semantic_error.contains("nested interface")
         || semantic_error.contains("nested string/interface")
         || semantic_error.contains("exact contract evidence")
@@ -706,12 +708,26 @@ fn project_method(
     method: &ComMethodContract,
     doc: Option<String>,
     interop_target: Option<&(String, String, String)>,
-    interface_namespace: &str,
-    interface_name: &str,
+    raw: &crate::com_metadata::RawComMethod,
+    target: &crate::com_metadata::InterfaceMeta,
 ) -> Result<ProjectedComMethod, String> {
     let context = || method.name().to_string();
     let dynamic_iid = method.dynamic_iid_contract();
     let mut kind = match method.special_contract() {
+        Some(ComMethodSpecialContract::Automation {
+            reserved_zero,
+            empty_status,
+        }) => ProjectedComMethodKind::Automation {
+            reserved_zero: reserved_zero.map(|index| index.index()),
+            empty_status,
+        },
+        Some(ComMethodSpecialContract::FlagRequiredPointers { checks, mask }) => {
+            ProjectedComMethodKind::FlagRequiredPointers {
+                checks: checks
+                    .map(|(pointer, flags, expected)| (pointer.index(), flags.index(), expected)),
+                mask,
+            }
+        }
         Some(ComMethodSpecialContract::RestrictedActivation {
             iid_param,
             context_param,
@@ -816,8 +832,8 @@ fn project_method(
             interop_target.map(|(_, _, target_iid)| target_iid.as_str()),
         ),
     };
-    let is_idispatch_invoke = interface_namespace == "Windows.Win32.System.Com"
-        && interface_name == "IDispatch"
+    let is_idispatch_invoke = target.namespace == "Windows.Win32.System.Com"
+        && target.name == "IDispatch"
         && method.name() == "Invoke";
 
     let string_buffer = project_string_buffer(semantic, method)?;
@@ -844,6 +860,7 @@ fn project_method(
         };
         kind = ProjectedComMethodKind::EnumeratorNext {
             buffer_param_index: plan.buffer_param_index,
+            timed: capacity_param_index == 1,
             capacity_param_index,
             fetched_param_index,
             fetched_optional_for_single,
@@ -855,17 +872,18 @@ fn project_method(
             context()
         ));
     } else {
-        let owning_outputs = typed_buffers
+        let caller_arrays = typed_buffers
             .iter()
-            .filter(|plan| {
-                matches!(
-                    plan.relation,
-                    TypedBufferRelation::CallerOutput {
-                        sizing: TypedBufferSizing::SingleCall,
-                        ..
-                    }
-                ) && is_owning_array_output_element(&plan.element)
-                    && !shared_counts.iter().any(|group| {
+            .filter(|plan| match plan.relation {
+                TypedBufferRelation::CallerOutput {
+                    sizing: TypedBufferSizing::CallerArray,
+                    ..
+                } => true,
+                TypedBufferRelation::CallerOutput {
+                    sizing: TypedBufferSizing::SingleCall,
+                    ..
+                } if is_owning_array_output_element(&plan.element) => {
+                    !shared_counts.iter().any(|group| {
                         matches!(
                             group,
                             SharedCountPlan::Parallel {
@@ -874,43 +892,73 @@ fn project_method(
                             } if output_param_indices.contains(&plan.buffer_param_index)
                         )
                     })
+                }
+                _ => false,
             })
             .collect::<Vec<_>>();
-        if let [plan] = owning_outputs.as_slice() {
+        if let [plan] = caller_arrays.as_slice() {
             let TypedBufferRelation::CallerOutput {
                 capacity_param_index,
+                actual_length_param_index,
                 ..
             } = plan.relation
             else {
                 unreachable!()
             };
-            kind = ProjectedComMethodKind::OwningCallerOutput {
+            if is_owning_array_output_element(&plan.element) && actual_length_param_index.is_none()
+            {
+                return Err(format!(
+                    "{}: caller-output arrays require a proven initialized count",
+                    context()
+                ));
+            }
+            kind = ProjectedComMethodKind::CallerOutputArray {
                 buffer_param_index: plan.buffer_param_index,
                 capacity_param_index,
             };
-        } else if owning_outputs.len() > 1 {
+        } else if caller_arrays.len() > 1 {
             return Err(format!(
-                "{}: multiple owning caller-output arrays require an explicit compound projection",
+                "{}: multiple caller-output arrays require an explicit compound projection",
                 context()
             ));
         }
     }
-    if matches!(kind, ProjectedComMethodKind::OwningCallerOutput { .. })
-        && !shared_counts.is_empty()
+    if matches!(kind, ProjectedComMethodKind::CallerOutputArray { .. }) && !shared_counts.is_empty()
     {
         return Err(format!(
-            "{}: owning caller-output arrays cannot be combined with independent shared buffer groups",
+            "{}: caller-output arrays cannot be combined with independent shared buffer groups",
             context()
         ));
     }
 
     validate_buffer_plan_composition(method.name(), string_buffer.as_ref(), &typed_buffers)?;
-    validate_dynamic_iid_buffers(
-        &context(),
-        dynamic_iid.is_some(),
-        string_buffer.as_ref(),
-        &typed_buffers,
-    )?;
+    if dynamic_iid.is_some()
+        && crate::com_metadata::automation::lookup(raw)?
+            .is_some_and(|plan| plan.dynamic_iid_input_array)
+    {
+        if string_buffer.is_some()
+            || !matches!(
+                typed_buffers.as_slice(),
+                [TypedBufferPlan {
+                    element: ComType::NativePod { .. },
+                    relation: TypedBufferRelation::Input {
+                        actual_length_param_index: None,
+                        ..
+                    },
+                    ..
+                }]
+            )
+        {
+            return Err(format!("{}: invalid dynamic-IID input array", context()));
+        }
+    } else {
+        validate_dynamic_iid_buffers(
+            &context(),
+            dynamic_iid.is_some(),
+            string_buffer.as_ref(),
+            &typed_buffers,
+        )?;
+    }
 
     let malloc_contract = matches!(
         method.special_contract(),
@@ -1024,23 +1072,23 @@ fn project_method(
                         surface_input = sizing == TypedBufferSizing::FixedCapacity
                             || matches!(
                                 kind,
-                                ProjectedComMethodKind::OwningCallerOutput {
-                                    capacity_param_index: owning_capacity,
+                                ProjectedComMethodKind::CallerOutputArray {
+                                    capacity_param_index: array_capacity,
                                     ..
-                                } if owning_capacity == index
+                                } if array_capacity == index
                             );
                         surface_result = false;
                     }
                     if actual_length_param_index == Some(index) {
-                        let owning_capacity_actual = capacity_param_index == index
+                        let array_capacity_actual = capacity_param_index == index
                             && matches!(
                                 kind,
-                                ProjectedComMethodKind::OwningCallerOutput {
-                                    capacity_param_index: owning_capacity,
+                                ProjectedComMethodKind::CallerOutputArray {
+                                    capacity_param_index: array_capacity,
                                     ..
-                                } if owning_capacity == index
+                                } if array_capacity == index
                             );
-                        if !owning_capacity_actual {
+                        if !array_capacity_actual {
                             surface_input = false;
                         }
                         surface_result = false;
@@ -1086,7 +1134,7 @@ fn project_method(
         }
         if matches!(
             kind,
-            ProjectedComMethodKind::OwningCallerOutput {
+            ProjectedComMethodKind::CallerOutputArray {
                 buffer_param_index,
                 ..
             } if buffer_param_index == index
@@ -1173,7 +1221,7 @@ fn project_method(
             params[capacity_param_index].name = "capacity".into();
         }
     }
-    if let ProjectedComMethodKind::OwningCallerOutput {
+    if let ProjectedComMethodKind::CallerOutputArray {
         capacity_param_index,
         ..
     } = kind
@@ -1208,9 +1256,7 @@ fn project_method(
                 ));
             }
         } else {
-            if interface_namespace != "Windows.Win32.System.Com"
-                || interface_name != "IDispatch"
-                || method.name() != "Invoke"
+            if !is_idispatch_invoke
                 || params.len() != 8
                 || optional_outputs != [5, 6, 7]
                 || params[..5]
@@ -1275,6 +1321,9 @@ fn project_method(
     }
 
     fn supports_nullable_projection(typ: &ComType, direction: ComParamDirection) -> bool {
+        if direction == ComParamDirection::InOut {
+            return typ.is_plain_in_out() || matches!(typ, ComType::NativePodPointer { .. });
+        }
         matches!(
             typ,
             ComType::RawPointer
@@ -1287,7 +1336,11 @@ fn project_method(
                 | ComType::Bstr
                 | ComType::ManagedInterface { .. }
                 | ComType::SafeArray { .. }
-        ) || (direction == ComParamDirection::In && matches!(typ, ComType::AudioFormat))
+        ) || (direction == ComParamDirection::In
+            && matches!(
+                typ,
+                ComType::AudioFormat | ComType::Variant | ComType::PropVariant
+            ))
             || (direction == ComParamDirection::InputBuffer
                 && matches!(
                     typ,
@@ -1336,9 +1389,11 @@ fn project_method(
     }
 
     let mut results = Vec::new();
-    if !matches!(kind, ProjectedComMethodKind::EnumeratorNext { .. })
-        && let ComReturnConvention::SemanticHResult | ComReturnConvention::Direct(_) =
-            &return_convention
+    if !matches!(
+        kind,
+        ProjectedComMethodKind::EnumeratorNext { timed: false, .. }
+    ) && let ComReturnConvention::SemanticHResult | ComReturnConvention::Direct(_) =
+        &return_convention
     {
         let typ = match &return_convention {
             ComReturnConvention::SemanticHResult => ComType::HResult,
@@ -1393,7 +1448,10 @@ fn project_method(
                         ResultConversion::OwningArray {
                             interface: project_buffer_interface_ref(semantic, method, index)?,
                         }
-                    } else if shared_counts.iter().any(|group| match group {
+                    } else if matches!(contract.count(), Some(CountRelation::CalleeAllocated {
+                        range: CalleeRange::PlainArray, ..
+                    })) || matches!(kind, ProjectedComMethodKind::CallerOutputArray { buffer_param_index, .. } if buffer_param_index == index)
+                        || shared_counts.iter().any(|group| match group {
                         SharedCountPlan::StringInputScalarOutput {
                             scalar_output_param_index,
                             ..
@@ -1608,18 +1666,46 @@ fn project_param_type(
 ) -> Result<ComType, String> {
     match param.direction() {
         Direction::In => project_input_type(semantic, param.abi_type()),
-        Direction::InOut if param.nullability() == Nullability::Nullable => {
-            let typ = project_input_type(semantic, param.abi_type())?;
-            if matches!(typ, ComType::NativePodPointer { .. }) {
-                Ok(typ)
-            } else {
-                Err(format!(
-                    "nullable [in, out] parameter `{}` requires a native POD pointer contract",
-                    param.name()
-                ))
+        Direction::InOut => {
+            let nullable = param.nullability() == Nullability::Nullable;
+            let abi = semantic
+                .type_definition(param.abi_type())
+                .map_err(|error| error.to_string())?
+                .abi();
+            // Nullable PODs retain the existing caller-owned pointer contract.
+            if nullable
+                && let ComAbiType::Pointer { pointee, .. } = abi
+                && matches!(
+                    semantic
+                        .type_definition(*pointee)
+                        .map_err(|error| error.to_string())?
+                        .abi(),
+                    ComAbiType::NativeStruct(_)
+                )
+            {
+                return project_input_type(semantic, param.abi_type());
             }
+            let typ = project_output_type(semantic, param.abi_type())?;
+            if (typ == ComType::Guid || nullable)
+                && !matches!(
+                    abi,
+                    ComAbiType::Pointer { depth, constness: Constness::Mutable, .. } if depth.get() == 1
+                )
+            {
+                return Err(format!(
+                    "[in, out] parameter `{}` requires a mutable single pointer",
+                    param.name()
+                ));
+            }
+            if nullable && !typ.is_plain_in_out() {
+                return Err(format!(
+                    "unsupported nullable [in, out] parameter `{}`",
+                    param.name()
+                ));
+            }
+            Ok(typ)
         }
-        Direction::Out | Direction::InOut => project_output_type(semantic, param.abi_type()),
+        Direction::Out => project_output_type(semantic, param.abi_type()),
     }
 }
 
@@ -1636,9 +1722,7 @@ fn project_input_type(
             let pointee_definition = semantic
                 .type_definition(*pointee)
                 .map_err(|error| error.to_string())?;
-            if matches!(pointee_definition.abi(), ComAbiType::ComInterface { .. }) {
-                project_value_type(semantic, *pointee)
-            } else if matches!(pointee_definition.abi(), ComAbiType::Guid) {
+            if matches!(pointee_definition.abi(), ComAbiType::Guid) {
                 Ok(ComType::GuidPointer)
             } else if matches!(pointee_definition.abi(), ComAbiType::NativeStruct(_)) {
                 let ComType::NativePod { layout } = project_value_type(semantic, *pointee)? else {
@@ -2752,11 +2836,22 @@ fn project_typed_buffers(
         if matches!(element, ComType::NativePod { .. })
             && !matches!(
                 param.count(),
-                Some(CountRelation::InputCount { .. } | CountRelation::EnumeratorNext { .. })
+                Some(
+                    CountRelation::InputCount { .. }
+                        | CountRelation::EnumeratorNext { .. }
+                        | CountRelation::CalleeAllocated {
+                            range: CalleeRange::PlainArray,
+                            ..
+                        }
+                        | CountRelation::CallerCapacity {
+                            sizing: BufferSizing::CallerArray,
+                            ..
+                        }
+                )
             )
         {
             return Err(format!(
-                "{}: native struct counted buffer `{}` currently supports input contracts only",
+                "{}: native struct counted buffer `{}` has no proven output range",
                 method.name(),
                 param.name()
             ));
@@ -2789,6 +2884,7 @@ fn project_typed_buffers(
             } => {
                 let sizing = match sizing {
                     BufferSizing::SingleCall => TypedBufferSizing::SingleCall,
+                    BufferSizing::CallerArray => TypedBufferSizing::CallerArray,
                     BufferSizing::FixedCapacity => TypedBufferSizing::FixedCapacity,
                     BufferSizing::TwoCall { max_retries } => {
                         if *unit != CountUnit::Bytes
@@ -2820,12 +2916,12 @@ fn project_typed_buffers(
                 fetched_param_index: fetched_param.index(),
                 fetched_optional_for_single: *fetched_optional_for_single,
             },
-            CountRelation::CalleeAllocated { count_param, unit } => {
-                TypedBufferRelation::CalleeAllocated {
-                    count_param_index: count_param.index(),
-                    unit: project_count_unit(*unit),
-                }
-            }
+            CountRelation::CalleeAllocated {
+                count_param, unit, ..
+            } => TypedBufferRelation::CalleeAllocated {
+                count_param_index: count_param.index(),
+                unit: project_count_unit(*unit),
+            },
         };
         plans.push(TypedBufferPlan {
             buffer_param_index,
@@ -3157,7 +3253,11 @@ fn project_string_buffer(
             continue;
         };
         if param.direction() == Direction::In {
-            continue;
+            return Err(format!(
+                "{}: counted character input `{}` requires a bound on the backing storage",
+                method.name(),
+                param.name()
+            ));
         }
         let (capacity_param, encoding) = match param.count() {
             Some(CountRelation::CallerCapacity {
@@ -3379,19 +3479,11 @@ fn project_string_encoding(encoding: SemanticStringEncoding) -> StringEncoding {
 }
 
 fn is_scalar_in_out(typ: &ComType) -> bool {
-    matches!(
-        typ,
-        ComType::Primitive(_)
-            | ComType::NativeIsize
-            | ComType::NativeUsize
-            | ComType::Win32Bool
-            | ComType::HResult
-            | ComType::Enum { .. }
-            | ComType::ScalarAlias { .. }
-            | ComType::Bstr
-            | ComType::NativePod { .. }
-            | ComType::NativePodPointer { .. }
-    )
+    typ.is_plain_in_out()
+        || matches!(
+            typ,
+            ComType::Bstr | ComType::NativePod { .. } | ComType::NativePodPointer { .. }
+        )
 }
 
 fn is_supported_direct_return(typ: &ComType) -> bool {
@@ -3798,8 +3890,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let photo = model::validate_interface(&photo).unwrap();
-        let error = project_validated_interface(&photo, &winmd, None).unwrap_err();
+        let error = project_com_interface(&photo, &winmd).unwrap_err();
         assert!(error.contains("pnDeviceType"), "{error}");
 
         let recorder = crate::com_metadata::parse_com_interface(

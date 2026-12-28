@@ -38,6 +38,7 @@ use crate::com_automation::{NativeSend, drop_detached_if_attached};
 use crate::com_borrowed::OwnedContextSlot;
 use crate::com_input::parse_guid;
 use crate::com_value::{ComOwner, DynComValue, drain_foreign_com_drops};
+use crate::diagnostics::{self, LiveGuard};
 use crate::runtime::{
     ApartmentCategory, SameThreadNative, detach_native, ensure_python_callbacks_open,
     log_unsafe_native_owner_drop, python_gil_usable, run_or_defer_terminal_notification,
@@ -471,6 +472,7 @@ struct CompletionDispatcher {
 }
 
 struct PendingCompletion {
+    live: Option<LiveGuard>,
     owner: ComOwner,
     future: Py<PyAny>,
     event_loop: Py<PyAny>,
@@ -481,7 +483,8 @@ struct PendingCompletion {
 }
 
 impl PendingCompletion {
-    fn disarm(&self) {
+    fn disarm(&mut self) {
+        self.live = None;
         self.dispatcher.active.store(false, Ordering::Release);
         self.signal.close();
     }
@@ -1279,6 +1282,7 @@ fn start_with_contract(
     }
 
     let pending = PendingCompletion {
+        live: Some(LiveGuard::new(&diagnostics::COM_PENDING_COMPLETIONS)),
         owner,
         future: future.clone().unbind(),
         event_loop: event_loop.unbind(),

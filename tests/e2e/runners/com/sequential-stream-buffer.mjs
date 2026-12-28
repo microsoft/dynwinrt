@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { enterComApartment } from '../../../../bindings/js/dist/com.js';
 import { DynCom, DynComMethodSig, WinGuid } from '../../../../bindings/js/dist/com-unsafe.js';
 import {
   IID_IStream,
@@ -15,7 +17,8 @@ import {
 const CLSID_WIC_IMAGING_FACTORY = 'cacaf262-9370-4615-a13b-9f5539da4c0a';
 const IID_IWIC_STREAM = WinGuid.parse('135ff860-22b7-4ddf-b0f6-218f4f299a43');
 
-DynCom.initialize(1);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 
 const factory = IWICImagingFactory._fromNative(
   DynCom.coCreateInstance(CLSID_WIC_IMAGING_FACTORY, IID_IWICImagingFactory),

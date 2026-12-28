@@ -834,7 +834,7 @@ impl Reader<'_> {
 }
 
 /// One UTF-16 code unit as a Python `str`, keeping unpaired surrogates.
-fn char16(py: Python<'_>, value: u16) -> PyResult<Bound<'_, PyAny>> {
+pub(crate) fn char16(py: Python<'_>, value: u16) -> PyResult<Bound<'_, PyAny>> {
     unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyUnicode_FromOrdinal(c_int::from(value))) }
 }
 
@@ -1609,7 +1609,7 @@ fn to_f32(value: &Bound<'_, PyAny>, number: f64, name: &str, label: Option<&str>
     Ok(single)
 }
 
-fn char16_unit(value: &Bound<'_, PyAny>, label: Option<&str>) -> PyResult<u16> {
+pub(crate) fn char16_unit(value: &Bound<'_, PyAny>, label: Option<&str>) -> PyResult<u16> {
     let Ok(text) = value.cast::<PyString>() else {
         return Err(PyTypeError::new_err(with_label(
             label,

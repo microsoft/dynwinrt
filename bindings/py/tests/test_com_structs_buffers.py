@@ -11,6 +11,7 @@ from __future__ import annotations
 import array
 import ctypes
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -871,6 +872,202 @@ def test_istream_counted_read_write_and_ierrorinfo_on_failing_method():
 # ======================================================================
 # 8. Live IBindCtx / IEnumString EnumeratorNext + BSTR & HSTRING
 # ======================================================================
+
+
+def test_native_caller_outputs_copy_pods_and_trim_scalar_prefix():
+    pod = DynComType.native_struct(POINT_DESCRIPTOR)
+    iface = DynComInterface.register_iunknown("Test.IOutput", "5ff461d8-205d-4976-9080-10aef5aeb75a")
+    iface.add_method_at(3, "Points", DynComMethodSig().add_caller_output_buffer(pod, 1).add_in(DynComType.u32()))
+    iface.add_method_at(4, "Floats", DynComMethodSig().add_caller_output_buffer(
+        DynComType.f32(), 1, 2
+    ).add_in(DynComType.u32()).add_out(DynComType.u32()))
+    for count in (-1, 1 << 63):
+        with pytest.raises((ValueError, OverflowError, OSError)):
+            DynComValue.from_caller_output_buffer(pod, count)
+
+    def fill(slot, capacity):
+        assert capacity.to_int() == 2
+        data = struct.pack("<iiii", 10, 20, -30, 40) if slot == 3 else struct.pack("<f", 1.25)
+        return S_OK, DynComValue.from_input_buffer(data)
+
+    with ComApartment(COINIT_MULTITHREADED), com_abi.create_sink_handle(iface, fill) as sink:
+        with iface.method(3).invoke(sink.value, [DynComValue.from_caller_output_buffer(pod, 2)]) as out:
+            with out.to_native_struct_array(POINT_DESCRIPTOR) as points:
+                assert [(points[i]["x"], points[i]["y"]) for i in range(len(points))] == [(10, 20), (-30, 40)]
+        with iface.method(4).invoke(sink.value, [DynComValue.from_caller_output_buffer(DynComType.f32(), 2)]) as out:
+            assert out.to_bytes() == struct.pack("<f", 1.25)
+
+
+@pytest.mark.parametrize(("kind", "iid"), [
+    ("and", "a7d0af36-b912-45fe-9855-091ddc174aec"),
+    ("or", "8753f032-3db1-47b5-a1fc-6e34a266c712"),
+])
+def test_callee_children_transfer_once_and_release_failed_outputs(kind, iid):
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_callee_array"):
+        pytest.skip("requires test-hooks")
+    child = WinGUID.parse("352ffba8-0973-437c-a61f-f64cafd81df9")
+    method = DynComInterface.register_iunknown(kind, iid).add_method_at(
+        4, "GetChildrenAsNativeArray",
+        DynComMethodSig().add_co_task_mem_output_buffer(DynComType.interface_type(child), 1)
+        .add_out(DynComType.i32()),
+    ).method(4)
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        for mode, status, count in [
+            ("normal", 0, 2), ("empty", 0, 0), ("allocatedEmpty", 0, 0), ("hole", 0, None),
+            ("negative", 0, None), ("overflow", 0, None), ("null", 0, None), ("normal", -2147467259, None),
+        ]:
+            with native._test_callee_array(kind, status, mode) as owner:
+                if count is None:
+                    with pytest.raises(OSError):
+                        method.invoke(owner, [])
+                else:
+                    result = method.invoke(owner, [])
+                    items = result.take_com_list()
+                    try:
+                        assert len(items) == count
+                        assert result.is_released()
+                        for item in items:
+                            item.query_interface(child).release()
+                    finally:
+                        for item in items:
+                            item.release()
+            assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
+def test_callee_scalar_pod_and_layout_identity():
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_callee_array"):
+        pytest.skip("requires test-hooks")
+    other = RECT_DESCRIPTOR.replace(".RECT", ".OtherRect")
+    automation = DynComInterface.register_iunknown("IUIAutomation", "30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
+    for slot, name, kind, element in [
+        (43, "IntSafeArrayToNativeArray", "i32", DynComType.i32()),
+        (46, "SafeArrayToRectNativeArray", "f64", DynComType.native_struct(RECT_DESCRIPTOR)),
+    ]:
+        automation.add_method_at(slot, name, DynComMethodSig().add_in(DynComType.safe_array(kind))
+                                 .add_co_task_mem_output_buffer(element, 2).add_out(DynComType.i32()))
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        with (
+            native._test_callee_array("automation", 0, "normal") as owner,
+            com.DynComSafeArray.from_i32([-7, 42]) as ints,
+            com.DynComSafeArray.from_f64([-10, 20, 40, 20, 50, 60, 20, 20]) as doubles,
+        ):
+            with automation.method(43).invoke(owner, [DynComValue.from_safe_array(ints)]) as result:
+                assert result.to_bytes() == struct.pack("<ii", -7, 42)
+            with automation.method(46).invoke(owner, [DynComValue.from_safe_array(doubles)]) as result:
+                with pytest.raises(OSError, match="layout identity mismatch"):
+                    result.to_native_struct_array(other)
+                with result.to_native_struct_array(RECT_DESCRIPTOR) as rects:
+                    assert [rects[i]["left"] for i in range(len(rects))] == [-10, 50]
+            for slot, array in [(43, ints), (46, doubles)]:
+                for mode, status in [("empty", 0), ("allocatedEmpty", 0), ("negative", 0),
+                                     ("null", 0), ("normal", -2147467259)]:
+                    with native._test_callee_array("automation", status, mode) as fixture:
+                        with DynComValue.from_safe_array(array) as arg:
+                            if mode in ("empty", "allocatedEmpty"):
+                                with automation.method(slot).invoke(fixture, [arg]) as result:
+                                    assert result.to_bytes() == b""
+                            else:
+                                with pytest.raises(OSError):
+                                    automation.method(slot).invoke(fixture, [arg])
+        assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
+def test_timed_wmi_next_releases_partial_and_failed_outputs():
+    from dynwinrt import dynwinrt as native
+    if not hasattr(native, "_test_wbem_enumerator"):
+        pytest.skip("requires test-hooks")
+    row = DynComType.interface_type(WinGUID.parse("dc12a681-737f-11cf-884d-00aa004b2e24"))
+    iface = DynComInterface.register_iunknown("IEnumWbemClassObject", "027947e1-d731-11ce-a357-000000000001")
+    iface.add_method_at(4, "Next", DynComMethodSig().add_in(DynComType.i32()).add_in(DynComType.u32())
+                        .add_enumerator_next_buffer(row, 1, 3).add_out(DynComType.u32()).enumerator_next_hresult(4))
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        for status, fetched in [(0, 2), (1, 1), (0x40004, 1), (1, 3), (-2147467259, 1)]:
+            with native._test_wbem_enumerator(status, fetched) as rows:
+                args = [DynComValue.from_i32(-1), DynComValue.from_enumerator_output_buffer(row, 2)]
+                if status < 0 or fetched > 2:
+                    with pytest.raises((ValueError, OSError)):
+                        iface.method(4).invoke_all(rows, args)
+                else:
+                    hr, batch = iface.method(4).invoke_all(rows, args)
+                    assert hr.to_hresult() == status
+                    items = batch.take_com_list()
+                    assert len(items) == fetched
+                    for item in items:
+                        item.release()
+            assert dynwinrt.get_runtime_diagnostics().com.references == before
+
+
+def test_timed_wmi_next_generated_row_outputs(tmp_path, monkeypatch):
+    from dynwinrt import dynwinrt as native
+
+    if not hasattr(native, "_test_wbem_enumerator"):
+        pytest.skip("requires test-hooks")
+    codegen = os.environ.get("DYNWINRT_CODEGEN")
+    winmd = os.environ.get("DYNWINRT_WIN32_WINMD")
+    if not codegen or not winmd:
+        pytest.skip("requires codegen and Win32 metadata")
+    subprocess.run(
+        [
+            codegen, "generate", "--lang", "py", "--no-pyi", "--winmd", winmd,
+            "--class-name", "Windows.Win32.System.Wmi.IEnumWbemClassObject,Windows.Win32.System.Wmi.IWbemClassObject",
+            "--output", str(tmp_path / "generated_wmi"),
+        ],
+        check=True,
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    from generated_wmi.com import IEnumWbemClassObject
+
+    with ComApartment(COINIT_MULTITHREADED):
+        before = dynwinrt.get_runtime_diagnostics().com.references
+        with native._test_wbem_enumerator(0, 2) as raw, IEnumWbemClassObject.from_value(raw) as rows:
+            status, items = rows.next(-1, 2)
+            assert status == 0
+            with items[0] as row, items[1] as failing:
+                for key, vt, cim, expected in [
+                    ("Caption", 8, 8, "Windows\0fixture"),
+                    ("Count", 3, 3, -42),
+                    ("Absent", 1, 8, None),
+                ]:
+                    value, ty, flavor = row.get(key, 0)
+                    with value:
+                        assert (value.vt, ty, flavor, value.to_py()) == (vt, cim, 32, expected)
+                with pytest.raises(ValueError, match="embedded NUL"):
+                    row.get("Caption\0truncated", 0)
+                row.put("NewCount", 0, None, 3)
+                with com.DynComVariant.from_i32(-42) as count:
+                    row.put("Count", 0, count, 0)
+                    assert count.to_int() == -42
+
+                hr, name, child, ty, flavor = row.next(0)
+                with child, child.to_interface() as nested:
+                    assert (hr, name, child.vt, ty, flavor) == (0, "Child", 13, 13, 32)
+                    assert not nested.is_null()
+                hr, name, in_signature, out_signature = row.next_method(0)
+                with in_signature, out_signature:
+                    assert (hr, name) == (0, "Run")
+                    assert not in_signature.is_null() and not out_signature.is_null()
+
+                active = dynwinrt.get_runtime_diagnostics().com.references
+                assert row.next(0) == (0x40005,)
+                assert row.next_method(0) == (0x40005,)
+                assert dynwinrt.get_runtime_diagnostics().com.references == active
+                for call in (
+                    lambda: failing.get("Caption", 0),
+                    lambda: failing.next(0),
+                    lambda: failing.next_method(0),
+                ):
+                    with pytest.raises(OSError) as error:
+                        call()
+                    assert error.value.winerror == -2147467259  # E_FAIL
+                    assert dynwinrt.get_runtime_diagnostics().com.references == active
+        assert dynwinrt.get_runtime_diagnostics().com.references == before
 
 
 def test_live_ienumstring_next_and_bstr_hstring_embedded_nul():

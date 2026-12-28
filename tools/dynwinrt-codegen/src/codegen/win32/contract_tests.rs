@@ -1605,6 +1605,83 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
 }
 
 #[test]
+fn current_handles_are_borrowed_and_thread_description_has_hresult_cleanup() {
+    use crate::codegen::win32::{generate_apis_files, generate_apis_py_files, validate_function};
+    let Some(path) = metadata() else { return };
+    let mut api =
+        crate::win32_metadata::parse_apis(&path, "Windows.Win32.System.Threading", "Apis").unwrap();
+    api.functions.retain(|f| {
+        matches!(
+            f.name.as_str(),
+            "GetCurrentProcess" | "GetCurrentThread" | "GetThreadDescription"
+        )
+    });
+    assert_eq!(api.functions.len(), 3);
+    for raw in &api.functions {
+        let plan = project_one(raw.clone()).runtime;
+        assert!(!plan.capture_last_error);
+        for width in [32, 64] {
+            plan.call_contract
+                .validate_signature(&plan.signature_shape(width))
+                .unwrap();
+        }
+        if raw.name == "GetThreadDescription" {
+            assert_eq!(plan.success_rule, SuccessRule::SignedNonNegative);
+            assert_eq!(plan.parameters[1].abi, AbiType::OwnedWideString);
+            assert_eq!(plan.parameters[1].cleanup, Cleanup::LocalFree);
+            let output = plan
+                .call_contract
+                .result(ResultTarget::Parameter { index: 1 })
+                .unwrap();
+            let owned = ResultOwnership::Owned {
+                cleanup: Cleanup::LocalFree,
+            };
+            assert_eq!(output.on_success, ResultPolicy::delivered(owned));
+            assert_eq!(output.on_failure, ResultPolicy::discarded(owned));
+        } else {
+            assert_eq!(plan.success_rule, SuccessRule::Always);
+            assert_eq!(plan.return_cleanup, Cleanup::None);
+            assert_eq!(
+                plan.call_contract
+                    .result(ResultTarget::Return {})
+                    .unwrap()
+                    .on_success,
+                ResultPolicy::delivered(ResultOwnership::Borrowed {})
+            );
+        }
+        let mut drift = raw.clone();
+        drift.supports_last_error = true;
+        assert!(
+            validate_function(&drift)
+                .unwrap_err()
+                .contains("signature-drift")
+        );
+    }
+    let (js, omitted) = generate_apis_files(&api, "@microsoft/dynwinrt/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    let (py, omitted) = generate_apis_py_files(&api);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    for (js_name, py_name) in [
+        ("getCurrentProcess", "get_current_process"),
+        ("getCurrentThread", "get_current_thread"),
+    ] {
+        assert!(js.dts.contains(&format!("function {js_name}(): HANDLE")));
+        assert!(py.pyi.contains(&format!("def {py_name}() -> HANDLE")));
+    }
+    assert!(js.js.contains("DynWin32.toStringValue("));
+    assert!(py.py.contains("_DynWin32.to_string_value("));
+    assert!(js.dts.contains("readonly threadDescription: string | null"));
+    assert!(py.pyi.contains("thread_description: str | None"));
+
+    let std_handle = metadata_function(&path, "Windows.Win32.System.Console", "GetStdHandle");
+    assert!(
+        validate_function(&std_handle)
+            .unwrap_err()
+            .contains("success-sentinel")
+    );
+}
+
+#[test]
 fn menu_attachment_requires_raw_handles_but_menu_operations_borrow_resources() {
     use crate::codegen::win32::{generate_apis_files, generate_apis_py_files};
     let Some(path) = metadata() else { return };

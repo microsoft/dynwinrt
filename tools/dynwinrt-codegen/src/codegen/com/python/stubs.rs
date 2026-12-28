@@ -788,8 +788,10 @@ pub(super) fn render_interface_pyi(
                 ));
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
-            | ProjectedComMethodKind::OwningCallerOutput { .. }
+            | ProjectedComMethodKind::CallerOutputArray { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
@@ -848,8 +850,11 @@ pub(super) fn render_interface_pyi(
                     "DynComVariant | None",
                 );
             }
-            ProjectedComMethodKind::EnumeratorNext { .. } => {
-                let params = vec!["count: SupportsIndex".into()];
+            ProjectedComMethodKind::EnumeratorNext { timed, .. } => {
+                let mut params = vec!["count: SupportsIndex".into()];
+                if *timed {
+                    params.insert(0, "timeout: SupportsIndex".into());
+                }
                 let ret = pyi_return_type(method);
                 emit_method_stub(&mut methods_body, &py_method.py_name, &params, &ret);
             }
@@ -1305,13 +1310,15 @@ fn pyi_params(method: &ProjectedComMethod) -> Vec<String> {
                     "_GuidLike".into()
                 }
                 ProjectedComMethodKind::Normal
+                | ProjectedComMethodKind::Automation { .. }
+                | ProjectedComMethodKind::FlagRequiredPointers { .. }
                 | ProjectedComMethodKind::RestrictedActivation { .. }
                 | ProjectedComMethodKind::FixedCapacityBytes { .. }
                 | ProjectedComMethodKind::CallerSuppliedDynamicIid { .. }
                 | ProjectedComMethodKind::SynthesizedGetForWindow { .. }
                 | ProjectedComMethodKind::DispatchInvoke { .. }
                 | ProjectedComMethodKind::EnumeratorNext { .. }
-                | ProjectedComMethodKind::OwningCallerOutput { .. }
+                | ProjectedComMethodKind::CallerOutputArray { .. }
                 | ProjectedComMethodKind::FlagSelectedString { .. }
                 | ProjectedComMethodKind::ConditionalInterfaceOutput { .. }
                 | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
@@ -1350,6 +1357,18 @@ fn pyi_dynamic_iid_params(method: &ProjectedComMethod, iid_param_index: usize) -
 }
 
 fn pyi_return_type(method: &ProjectedComMethod) -> String {
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        let outputs = method.results[1..]
+            .iter()
+            .map(|result| method_result_type_pyi(method, result))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("tuple[Literal[0], {outputs}] | tuple[Literal[{status}]]");
+    }
     if method.string_buffer.is_some() {
         return if method.results.is_empty() {
             "str".into()

@@ -131,6 +131,9 @@ pub(crate) enum PythonSymbol {
     TypeConstant,
     PrivatePack,
     PrivateUnpack,
+    StructArgument,
+    StructFields,
+    StructFromFields,
     PrivateTypeConstant,
     Registration,
 }
@@ -146,6 +149,9 @@ impl PythonSymbol {
             Self::TypeConstant => format!("{name}_TYPE"),
             Self::PrivatePack => format!("_pack_{}", to_snake_case(name)),
             Self::PrivateUnpack => format!("_unpack_{}", to_snake_case(name)),
+            Self::StructArgument => format!("_struct_arg_{}", to_snake_case(name)),
+            Self::StructFields => format!("_struct_fields_{}", to_snake_case(name)),
+            Self::StructFromFields => format!("_struct_from_fields_{}", to_snake_case(name)),
             Self::PrivateTypeConstant => format!("_{name}_TYPE"),
             Self::Registration => format!("_{name}"),
         }
@@ -156,7 +162,7 @@ impl PythonSymbol {
     }
 }
 
-pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 7] = [
+pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 10] = [
     PythonSymbol::Type,
     PythonSymbol::TypeConstant,
     PythonSymbol::Pack,
@@ -164,6 +170,9 @@ pub(crate) const STRUCT_SYMBOLS: [PythonSymbol; 7] = [
     PythonSymbol::PrivateTypeConstant,
     PythonSymbol::PrivatePack,
     PythonSymbol::PrivateUnpack,
+    PythonSymbol::StructArgument,
+    PythonSymbol::StructFields,
+    PythonSymbol::StructFromFields,
 ];
 
 pub(super) fn py_struct_export_names(typ: &TypeMeta) -> Vec<String> {
@@ -671,6 +680,7 @@ pub struct PythonProjectionContext {
     shared: Arc<PythonSharedProjection>,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
     local_reference_overrides: HashMap<PythonTypeIdentity, String>,
+    pub(super) local_class: Option<PythonTypeIdentity>,
     module_symbols: HashMap<(PythonTypeIdentity, PythonSymbol), String>,
     module_support_symbols: HashMap<PythonSupportSymbol, String>,
     module_argument_iids: HashMap<String, String>,
@@ -825,6 +835,7 @@ impl PythonProjectionContext {
             }),
             implementation_helpers: Arc::default(),
             local_reference_overrides: HashMap::new(),
+            local_class: None,
             module_symbols: HashMap::new(),
             module_support_symbols: HashMap::new(),
             module_argument_iids: HashMap::new(),
@@ -942,7 +953,7 @@ impl PythonProjectionContext {
                 .chain(class.overridable_interfaces.iter())
                 .flat_map(|interface| interface.methods.iter()),
         );
-        self.with_local_types_and_iids(
+        let mut context = self.with_local_types_and_iids(
             Some(owner.clone()),
             structs,
             imports,
@@ -952,7 +963,9 @@ impl PythonProjectionContext {
                 .all_interfaces()
                 .chain(class.overridable_interfaces.iter())
                 .map(InterfaceMeta::type_identity),
-        )
+        );
+        context.to_mut().local_class = Some(owner);
+        context
     }
 
     pub(super) fn for_interface_module(

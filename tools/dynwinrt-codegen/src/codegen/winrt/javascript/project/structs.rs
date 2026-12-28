@@ -93,6 +93,19 @@ pub(super) fn project_struct_helpers(
                 })
                 .collect();
 
+            if let Some(array) = super::super::structs::field_array(context, s, "v") {
+                let object = super::super::structs::field_object(s, "fields");
+                return Some(ProjectedStruct {
+                    name: name.clone(),
+                    requires_struct_fields: true,
+                    fields: ts_fields,
+                    unpack_params: "v",
+                    unpack_body: vec![format!("const fields = v.toStructFields({name}_Type); return {object};")],
+                    pack_body: vec![format!("return DynWinRtStruct.fromFields({name}_Type, {array});")],
+                    type_expr,
+                    namespace: namespace.clone(),
+                });
+            }
             let (unpack_params, unpack_body) = {
                 let field_exprs: Vec<String> = fields
                     .iter()
@@ -143,6 +156,7 @@ pub(super) fn project_struct_helpers(
 
             Some(ProjectedStruct {
                 name: name.clone(),
+                requires_struct_fields: false,
                 fields: ts_fields,
                 unpack_params,
                 unpack_body,

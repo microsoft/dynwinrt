@@ -10,11 +10,11 @@
 //! compaction, zero reference cycles, strict LIFO teardown order, and zero locks
 //! or borrows held across `Py_DECREF`, Python callbacks, or COM `Release`.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
 #[cfg(not(Py_3_13))]
@@ -26,7 +26,8 @@ use pyo3::{ffi, intern, prelude::*};
 
 use crate::runtime::{
     _dynwinrt_next_scope_serial, ACTIVE_PROJECTED_SCOPES, DynWinRTArray, DynWinRTStruct,
-    DynWinRTValue, interpreter_shutting_down, total_managed_apartment_depth,
+    DynWinRTValue, DynWinRtElementFactory, interpreter_shutting_down,
+    total_managed_apartment_depth,
 };
 
 const INITIAL_COMPACT_THRESHOLD: usize = 64;
@@ -63,6 +64,38 @@ fn create_weakref(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>>
         return Err(PyErr::fetch(py));
     }
     Ok(unsafe { Bound::from_owned_ptr(py, raw) }.unbind())
+}
+
+#[cfg(Py_3_14)]
+include!(concat!(env!("OUT_DIR"), "/weakref.rs"));
+
+// A temporary strong reference could run the referent's finalizer on the
+// observing thread if another thread releases the last owner concurrently.
+#[cfg(Py_3_14)]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the registry owns a PyWeakref_NewRef result for the entire call.
+    match unsafe { PyWeakref_IsDead(weakref.as_ptr()) } {
+        -1 => Err(PyErr::fetch(py)),
+        status => Ok(status == 0),
+    }
+}
+
+#[cfg(all(not(Py_3_14), not(Py_GIL_DISABLED)))]
+fn weakref_is_live(py: Python<'_>, weakref: &Py<PyAny>) -> PyResult<bool> {
+    // Safety: the GIL protects the borrowed pointer, which never escapes.
+    #[allow(deprecated)] // PyWeakref_GetRef would promote the referent.
+    let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
+    if borrowed.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(borrowed != unsafe { ffi::Py_None() })
+}
+
+#[cfg(all(not(Py_3_14), Py_GIL_DISABLED))]
+fn weakref_is_live(_py: Python<'_>, _weakref: &Py<PyAny>) -> PyResult<bool> {
+    Err(PyRuntimeError::new_err(
+        "Non-promoting weakref diagnostics require free-threaded CPython 3.14 or newer",
+    ))
 }
 
 #[inline]
@@ -404,6 +437,33 @@ fn upgrade_live_snapshot(
 thread_local! {
     static APARTMENT_NATIVE_REGISTRY: RefCell<WeakTableInner> =
         RefCell::new(WeakTableInner::new());
+    // One counter per participating thread, shared with its scopes so even a
+    // scope abandoned and finalized on another thread debits the right owner.
+    static THREAD_SCOPES: OnceCell<Arc<AtomicUsize>> = const { OnceCell::new() };
+}
+
+pub(crate) fn active_projected_scopes() -> usize {
+    THREAD_SCOPES
+        .try_with(|slot| slot.get().map_or(0, |count| count.load(Ordering::Relaxed)))
+        .unwrap_or(0)
+}
+
+pub(crate) fn apartment_tracked_objects(py: Python<'_>) -> PyResult<usize> {
+    // The liveness probe neither runs Python callbacks nor prunes dead entries.
+    APARTMENT_NATIVE_REGISTRY
+        .try_with(|cell| {
+            let table = cell
+                .try_borrow()
+                .map_err(|_| PyRuntimeError::new_err("Apartment registry is being modified"))?;
+            let mut count = 0;
+            for entry in table.entries.iter().flatten() {
+                if weakref_is_live(py, &entry.weakref)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+        .unwrap_or(Ok(0))
 }
 
 fn apartment_compact_if_needed(py: Python<'_>, force: bool) -> PyResult<()> {
@@ -592,6 +652,9 @@ fn release_apartment_owner_obj(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResu
     if let Ok(st) = obj.cast::<DynWinRTStruct>() {
         return st.get().release_fast();
     }
+    if let Ok(factory) = obj.cast::<DynWinRtElementFactory>() {
+        return factory.get()._release_apartment_owner();
+    }
     if let Some(release_owner) =
         get_optional_attr(py, obj, intern!(py, "_release_apartment_owner"))?
         && !release_owner.is_none()
@@ -756,7 +819,7 @@ pub(crate) fn _dynwinrt_apartment_registry() -> ApartmentRegistryView {
 pub(crate) struct NativeWeakRegistry {
     inner: Mutex<WeakTableInner>,
     scope_id: u64,
-    owner_thread: Mutex<Option<ThreadId>>,
+    owner_thread: OnceLock<(ThreadId, Arc<AtomicUsize>)>,
     active: AtomicBool,
     disposed: AtomicBool,
     projection_cache_token: AtomicU64,
@@ -768,9 +831,8 @@ impl NativeWeakRegistry {
     }
 
     fn require_owner_thread(&self, operation: &str) -> PyResult<()> {
-        let owner = *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(owner) = owner
-            && thread::current().id() != owner
+        if let Some((owner, _)) = self.owner_thread.get()
+            && thread::current().id() != *owner
         {
             return Err(PyRuntimeError::new_err(format!(
                 "Cannot {operation} {SCOPE_THREAD_MISMATCH_PREFIX}"
@@ -887,6 +949,12 @@ impl NativeWeakRegistry {
     }
 }
 
+impl Drop for NativeWeakRegistry {
+    fn drop(&mut self) {
+        self._set_inactive();
+    }
+}
+
 #[pymethods]
 impl NativeWeakRegistry {
     #[new]
@@ -895,7 +963,7 @@ impl NativeWeakRegistry {
         Self {
             inner: Mutex::new(WeakTableInner::new()),
             scope_id,
-            owner_thread: Mutex::new(None),
+            owner_thread: OnceLock::new(),
             active: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
             projection_cache_token: AtomicU64::new(0),
@@ -903,16 +971,25 @@ impl NativeWeakRegistry {
     }
 
     fn _set_entered(&self) {
-        *self.owner_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
-        self.active.store(true, Ordering::Release);
+        let (_, count) = self.owner_thread.get_or_init(|| {
+            let count = THREAD_SCOPES.with(|slot| Arc::clone(slot.get_or_init(Arc::default)));
+            (thread::current().id(), count)
+        });
+        if !self.active.swap(true, Ordering::AcqRel) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_inactive(&self) {
-        self.active.store(false, Ordering::Release);
+        if self.active.swap(false, Ordering::AcqRel)
+            && let Some((_, count)) = self.owner_thread.get()
+        {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn _set_disposed(&self) {
-        self.active.store(false, Ordering::Release);
+        self._set_inactive();
         self.disposed.store(true, Ordering::Release);
     }
 
@@ -1035,6 +1112,22 @@ impl NativeWeakRegistry {
 // ======================================================================
 // Fast Rust native-owner tracking entrypoints
 // ======================================================================
+
+/// Fused calls have no temporary factory to track before native side effects.
+#[inline]
+pub(crate) fn preflight_active_scope_owner(py: Python<'_>) -> PyResult<()> {
+    if ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    if let Some(scope) = get_active_scope(py)?
+        && let Ok(refs) = scope.getattr(intern!(py, "_native_refs"))
+        && let Ok(reg) = refs.cast::<NativeWeakRegistry>()
+        && reg.get().is_active()
+    {
+        reg.get().require_owner_thread("track values in")?;
+    }
+    Ok(())
+}
 
 /// Hot-path tracking for freshly created `DynWinRTValue` instances (zero Python frames).
 pub(crate) fn track_fresh_dynwinrt_value(
@@ -1334,11 +1427,17 @@ fn current_projection_scope_token(py: Python<'_>) -> PyResult<u64> {
 }
 
 #[inline]
+fn is_direct_native_owner(obj: &Bound<'_, PyAny>) -> bool {
+    // These final pyclasses have no instance dict or projected owner slots.
+    obj.is_exact_instance_of::<DynWinRTValue>()
+        || obj.is_exact_instance_of::<DynWinRTArray>()
+        || obj.is_exact_instance_of::<DynWinRTStruct>()
+        || obj.is_exact_instance_of::<DynWinRtElementFactory>()
+}
+
+#[inline]
 fn is_releasable_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if obj.is_instance_of::<DynWinRTValue>()
-        || obj.is_instance_of::<DynWinRTArray>()
-        || obj.is_instance_of::<DynWinRTStruct>()
-    {
+    if is_direct_native_owner(obj) {
         return Ok(true);
     }
     Ok(get_optional_attr(py, obj, intern!(py, "release"))?.is_some_and(|attr| attr.is_callable()))
@@ -1347,9 +1446,19 @@ fn is_releasable_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool
 fn collect_projected_native_values<'py>(
     py: Python<'py>,
     value: &Bound<'py, PyAny>,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut natives: Vec<Bound<'py, PyAny>> = Vec::with_capacity(1);
-    let mut seen: Option<HashSet<usize>> = None;
+) -> PyResult<[Option<Bound<'py, PyAny>>; 4]> {
+    if is_direct_native_owner(value) {
+        return Ok([Some(value.clone()), None, None, None]);
+    }
+    collect_wrapper_native_values(py, value)
+}
+
+fn collect_wrapper_native_values<'py>(
+    py: Python<'py>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<[Option<Bound<'py, PyAny>>; 4]> {
+    let mut natives: [Option<Bound<'py, PyAny>>; 4] = [const { None }; 4];
+    let mut count = 0;
     let attr_names = [
         intern!(py, "_obj"),
         intern!(py, "_collection_obj"),
@@ -1360,41 +1469,44 @@ fn collect_projected_native_values<'py>(
         let Some(native) = get_optional_attr(py, value, attr)? else {
             continue;
         };
-        if native.is_none() {
+        if native.is_none() || natives[..count].iter().flatten().any(|n| n.is(&native)) {
             continue;
-        }
-        let native_id = native.as_ptr() as usize;
-        if natives.len() == 1 && natives[0].as_ptr() as usize == native_id {
-            continue;
-        }
-        if let Some(ref mut set) = seen {
-            if !set.insert(native_id) {
-                continue;
-            }
-        } else if natives.len() == 1 {
-            let mut set = HashSet::with_capacity(4);
-            set.insert(natives[0].as_ptr() as usize);
-            if !set.insert(native_id) {
-                continue;
-            }
-            seen = Some(set);
         }
         if is_releasable_native(py, &native)? {
-            natives.push(native);
+            natives[count] = Some(native);
+            count += 1;
         }
     }
-    if natives.is_empty() && is_releasable_native(py, value)? {
-        natives.push(value.clone());
+    if count == 0 && is_releasable_native(py, value)? {
+        natives[0] = Some(value.clone());
     }
     Ok(natives)
 }
 
+#[pyfunction]
+pub(crate) fn release_projected(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if is_direct_native_owner(value) {
+        return release_apartment_owner_obj(py, value);
+    }
+    // Keep the entire snapshot alive across reentrant Python release callbacks.
+    let natives = collect_wrapper_native_values(py, value)?;
+    if natives[0].is_none() {
+        return Err(PyTypeError::new_err(
+            "release_projected requires a generated projected wrapper.",
+        ));
+    }
+    for native in natives.iter().rev().flatten() {
+        release_apartment_owner_obj(py, native)?;
+    }
+    Ok(())
+}
+
 fn projected_wrapper_is_live(py: Python<'_>, wrapper: &Bound<'_, PyAny>) -> PyResult<bool> {
     let natives = collect_projected_native_values(py, wrapper)?;
-    if natives.is_empty() {
+    if natives[0].is_none() {
         return Ok(false);
     }
-    for native in &natives {
+    for native in natives.iter().flatten() {
         if let Ok(val) = native.cast::<DynWinRTValue>() {
             if val.get().is_null_fast() {
                 return Ok(false);
@@ -1418,7 +1530,10 @@ fn release_redundant_native(
         return Ok(());
     }
     let native_ptr = native.as_ptr();
-    for existing in collect_projected_native_values(py, wrapper)? {
+    for existing in collect_projected_native_values(py, wrapper)?
+        .into_iter()
+        .flatten()
+    {
         if existing.as_ptr() == native_ptr {
             return Ok(());
         }
@@ -1523,14 +1638,14 @@ pub(crate) fn _dynwinrt_track_projected<'py>(
         }
         reg_ref.require_owner_thread("track values in")?;
         let natives = collect_projected_native_values(py, &value)?;
-        if !natives.is_empty() {
+        if natives[0].is_some() {
             let registry_any = scope.getattr(intern!(py, "_registry"))?;
             let registry = registry_any.cast::<PyDict>()?;
             let tn = match type_name {
                 Some(t) => t,
                 None => py.None().into_bound(py),
             };
-            for native in natives {
+            for native in natives.into_iter().flatten() {
                 let native_id = native.as_ptr() as usize;
                 reg_ref.remove_key_silent(native_id);
                 if !registry.contains(native_id)? {
@@ -1570,7 +1685,10 @@ pub(crate) fn _dynwinrt_cache_projected<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let wrapper_type_ptr = value.get_type_ptr() as usize;
     let scope_token = current_projection_scope_token(py)?;
-    for native in collect_projected_native_values(py, &value)? {
+    for native in collect_projected_native_values(py, &value)?
+        .into_iter()
+        .flatten()
+    {
         if let Some(identity) = try_native_identity(py, &native)? {
             wrapper_cache_insert(py, (scope_token, wrapper_type_ptr, identity), &value)?;
         }
@@ -1627,13 +1745,14 @@ pub(crate) fn _dynwinrt_projected_from_native<'py>(
 /// `DynWinRTValue` allocation, `_set_native` Python frame, and 4× `getattr`
 /// tracking overhead.
 #[pyfunction]
-#[pyo3(signature = (wrapper_type, native, *, closable=false, full_name=None))]
+#[pyo3(signature = (wrapper_type, native, *, closable=false, full_name=None, collection_iid=None))]
 pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
     py: Python<'py>,
     wrapper_type: &Bound<'py, PyType>,
     native: &Bound<'py, DynWinRTValue>,
     closable: bool,
     full_name: Option<&Bound<'py, PyAny>>,
+    collection_iid: Option<&crate::runtime::WinGUID>,
 ) -> PyResult<Bound<'py, PyAny>> {
     // Fails closed if `native` is released, null, scalar, or accessed from the
     // wrong apartment thread; hits the lock-only cached `identity_raw` fast path
@@ -1647,12 +1766,7 @@ pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
         if cached.get_type_ptr() == wrapper_type.as_type_ptr()
             && projected_wrapper_is_live(py, &cached)?
         {
-            let existing_obj = get_optional_attr(py, &cached, intern!(py, "_obj"))?;
-            let is_same_native =
-                existing_obj.is_some_and(|existing| existing.as_ptr() == native.as_ptr());
-            if !is_same_native {
-                native.get().release_fast()?;
-            }
+            release_redundant_native(py, native.as_any(), &cached)?;
             return Ok(cached);
         }
         wrapper_cache_remove(key);
@@ -1660,20 +1774,41 @@ pub(crate) fn _dynwinrt_projected_from_native_exact<'py>(
 
     let wrapper = allocate_uninitialized_wrapper(py, wrapper_type)?;
     wrapper.setattr(intern!(py, "_obj"), native)?;
-    if closable {
-        wrapper.setattr(intern!(py, "_closed"), false)?;
-    }
-    wrapper.setattr(intern!(py, "_dynwinrt_native_ready"), true)?;
-    let resolved_name = match full_name {
-        Some(name) => Some(name.clone()),
-        None => get_optional_attr(
-            py,
-            wrapper_type.as_any(),
-            intern!(py, "_dynwinrt_full_name"),
-        )?,
+    // Exactness covers only the default interface, not the collection view.
+    let collection = collection_iid
+        .map(|iid| DynWinRTValue::cast(native, iid))
+        .transpose()?;
+    let initialize = || -> PyResult<()> {
+        if let Some(view) = &collection {
+            wrapper.setattr(intern!(py, "_collection_obj"), view)?;
+        }
+        if closable {
+            wrapper.setattr(intern!(py, "_closed"), false)?;
+        }
+        wrapper.setattr(intern!(py, "_dynwinrt_native_ready"), true)?;
+        if ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) > 0 {
+            let resolved_name = match full_name {
+                Some(name) => Some(name.clone()),
+                None => get_optional_attr(
+                    py,
+                    wrapper_type.as_any(),
+                    intern!(py, "_dynwinrt_full_name"),
+                )?,
+            };
+            if collection.is_some() {
+                _dynwinrt_track_projected(py, wrapper.clone(), resolved_name)?;
+            } else {
+                track_single_native_in_active_scope(py, native, resolved_name.as_ref())?;
+            }
+        }
+        wrapper_cache_insert(py, key, &wrapper)
     };
-    track_single_native_in_active_scope(py, native, resolved_name.as_ref())?;
-    wrapper_cache_insert(py, key, &wrapper)?;
+    if let Err(err) = initialize() {
+        if let Some(view) = collection {
+            let _ = view.get().release_fast();
+        }
+        return Err(err);
+    }
     Ok(wrapper)
 }
 

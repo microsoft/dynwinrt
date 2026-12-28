@@ -3,7 +3,7 @@
 
 import test from 'ava'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -268,19 +268,22 @@ test('package facades exactly partition native exports', (t) => {
     nativeKeys.filter((name) => name.startsWith('win32') || name.startsWith('DynWin32')),
     [...win32NativeNames].sort(),
   )
-  const comTopLevelFunctions = new Set([
+  const comOnlyExports = new Set([
+    'COM_APARTMENT_STA',
+    'COM_APARTMENT_MTA',
     'coGetObject',
     'getRunningObjectTable',
     'initializeCom',
     'coUninitialize',
     'enterComApartment',
+    'setProxyImpersonation',
     'getErrorInfo',
   ])
   const expectedWinrt = [
     ...nativeKeys.filter(
       (name) =>
         !name.startsWith('DynCom') &&
-        !comTopLevelFunctions.has(name) &&
+        !comOnlyExports.has(name) &&
         !win32NativeNames.has(name),
     ),
     'AsyncStatus',
@@ -304,6 +307,7 @@ test('package facades exactly partition native exports', (t) => {
     'winrtTimeSpanToMs',
   ].sort()
   const safeComNames = new Set([
+    ...comOnlyExports,
     'DynComApartment',
     'DynComDispatchInvokeResult',
     'DynComDispatchParams',
@@ -323,12 +327,6 @@ test('package facades exactly partition native exports', (t) => {
     'DynComVariant',
     'DynWinRtValue',
     'WinGuid',
-    'coGetObject',
-    'coUninitialize',
-    'enterComApartment',
-    'getErrorInfo',
-    'getRunningObjectTable',
-    'initializeCom',
   ])
   const abiComNames = new Set([
     ...safeComNames,
@@ -368,7 +366,7 @@ test('package facades exactly partition native exports', (t) => {
   ]) {
     t.false('inspectError' in facade)
   }
-  t.false(winrtKeys.some((name) => name.startsWith('DynCom') || comTopLevelFunctions.has(name)))
+  t.false(winrtKeys.some((name) => name.startsWith('DynCom') || comOnlyExports.has(name)))
   t.deepEqual(
     comKeys,
     [
@@ -1137,6 +1135,23 @@ test('raw COM pointer bridge preserves explicit ownership states', (t) => {
     DynComRawCleanup.deleteObject,
   ]
   t.true(cleanupMethods.every((method) => typeof method === 'function'))
+})
+
+test('published declarations have balanced comments without Rust raw string markers', (t) => {
+  const dist = fileURLToPath(new URL('../dist/', import.meta.url))
+  const files = readdirSync(dist).filter((name) => name.endsWith('.d.ts'))
+  t.true(files.includes('index.d.ts'))
+  for (const file of files) {
+    const text = readFileSync(join(dist, file), 'utf8')
+    t.notRegex(text, /^\s*\*\s*r#*"/m, file)
+    t.notRegex(text, /^\s*\/\*\*\s*r#*"|"#+\s*(?:\*\/)?$/m, file)
+    let inComment = false
+    for (const [token] of text.matchAll(/\/\*|\*\//g)) {
+      t.is(inComment, token === '*/', file)
+      inComment = token === '/*'
+    }
+    t.false(inComment, file)
+  }
 })
 
 test('raw COM declarations do not leak into safe or ABI declaration facades', (t) => {
@@ -3315,6 +3330,16 @@ test('cached factories survive independent releases and tear down on apartment a
     t.is(child.status, 0, `${mode}: ${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
     t.regex(child.stdout, /activation-factory-ok/)
   }
+})
+
+test('runtime diagnostics observe live payloads without initializing or draining the apartment', (t) => {
+  const child = spawnSync(
+    process.execPath,
+    ['--expose-gc', fileURLToPath(new URL('./runtime-diagnostics-child.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true },
+  )
+  t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
+  t.regex(child.stdout, /runtime-diagnostics-ok/)
 })
 
 test('roInitialize reports RPC_E_CHANGED_MODE and enterRoApartment provides disposable apartment leases', async (t) => {

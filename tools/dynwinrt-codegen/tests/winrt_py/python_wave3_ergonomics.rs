@@ -1104,7 +1104,7 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
 
     assert!(
         provider_py.contains(
-            "_dynwinrt_symbol('synthetic__i_old_service', 'IOldService')._from_native(value)"
+            "_dynwinrt_resolve_24_synthetic__i_old_service_IOldService()._from_native(_value)"
         ),
         "{provider_py}"
     );

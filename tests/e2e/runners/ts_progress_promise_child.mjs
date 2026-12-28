@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+import { runWinrt } from './runtime_diagnostics.cjs'
 
 const [name, generatedDir, runtimePath] = process.argv.slice(2)
 if (!name || !generatedDir || !runtimePath) {
@@ -14,7 +15,6 @@ if (!name || !generatedDir || !runtimePath) {
 const require = createRequire(import.meta.url)
 const g = require(resolve(generatedDir, 'index.js'))
 const runtime = require(resolve(runtimePath))
-runtime.roInitialize(1)
 
 async function streamPromises() {
   const owned = []
@@ -191,6 +191,8 @@ async function httpCancellation() {
   console.log(`progress-cancel-error-ok arch=${process.arch}`)
 }
 
-if (name === 'async_progress_promise') await streamPromises()
-else if (name === 'async_progress_cancel_error') await httpCancellation()
-else throw new Error(`Unknown progress Promise regression: ${name}`)
+await runWinrt(runtime, async () => {
+  if (name === 'async_progress_promise') await streamPromises()
+  else if (name === 'async_progress_cancel_error') await httpCancellation()
+  else throw new Error(`Unknown progress Promise regression: ${name}`)
+})

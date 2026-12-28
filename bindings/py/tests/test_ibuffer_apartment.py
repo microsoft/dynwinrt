@@ -151,6 +151,7 @@ from dynwinrt import (
     DynWinRTValue,
     RoApartment,
     WinGUID,
+    get_runtime_diagnostics,
     projected_lifetime_scope,
 )
 
@@ -188,6 +189,7 @@ mem = factory_t.method(6).invoke(factory, [DynWinRTValue.from_u32(32)])
 ref = mem_t.method(6).invoke(mem.cast(iid_mem_buf), [])
 mv_mem = mem.as_memoryview()
 mv_ref = ref.as_memoryview()
+assert get_runtime_diagnostics().winrt.memory_buffer_pins == 2
 mv_mem[:4] = b'WAVE'
 assert bytes(mv_ref[:4]) == b'WAVE'
 
@@ -205,6 +207,7 @@ for fn in (
         raise AssertionError('expected BufferError while memoryview is active')
 
 mv_mem.release()
+assert get_runtime_diagnostics().winrt.memory_buffer_pins == 1
 # Only mv_ref remains active; parent mem.close() must STILL fail closed!
 try:
     close_t.method(6).invoke(mem.cast(iid_closable), [])
@@ -214,6 +217,7 @@ else:
     raise AssertionError('parent mem.close() should fail while child ref memoryview is active')
 
 mv_ref.release()
+assert get_runtime_diagnostics().winrt.memory_buffer_pins == 0
 close_t.method(6).invoke(ref.cast(iid_closable), [])
 close_t.method(6).invoke(mem.cast(iid_closable), [])
 scope.close()

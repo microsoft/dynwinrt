@@ -19,6 +19,10 @@ if TYPE_CHECKING:
     from .windows__storage__streams__i_output_stream import IOutputStream  # noqa: F401
     from .windows__storage__streams__unicode_encoding import UnicodeEncoding  # noqa: F401
 
+from ._runtime import _dynwinrt_lazy_type
+_dynwinrt_resolve_35_windows__storage__streams__i_buffer_IBuffer = _dynwinrt_lazy_type('windows__storage__streams__i_buffer', 'IBuffer')
+_dynwinrt_resolve_42_windows__storage__streams__i_output_stream_IOutputStream = _dynwinrt_lazy_type('windows__storage__streams__i_output_stream', 'IOutputStream')
+
 IID_IDataWriter = WinGUID.parse('64b89265-d341-4922-b38a-dd4af8808c4e')
 IID_IDataWriterFactory = WinGUID.parse('338c67c2-8b84-4c2b-9c50-7b8767847a1f')
 IID_IClosable = WinGUID.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
@@ -77,7 +81,7 @@ def _get_IDataWriterFactory():
         )
     return _c_IDataWriterFactory
 
-_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory)
+_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory, 'Windows.Storage.Streams.DataWriter', IID_IDataWriterFactory)
 
 _c_IClosable = None
 _s_IClosable = [None] * 7
@@ -94,30 +98,66 @@ def _get_IClosable():
 _m_IClosable = _dynwinrt_make_slot_getter(_s_IClosable, _get_IClosable)
 
 
+def _struct_fields_date_time(v):
+    return (_dynwinrt_datetime_to_ticks(v),)
+
+def _struct_from_fields_date_time(fields):
+    return _dynwinrt_ticks_to_datetime(fields[0])
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
+
 def unpack_date_time(v: DynWinRTValue) -> datetime:
+    if _has_struct_fields:
+        return _struct_from_fields_date_time(v.to_struct_fields(DateTime_TYPE))
     return _dynwinrt_ticks_to_datetime(v.as_struct().get_i64(0))
 _unpack_date_time = unpack_date_time
 DateTime_TYPE = DynWinRTType.struct_type('Windows.Foundation.DateTime', [DynWinRTType.i64_type()])
 _DateTime_TYPE = DateTime_TYPE
 
 def pack_date_time(v: datetime) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(DateTime_TYPE, _struct_fields_date_time(v))
     s = DynWinRTStruct.create(DateTime_TYPE)
     s.set_i64(0, _dynwinrt_datetime_to_ticks(v))
     return s
 _pack_date_time = pack_date_time
 
+if _has_struct_fields:
+    _struct_arg_date_time = _struct_fields_date_time
+else:
+    def _struct_arg_date_time(v):
+        return _pack_date_time(v).to_value()
+
+
+def _struct_fields_time_span(v):
+    return (_dynwinrt_timedelta_to_ticks(v),)
+
+def _struct_from_fields_time_span(fields):
+    return _dynwinrt_ticks_to_timedelta(fields[0])
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
 
 def unpack_time_span(v: DynWinRTValue) -> timedelta:
+    if _has_struct_fields:
+        return _struct_from_fields_time_span(v.to_struct_fields(TimeSpan_TYPE))
     return _dynwinrt_ticks_to_timedelta(v.as_struct().get_i64(0))
 _unpack_time_span = unpack_time_span
 TimeSpan_TYPE = DynWinRTType.struct_type('Windows.Foundation.TimeSpan', [DynWinRTType.i64_type()])
 _TimeSpan_TYPE = TimeSpan_TYPE
 
 def pack_time_span(v: timedelta) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(TimeSpan_TYPE, _struct_fields_time_span(v))
     s = DynWinRTStruct.create(TimeSpan_TYPE)
     s.set_i64(0, _dynwinrt_timedelta_to_ticks(v))
     return s
 _pack_time_span = pack_time_span
+
+if _has_struct_fields:
+    _struct_arg_time_span = _struct_fields_time_span
+else:
+    def _struct_arg_time_span(v):
+        return _pack_time_span(v).to_value()
 
 
 class DataWriter(_RuntimeClassBase):
@@ -171,11 +211,7 @@ class DataWriter(_RuntimeClassBase):
 
     @staticmethod
     def create_data_writer(output_stream: 'IOutputStream') -> 'DataWriter':
-        _factory = DataWriter._get_f_IDataWriterFactory()
-        try:
-            return _dynwinrt_exact_wrap(DataWriter, (_s_IDataWriterFactory[6] or _m_IDataWriterFactory(6)).invoke_obj(_factory, getattr(output_stream, '_obj', output_stream)), closable=True, full_name='Windows.Storage.Streams.DataWriter')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(DataWriter, (_s_IDataWriterFactory[6] or _m_IDataWriterFactory(6)).invoke_obj(getattr(output_stream, '_obj', output_stream)), closable=True, full_name='Windows.Storage.Streams.DataWriter')
 
     @_property
     def unstored_buffer_length(self) -> int:
@@ -247,10 +283,10 @@ class DataWriter(_RuntimeClassBase):
         (_s_IDataWriter[24] or _m_IDataWriter(24)).set_f64(self._obj, value)
 
     def write_date_time(self, value: datetime) -> None:
-        (_s_IDataWriter[25] or _m_IDataWriter(25)).invoke(self._obj, [_pack_date_time(value).to_value()])
+        (_s_IDataWriter[25] or _m_IDataWriter(25)).invoke(self._obj, [_struct_arg_date_time(value)])
 
     def write_time_span(self, value: timedelta) -> None:
-        (_s_IDataWriter[26] or _m_IDataWriter(26)).invoke(self._obj, [_pack_time_span(value).to_value()])
+        (_s_IDataWriter[26] or _m_IDataWriter(26)).invoke(self._obj, [_struct_arg_time_span(value)])
 
     def write_string(self, value: str) -> int:
         return (_s_IDataWriter[27] or _m_IDataWriter(27)).invoke_hstring(self._obj, value).to_u32()
@@ -265,10 +301,10 @@ class DataWriter(_RuntimeClassBase):
         return _dynwinrt_track_projected(_DynWinRTAsync((_s_IDataWriter[30] or _m_IDataWriter(30)).invoke(self._obj, []), lambda value: value.to_bool()), 'WinRTAsync')
 
     def detach_buffer(self) -> IBuffer | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_buffer', 'IBuffer')._from_native(value))((_s_IDataWriter[31] or _m_IDataWriter(31)).get_obj(self._obj))
+        return None if (_value := (_s_IDataWriter[31] or _m_IDataWriter(31)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_35_windows__storage__streams__i_buffer_IBuffer()._from_native(_value)
 
     def detach_stream(self) -> IOutputStream | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')._from_native(value))((_s_IDataWriter[32] or _m_IDataWriter(32)).get_obj(self._obj))
+        return None if (_value := (_s_IDataWriter[32] or _m_IDataWriter(32)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_42_windows__storage__streams__i_output_stream_IOutputStream()._from_native(_value)
 
     @unicode_encoding.setter
     def unicode_encoding(self, value: 'UnicodeEncoding'):

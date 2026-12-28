@@ -9,7 +9,7 @@ use napi::{
 };
 use napi_derive::napi;
 use std::{
-  cell::{Ref, RefCell},
+  cell::{Cell, Ref, RefCell},
   mem, ptr,
 };
 use windows::core::HSTRING;
@@ -346,6 +346,7 @@ native_class! {
 }
 
 struct ArrayOwner {
+  live: Cell<Option<dynwinrt::diagnostics::LiveGuard>>,
   data: RefCell<Option<dynwinrt::ArrayData>>,
   inputs: RefCell<Option<com_input::InputBindings>>,
 }
@@ -365,6 +366,7 @@ impl ApartmentOwner for ArrayOwner {
   fn release(&self) -> napi::Result<()> {
     let data = self.data.take();
     let inputs = self.inputs.take();
+    self.live.take();
     drop((data, inputs));
     Ok(())
   }
@@ -381,6 +383,9 @@ impl DynWinRTArray {
   ) -> Self {
     let element = data.element_type.clone();
     let owner = ArrayOwner {
+      live: Cell::new(Some(dynwinrt::diagnostics::LiveGuard::new(
+        &crate::diagnostics::ARRAYS,
+      ))),
       data: RefCell::new(Some(data)),
       inputs: RefCell::new(inputs),
     };
@@ -434,6 +439,7 @@ impl DynWinRTArray {
       mem::replace(data, empty)
     });
     let inputs = self.0.inputs.take();
+    self.0.live.take();
     drop((old, inputs));
     Ok(())
   }

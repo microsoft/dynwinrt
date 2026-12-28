@@ -1496,6 +1496,72 @@ fn configured_report_only_com_errors_roll_back_instead_of_stripping_package_meta
 }
 
 #[test]
+fn short_output_preserves_legacy_python_options() {
+    let fixture = Fixture::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&fixture.metadata)
+        .args([
+            "--namespace",
+            "Windows.BootstrapTest",
+            "--lang",
+            "py",
+            "--pyi",
+            "--raw-object-returns",
+            "--import-name",
+            "custom",
+            "-o",
+        ])
+        .arg(&fixture.output)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--raw-object-returns is deprecated"));
+    succeeded(out);
+    assert!(fixture.package("py").join("py.typed").is_file());
+}
+
+fn check_rejected_language(
+    fixture: &Fixture,
+    cli: impl Fn() -> Command,
+    lang: &str,
+    install: &str,
+) -> PathBuf {
+    let spec = fixture.root.join("targets.json");
+    fs::write(
+        &spec,
+        format!(r#"{{"version":1,"lang":"{lang}","namespaces":["Windows.BootstrapTest"]}}"#),
+    )
+    .unwrap();
+    for args in [
+        &["generate", "--lang", lang][..],
+        &[
+            "generate",
+            "--lang",
+            lang,
+            "--module-format",
+            "esm",
+            "--emit-wheel",
+        ],
+        &["generate", "--spec", spec.to_str().unwrap()],
+        &["generate", "--lang", lang, "--spec", "missing.json"],
+        &["search", "Widget", "--lang", lang],
+        &["inspect", "Windows.BootstrapTest.Widget", "--lang", lang],
+        &["com-census", "--lang", lang],
+        &["com-capability-census", "--lang", lang],
+    ] {
+        let mut cmd = cli();
+        cmd.args(args).args(["--winmd", "missing.winmd"]);
+        if matches!(args[0], "generate" | "com-capability-census") {
+            cmd.arg("--output").arg(&fixture.output);
+        }
+        fixture.refused_unchanged(&mut cmd, install);
+        assert!(!fixture.output.exists());
+    }
+    spec
+}
+
+#[cfg(not(feature = "package-py"))]
+#[test]
 fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
     let node = std::env::var_os("DYNWINRT_TEST_NODE").unwrap_or_else(|| "node".into());
     let probe = Command::new(&node).args(["-p", "process.arch"]).output();
@@ -1525,37 +1591,80 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         format!(r#"{{"version":"{version}"}}"#),
     )
     .unwrap();
-    let output = Command::new(&node)
-        .arg(wrapper.join("cli.js"))
-        .args(["capabilities", "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(receipt["codegenVersion"], version);
-    let features = receipt["capabilities"].as_array().unwrap();
-    for feature in ["skill", "runtime-dependency"] {
-        assert_eq!(features.iter().filter(|value| *value == feature).count(), 1);
+    let npm = || {
+        let mut cmd = Command::new(&node);
+        cmd.arg(wrapper.join("cli.js"))
+            .env("DYNWINRT_CODEGEN_PACKAGE_TARGET", "workspace")
+            .env("DYNWINRT_CODEGEN_NPM_VERSION", "9.9.9");
+        cmd
+    };
+    for flag in ["--version", "-V"] {
+        let out = npm().arg(flag).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            format!("dynwinrt-codegen {version}\n").as_bytes()
+        );
     }
-    for help in ["--help", "-h"] {
-        let output = Command::new(&node)
-            .arg(wrapper.join("cli.js"))
-            .args(["capabilities", "--json", help])
+    let capabilities = |args: &[&str]| npm().arg("capabilities").args(args).output().unwrap();
+    let plain = capabilities(&[]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    let names: Vec<_> = text.lines().collect();
+    assert!(
+        !names
+            .iter()
+            .any(|&item| item == "lang.py" || item.starts_with("python."))
+    );
+    for name in [
+        "lang.js",
+        "javascript.module-format",
+        "runtime-dependency",
+        "skill",
+        "capabilities.json",
+        "generate.json",
+    ] {
+        assert_eq!(
+            names.iter().filter(|&&item| item == name).count(),
+            1,
+            "{name}"
+        );
+    }
+    let json = capabilities(&["--json"]);
+    assert!(json.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(receipt["codegenVersion"], version);
+    assert_eq!(receipt["capabilities"], serde_json::json!(names));
+    for flag in ["--help", "--unknown", "--source-map"] {
+        let native = Command::new(binary.join("dynwinrt-codegen.exe"))
+            .args(["capabilities", flag])
             .output()
             .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+        assert_eq!(native.status.success(), flag == "--help");
+        assert_eq!(capabilities(&[flag]), native, "{flag}");
     }
+
+    let short_output = fixture.root.join("short output");
+    succeeded(
+        npm()
+            .args(["generate", "--winmd"])
+            .arg(&fixture.metadata)
+            .args(["--namespace", "Windows.BootstrapTest", "-o"])
+            .arg(&short_output)
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture.input("x64"))
+            .args(["--source-map", "--declaration", "--no-declaration"])
+            .output()
+            .unwrap(),
+    );
+    assert!(short_output.join("index.d.ts").is_file());
+    let package: serde_json::Value =
+        serde_json::from_slice(&fs::read(short_output.join("package.json")).unwrap()).unwrap();
+    assert_eq!(package["version"], version);
+
     for configured in [true, false] {
         let args = fixture.command("js", configured);
-        succeeded(
-            Command::new(&node)
-                .arg(wrapper.join("cli.js"))
-                .args(args.get_args())
-                .env("DYNWINRT_CODEGEN_NPM_VERSION", "9.9.9")
-                .output()
-                .unwrap(),
-        );
+        succeeded(npm().args(args.get_args()).output().unwrap());
         let package: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap())
                 .unwrap();
@@ -1570,15 +1679,45 @@ fn npm_wrapper_pins_its_published_version_not_the_precompiled_cargo_version() {
         "Unsupported Windows App SDK bundle manifest",
     );
     let python = Fixture::new();
-    let args = python.command("py", true);
-    succeeded(
-        Command::new(node)
-            .arg(wrapper.join("cli.js"))
-            .args(args.get_args())
-            .output()
-            .unwrap(),
-    );
+    check_rejected_language(&python, npm, "py", "pip install dynwinrt-codegen");
+    python.generate("py", true);
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(python.output.join(MANIFEST)).unwrap()).unwrap();
     assert_eq!(manifest["generator_version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(feature = "package-py")]
+#[test]
+fn pypi_package_defaults_to_python_and_rejects_javascript_before_io() {
+    let fixture = Fixture::new();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        cmd.env("DYNWINRT_CODEGEN_PACKAGE_TARGET", "npm-js")
+            .env("DYNWINRT_CODEGEN_NPM_VERSION", "9.9.9");
+        cmd
+    };
+    let spec = check_rejected_language(
+        &fixture,
+        cli,
+        "js",
+        "npm install -D @microsoft/dynwinrt-codegen",
+    );
+    for args in [
+        &["--namespace", "Windows.BootstrapTest"][..],
+        &["--spec", spec.to_str().unwrap(), "--lang", "py"],
+    ] {
+        let result = cli()
+            .args(["generate", "--winmd"])
+            .arg(&fixture.metadata)
+            .args(args)
+            .arg("--output")
+            .arg(&fixture.output)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["lang"], "py");
+        assert!(fixture.package("py").join("__init__.pyi").is_file());
+    }
 }

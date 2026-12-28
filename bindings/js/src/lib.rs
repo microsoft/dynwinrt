@@ -30,6 +30,8 @@ mod com_completion;
 #[cfg(feature = "test-hooks")]
 mod com_completion_test_hooks;
 mod com_input;
+mod diagnostics;
+pub use diagnostics::get_runtime_diagnostics;
 #[cfg(feature = "test-hooks")]
 mod generated_unsafe_test_hooks;
 mod js_storage;
@@ -91,7 +93,9 @@ mod winrt_types;
 pub(crate) use winrt_types::TABLE;
 pub use winrt_types::{DynWinRTType, WinGUID};
 mod winrt_methods;
-pub use winrt_methods::{raw_get_i32, raw_get_string, DynWinRTMethodHandle, DynWinRTMethodSig};
+pub use winrt_methods::{
+  raw_get_i32, raw_get_string, DynWinRTFactoryMethodHandle, DynWinRTMethodHandle, DynWinRTMethodSig,
+};
 mod value;
 pub(crate) use value::com_value;
 pub use value::{same_winrt_object, DynWinRTValue};

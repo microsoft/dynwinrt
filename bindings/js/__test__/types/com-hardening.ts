@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 import {
+  COM_APARTMENT_MTA,
+  COM_APARTMENT_STA,
   DynComAllocation,
   DynComApartment,
   DynComAudioFormat,
@@ -61,6 +63,9 @@ export function useDispatch(value: ComTier1.DynWinRtValue) {
   using item: DynComVariant | null = dispatch.get('Item', 'key')
   dispatch.put('Item', item, 'key')
   dispatch.putRef('Item', dispatch, 'key')
+  dispatch.dispose()
+  // @ts-expect-error dispose takes no arguments
+  dispatch.dispose(true)
   // @ts-expect-error Raw pointer values are not COM objects
   new DynComDispatch(1n)
   // @ts-expect-error Use an explicit SAFEARRAY, not a host array
@@ -77,6 +82,12 @@ function positiveUsage(
   err: DynComError,
 ): void {
   initializeCom()
+  coUninitialize()
+  initializeCom(COM_APARTMENT_STA)
+  coUninitialize()
+  DynCom.initialize(COM_APARTMENT_MTA)
+  coUninitialize()
+  enterComApartment(COM_APARTMENT_MTA).dispose()
   initializeCom(0)
   coUninitialize()
   const errInfo = getErrorInfo()

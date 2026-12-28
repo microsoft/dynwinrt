@@ -1312,6 +1312,7 @@ def test_create_pipe_sync_io_and_live_writable_buffer_pinning():
 
 def test_asyncio_iocp_overlapped_named_pipe_roundtrip():
     async def run() -> None:
+        before = dynwinrt.get_runtime_diagnostics().win32.pending_io
         server, client = _create_connected_overlapped_pipe_pair()
         try:
             payload = b"dynwinrt python asyncio IOCP payload 12345"
@@ -1328,6 +1329,7 @@ def test_asyncio_iocp_overlapped_named_pipe_roundtrip():
 
             read_fut = read_op.to_future()
             assert read_op.started is True
+            assert dynwinrt.get_runtime_diagnostics().win32.pending_io == before + 1
             # Starting a second time fails closed
             with pytest.raises(RuntimeError, match="already started"):
                 read_op.wait()
@@ -1342,6 +1344,7 @@ def test_asyncio_iocp_overlapped_named_pipe_roundtrip():
             # Leases are released BEFORE Future resolution, so immediate close succeeds!
             assert server.busy is False
             assert client.busy is False
+            assert dynwinrt.get_runtime_diagnostics().win32.pending_io == before
         finally:
             client.close()
             server.close()
@@ -1643,7 +1646,37 @@ def test_call_error_cleanup_failures_and_retry_cleanup():
     caught.retry_cleanup()
 
 
+def test_win32_diagnostics_count_shared_allocation_once():
+    local_alloc = win32_abi.bind({
+        "dll": "kernel32.dll",
+        "entry_point": "LocalAlloc",
+        "parameters": [
+            {"type": "u32", "direction": "in"},
+            {"type": "u64" if ctypes.sizeof(ctypes.c_size_t) == 8 else "u32", "direction": "in"},
+        ],
+        "return_type": "handle",
+        "return_cleanup": "localFree",
+        "success_rule": "returnNonNull",
+        "capture_last_error": True,
+    })
+    gc.collect()
+    before = dynwinrt.get_runtime_diagnostics().win32
+    result = local_alloc.invoke([DynWin32.u32(0), DynWin32.usize(16)])
+    owner = DynWin32.to_resource(result.return_value)
+    assert owner is not None
+    live = dynwinrt.get_runtime_diagnostics().win32
+    assert live.allocations == before.allocations + 1
+    assert live.resources == before.resources + 1
+    del owner
+    gc.collect()
+    assert dynwinrt.get_runtime_diagnostics().win32.allocations == live.allocations
+    del result
+    gc.collect()
+    assert dynwinrt.get_runtime_diagnostics().win32 == before
+
+
 def test_resource_fallible_close_retains_owner_until_retry_succeeds():
+    before = dynwinrt.get_runtime_diagnostics().win32.resources
     create_event = _bind_create_event(owned=True)
     set_handle_info = _bind_set_handle_information()
 
@@ -1674,6 +1707,7 @@ def test_resource_fallible_close_retains_owner_until_retry_succeeds():
         ev.close()
     assert ev.closed is False
     assert ev.value == handle_bits
+    assert dynwinrt.get_runtime_diagnostics().win32.resources == before + 1
 
     assert (
         set_handle_info.invoke(
@@ -1687,6 +1721,7 @@ def test_resource_fallible_close_retains_owner_until_retry_succeeds():
     )
     ev.close()
     assert ev.closed is True
+    assert dynwinrt.get_runtime_diagnostics().win32.resources == before
 
 
 # ======================================================================

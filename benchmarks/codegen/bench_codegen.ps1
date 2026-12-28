@@ -13,11 +13,27 @@ in JS and Python; honors `DYNWINRT_WINDOWS_WINMD` / `-WindowsWinmd`) and Classic
 (`IStream` + `com-census`, when `Windows.Win32.winmd` is available via
 `DYNWINRT_WIN32_WINMD` / `-Win32Winmd` or `NUGET_PACKAGES` / `$HOME/.nuget/packages`).
 
+The optional namespaces, win32 and winappsdk groups generate CJS, ESM, Python
+with stubs and Python without stubs. They are not included in 'all'. The matrix
+defaults to SDK 10.0.26100.0, Win32Metadata 71.0.14-preview and pinned Windows
+App SDK 1.8 packages. -NuGetRoot overrides the package cache location.
+-XamlRuns overrides -Runs for Windows.UI.Xaml and Windows.UI.Xaml.Controls
+in namespaces; -WinAppSdkRuns overrides it for all three Windows App SDK batches.
+-MatrixTarget restricts matrix groups to exact labels, without changing their order.
+The CLI currently rejects native ESM; its diagnostic is reported as a skipped
+row rather than timing a failed generation.
+
 .EXAMPLE
 .\benchmarks\codegen\bench_codegen.ps1
 
 .EXAMPLE
 .\benchmarks\codegen\bench_codegen.ps1 -Runs 1 -Warmup 0 -Targets uri,foundation,com -JsonPath .\bench_codegen.json
+
+.EXAMPLE
+.\benchmarks\codegen\bench_codegen.ps1 -Targets namespaces,win32,winappsdk -Runs 3 -XamlRuns 1 -WinAppSdkRuns 1 -JsonPath .\matrix.json
+
+.EXAMPLE
+.\benchmarks\codegen\bench_codegen.ps1 -Targets namespaces,win32 -MatrixTarget 'Foundation:Uri','System.Com:IStream' -Runs 1 -Warmup 0
 #>
 
 param(
@@ -32,12 +48,21 @@ param(
     [string]$JsonPath,
     [switch]$JsonOnly,
     [switch]$Build,
-    [switch]$KeepGenerated
+    [switch]$KeepGenerated,
+    [string]$NuGetRoot = $env:NUGET_PACKAGES,
+    [ValidateRange(1, 100)]
+    [int]$XamlRuns = $Runs,
+    [ValidateRange(1, 100)]
+    [int]$WinAppSdkRuns = $Runs,
+    [string[]]$MatrixTarget
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+if (-not $NuGetRoot.Trim()) {
+    $NuGetRoot = Join-Path ($HOME ?? $env:USERPROFILE) ".nuget\packages"
+}
 
 function Resolve-CargoTargetRoot {
     if ($env:CARGO_TARGET_DIR -and $env:CARGO_TARGET_DIR.Trim()) {
@@ -135,16 +160,8 @@ function Find-Win32Winmd {
         return (Resolve-Path -LiteralPath $ExplicitPath).Path
     }
 
-    $nugetPackages = if ($env:NUGET_PACKAGES -and $env:NUGET_PACKAGES.Trim()) {
-        $env:NUGET_PACKAGES
-    } elseif ($HOME) {
-        Join-Path $HOME ".nuget\packages"
-    } else {
-        Join-Path $env:USERPROFILE ".nuget\packages"
-    }
-
-    if ($nugetPackages -and (Test-Path -LiteralPath $nugetPackages -PathType Container)) {
-        $pkgDirs = Get-ChildItem -LiteralPath $nugetPackages -Directory -Filter "microsoft.windows.sdk.win32metadata*" -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $NuGetRoot -PathType Container) {
+        $pkgDirs = Get-ChildItem -LiteralPath $NuGetRoot -Directory -Filter "microsoft.windows.sdk.win32metadata*" -ErrorAction SilentlyContinue
         $candidates = foreach ($dir in $pkgDirs) {
             Get-ChildItem -LiteralPath $dir.FullName -Filter "Windows.Win32.winmd" -File -Recurse -ErrorAction SilentlyContinue
         }
@@ -155,6 +172,82 @@ function Find-Win32Winmd {
     }
 
     return $null
+}
+
+function Get-AppSdkMetadata {
+    param([string[]]$Packages, [int]$ExpectedCount)
+
+    $files = @(foreach ($package in $Packages) {
+        $dir = Join-Path $NuGetRoot "microsoft.windowsappsdk.$package"
+        [string[]]$paths = @(Get-ChildItem -LiteralPath $dir -Filter "*.winmd" -File | ForEach-Object FullName)
+        [array]::Sort($paths, [StringComparer]::Ordinal)
+        $paths
+    })
+    if ($files.Count -ne $ExpectedCount) {
+        throw "Expected $ExpectedCount Windows App SDK metadata files under $NuGetRoot, found $($files.Count): $Packages"
+    }
+    return $files
+}
+
+function Get-MatrixDefinitions {
+    $variants = [ordered]@{
+        CJS  = @("js")
+        ESM  = @("js", "--module-format", "esm")
+        Py   = @("py")
+        Bare = @("py", "--no-pyi")
+    }
+    $groups = [ordered]@{
+        winappsdk = @("Non-UI", "WinUI", "Full")
+        namespaces = @(
+            "Foundation:Uri", "Foundation", "Globalization", "Data.Xml.Dom",
+            "Media.Ocr", "Storage", "UI.Xaml", "UI.Xaml.Controls"
+        )
+        win32 = @(
+            "System.Com:IStream"
+            "UI.Shell:IShellLinkW"
+            "UI.Accessibility:IUIAutomation,IUIAutomationElement,IUIAutomationCacheRequest"
+            "System.Wmi:WbemLocator,IWbemServices,WbemContext"
+            "System.SystemInformation:Apis"
+            "UI.WindowsAndMessaging:Apis"
+            "Graphics.Gdi:Apis"
+        )
+    }
+    foreach ($group in $groups.Keys) {
+        if ($group -notin $selectedGroups) { continue }
+        foreach ($label in $groups[$group]) {
+            if ($MatrixTarget -and $label -notin $MatrixTarget) { continue }
+            $count = $Runs
+            switch ($group) {
+                "winappsdk" {
+                    $count = $WinAppSdkRuns
+                    $selection = switch ($label) {
+                        "Non-UI" { "--winmd", ($nonUi -join ";") }
+                        "WinUI"  { "--winmd", ($ui -join ";"), "--ref", (($nonUi + $webView) -join ";") }
+                        "Full"   { "--winmd", (($nonUi + $ui) -join ";"), "--ref", $webView }
+                    }
+                }
+                "namespaces" {
+                    if ($label -in "UI.Xaml", "UI.Xaml.Controls") { $count = $XamlRuns }
+                    $selection = @("--winmd", $resolvedWindowsWinmd, "--target", "Windows.$label")
+                }
+                "win32" {
+                    $selection = @("--winmd", $resolvedWin32Winmd, "--target", "Windows.Win32.$label")
+                }
+            }
+            $name = ($label -split ',')[0] -replace '[^a-zA-Z0-9]', '_'
+            foreach ($variant in $variants.Keys) {
+                @{
+                    Name = "${group}_${name}_$variant"
+                    Group = $group
+                    Kind = "generate"
+                    Label = $label
+                    Variant = $variant
+                    Runs = $count
+                    Args = @("generate") + $selection + @("--lang") + $variants[$variant] + @("--json")
+                }
+            }
+        }
+    }
 }
 
 function Invoke-CodegenProcess {
@@ -198,14 +291,17 @@ function Invoke-CodegenProcess {
 function Get-DirectoryStats {
     param([string]$Directory)
 
-    $files = @(Get-ChildItem -LiteralPath $Directory -File -Recurse)
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force)
     $totalBytes = [int64]0
+    $bytesByExtension = [ordered]@{}
     $largestFile = $null
     $largestBytes = [int64]0
     $prefixLen = $Directory.TrimEnd('\', '/').Length + 1
 
     foreach ($file in $files) {
         $totalBytes += $file.Length
+        $ext = if ($file.Name.EndsWith(".d.ts")) { ".d.ts" } else { $file.Extension }
+        $bytesByExtension[$ext] += $file.Length
         if ($file.Length -gt $largestBytes) {
             $largestBytes = $file.Length
             $largestFile = $file.FullName.Substring($prefixLen).Replace('\', '/')
@@ -215,6 +311,7 @@ function Get-DirectoryStats {
     return [pscustomobject]@{
         FileCount        = $files.Count
         TotalBytes       = $totalBytes
+        BytesByExtension = $bytesByExtension
         LargestFile      = $largestFile
         LargestFileBytes = $largestBytes
     }
@@ -235,11 +332,8 @@ $windowsWinmdConfigured = $PSBoundParameters.ContainsKey("WindowsWinmd") -or (Te
 $win32WinmdConfigured = $PSBoundParameters.ContainsKey("Win32Winmd") -or (Test-Path Env:DYNWINRT_WIN32_WINMD)
 $codegenConfigured = $PSBoundParameters.ContainsKey("Codegen") -or (Test-Path Env:DYNWINRT_CODEGEN)
 
-$resolvedWindowsWinmd = Resolve-WindowsWinmd -ExplicitPath $WindowsWinmd -WasConfigured $windowsWinmdConfigured
-$resolvedWin32Winmd = Find-Win32Winmd -ExplicitPath $Win32Winmd -WasConfigured $win32WinmdConfigured
-$codegenExe = Resolve-CodegenExe -ExplicitPath $Codegen -WasConfigured $codegenConfigured -AllowBuild:$Build
-
-$validTargetGroups = @("all", "uri", "foundation", "xaml", "com", "com_census")
+$defaultGroups = @("uri", "foundation", "xaml", "com", "com_census")
+$validTargetGroups = $defaultGroups + @("all", "namespaces", "win32", "winappsdk")
 $normalizedTargets = @(
     foreach ($entry in $Targets) {
         foreach ($part in ($entry -split ",")) {
@@ -256,11 +350,32 @@ if ($normalizedTargets.Count -eq 0) {
     throw "At least one target must be specified. Valid values: $($validTargetGroups -join ', ')."
 }
 
-[string[]]$selectedGroups = if ("all" -in $normalizedTargets) {
-    @("uri", "foundation", "xaml", "com", "com_census")
-} else {
-    @($normalizedTargets | Select-Object -Unique)
+[string[]]$selectedGroups = @(
+    foreach ($group in $normalizedTargets) {
+        if ($group -eq "all") { $defaultGroups } else { $group }
+    }
+) | Select-Object -Unique
+
+if ("namespaces" -in $selectedGroups -and -not $windowsWinmdConfigured) {
+    $WindowsWinmd = "C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd"
 }
+if ("win32" -in $selectedGroups -and -not $win32WinmdConfigured) {
+    $Win32Winmd = Join-Path $NuGetRoot "microsoft.windows.sdk.win32metadata\71.0.14-preview\Windows.Win32.winmd"
+}
+if ("winappsdk" -in $selectedGroups) {
+    $nonUi = Get-AppSdkMetadata -ExpectedCount 32 -Packages @(
+        "foundation\1.8.260415000\metadata"
+        "interactiveexperiences\1.8.260415001\metadata\10.0.18362.0"
+        "ai\1.8.70\metadata"
+        "ml\1.8.2192\metadata"
+        "widgets\1.8.251231004\metadata"
+    )
+    $ui = Get-AppSdkMetadata -ExpectedCount 2 -Packages @("winui\1.8.260415005\metadata")
+    $webView = (Resolve-Path -LiteralPath (Join-Path $NuGetRoot "microsoft.web.webview2\1.0.3179.45\lib\Microsoft.Web.WebView2.Core.winmd")).Path
+}
+$resolvedWindowsWinmd = Resolve-WindowsWinmd -ExplicitPath $WindowsWinmd -WasConfigured $windowsWinmdConfigured
+$resolvedWin32Winmd = Find-Win32Winmd -ExplicitPath $Win32Winmd -WasConfigured $win32WinmdConfigured
+$codegenExe = Resolve-CodegenExe -ExplicitPath $Codegen -WasConfigured $codegenConfigured -AllowBuild:$Build
 
 $definitions = @(
     @{ Name = "uri_js"; Group = "uri"; Kind = "generate"; Args = @("generate", "--namespace", "Windows.Foundation", "--class-name", "Uri", "--lang", "js") }
@@ -272,7 +387,11 @@ $definitions = @(
     @{ Name = "windows_ui_xaml_py"; Group = "xaml"; Kind = "generate"; Args = @("generate", "--namespace", "Windows.UI.Xaml", "--lang", "py") }
     @{ Name = "com_istream_js"; Group = "com"; Kind = "generate"; RequiresWin32 = $true; Args = @("generate", "--namespace", "Windows.Win32.System.Com", "--class-name", "IStream", "--lang", "js") }
     @{ Name = "com_census"; Group = "com_census"; Kind = "com_census"; RequiresWin32 = $true; Args = @("com-census", "--json") }
+    Get-MatrixDefinitions
 )
+foreach ($label in $MatrixTarget) {
+    if ($label -notin $definitions.Label) { throw "Unknown matrix target '$label' for groups: $selectedGroups" }
+}
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("dynwinrt-bench-codegen-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
@@ -280,7 +399,7 @@ New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 $results = [System.Collections.Generic.List[object]]::new()
 
 try {
-    foreach ($def in $definitions) {
+    :benchmark foreach ($def in $definitions) {
         if ($def.Group -notin $selectedGroups) {
             continue
         }
@@ -308,31 +427,17 @@ try {
         foreach ($a in $def.Args) {
             $baseArgs.Add($a)
         }
-        if ($def.RequiresWin32) {
+        $timedRuns = $def.Runs ?? $Runs
+        $leaf = $def.Name
+        if ($def.Variant) {
+            # The package name affects Python output; keep it identical across the matrix.
+            $leaf = Join-Path $def.Name "generated"
+        } elseif ($def.RequiresWin32) {
             $baseArgs.Add("--winmd")
             $baseArgs.Add($resolvedWin32Winmd)
         } elseif ($resolvedWindowsWinmd) {
             $baseArgs.Add("--winmd")
             $baseArgs.Add($resolvedWindowsWinmd)
-        }
-
-        # Warmup runs (unmeasured)
-        for ($w = 0; $w -lt $Warmup; $w++) {
-            $runArgs = @($baseArgs)
-            $outDir = $null
-            $runParent = $null
-            if ($def.Kind -eq "generate") {
-                # Keep the leaf directory name constant across runs so Python package
-                # import_name (derived from the leaf directory name) is deterministic.
-                $runParent = Join-Path $tempRoot "warmup_$w"
-                $outDir = Join-Path $runParent $def.Name
-                New-Item -ItemType Directory -Force -Path $runParent | Out-Null
-                $runArgs += @("--output", $outDir)
-            }
-            $null = Invoke-CodegenProcess -ExePath $codegenExe -Arguments $runArgs
-            if ($outDir -and (Test-Path -LiteralPath $outDir)) {
-                Remove-Item -LiteralPath $outDir -Recurse -Force
-            }
         }
 
         $samples = [System.Collections.Generic.List[double]]::new()
@@ -344,20 +449,55 @@ try {
         }
         $censusSummary = $null
 
-        for ($r = 0; $r -lt $Runs; $r++) {
+        for ($r = -$Warmup; $r -lt $timedRuns; $r++) {
             $runArgs = @($baseArgs)
             $outDir = $null
             if ($def.Kind -eq "generate") {
-                $runParent = Join-Path $tempRoot "run_$r"
-                $outDir = Join-Path $runParent $def.Name
-                New-Item -ItemType Directory -Force -Path $runParent | Out-Null
+                $runName = if ($r -lt 0) { "warmup_$($r + $Warmup)" } else { "run_$r" }
+                $runParent = Join-Path $tempRoot $runName
+                $outDir = Join-Path $runParent $leaf
+                New-Item -ItemType Directory -Force -Path (Split-Path $outDir -Parent) | Out-Null
                 $runArgs += @("--output", $outDir)
             }
 
-            $inv = Invoke-CodegenProcess -ExePath $codegenExe -Arguments $runArgs
+            try {
+                $inv = Invoke-CodegenProcess -ExePath $codegenExe -Arguments $runArgs
+            } catch {
+                if ($def.Group -ne "win32" -or $def.Variant -ne "ESM" -or
+                    $_.Exception.Message -notmatch '(--module-format esm is currently supported only for WinRT JavaScript bindings[^\r\n]*)') {
+                    throw
+                }
+                $results.Add([ordered]@{
+                    name = $def.Name; group = $def.Group; target = $def.Label; variant = $def.Variant
+                    skipped = $true; skip_reason = $Matches[1]
+                    runs = 0; median_ms = $null; min_ms = $null; max_ms = $null; samples_ms = @()
+                    file_count = 0; total_bytes = 0; largest_file = $null; largest_file_bytes = 0
+                })
+                continue benchmark
+            }
+            if ($def.Group -eq "winappsdk" -and $inv.Stderr -match '(?m)^warning: .*not found in loaded winmd files.*') {
+                throw "$($def.Name): $($Matches[0])"
+            }
+            if ($r -lt 0) {
+                if ($outDir -and (Test-Path -LiteralPath $outDir)) {
+                    Remove-Item -LiteralPath $outDir -Recurse -Force
+                }
+                continue
+            }
             $samples.Add($inv.ElapsedMs)
 
             if ($def.Kind -eq "generate") {
+                if ($def.Variant) {
+                    $receipt = $inv.Stdout | ConvertFrom-Json -AsHashtable
+                    $namespaces = $receipt.entrypoints.namespaces
+                    if ($namespaces -isnot [System.Collections.IDictionary]) {
+                        throw "Missing entrypoints.namespaces in receipt for '$($def.Name)'"
+                    }
+                    if ($r -gt 0 -and $namespaceCount -ne $namespaces.Count) {
+                        throw "Non-deterministic namespace count for '$($def.Name)'"
+                    }
+                    $namespaceCount = $namespaces.Count
+                }
                 $runStats = Get-DirectoryStats -Directory $outDir
                 if ($runStats.FileCount -le 0 -or $runStats.TotalBytes -le 0) {
                     throw "Benchmark '$($def.Name)' produced empty output in $outDir"
@@ -369,7 +509,7 @@ try {
                         throw "Non-deterministic codegen output for '$($def.Name)': run 0 had $($stats.FileCount) files / $($stats.TotalBytes) B vs run $r with $($runStats.FileCount) files / $($runStats.TotalBytes) B"
                     }
                 }
-                if (-not $KeepGenerated -or $r -lt ($Runs - 1)) {
+                if (-not $KeepGenerated -or $r -lt ($timedRuns - 1)) {
                     Remove-Item -LiteralPath $outDir -Recurse -Force
                 }
             } elseif ($def.Kind -eq "com_census") {
@@ -389,7 +529,7 @@ try {
             name               = $def.Name
             group              = $def.Group
             skipped            = $false
-            runs               = $Runs
+            runs               = $timedRuns
             median_ms          = Get-Median -Values $samples.ToArray()
             min_ms             = [math]::Round(($samples | Measure-Object -Minimum).Minimum, 2)
             max_ms             = [math]::Round(($samples | Measure-Object -Maximum).Maximum, 2)
@@ -398,6 +538,14 @@ try {
             total_bytes        = $stats.TotalBytes
             largest_file       = $stats.LargestFile
             largest_file_bytes = $stats.LargestFileBytes
+        }
+        if ($def.Kind -eq "generate") {
+            $entry["bytes_by_extension"] = $stats.BytesByExtension
+        }
+        if ($def.Variant) {
+            $entry["target"] = $def.Label
+            $entry["variant"] = $def.Variant
+            $entry["namespace_count"] = $namespaceCount
         }
         if ($censusSummary) {
             $entry["census"] = $censusSummary
@@ -424,6 +572,15 @@ try {
         }
         targets        = $results.ToArray()
     }
+    if ("winappsdk" -in $selectedGroups) {
+        $report.config["winappsdk_non_ui"] = $nonUi
+        $report.config["winappsdk_ui"] = $ui
+        $report.config["webview2_ref"] = $webView
+        $report.config["winappsdk_runs"] = $WinAppSdkRuns
+    }
+    if ("namespaces" -in $selectedGroups) {
+        $report.config["xaml_runs"] = $XamlRuns
+    }
     if ($KeepGenerated) {
         $report["kept_dir"] = $tempRoot
     }
@@ -442,7 +599,7 @@ try {
         Write-Output $jsonText
     } else {
         Write-Host ""
-        Write-Host "dynwinrt-codegen CLI Benchmark ($Runs timed runs, $Warmup warmup)" -ForegroundColor Cyan
+        Write-Host "dynwinrt-codegen CLI Benchmark ($Runs timed runs by default, $Warmup warmup)" -ForegroundColor Cyan
         Write-Host "  Binary: $codegenExe"
         if ($resolvedWindowsWinmd) {
             Write-Host "  WinRT:  $resolvedWindowsWinmd"
@@ -455,7 +612,7 @@ try {
         Write-Host ""
 
         $nameW = [int][math]::Max(6, ($results | ForEach-Object { $_.name.Length } | Measure-Object -Maximum).Maximum)
-        $header = "{0,-$nameW} | {1,10} | {2,10} | {3,10} | {4,6} | {5,10} | {6}" -f "Target", "Median ms", "Min ms", "Max ms", "Files", "Size KB", "Status"
+        $header = "{0,-$nameW} | {1,10} | {2,10} | {3,10} | {4,6} | {5,10} | {6}" -f "Target", "Median ms", "Min ms", "Max ms", "Files", "Size KiB", "Status"
         Write-Host $header
         Write-Host ("-" * $header.Length)
 
@@ -466,6 +623,8 @@ try {
                 $kb = [math]::Round($r.total_bytes / 1024.0, 1)
                 $status = if ($r.Contains("census")) {
                     "OK ($($r.census.complete_interfaces)/$($r.census.eligible_interfaces) complete)"
+                } elseif ($r.Contains("namespace_count")) {
+                    "OK ($($r.namespace_count) namespaces, $($r.runs) timed)"
                 } else {
                     "OK"
                 }

@@ -3,6 +3,7 @@
 
 import base64
 import copy
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -767,6 +768,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('"DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV', pyright_run)
         self.assertIn('"DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV', pyright_run)
 
+    def test_coverage_pr_paths_exclude_markdown_but_keep_code_and_workflow(self):
+        coverage = yaml.safe_load(
+            (ROOT / ".github/workflows/coverage.yml").read_text(encoding="utf-8")
+        )
+        triggers = coverage.get("on", coverage.get(True))
+        patterns = triggers["pull_request"]["paths"]
+        for path, expected in (
+            ("bindings/js/README.md", False),
+            ("bindings/py/README.md", False),
+            ("tools/dynwinrt-codegen/python/README.MD", False),
+            ("tests/e2e/guide.mD", False),
+            ("bindings/js/src/lib.rs", True),
+            ("bindings/py/src/lib.rs", True),
+            ("tools/dynwinrt-codegen/src/main.rs", True),
+            (".github/workflows/coverage.yml", True),
+        ):
+            with self.subTest(path=path):
+                # Actions uses the last matching include or exclude for each path.
+                included = False
+                for pattern in patterns:
+                    if fnmatchcase(path, pattern.removeprefix("!")):
+                        included = not pattern.startswith("!")
+                self.assertEqual(included, expected)
+
     def test_coverage_workflow_parallel_collectors_and_gate_contract(self):
         coverage = yaml.safe_load(
             (ROOT / ".github/workflows/coverage.yml").read_text(encoding="utf-8")
@@ -903,13 +928,16 @@ class WorkflowTests(unittest.TestCase):
                     f"DEP_FLOOR_OVERRIDE = {dep_floor_override!r}\n"
                     "def main():\n"
                     "    args = sys.argv[1:]\n"
-                    "    lang = args[args.index('--lang') + 1]\n"
+                    "    if args == ['--version']:\n"
+                    "        return print('dynwinrt-codegen', os.environ['DYNWINRT_TEST_CARGO_VERSION'])\n"
+                    "    if args == ['capabilities']:\n"
+                    "        return print('generate\\nlang.py')\n"
+                    "    lang = args[args.index('--lang') + 1] if '--lang' in args else 'py'\n"
+                    "    if lang == 'js':\n"
+                    "        sys.exit('Use npm install -D @microsoft/dynwinrt-codegen')\n"
                     "    out = pathlib.Path(args[args.index('--output') + 1])\n"
                     "    out.mkdir(parents=True, exist_ok=True)\n"
-                    "    if lang == 'js':\n"
-                    "        (out / 'index.js').write_text('', encoding='utf-8')\n"
-                    "        (out / 'index.d.ts').write_text('', encoding='utf-8')\n"
-                    "    elif lang == 'py':\n"
+                    "    if lang == 'py':\n"
                     "        pkg = out / 'src' / 'generated_py'\n"
                     "        pkg.mkdir(parents=True, exist_ok=True)\n"
                     "        (pkg / 'uri.py').write_text(f'# wheel={WHEEL_VERSION}\\n', encoding='utf-8')\n"

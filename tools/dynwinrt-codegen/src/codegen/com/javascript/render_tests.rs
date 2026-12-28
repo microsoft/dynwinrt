@@ -3142,7 +3142,7 @@ fn in_out_parameter_is_both_argument_and_result() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
     assert!(js.contains("adjust(value)"));
-    assert!(js.contains("const _out = _mIHasOut(4).invoke(this._obj, [DynCom.i32(value)])"));
+    assert!(js.contains("value == null ? DynCom.nullComValue() : DynCom.i32(value)"));
     assert!(js.contains("return DynCom.toNumber(_out);"));
     assert!(dts.contains("adjust(value: number): number;"));
 }

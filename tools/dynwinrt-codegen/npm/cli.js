@@ -6,22 +6,26 @@
 // The Rust binary now emits .js + .d.ts directly (no SWC, no temp dir).
 
 const { execFileSync } = require("child_process");
-const fs = require("fs");
 const path = require("path");
 
 const args = process.argv.slice(2);
 const pkg = require("./package.json");
 const arch = process.arch === "arm64" ? "arm64" : "x64";
 const exe = path.join(__dirname, "bin", arch, "dynwinrt-codegen.exe");
+const env = {
+  ...process.env,
+  DYNWINRT_CODEGEN_PACKAGE_TARGET: "npm-js",
+  DYNWINRT_CODEGEN_NPM_VERSION: pkg.version,
+};
 
 if (args[0] === "runtime-dependency") {
   console.log(`@microsoft/dynwinrt@${pkg.version}`);
   process.exit(0);
 }
 
-if (args[0] === "capabilities" && args.length === 2 && args[1] === "--json") {
-  const receipt = JSON.parse(execFileSync(exe, args, { encoding: "utf8" }));
-  receipt.codegenVersion = pkg.version;
+const isCapabilities = args[0] === "capabilities";
+if (isCapabilities && args.length === 2 && args[1] === "--json") {
+  const receipt = JSON.parse(execFileSync(exe, args, { encoding: "utf8", env }));
   if (!receipt.capabilities.includes("runtime-dependency")) {
     receipt.capabilities.push("runtime-dependency");
   }
@@ -29,8 +33,8 @@ if (args[0] === "capabilities" && args.length === 2 && args[1] === "--json") {
   process.exit(0);
 }
 
-if (args[0] === "capabilities" && args.length === 1) {
-  const exeOutput = execFileSync(exe, ["capabilities"], { encoding: "utf8" });
+if (isCapabilities && args.length === 1) {
+  const exeOutput = execFileSync(exe, args, { encoding: "utf8", env });
   const capabilities = new Set(
     exeOutput
       .split(/\r?\n/)
@@ -44,29 +48,11 @@ if (args[0] === "capabilities" && args.length === 1) {
 
 // We accept legacy flags `--source-map`, `--declaration`, `--no-declaration` for
 // backwards compatibility but they are no-ops (the exe always emits .js + .d.ts).
-const exeArgs = [];
-let outputDir = "./generated";
-const isGenerate = args[0] === "generate";
-const isHelp = args.includes("--help") || args.includes("-h");
-const isDryRun = args.includes("--dry-run");
-for (let i = 0; i < args.length; i++) {
-  const a = args[i];
-  if (a === "--source-map" || a === "--declaration" || a === "--no-declaration") {
-    // no-op (Rust emit is final)
-    continue;
-  } else if (a === "--output" || a === "-o") {
-    outputDir = args[++i];
-    exeArgs.push(a, outputDir);
-  } else {
-    exeArgs.push(a);
-  }
-}
+const legacyFlags = new Set(["--source-map", "--declaration", "--no-declaration"]);
+const exeArgs = isCapabilities ? args : args.filter((arg) => !legacyFlags.has(arg));
 
 try {
-  execFileSync(exe, exeArgs, {
-    stdio: "inherit",
-    env: { ...process.env, DYNWINRT_CODEGEN_NPM_VERSION: pkg.version },
-  });
+  execFileSync(exe, exeArgs, { stdio: "inherit", env });
 } catch (e) {
   process.exit(e.status ?? 1);
 }

@@ -52,6 +52,7 @@ struct SignatureDelegate {
     owner_thread: ThreadId,
     callback: Option<Callback>,
     _vtable: Box<DynamicDelegateVtbl>,
+    _live: crate::diagnostics::LiveGuard,
 }
 
 // The published plan/vtable are immutable, reference counts are atomic, and
@@ -119,6 +120,7 @@ impl SignatureDelegate {
             owner_thread: thread::current().id(),
             callback: Some(callback),
             _vtable: vtable,
+            _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::DELEGATES),
         });
         Ok(unsafe { IUnknown::from_raw(Box::into_raw(delegate).cast()) })
     }

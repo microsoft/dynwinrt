@@ -569,10 +569,20 @@ pub(super) fn project_collection_helpers(
                     let set_needs_owned =
                         key_needs_owned || type_needs_owned_inputs(&iface.generic_args[1]);
                     let set_expr = if set_needs_owned {
-                        let key_wrap =
-                            wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
-                        let val_wrap =
-                            wrap_owned_arg(context, "value", &iface.generic_args[1], "_own");
+                        let key_wrap = super::super::signature::invoke_arg(
+                            context,
+                            "key",
+                            &iface.generic_args[0],
+                            Some("_own"),
+                            true,
+                        );
+                        let val_wrap = super::super::signature::invoke_arg(
+                            context,
+                            "value",
+                            &iface.generic_args[1],
+                            Some("_own"),
+                            false,
+                        );
                         format!(
                             "({}((_own) => {m_insert}.invoke({object_expr}, [{key_wrap}, {val_wrap}])), this)",
                             lifetime_marker("withOwnedInputs")

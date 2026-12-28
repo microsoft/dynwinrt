@@ -6,6 +6,8 @@ exports. `generate.ps1` reads `Windows.Win32.winmd` and emits `.js` modules and
 `@microsoft/dynwinrt/win32` runtime. No TypeScript compilation or handwritten
 native call signatures are required.
 
+See the [Flat Win32 usage guide](../../../docs/guides/windows/flat-win32-usage.md) for the workflow matrix and cleanup rules.
+
 | Sample | Windows APIs | Demonstrates |
 | --- | --- | --- |
 | [system-info.mjs](system-info.mjs) | `GetTickCount64`, `GetSystemTime` | A `bigint` return and the typed `SYSTEMTIME` POD wrapper (`wYear`, `wMonth`, `wDay`, ...). |

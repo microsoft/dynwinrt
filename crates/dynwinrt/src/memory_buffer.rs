@@ -272,6 +272,7 @@ fn query_byte_span(
 /// tracked while the lease is alive so `IClosable::Close()` fails closed with
 /// [`Error::MemoryBufferInUse`] until all leases are released.
 pub struct MemoryBufferLease {
+    _live: crate::diagnostics::LiveGuard,
     access: Option<IMemoryBufferByteAccess>,
     reference: Option<IMemoryBufferReference>,
     owner: Option<IMemoryBuffer>,
@@ -454,6 +455,7 @@ fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLeas
     let reference = rollback.take();
 
     Ok(MemoryBufferLease {
+        _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::MEMORY_BUFFER_PINS),
         access: Some(access),
         reference: Some(reference),
         owner: Some(buffer),
@@ -512,6 +514,7 @@ fn acquire_from_imemory_buffer_reference(
     let (access, ptr, len) = query_byte_span(&reference)?;
 
     Ok(MemoryBufferLease {
+        _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::MEMORY_BUFFER_PINS),
         access: Some(access),
         reference: Some(reference),
         owner: None,

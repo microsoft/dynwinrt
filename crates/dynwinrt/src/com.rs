@@ -37,6 +37,9 @@ pub(crate) mod automation;
 #[path = "com_borrowed.rs"]
 #[doc(hidden)]
 pub mod borrowed;
+mod callee;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod callee_fixture;
 #[path = "com_completion.rs"]
 #[doc(hidden)]
 pub mod completion;
@@ -45,6 +48,8 @@ pub mod completion;
 mod gdi_cleanup_tests;
 #[path = "com_raw.rs"]
 pub mod raw;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod wbem_fixture;
 pub use automation::{
     DispatchParamsValue, ExcepInfoValue, PropVariantData, PropVariantType, PropVariantValue,
     PropVariantVector, PropVariantVectorType, SafeArrayBound, SafeArrayElementType,
@@ -1977,12 +1982,13 @@ enum ComBufferStorage {
         blocks: Arc<Mutex<Vec<AlignedBufferBlock>>>,
         byte_len: usize,
         source_element_size: usize,
-        native_layout_name: Option<String>,
+        native_layout: Option<Arc<NativeStructLayout>>,
         element_kind: BufferElementKind,
     },
     Owned {
         bytes: Vec<u8>,
         count: usize,
+        native_layout: Option<Arc<NativeStructLayout>>,
     },
     OwnedCom {
         values: Vec<WinRTValue>,
@@ -2056,18 +2062,23 @@ impl Clone for ComBufferStorage {
                 blocks,
                 byte_len,
                 source_element_size,
-                native_layout_name,
+                native_layout,
                 element_kind,
             } => Self::CallerOutput {
                 blocks: Arc::clone(blocks),
                 byte_len: *byte_len,
                 source_element_size: *source_element_size,
-                native_layout_name: native_layout_name.clone(),
+                native_layout: native_layout.clone(),
                 element_kind: *element_kind,
             },
-            Self::Owned { bytes, count } => Self::Owned {
+            Self::Owned {
+                bytes,
+                count,
+                native_layout,
+            } => Self::Owned {
                 bytes: bytes.clone(),
                 count: *count,
+                native_layout: native_layout.clone(),
             },
             Self::OwnedCom { values } => Self::OwnedCom {
                 values: values.clone(),
@@ -2273,24 +2284,56 @@ impl ComBufferValue {
     fn caller_output_with_plan(element: BufferElementPlan, count: usize) -> result::Result<Self> {
         let byte_len = count_bytes(count, &element, BufferCountUnit::Elements)?;
         let block_count = byte_len.div_ceil(size_of::<AlignedBufferBlock>());
+        // The padded allocation can exceed isize::MAX even when byte_len fits.
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(block_count)
+            .map_err(|_| invalid_argument("aligned caller output buffer allocation failed"))?;
+        blocks.resize(block_count, AlignedBufferBlock { _bytes: [0; 16] });
         Ok(Self {
             storage: ComBufferStorage::CallerOutput {
-                blocks: Arc::new(Mutex::new(vec![
-                    AlignedBufferBlock { _bytes: [0; 16] };
-                    block_count
-                ])),
+                blocks: Arc::new(Mutex::new(blocks)),
                 byte_len,
                 source_element_size: element.size,
-                native_layout_name: element.native_layout_name,
+                native_layout: element.native_layout,
                 element_kind: element.kind,
             },
         })
     }
 
     fn owned(bytes: Vec<u8>, count: usize) -> Self {
+        Self::owned_array(bytes, count, None)
+    }
+
+    fn owned_array(
+        bytes: Vec<u8>,
+        count: usize,
+        native_layout: Option<Arc<NativeStructLayout>>,
+    ) -> Self {
         Self {
-            storage: ComBufferStorage::Owned { bytes, count },
+            storage: ComBufferStorage::Owned {
+                bytes,
+                count,
+                native_layout,
+            },
         }
+    }
+
+    pub fn validate_native_array_layout(
+        &self,
+        expected: &Arc<NativeStructLayout>,
+    ) -> result::Result<()> {
+        if let ComBufferStorage::Owned { native_layout, .. }
+        | ComBufferStorage::CallerOutput { native_layout, .. } = &self.storage
+            && !native_layout
+                .as_ref()
+                .is_some_and(|layout| Arc::ptr_eq(layout, expected) || layout == expected)
+        {
+            return Err(invalid_argument(
+                "COM native struct array layout identity mismatch",
+            ));
+        }
+        Ok(())
     }
 
     pub fn from_owned_bytes(bytes: Vec<u8>, count: usize) -> Self {
@@ -2592,7 +2635,7 @@ struct BufferElementPlan {
     size: usize,
     alignment: usize,
     cleanup: BufferElementCleanup,
-    native_layout_name: Option<String>,
+    native_layout: Option<Arc<NativeStructLayout>>,
     kind: BufferElementKind,
     callback_safe: bool,
 }
@@ -2638,7 +2681,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::ComRelease,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::ComInterface(iid),
                     callback_safe: true,
                 });
@@ -2648,7 +2691,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::CoTaskMemFree,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::CoTaskMemWideString,
                     callback_safe: true,
                 });
@@ -2665,7 +2708,7 @@ impl BufferElementPlan {
                     size: size_of::<*mut c_void>(),
                     alignment: align_of::<*mut c_void>(),
                     cleanup: BufferElementCleanup::BstrFree,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::Bstr,
                     callback_safe: true,
                 });
@@ -2675,7 +2718,7 @@ impl BufferElementPlan {
                     size: crate::com::automation::variant_size(),
                     alignment: crate::com::automation::variant_alignment(),
                     cleanup: BufferElementCleanup::VariantClear,
-                    native_layout_name: None,
+                    native_layout: None,
                     kind: BufferElementKind::Variant,
                     callback_safe: true,
                 });
@@ -2708,8 +2751,8 @@ impl BufferElementPlan {
             size,
             alignment,
             cleanup: BufferElementCleanup::None,
-            native_layout_name: match &typ.abi {
-                ParameterType::NativeStruct(layout) => Some(layout.name().to_string()),
+            native_layout: match &typ.abi {
+                ParameterType::NativeStruct(layout) => Some(layout.clone()),
                 _ => None,
             },
             kind: BufferElementKind::Plain,
@@ -2722,7 +2765,7 @@ impl BufferElementPlan {
             size: size_of::<*mut c_void>(),
             alignment: align_of::<*mut c_void>(),
             cleanup: BufferElementCleanup::None,
-            native_layout_name: None,
+            native_layout: None,
             kind: BufferElementKind::StringPointer(encoding),
             callback_safe: true,
         }
@@ -3368,12 +3411,12 @@ impl ComParameterDirection {
         )
     }
 
-    const fn native_kind(self) -> ParamKind {
+    const fn native_kind(self, nullable: bool) -> ParamKind {
         match self {
             Self::In | Self::InputBuffer | Self::CallerOutputBuffer => ParamKind::In,
             Self::Out | Self::CalleeAllocatedBuffer => ParamKind::Out,
             Self::OptionalOut => ParamKind::OptionalOut,
-            Self::InOut => ParamKind::InOut,
+            Self::InOut => ParamKind::InOut { nullable },
             Self::OutFill => ParamKind::OutFillArray,
         }
     }
@@ -3616,6 +3659,7 @@ struct CallbackMethodPlan {
     // libffi closures are lowering choices over the same plan.
     parameters: Vec<ComParameterSpec>,
     return_plan: ComReturnPlan,
+    conditional_outputs: bool,
 }
 
 struct PreparedCallback {
@@ -3769,14 +3813,22 @@ impl PreparedCallbackWrites {
 }
 
 impl CallbackMethodPlan {
-    fn new(parameters: Vec<ComParameterSpec>, return_plan: ComReturnPlan) -> Self {
+    fn new(
+        parameters: Vec<ComParameterSpec>,
+        return_plan: ComReturnPlan,
+        conditional_outputs: bool,
+    ) -> Self {
         Self {
             parameters,
             return_plan,
+            conditional_outputs,
         }
     }
 
     fn static_shape(&self) -> Option<StaticCallbackShape> {
+        if self.conditional_outputs {
+            return None;
+        }
         let interface_input = |parameter: &ComParameterSpec| {
             parameter.direction == ComParameterDirection::In
                 && parameter.buffer.is_none()
@@ -3822,6 +3874,9 @@ impl CallbackMethodPlan {
     }
 
     fn libffi_signature(&self) -> Option<crate::native_callback::CallbackSignature> {
+        if self.conditional_outputs {
+            return None;
+        }
         let parameters = self
             .parameters
             .iter()
@@ -3849,7 +3904,9 @@ impl CallbackMethodPlan {
                                 },
                                 BufferElementKind::Plain
                             )
-                        ))
+                        )
+                        && !(parameter.direction == ComParameterDirection::CalleeAllocatedBuffer
+                            && buffer.element.native_layout.is_some()))
                     .then_some((
                         crate::native_callback::CallbackAbiType::Pointer,
                         libffi::middle::Type::pointer(),
@@ -3869,7 +3926,7 @@ impl CallbackMethodPlan {
                         ))
                     }
                     ComParameterDirection::InOut
-                        if Self::supports_callback_inout(&parameter.typ) =>
+                        if !parameter.nullable && Self::supports_callback_inout(&parameter.typ) =>
                     {
                         Some((
                             crate::native_callback::CallbackAbiType::Pointer,
@@ -4266,9 +4323,10 @@ impl CallbackMethodPlan {
                 } else {
                     unsafe { std::slice::from_raw_parts(pointer, byte_len) }.to_vec()
                 };
-                values.push(Value::Buffer(ComBufferValue::owned(
+                values.push(Value::Buffer(ComBufferValue::owned_array(
                     bytes,
                     byte_len / buffer.element.size,
+                    buffer.element.native_layout.clone(),
                 )));
                 continue;
             }
@@ -4803,6 +4861,7 @@ struct ComCallPlan {
     arguments: Vec<ComArgumentPlan>,
     results: Vec<ComResultPlan>,
     return_plan: ComReturnPlan,
+    preserve_callee_failure: bool,
 }
 
 impl ComCallPlan {
@@ -4810,6 +4869,7 @@ impl ComCallPlan {
         native: NativeMethod,
         parameters: Vec<ComParameterSpec>,
         return_plan: ComReturnPlan,
+        preserve_callee_failure: bool,
     ) -> Self {
         let mut buffer_roles = vec![Vec::new(); parameters.len()];
         for (buffer_param, parameter) in parameters.iter().enumerate() {
@@ -4926,12 +4986,12 @@ impl ComCallPlan {
             if has_logical_input {
                 input_index += 1;
             }
-            let native_kind = direction.native_kind();
+            let native_kind = direction.native_kind(parameter.nullable);
             let has_native_output = matches!(
                 native_kind,
                 ParamKind::Out
                     | ParamKind::OptionalOut
-                    | ParamKind::InOut
+                    | ParamKind::InOut { .. }
                     | ParamKind::OutFillArray
             );
             let parameter_output_index = has_native_output.then_some(output_index);
@@ -5008,6 +5068,7 @@ impl ComCallPlan {
             arguments,
             results,
             return_plan,
+            preserve_callee_failure,
         };
         plan.assert_invariants();
         plan
@@ -5027,10 +5088,10 @@ impl ComCallPlan {
                 expected_input += 1;
             }
             let has_native_output = matches!(
-                argument.direction.native_kind(),
+                argument.direction.native_kind(argument.nullable),
                 ParamKind::Out
                     | ParamKind::OptionalOut
-                    | ParamKind::InOut
+                    | ParamKind::InOut { .. }
                     | ParamKind::OutFillArray
             );
             assert_eq!(
@@ -5268,8 +5329,8 @@ impl ComCallPlan {
         let mut native_args = Vec::new();
         for (parameter_index, argument) in self.arguments.iter().enumerate() {
             if !matches!(
-                argument.direction.native_kind(),
-                ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut
+                argument.direction.native_kind(argument.nullable),
+                ParamKind::In | ParamKind::OptionalOut | ParamKind::InOut { .. }
             ) {
                 continue;
             }
@@ -5369,12 +5430,15 @@ impl ComCallPlan {
             }
         };
 
-        let direct_offset = usize::from(matches!(
-            self.return_plan,
-            ComReturnPlan::SemanticHResult
-                | ComReturnPlan::EnumeratorNextHResult
-                | ComReturnPlan::Direct(_)
-        ));
+        let direct_offset = usize::from(
+            self.preserve_callee_failure
+                || matches!(
+                    self.return_plan,
+                    ComReturnPlan::SemanticHResult
+                        | ComReturnPlan::EnumeratorNextHResult
+                        | ComReturnPlan::Direct(_)
+                ),
+        );
         let enumerator_hresult = matches!(self.return_plan, ComReturnPlan::EnumeratorNextHResult)
             .then(|| match native_values.first() {
                 Some(Value::WinRt(WinRTValue::HResult(value))) => Ok(*value),
@@ -5482,7 +5546,11 @@ impl ComCallPlan {
                                                 .to_vec()
                                         }
                                     };
-                                    Value::Buffer(ComBufferValue::owned(bytes, actual))
+                                    Value::Buffer(ComBufferValue::owned_array(
+                                        bytes,
+                                        actual,
+                                        contract.element.native_layout.clone(),
+                                    ))
                                 }
                             }
                             ComBufferRelation::EnumeratorNext { fetched_param, .. } => {
@@ -5495,6 +5563,18 @@ impl ComCallPlan {
                                     BufferCountUnit::Elements,
                                 )?;
                                 let fetched_argument = &self.arguments[*fetched_param];
+                                // The timed form is validated against the WMI IID and slot at registration.
+                                if *fetched_param == 3
+                                    && !matches!(
+                                        enumerator_hresult.expect("preserved HRESULT").0,
+                                        0 | 1 | 0x40004
+                                    )
+                                {
+                                    buffer.cleanup_slots(&contract.element, 0, capacity);
+                                    return Err(invalid_argument(
+                                        "unexpected WMI Next success HRESULT",
+                                    ));
+                                }
                                 let fetched_requested = fetched_argument.direction
                                     != ComParameterDirection::OptionalOut
                                     || matches!(
@@ -5554,7 +5634,11 @@ impl ComCallPlan {
                                                     .to_vec()
                                             }
                                         };
-                                        Value::Buffer(ComBufferValue::owned(bytes, actual))
+                                        Value::Buffer(ComBufferValue::owned_array(
+                                            bytes,
+                                            actual,
+                                            contract.element.native_layout.clone(),
+                                        ))
                                     }
                                     BufferElementCleanup::ComRelease
                                     | BufferElementCleanup::BstrFree
@@ -5576,22 +5660,13 @@ impl ComCallPlan {
                                 let ptr =
                                     pointer_from_value(native_param_result(parameter_index)?)?;
                                 guarded_buffer_allocations.insert(parameter_index);
-                                let mut allocation = BufferAllocationGuard::new(ptr, *allocator);
-                                let count = count_from_value(native_param_result(*count_param)?)?;
-                                let bytes = count_bytes(count, &contract.element, *unit)?;
-                                if bytes > 0 && ptr.is_null() {
-                                    return Err(invalid_argument(
-                                        "callee returned a null buffer with a non-zero count",
-                                    ));
-                                }
-                                let copied = if bytes == 0 {
-                                    Vec::new()
-                                } else {
-                                    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), bytes) }
-                                        .to_vec()
-                                };
-                                allocation.free();
-                                Value::Buffer(ComBufferValue::owned(copied, count))
+                                let allocation = BufferAllocationGuard::new(ptr, *allocator);
+                                Value::Buffer(allocation.decode(
+                                    &contract.element,
+                                    *unit,
+                                    native_param_result(*count_param)?,
+                                    native_values.first(),
+                                )?)
                             }
                             ComBufferRelation::Input { .. } => {
                                 return Err(invalid_argument(
@@ -5956,7 +6031,11 @@ impl PreparedBuffer<'_> {
         fetched: usize,
         capacity: usize,
     ) -> result::Result<Vec<WinRTValue>> {
-        let mut values = Vec::with_capacity(fetched);
+        let mut values = Vec::new();
+        if values.try_reserve_exact(fetched).is_err() {
+            self.cleanup_slots(element, 0, capacity);
+            return Err(invalid_argument("COM interface array allocation failed"));
+        }
         for index in 0..fetched {
             let slot = unsafe { self.ptr.add(index * element.size).cast::<*mut c_void>() };
             let value = unsafe { slot.read() };
@@ -6071,9 +6150,14 @@ fn prepare_borrowed_buffer<'a>(
             blocks,
             byte_len,
             source_element_size,
-            native_layout_name,
+            native_layout,
             element_kind,
         } => {
+            if native_layout != &element.native_layout {
+                return Err(invalid_argument(
+                    "COM native struct buffer element layout identity mismatch",
+                ));
+            }
             let mut guard = blocks.try_lock().map_err(|error| match error {
                 TryLockError::WouldBlock => invalid_argument(
                     "caller-output COM storage cannot be aliased or used concurrently",
@@ -6090,7 +6174,7 @@ fn prepare_borrowed_buffer<'a>(
                 *source_element_size,
                 false,
                 true,
-                native_layout_name.as_deref(),
+                native_layout.as_deref().map(NativeStructLayout::name),
                 None,
                 Some(*element_kind),
             )
@@ -6191,7 +6275,12 @@ fn prepare_borrowed_buffer<'a>(
             element.size, source_element_size
         )));
     }
-    if native_layout_name != element.native_layout_name.as_deref() {
+    if native_layout_name
+        != element
+            .native_layout
+            .as_deref()
+            .map(NativeStructLayout::name)
+    {
         return Err(invalid_argument(
             "COM native struct buffer element layout identity mismatch",
         ));
@@ -6364,7 +6453,7 @@ impl BufferAllocationGuard {
         }
         match self.allocator {
             BufferAllocator::CoTaskMem => unsafe {
-                windows::Win32::System::Com::CoTaskMemFree(Some(self.ptr));
+                OutputCleanup::CoTaskMemFree.cleanup(self.ptr);
             },
         }
         self.ptr = std::ptr::null_mut();
@@ -6409,6 +6498,7 @@ pub struct MethodSignature {
     return_plan: ComReturnPlan,
     enumerator_next_vtable_index: Option<usize>,
     canonical_format_etc: Option<CanonicalFormatEtcContract>,
+    empty_status: Option<i32>,
     context_effect: Option<borrowed::ContextEffect>,
 }
 
@@ -6426,6 +6516,7 @@ impl MethodSignature {
             return_plan: ComReturnPlan::HResult,
             enumerator_next_vtable_index: None,
             canonical_format_etc: None,
+            empty_status: None,
             context_effect: None,
         }
     }
@@ -6649,6 +6740,13 @@ impl MethodSignature {
         self
     }
 
+    /// Only S_OK publishes outputs; `empty_status` returns the status and
+    /// null ABI slots. Other positive statuses are contract violations.
+    pub fn outputs_on_success(mut self, empty_status: i32) -> Self {
+        self.empty_status = Some(empty_status);
+        self
+    }
+
     pub fn preserve_enumerator_next_hresult(mut self) -> Self {
         self.enumerator_next_vtable_index = Some(3);
         self.return_plan = ComReturnPlan::EnumeratorNextHResult;
@@ -6688,6 +6786,7 @@ impl MethodSignature {
         method_name: &str,
         vtable_index: usize,
     ) -> result::Result<()> {
+        self.validate_callee_registration(interface_iid, method_name, vtable_index)?;
         if let Some(effect) = self.context_effect {
             borrowed::validate_effect_signature(
                 self,
@@ -6699,33 +6798,46 @@ impl MethodSignature {
         }
         const IID_IDISPATCH: GUID = GUID::from_u128(0x00020400_0000_0000_c000_000000000046);
         if matches!(self.return_plan, ComReturnPlan::EnumeratorNextHResult) {
+            const WBEM_ENUM: GUID = GUID::from_u128(0x027947e1_d731_11ce_a357_000000000001);
+            const WBEM_OBJECT: GUID = GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24);
+            let timed = interface_iid == WBEM_ENUM;
+            let offset = usize::from(timed);
             let exact_contract = interface_iid != GUID::zeroed()
                 && method_name == "Next"
                 && self.enumerator_next_vtable_index == Some(vtable_index)
-                && self.parameters.len() == 3
-                && self.parameters[0].direction == ComParameterDirection::In
-                && self.parameters[1].direction == ComParameterDirection::CallerOutputBuffer
+                && self.parameters.len() == offset + 3
+                && (!timed
+                    || (vtable_index == 4
+                        && self.parameters[0].direction == ComParameterDirection::In
+                        && matches!(&self.parameters[0].typ.abi, ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::I32))
+                        && self.parameters[2].buffer.as_ref().is_some_and(|b| {
+                            b.element.kind == BufferElementKind::ComInterface(WBEM_OBJECT)
+                        })
+                        && self.parameters[3].direction == ComParameterDirection::Out))
+                && self.parameters[offset].direction == ComParameterDirection::In
+                && self.parameters[offset + 1].direction
+                    == ComParameterDirection::CallerOutputBuffer
                 && matches!(
-                    self.parameters[2].direction,
+                    self.parameters[offset + 2].direction,
                     ComParameterDirection::Out | ComParameterDirection::OptionalOut
                 )
                 && matches!(
-                    &self.parameters[0].typ.abi,
+                    &self.parameters[offset].typ.abi,
                     ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::U32)
                 )
                 && matches!(
-                    &self.parameters[2].typ.abi,
+                    &self.parameters[offset + 2].typ.abi,
                     ParameterType::WinRT(typ) if matches!(typ.kind(), TypeKind::U32)
                 )
                 && matches!(
-                    self.parameters[1]
+                    self.parameters[offset + 1]
                         .buffer
                         .as_ref()
                         .map(|contract| &contract.relation),
                     Some(ComBufferRelation::EnumeratorNext {
-                        capacity_param: 0,
-                        fetched_param: 2,
-                    })
+                        capacity_param,
+                        fetched_param,
+                    }) if *capacity_param == offset && *fetched_param == offset + 2
                 );
             return exact_contract.then_some(()).ok_or_else(|| {
                 invalid_argument(
@@ -6793,7 +6905,28 @@ impl MethodSignature {
         }
         validate_automation_contracts(&self.parameters, &self.return_plan)?;
         validate_in_out_ownership(&self.parameters)?;
+        let preserve_callee_failure = self.validate_callee_arrays()?;
         validate_buffer_contracts(&self.parameters)?;
+        if let Some(status) = self.empty_status
+            && (status <= 0
+                || !matches!(self.return_plan, ComReturnPlan::SemanticHResult)
+                || self.canonical_format_etc.is_some()
+                || !self
+                    .parameters
+                    .iter()
+                    .any(|p| p.direction == ComParameterDirection::Out)
+                || self.parameters.iter().any(|p| {
+                    !matches!(
+                        p.direction,
+                        ComParameterDirection::In | ComParameterDirection::Out
+                    ) || p.buffer.is_some()
+                        || p.typ.abi.is_excep_info()
+                }))
+        {
+            return Err(invalid_argument(
+                "conditional outputs require a positive empty status, a semantic HRESULT and plain In/Out parameters",
+            ));
+        }
         if let Some(contract) = self.canonical_format_etc {
             let valid = contract.input_param_index == 0
                 && contract.output_param_index == 1
@@ -6832,8 +6965,11 @@ impl MethodSignature {
                 "EnumeratorNext buffers require the enumerator HRESULT return convention",
             ));
         }
-        let callback_plan =
-            CallbackMethodPlan::new(self.parameters.clone(), self.return_plan.clone());
+        let callback_plan = CallbackMethodPlan::new(
+            self.parameters.clone(),
+            self.return_plan.clone(),
+            self.empty_status.is_some(),
+        );
         let native_parameters = self
             .parameters
             .iter()
@@ -6854,15 +6990,20 @@ impl MethodSignature {
                     | ComParameterDirection::CallerOutputBuffer => OutputCleanup::None,
                 };
                 (
-                    parameter.direction.native_kind(),
+                    parameter.direction.native_kind(parameter.nullable),
                     parameter.typ.abi.clone(),
                     cleanup,
                 )
             })
             .collect();
         let native_return = match &self.return_plan {
+            // The count is needed to release initialized +1 slots even on failure.
+            ComReturnPlan::HResult if preserve_callee_failure => MethodReturn::PreservedHResult,
             ComReturnPlan::HResult => MethodReturn::HResult,
-            ComReturnPlan::SemanticHResult => MethodReturn::SemanticHResult,
+            ComReturnPlan::SemanticHResult => match self.empty_status {
+                Some(empty_status) => MethodReturn::OutputsOnSuccess { empty_status },
+                None => MethodReturn::SemanticHResult,
+            },
             ComReturnPlan::EnumeratorNextHResult => MethodReturn::PreservedHResult,
             ComReturnPlan::DispatchInvokeHResult(plan) => MethodReturn::CapturedHResult(*plan),
             ComReturnPlan::Void => MethodReturn::Void,
@@ -6880,7 +7021,12 @@ impl MethodSignature {
                 .map(|contract| (contract.input_param_index, contract.output_param_index)),
         );
         Ok(RegisteredMethod {
-            plan: ComCallPlan::new(native, self.parameters, self.return_plan),
+            plan: ComCallPlan::new(
+                native,
+                self.parameters,
+                self.return_plan,
+                preserve_callee_failure,
+            ),
             callback_plan,
             context_effect: self.context_effect,
             context_hresult_plan,
@@ -6890,6 +7036,15 @@ impl MethodSignature {
 
 fn validate_in_out_ownership(parameters: &[ComParameterSpec]) -> result::Result<()> {
     for parameter in parameters {
+        if parameter.direction == ComParameterDirection::InOut
+            && parameter.nullable
+            && !parameter.typ.abi.is_in_out_scalar()
+            && !parameter.typ.abi.is_nullable_native_struct_pointer()
+        {
+            return Err(invalid_argument(
+                "nullable COM InOut requires a non-owning scalar, GUID, or nullable native struct pointer",
+            ));
+        }
         if parameter.direction == ComParameterDirection::InOut
             && !parameter.typ.abi.is_bstr()
             && parameter.typ.output_cleanup() != OutputCleanup::None
@@ -7044,6 +7199,12 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
                 ) | (
                     ComParameterDirection::CallerOutputBuffer,
                     ComBufferRelation::EnumeratorNext { .. }
+                ) | (
+                    ComParameterDirection::CalleeAllocatedBuffer,
+                    ComBufferRelation::CalleeAllocated {
+                        unit: BufferCountUnit::Elements,
+                        ..
+                    }
                 )
             );
             if !supported {
@@ -7180,6 +7341,20 @@ fn validate_buffer_contracts(parameters: &[ComParameterSpec]) -> result::Result<
     for (count_index, buffers) in related.iter().enumerate() {
         if buffers.len() > 1 {
             validate_shared_count_group(parameters, count_index, buffers)?;
+        } else if let [buffer_index] = buffers.as_slice()
+            && let Some(contract) = &parameters[*buffer_index].buffer
+            && contract.element.cleanup != BufferElementCleanup::None
+            && matches!(
+                contract.relation,
+                ComBufferRelation::CallerCapacity {
+                    actual_length_param: None,
+                    ..
+                }
+            )
+        {
+            return Err(invalid_argument(
+                "independent owning COM output arrays require an actual-length output",
+            ));
         }
     }
     Ok(())
@@ -8852,6 +9027,30 @@ pub fn enter_com_apartment(apartment_type: ApartmentType) -> result::Result<ComA
             windows_core::Error::from_hresult(hr),
         ))
     }
+}
+
+/// Set WinNT call authentication and caller impersonation on this proxy only.
+/// The caller must select a trusted server and pass the actual interface proxy,
+/// not its canonical IUnknown.
+pub fn set_proxy_impersonation(proxy: &IUnknown) -> result::Result<()> {
+    use windows::Win32::System::Com::{
+        CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const RPC_C_AUTHZ_NONE: u32 = 0;
+    unsafe {
+        CoSetProxyBlanket(
+            proxy,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+    }
+    .map_err(result::Error::WindowsError)
 }
 
 pub fn co_create_instance(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
@@ -12362,6 +12561,100 @@ mod tests {
             .invoke_values((&mut object as *mut FakeComObject).cast(), args)
     }
 
+    #[test]
+    fn guid_and_nullable_scalar_in_out_preserve_storage_and_positions() {
+        const INPUT: GUID = GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
+        const OUTPUT: GUID = GUID::from_u128(0xfedcba98_7654_3210_fedc_ba9876543210);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn update(
+            _: *mut c_void,
+            required: *mut GUID,
+            position: *mut i64,
+            flags: u32,
+            optional: *mut GUID,
+        ) -> HRESULT {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            if required.is_null()
+                || unsafe { *required } != INPUT
+                || position.is_null() != (flags & 1 == 0)
+                || optional.is_null() != (flags & 2 == 0)
+            {
+                return HRESULT(0x80070057u32 as i32);
+            }
+            unsafe {
+                *required = OUTPUT;
+                if let Some(position) = position.as_mut() {
+                    *position += 7;
+                }
+                if let Some(guid) = optional.as_mut() {
+                    if *guid != OUTPUT {
+                        return HRESULT(0x80070057u32 as i32);
+                    }
+                    *guid = INPUT;
+                }
+            }
+            HRESULT(0)
+        }
+
+        let table = MetadataTable::new();
+        let signature = MethodSignature::new(&table)
+            .add_in_out(Type::winrt(table.guid_type()))
+            .add_nullable_in_out(Type::winrt(table.i64_type()))
+            .add_in(Type::winrt(table.u32_type()))
+            .add_nullable_in_out(Type::winrt(table.guid_type()));
+        for flags in 0..4 {
+            let args = [
+                WinRTValue::Guid(INPUT),
+                if flags & 1 == 0 {
+                    WinRTValue::Null
+                } else {
+                    WinRTValue::I64(0)
+                },
+                WinRTValue::U32(flags),
+                if flags & 2 == 0 {
+                    WinRTValue::Null
+                } else {
+                    WinRTValue::Guid(OUTPUT)
+                },
+            ]
+            .map(Value::WinRt);
+            let values = invoke_test_pod(update as *mut c_void, signature.clone(), &args).unwrap();
+            assert_eq!(values.len(), 3);
+            assert!(matches!(&values[0], Value::WinRt(WinRTValue::Guid(g)) if *g == OUTPUT));
+            assert!(matches!(
+                (&values[1], flags & 1),
+                (Value::WinRt(WinRTValue::Null), 0) | (Value::WinRt(WinRTValue::I64(7)), 1)
+            ));
+            assert!(match &values[2] {
+                Value::WinRt(WinRTValue::Null) => flags & 2 == 0,
+                Value::WinRt(WinRTValue::Guid(g)) => flags & 2 != 0 && *g == INPUT,
+                _ => false,
+            });
+        }
+        let args = [
+            WinRTValue::Null,
+            WinRTValue::Null,
+            WinRTValue::U32(0),
+            WinRTValue::Null,
+        ]
+        .map(Value::WinRt);
+        assert!(invoke_test_pod(update as *mut c_void, signature, &args).is_err());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+        for typ in [
+            Type::bstr(),
+            Type::nullable_bstr(),
+            Type::pointer(),
+            Type::variant(),
+        ] {
+            assert!(
+                MethodSignature::new(&table)
+                    .add_nullable_in_out(typ)
+                    .build(3)
+                    .is_err()
+            );
+        }
+    }
+
     static LAST_STG_MEDIUM_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static REPLACED_STG_MEDIUM_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -13203,6 +13496,158 @@ mod tests {
     }
 
     #[test]
+    fn caller_output_rejects_size_that_overflows_after_alignment() {
+        let table = MetadataTable::new();
+        let element = Type::winrt(table.u32_type());
+        let count = isize::MAX as usize / size_of::<u32>();
+        assert!(ComBufferValue::caller_output(&element, count).is_err());
+    }
+
+    #[test]
+    fn caller_scalar_output_rejects_oversized_actual_length() {
+        unsafe extern "system" fn fill(
+            _this: *mut c_void,
+            capacity: u32,
+            values: *mut f32,
+            actual: *mut u32,
+        ) -> HRESULT {
+            unsafe {
+                values.write(1.25);
+                actual.write(capacity + 1);
+            }
+            HRESULT(0)
+        }
+        let table = MetadataTable::new();
+        let scalar = Type::winrt(table.f32_type());
+        let signature = MethodSignature::new(&table)
+            .add_in(Type::winrt(table.u32_type()))
+            .add_caller_output_buffer(scalar.clone(), 0, Some(2), BufferCountUnit::Elements, false)
+            .unwrap()
+            .add_out(Type::winrt(table.u32_type()));
+        let storage = Value::Buffer(ComBufferValue::caller_output(&scalar, 2).unwrap());
+        let error = invoke_test_buffer(fill as *mut c_void, signature, &[storage]).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("actual length 3 exceeds capacity 2")
+        );
+    }
+
+    #[test]
+    fn caller_pod_output_uses_exact_zeroed_layout_and_initialized_prefix() {
+        unsafe extern "system" fn fill(
+            _this: *mut c_void,
+            values: *mut TestPod,
+            capacity: u32,
+            actual: *mut u32,
+        ) -> HRESULT {
+            if capacity != 2 || unsafe { (*values.add(1)).first } != 0 {
+                return HRESULT(0x80070057u32 as i32);
+            }
+            unsafe {
+                values.write(TestPod {
+                    first: 42,
+                    second: 7,
+                    tag: 9,
+                });
+                (*values.add(1)).first = 99;
+                actual.write(1);
+            }
+            HRESULT(0)
+        }
+        let table = MetadataTable::new();
+        let pod = Type::native_struct(test_pod_layout("Pair"));
+        let signature = MethodSignature::new(&table)
+            .add_caller_output_buffer(pod.clone(), 1, Some(2), BufferCountUnit::Elements, false)
+            .unwrap()
+            .add_in(Type::winrt(table.u32_type()))
+            .add_out(Type::winrt(table.u32_type()));
+        assert!(ComBufferValue::caller_output(&pod, usize::MAX).is_err());
+        let storage = Value::Buffer(ComBufferValue::caller_output(&pod, 2).unwrap());
+        for _ in 0..2 {
+            let values = invoke_test_buffer(
+                fill as *mut c_void,
+                signature.clone(),
+                std::slice::from_ref(&storage),
+            )
+            .unwrap();
+            let Value::Buffer(result) = &values[0] else {
+                panic!("missing POD array")
+            };
+            assert_eq!(result.count(), 1);
+            assert_eq!(result.bytes().unwrap(), &[42, 0, 0, 0, 7, 0, 9, 0]);
+        }
+        let mut different = (*test_pod_layout("Pair")).clone();
+        different.fields[0].name = "other".into();
+        let wrong =
+            ComBufferValue::caller_output(&Type::native_struct(Arc::new(different)), 2).unwrap();
+        assert!(
+            invoke_test_buffer(fill as *mut c_void, signature, &[Value::Buffer(wrong)])
+                .unwrap_err()
+                .message()
+                .contains("layout identity")
+        );
+    }
+
+    #[test]
+    fn timed_next_preserves_success_status_and_cleans_written_slots() {
+        use super::wbem_fixture;
+        let table = MetadataTable::new();
+        let element =
+            Type::winrt(table.interface(GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24)));
+        let sig = MethodSignature::new(&table)
+            .add_in(Type::winrt(table.i32_type()))
+            .add_in(Type::winrt(table.u32_type()))
+            .add_enumerator_next_buffer(element.clone(), 1, 3)
+            .unwrap()
+            .add_out(Type::winrt(table.u32_type()))
+            .preserve_enumerator_next_hresult_at(4);
+        let interface = register_interface(
+            &table,
+            "IEnumWbemClassObject",
+            GUID::from_u128(0x027947e1_d731_11ce_a357_000000000001),
+            InterfaceBase::IUnknown,
+        )
+        .add_method_at(4, "Next", sig)
+        .unwrap();
+        for (hr, count) in [
+            (0, 2),
+            (1, 1),
+            (0x40004, 1),
+            (0x40004, 0),
+            (1, 3),
+            (2, 1),
+            (0x80004005u32 as i32, 1),
+        ] {
+            let (call, live) = wbem_fixture::create(hr, count);
+            let result = unsafe {
+                interface
+                    .method(4)
+                    .unwrap()
+                    .invoke_values_with_output_kinds(
+                        windows_core::Interface::as_raw(&call),
+                        &[
+                            Value::WinRt(WinRTValue::I32(-1)),
+                            Value::Buffer(ComBufferValue::enumerator_output(&element, 2).unwrap()),
+                        ],
+                    )
+            };
+            if count > 2 || hr < 0 || hr == 2 {
+                assert!(result.is_err());
+            } else {
+                let values = result.unwrap();
+                assert!(
+                    matches!(&values[0].0, Value::WinRt(WinRTValue::HResult(status)) if status.0 == hr)
+                );
+                assert!(
+                    matches!(&values[1].0, Value::Buffer(items) if items.count() == count as usize)
+                );
+            }
+            assert_eq!(live.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn enumerator_next_interface_cleanup_is_bounded_and_exactly_once() {
         ENUMERATOR_NEXT_CALLS.store(0, Ordering::Relaxed);
         let table = MetadataTable::new();
@@ -13542,12 +13987,17 @@ mod tests {
             .add_in(Type::winrt(table.u32_type()))
             .add_enumerator_next_buffer(Type::variant(), 0, 2)
             .unwrap();
-        MethodSignature::new(&table)
-            .add_caller_output_buffer(Type::bstr(), 1, None, BufferCountUnit::Elements, false)
-            .unwrap()
-            .add_in(Type::winrt(table.u32_type()))
-            .build(0)
-            .unwrap();
+        for element in [
+            Type::bstr(),
+            Type::variant(),
+            Type::winrt(table.interface(GUID::from_u128(0xdc12a681_737f_11cf_884d_00aa004b2e24))),
+        ] {
+            let unlinked = MethodSignature::new(&table)
+                .add_caller_output_buffer(element, 1, None, BufferCountUnit::Elements, false)
+                .unwrap()
+                .add_in(Type::winrt(table.u32_type()));
+            assert!(unlinked.build(0).is_err());
+        }
         MethodSignature::new(&table)
             .add_in(Type::winrt(table.u32_type()))
             .add_enumerator_next_buffer(Type::co_task_mem_wide_string(), 0, 2)

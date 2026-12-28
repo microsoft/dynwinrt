@@ -33,7 +33,7 @@ writeFileSync(join(distDir, 'winrt-support-v1.cjs'), `'use strict'
 let AsyncLocalStorage, AsyncResource, utilTypes
 try { ({ AsyncLocalStorage, AsyncResource } = require('node:async_hooks')) } catch {}
 try { utilTypes = require('node:util').types } catch {}
-function unwrapNativeValue(value) { return require('./winrt.js').unwrapNativeValue(value) }
+function unwrapNativeValue(value) { return require('@microsoft/dynwinrt').unwrapNativeValue(value) }
 ${support}
 module.exports = { ${supportExports} }
 `)
@@ -59,7 +59,19 @@ if (nativeExports.length === 0) {
   throw new Error('No N-API exports found in dist/index.js')
 }
 
+const comOnlyExports = new Set([
+  'COM_APARTMENT_STA',
+  'COM_APARTMENT_MTA',
+  'coGetObject',
+  'coUninitialize',
+  'enterComApartment',
+  'getErrorInfo',
+  'getRunningObjectTable',
+  'initializeCom',
+  'setProxyImpersonation',
+])
 const comExports = new Set([
+  ...comOnlyExports,
   'DynComApartment',
   'DynComDispatchInvokeResult',
   'DynComDispatchParams',
@@ -79,12 +91,6 @@ const comExports = new Set([
   'DynComVariant',
   'DynWinRtValue',
   'WinGuid',
-  'coGetObject',
-  'coUninitialize',
-  'enterComApartment',
-  'getErrorInfo',
-  'getRunningObjectTable',
-  'initializeCom',
 ])
 const comTypeAliases = ['DynWinRTValue', 'WinGUID', 'DynComDecimal']
 const opaqueComTypes = new Set(['DynComAllocation'])
@@ -356,17 +362,9 @@ const rawComDeclarations = [
   '}',
 ]
 
-const comTopLevelFunctions = new Set([
-  'coGetObject',
-  'getRunningObjectTable',
-  'initializeCom',
-  'coUninitialize',
-  'enterComApartment',
-  'getErrorInfo',
-])
 const winrtExports = nativeExports.filter(
   (name) => !name.startsWith('DynCom') && !name.startsWith('DynWin32') &&
-    !name.startsWith('win32') && !comTopLevelFunctions.has(name),
+    !name.startsWith('win32') && !comOnlyExports.has(name),
 )
 const winrtValueHelpers = [
   'AsyncStatus',
@@ -388,6 +386,7 @@ const winrtValueHelpers = [
 ]
 const customWinrtTypeExports = new Set([
   'inspectError',
+  'getRuntimeDiagnostics',
   'initWinappsdk',
   'enterWinappsdk',
   'DynWinRtWinAppSdkContext',
@@ -406,6 +405,7 @@ const customWinrtTypeExports = new Set([
   'enterRoApartment',
   'DynWinRtCompositionOwner',
   'sameWinrtObject',
+  'withByteView',
 ])
 writeFacade('winrt', winrtExports, [
   ...winrtExports.filter((name) => !customWinrtTypeExports.has(name)),
@@ -414,6 +414,45 @@ writeFacade('winrt', winrtExports, [
   'DynWinRtOverrideInterfaceSpec',
   'DynWinRtCompositionResult',
 ], [], [
+  '/** Point-in-time diagnostics. Counts may overlap, and are not a synchronization barrier. */',
+  'export interface RuntimeDiagnostics {',
+  '  readonly thread: {',
+  '    readonly managedApartmentDepth: number',
+  '    readonly manualWinrtApartmentDepth: number',
+  '    readonly manualComApartmentDepth: number',
+  '    readonly apartmentOwnersLive: number',
+  '    readonly activeProjectedScopes: number',
+  '    readonly cachedActivationFactories: number',
+  '  }',
+  '  readonly winrt: {',
+  '    readonly values: number',
+  '    readonly structs: number',
+  '    readonly arrays: number',
+  '    readonly delegates: number',
+  '    readonly eventTokens: number',
+  '    readonly asyncOperations: number',
+  '    readonly asyncPendingWaits: number',
+  '    readonly memoryBufferPins: number',
+  '  }',
+  '  readonly com: {',
+  '    readonly values: number',
+  '    readonly references: number',
+  '    readonly variants: number',
+  '    readonly safeArrays: number',
+  '    readonly allocations: number',
+  '    readonly sinks: number',
+  '    readonly pendingCompletions: number',
+  '  }',
+  '  readonly win32: {',
+  '    readonly resources: number',
+  '    /** Allocator-backed subset of resources. */',
+  '    readonly allocations: number',
+  '    readonly pendingIo: number',
+  '    readonly messageWindows: number',
+  '    readonly callbacks: number',
+  '  }',
+  '}',
+  'export declare function getRuntimeDiagnostics(): RuntimeDiagnostics',
   '/** Structural interface satisfied by generated WinRT classes, interfaces, callable delegates, and `_obj` adapters. */',
   'export interface WinRtObject {',
   '  /** @internal */',
@@ -646,6 +685,8 @@ writeFacade('winrt', winrtExports, [
   "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | WinRtObject, hwnd: WinRtHwndInput): void",
   '/** Compare two `IUnknown`-backed `DynWinRtValue` objects (WinRT objects, WinRT delegates, or COM interface wrappers) by canonical COM `IUnknown` identity (`QueryInterface(IID_IUnknown)`), rejecting non-object values and COM sidecar payloads. */',
   "export declare function sameWinrtObject(a: import('./index.js').DynWinRtValue | WinRtObject | null | undefined, b: import('./index.js').DynWinRtValue | WinRtObject | null | undefined): boolean",
+  '/** Borrow a raw or projected WinRT buffer as a zero-copy byte view for a synchronous callback only. */',
+  "export declare function withByteView<T>(value: import('./index.js').DynWinRtValue | WinRtObject, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T",
   '/** Convert a Win32 `HWND` to a `Microsoft.UI.WindowId`. */',
   'export declare function getWindowIdFromWindow(hwnd: WinRtHwndInput): WinRtWindowId',
   '/** Convert a `Microsoft.UI.WindowId` (or raw integer) to a Win32 `HWND`. */',
@@ -696,6 +737,11 @@ writeFacade('winrt', winrtExports, [
   '  readonly disposed: boolean',
   '  dispose(): void',
   '}',
+  '/**',
+  ' * Enter WinRT: `0` = single-threaded apartment (STA), `1` = multi-threaded apartment (MTA, default).',
+  ' * Unlike Win32 `COINIT_MULTITHREADED = 0`, zero selects STA. Prefer this lease over',
+  ' * `roInitialize()` and use `using` or `.dispose()` before thread or Worker exit.',
+  ' */',
   'export declare function enterRoApartment(apartmentType?: number | undefined | null): DynWinRtApartment',
   'export declare class DynWinRtCompositionOwner extends _DisposableWinRtResourceBase {',
   '  private constructor()',
@@ -1149,6 +1195,12 @@ const disposableComBaseSnippet = [
 
 let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
   .split(carrierMarker)[0]
+  // napi-rs can leave Rust raw literal delimiters on class docs, often without the closing quote.
+  .replace(/^([ \t]*(?:\/\*\*|\*)) r(#*)"([^\r\n]*?)(?:"\2)?(?= \*\/$|$)/gm, '$1$3')
+  .replace(
+    /(export declare class DynWinRtFactoryMethodHandle \{\n)(?:  private constructor\(\)\n)?/,
+    '$1  private constructor()\n',
+  )
   .replace(
     /export declare class WinGuid \{\n(?:  private constructor\(\)\n)?(?:  private readonly __WinGuidBrand: never\n)?  static parse\(guidStr: string\): WinGuid\n  toString\(\): string\n\}/,
     'export declare class WinGuid {\n  private readonly __WinGuidBrand: never\n  static parse(guidStr: string): WinGuid\n  toString(): string\n}',
@@ -1458,9 +1510,11 @@ function writeFacade(
     '// Generated by scripts/generate-entrypoints.mjs - do not edit',
     "'use strict'",
     "const native = require('./index.js')",
-    ...exports.filter((value) => value !== 'inspectError').map((value) => `module.exports.${value} = native.${value}`),
+    ...exports.filter((value) => value !== 'inspectError' && value !== 'getRuntimeDiagnostics')
+      .map((value) => `module.exports.${value} = native.${value}`),
     ...(name === 'winrt' ? [
       readFileSync(join(packageDir, 'runtime', 'inspect-error.js'), 'utf8'),
+      readFileSync(join(packageDir, 'runtime', 'diagnostics.js'), 'utf8'),
       "const winappsdkInternal = require('./winappsdk-internal.cjs')",
       'module.exports.findWinappsdkBootstrapDll = winappsdkInternal.findWinappsdkBootstrapDll',
       'module.exports.initWinappsdk = winappsdkInternal.createInitializer(native.initWinappsdk)',

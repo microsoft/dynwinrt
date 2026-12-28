@@ -372,6 +372,7 @@ pub struct ProjectedRequiredIface {
 
 pub struct ProjectedStruct {
     pub name: String,
+    pub requires_struct_fields: bool,
     pub fields: Vec<(String, String)>,
     pub unpack_params: &'static str,
     pub unpack_body: Vec<String>,
@@ -454,6 +455,8 @@ pub struct ProjectedClass {
     pub required_ifaces: Vec<ProjectedRequiredIface>,
     /// Static factory/static interface accessor methods (JS only)
     pub static_accessors: Vec<String>,
+    /// Module-local slot caches initialized after the class declaration.
+    pub factory_bindings: Vec<String>,
     /// Whether this class implements `Windows.Foundation.IClosable`.
     pub is_closable: bool,
     /// Composable subclassing and `[Overridable]` support (`None` for non-composable classes).

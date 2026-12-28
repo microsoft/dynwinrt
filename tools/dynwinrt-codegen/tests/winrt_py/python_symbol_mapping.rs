@@ -2474,7 +2474,7 @@ fn python_normalized_struct_helpers_round_trip_nested_fields_arrays_and_delegate
         )
         .unwrap();
         if packaged {
-            for declaration in ["_pack_url_value", "_unpack_url_value"] {
+            for declaration in ["_struct_arg_url_value", "_unpack_url_value"] {
                 let alpha = imported_symbol(
                     &source,
                     &context.implementation_module_for_type(&structures[0]),

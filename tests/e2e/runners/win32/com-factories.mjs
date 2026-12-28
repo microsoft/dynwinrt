@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -429,6 +430,8 @@ function checkMediaFoundation() {
   }
 }
 
+using diagnostics = watchDiagnostics("win32");
+using comDiagnostics = watchDiagnostics("com");
 const path = fileURLToPath(new URL(`../../e2e_generated/stream-流-${randomUUID()}.bin`, import.meta.url));
 for (const create of [
   () => shCreateItemFromParsingName(path, null),

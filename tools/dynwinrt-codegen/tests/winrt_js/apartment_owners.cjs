@@ -16,6 +16,87 @@ const { DynWinRtType: T, DynWinRtValue: V } = rt;
 const retained = globalThis.retained = [];
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
+function classicOwners(com, leave) {
+  const { DynCom, DynComMethodSig } = require('@microsoft/dynwinrt/com/abi');
+  const { DynComRawOwnedComPointer } = require('@microsoft/dynwinrt/com/unsafe');
+  const unknown = rt.WinGuid.parse('00000000-0000-0000-c000-000000000046');
+  const allocator = DynCom.coGetMalloc();
+  const raw = DynComRawOwnedComPointer.addRef(allocator);
+  const alias = raw.pointer();
+  const dictionary = DynCom.coCreateInstance('ee09b103-97e0-11cf-978f-00a02463e06f',
+    rt.WinGuid.parse('00020400-0000-0000-c000-000000000046'));
+  const disp = new com.DynComDispatch(dictionary);
+  const iface = DynCom.registerIUnknownInterface('Tests.ITeardownSink',
+    rt.WinGuid.parse('46bbbc3e-572f-4bda-bcce-ecae1800cc41'))
+    .addMethodAt(3, 'Invoke', new DynComMethodSig().addIn(DynCom.i32Type()));
+  let blocked;
+  const sink = DynCom.createIUnknownSink(iface, () => {
+    try { leave(); } catch (e) { blocked = e; }
+    return dictionary.isNull() ? -1 : 0;
+  });
+  const callback = () => dictionary.isNull() ? -1 : 0;
+  let validated = false;
+  Object.defineProperty(callback, 'constructor', { get() {
+    assert.throws(leave, /active native call/);
+    validated = true;
+    return Function;
+  } });
+  const handle = DynCom.createComObjectHandle([iface], callback);
+  assert.equal(validated, true);
+  const view = handle.toValue();
+  let reads = 0;
+  const args = [];
+  Object.defineProperty(args, 0, { get() {
+    assert.throws(leave, /active native call/);
+    ++reads;
+    return DynCom.i32(42);
+  } });
+  iface.method(3).invoke(sink, args);
+  iface.method(3).invokeAll(sink, args);
+  assert.equal(reads, 2);
+  assert.match(blocked?.message, /synchronous native callback/);
+  // The dictionary holds the sink and its callback captures the dictionary.
+  disp.putRef('Item', sink, 'cycle');
+  const object = com.DynComVariant.unknown(allocator);
+  const text = com.DynComVariant.bstr('text');
+  const prop = com.DynComPropVariant.string('property');
+  const array = com.DynComSafeArray.variant([object, text]);
+  const params = new com.DynComDispatchParams([object]);
+  const medium = com.DynComStgMedium.hglobal(Buffer.of(42));
+  const values = [allocator, dictionary, sink, view, DynCom.variant(object), DynCom.variantArray([object])];
+  if (require('node:fs').existsSync('./factories')) {
+    const { createBindCtx } = require('./factories/win32/windows/win32/system/com/Apis.js');
+    const { status, bindCtx } = createBindCtx();
+    assert.equal(status, 0);
+    values.push(bindCtx);
+  }
+  for (const v of values) assert.equal(v.isNull(), false);
+  assert.equal(handle.isClosed, false);
+  assert.equal(raw.released, false);
+  leave();
+  assert.equal(handle.isClosed, true);
+  assert.throws(() => handle.toValue(), /released/);
+  assert.equal(raw.released, true);
+  assert.throws(() => raw.pointer(), /released/);
+  assert.throws(() => alias.address, /released/);
+  assert.throws(() => disp.get('Count'), /released/i);
+  disp.dispose();
+  disp.dispose();
+  for (const v of values) {
+    assert.equal(v.isNull(), true);
+    assert.throws(() => v.cast(unknown), /released/i);
+  }
+  for (const v of [object, text, prop]) assert.throws(() => v.kind, /released/);
+  assert.throws(() => array.length, /released/);
+  assert.throws(() => params.argumentCount, /released/);
+  assert.throws(() => medium.tymed, /released/);
+  for (const v of [...values, handle, raw, object, text, prop, array, params, medium]) {
+    v.release();
+    v.release();
+    retained.push(v);
+  }
+}
+
 async function main() {
   const path = `./${directory}/index.js`;
   const g = directory.startsWith('esm') ? await import(path) : require(path);
@@ -48,10 +129,32 @@ async function main() {
     assert.equal(saved.isReleased(), true);
     return;
   }
-  const apt = rt.enterRoApartment(Number(mode));
+  const com = require('@microsoft/dynwinrt/com');
   const uri = () => new g.Uri('https://example.com/');
+  if (scenario === 'com-cache') {
+    const apt = com.enterComApartment(Number(mode));
+    assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
+    apt.dispose();
+    return;
+  }
+  if (scenario === 'com-manual') {
+    com.initializeCom(Number(mode));
+    assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
+    const live = uri();
+    retained.push(live._obj);
+    assert.throws(() => rt.roUninitialize(), /matching successful roInitialize/);
+    assert.equal(live.host, 'example.com');
+    classicOwners(com, () => com.coUninitialize());
+    assert.equal(live._obj.isNull(), true);
+    return;
+  }
+  const comOuter = scenario.startsWith('com-');
+  const apt = comOuter ? com.enterComApartment(Number(mode)) : rt.enterRoApartment(Number(mode));
   const checks = [];
   switch (scenario) {
+    case 'com-owners':
+      classicOwners(com, () => apt.dispose());
+      return;
     case 'array-getters': {
       const v = uri()._obj;
       const iid = rt.WinGuid.parse('173490ba-b3cc-42f4-8441-66fcdbcef1d3');
@@ -137,6 +240,7 @@ async function main() {
       assert.equal(owner.isClosed, true);
       return;
     }
+    case 'com-async':
     case 'async': {
       const fixture = () => require('./owner-async.cjs')(rt, { kind: 'operationString' });
       const waiter = fixture();
@@ -232,6 +336,7 @@ async function main() {
       apt.dispose();
       return;
     }
+    case 'com-values':
     case 'values':
       retained.push(uri()._obj, g.PropertyValue.createString('ok'), new g.StringMap()._obj);
       break;
@@ -278,6 +383,7 @@ async function main() {
       });
       break;
     }
+    case 'com-guards':
     case 'guards': {
       const outer = uri();
       const inner = rt.enterRoApartment(Number(mode));
@@ -299,31 +405,53 @@ async function main() {
       m.set('k', 'v');
       off();
       assert.match(failure?.message, /synchronous native callback/i);
+      if (comOuter) {
+        const { DynCom, DynComMethodSig } = require('@microsoft/dynwinrt/com/abi');
+        const iid = rt.WinGuid.parse('b44465ae-e55a-46ee-9c75-49a55fe72664');
+        const iface = DynCom.registerIUnknownInterface('Tests.ISink', iid)
+          .addMethodAt(3, 'Invoke', new DynComMethodSig());
+        let sinkFailure;
+        const sink = DynCom.createIUnknownSink(iface, () => {
+          try { apt.dispose(); } catch (e) { sinkFailure = e; }
+          return 0;
+        });
+        iface.method(3).invoke(sink, []);
+        sink.release();
+        assert.match(sinkFailure?.message, /synchronous native callback/i);
+        assert.equal(outer.host, 'example.com');
+      }
       assert.equal(apt.disposed, false);
       retained.push(outer._obj, other._obj, buf, m._obj);
       break;
     }
+    case 'com-mixed':
     case 'mixed': {
-      const { enterComApartment } = require('@microsoft/dynwinrt/com');
       const { DynCom } = require('@microsoft/dynwinrt/com/abi');
-      const com = enterComApartment(Number(mode));
+      const before = uri();
+      const inner = comOuter ? rt.enterRoApartment(Number(mode)) : com.enterComApartment(Number(mode));
       const allocator = DynCom.coGetMalloc();
       const unknown = rt.WinGuid.parse('00000000-0000-0000-c000-000000000046');
       const alias = allocator.cast(unknown);
       const scalar = DynCom.i32(42);
-      retained.push(uri()._obj);
+      const during = uri();
+      inner.dispose();
+      inner.dispose();
+      assert.equal(apt.disposed, false);
+      assert.equal(before.host, 'example.com');
+      assert.equal(during.host, 'example.com');
+      assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
+      alias.cast(unknown).release();
+      retained.push(allocator, alias);
       checks.push(() => {
-        assert.equal(com.disposed, false);
         assert.equal(scalar.toNumber(), 42);
-        alias.cast(unknown).release();
-        allocator.release();
-        alias.release();
         scalar.release();
-        com.dispose();
       });
+      retained.push(before._obj, during._obj, uri()._obj);
       break;
     }
     case 'gc': {
+      const { DynCom } = require('@microsoft/dynwinrt/com/abi');
+      const weakCom = new WeakRef(DynCom.coGetMalloc());
       const weak = new WeakRef(uri()._obj);
       for (let i = 0; i < 10; ++i) {
         for (let j = 0; j < 512; ++j) uri();
@@ -331,6 +459,7 @@ async function main() {
         global.gc();
       }
       assert.equal(weak.deref(), undefined);
+      assert.equal(weakCom.deref(), undefined);
       break;
     }
     default: assert.fail(scenario);
@@ -346,6 +475,7 @@ async function main() {
   if (scenario === 'guards') {
     rt.roInitialize(Number(mode));
     const fresh = uri();
+    assert.throws(() => com.coUninitialize(), /matching successful initialize_apartment/);
     assert.equal(fresh.host, 'example.com');
     rt.roUninitialize();
     assert.equal(fresh._obj.isNull(), true);

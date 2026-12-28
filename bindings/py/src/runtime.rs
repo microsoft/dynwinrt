@@ -23,7 +23,8 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString, PyTuple};
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
@@ -35,6 +36,7 @@ use windows::Win32::System::WinRT::{
 };
 use windows::core::{GUID, HSTRING, IInspectable, IUnknown, Interface};
 
+use crate::diagnostics::{self, LiveGuard};
 use crate::errors::{
     InputSlot, map_dynwinrt_error, map_dynwinrt_error_with_context, map_windows_error,
     non_object_receiver_error, released_input_error, released_native_container_error,
@@ -701,31 +703,238 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct WinAppSdkRequestKey {
+    major: u32,
+    minor: u32,
+    version_tag: Option<String>,
+    min_version: u64,
+    options: u32,
+    bootstrap_dll_digest: Option<[u8; 32]>,
+}
+
+struct GlobalWinAppSdkState<T> {
+    request: WinAppSdkRequestKey,
+    active_leases: usize,
+    context: Arc<T>,
+}
+
+impl<T> GlobalWinAppSdkState<T> {
+    fn acquire(&mut self, request: &WinAppSdkRequestKey) -> PyResult<Arc<T>> {
+        let active = &self.request;
+        let conflict = if active.major != request.major || active.minor != request.minor {
+            "version (major/minor)"
+        } else if active.version_tag != request.version_tag {
+            "version_tag"
+        } else if active.min_version != request.min_version {
+            "min_version"
+        } else if active.options != request.options {
+            "options"
+        } else if request.bootstrap_dll_digest.is_some()
+            && active.bootstrap_dll_digest != request.bootstrap_dll_digest
+        {
+            "bootstrap_dll_path (Bootstrap DLL selection)"
+        } else {
+            self.active_leases += 1;
+            return Ok(self.context.clone());
+        };
+        Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Windows App SDK is already initialized with a different {conflict}; call shutdown_winappsdk() first"
+        )))
+    }
+}
+
+enum GlobalWinAppSdkSlot<T> {
+    Idle,
+    Initializing(ThreadId),
+    Active(GlobalWinAppSdkState<T>),
+    ShuttingDown(ThreadId),
+}
+
+struct GlobalWinAppSdk<T> {
+    slot: Mutex<GlobalWinAppSdkSlot<T>>,
+    changed: Condvar,
+}
+
+// Publish only after native work completes. Errors and unwinds restore Idle.
+struct BootstrapTransition<'a, T> {
+    sdk: &'a GlobalWinAppSdk<T>,
+    next: Option<GlobalWinAppSdkState<T>>,
+}
+
+impl<T> Drop for BootstrapTransition<'_, T> {
+    fn drop(&mut self) {
+        use GlobalWinAppSdkSlot::*;
+        *self.sdk.lock() = self.next.take().map_or(Idle, Active);
+        self.sdk.changed.notify_all();
+    }
+}
+
+impl<T> GlobalWinAppSdk<T> {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(GlobalWinAppSdkSlot::Idle),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GlobalWinAppSdkSlot<T>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(&self) {
+        use GlobalWinAppSdkSlot::*;
+        // The owner may have finished between dropping the lock and detaching.
+        drop(
+            self.changed
+                .wait_while(self.lock(), |slot| {
+                    matches!(slot, Initializing(_) | ShuttingDown(_))
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    fn ready(
+        &self,
+        mut wait: impl FnMut(&Self),
+    ) -> PyResult<MutexGuard<'_, GlobalWinAppSdkSlot<T>>> {
+        use GlobalWinAppSdkSlot::*;
+        loop {
+            let slot = self.lock();
+            match &*slot {
+                Idle | Active(_) => return Ok(slot),
+                Initializing(owner) | ShuttingDown(owner) if *owner == thread::current().id() => {
+                    return Err(PyRuntimeError::new_err(
+                        "Cannot reenter Windows App SDK initialization or shutdown",
+                    ));
+                }
+                _ => {
+                    drop(slot);
+                    wait(self);
+                }
+            }
+        }
+    }
+
+    fn acquire(
+        &self,
+        request: WinAppSdkRequestKey,
+        initialize: impl FnOnce(&WinAppSdkRequestKey) -> PyResult<T>,
+        wait: impl FnMut(&Self),
+    ) -> PyResult<Arc<T>> {
+        use GlobalWinAppSdkSlot::*;
+        let mut slot = self.ready(wait)?;
+        if let Active(active) = &mut *slot {
+            return active.acquire(&request);
+        }
+        *slot = Initializing(thread::current().id());
+        drop(slot);
+        let mut transition = BootstrapTransition {
+            sdk: self,
+            next: None,
+        };
+        let context = Arc::new(initialize(&request)?);
+        transition.next = Some(GlobalWinAppSdkState {
+            request,
+            active_leases: 1,
+            context: context.clone(),
+        });
+        Ok(context)
+    }
+
+    fn release(
+        &self,
+        lease: Option<&Arc<T>>,
+        wait: impl FnMut(&Self),
+        shutdown: impl FnOnce(Option<&T>) -> PyResult<()>,
+    ) -> PyResult<()> {
+        use GlobalWinAppSdkSlot::*;
+        let mut slot = self.ready(wait)?;
+        if let Some(lease) = lease {
+            let Active(active) = &mut *slot else {
+                return Ok(());
+            };
+            // Stale handles must not release a later initialization, even with the same key.
+            if !Arc::ptr_eq(lease, &active.context) {
+                return Ok(());
+            }
+            active.active_leases -= 1;
+            if active.active_leases != 0 {
+                return Ok(());
+            }
+        }
+        let previous = std::mem::replace(&mut *slot, ShuttingDown(thread::current().id()));
+        drop(slot);
+        let _transition = BootstrapTransition {
+            sdk: self,
+            next: None,
+        };
+        shutdown(match &previous {
+            Active(active) => Some(&active.context),
+            Idle => None,
+            _ => unreachable!(),
+        })
+    }
+}
+
+static WINAPP_SDK: GlobalWinAppSdk<dynwinrt::WinAppSdkContext> = GlobalWinAppSdk::new();
+
+fn shutdown_bootstrap(
+    py: Python<'_>,
+    lease: Option<&Arc<dynwinrt::WinAppSdkContext>>,
+) -> PyResult<()> {
+    WINAPP_SDK.release(
+        lease,
+        |sdk| py.detach(|| sdk.wait()),
+        |context| {
+            clear_activation_factory_cache_detached(Some(py));
+            if let Some(context) = context {
+                py.detach(|| context.shutdown())
+                    .map_err(map_windows_error)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+// A discarded handle leaves its lease active until module-level shutdown.
 #[pyclass(frozen)]
-pub struct WinAppSDKContext(pub(crate) dynwinrt::WinAppSdkContext);
+pub struct WinAppSDKContext {
+    context: Arc<dynwinrt::WinAppSdkContext>,
+    released: AtomicBool,
+}
 
 #[pymethods]
 impl WinAppSDKContext {
     /// Return the framework resources.pri path selected by init_winappsdk.
     fn resource_pri_path(&self) -> PyResult<String> {
-        self.0.resource_pri_path().map_err(map_windows_error)
+        if self.is_shutdown() {
+            return Err(map_windows_error(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Windows App SDK bootstrap context has been shut down",
+            )));
+        }
+        self.context.resource_pri_path().map_err(map_windows_error)
     }
 
     /// Return whether this bootstrap context lease has been shut down.
     #[getter]
     fn is_shutdown(&self) -> bool {
-        self.0.is_shutdown()
+        self.released.load(Ordering::Acquire) || self.context.is_shutdown()
     }
 
-    /// Explicitly shut down this Windows App SDK bootstrap lease via `MddBootstrapShutdown()`.
+    /// Release this lease, shutting down Bootstrap only on the last release.
     ///
     /// Idempotent: subsequent calls on the same context are no-ops.
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| self.0.shutdown()).map_err(map_windows_error)
+        if !self.released.swap(true, Ordering::AcqRel) {
+            shutdown_bootstrap(py, Some(&self.context))?;
+        }
+        Ok(())
     }
 
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
-        if slf.borrow(py).0.is_shutdown() {
+        if slf.borrow(py).is_shutdown() {
             return Err(PyRuntimeError::new_err(
                 "Windows App SDK bootstrap context has already been shut down",
             ));
@@ -740,7 +949,7 @@ impl WinAppSDKContext {
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        py.detach(|| self.0.shutdown()).map_err(map_windows_error)?;
+        self.shutdown(py)?;
         Ok(false)
     }
 }
@@ -1052,6 +1261,7 @@ pub(crate) fn must_quarantine_ownership(
 
 const ACTIVATION_FACTORY_CACHE_CAP: usize = 256;
 
+#[derive(Clone)]
 struct CachedFactoryEntry {
     iid: GUID,
     factory: Arc<dynwinrt::ComObject>,
@@ -1155,8 +1365,101 @@ thread_local! {
         RefCell::new(ApartmentFactoryCache::new());
 }
 
+pub(crate) fn cached_activation_factories() -> usize {
+    APARTMENT_FACTORY_CACHE
+        .try_with(|cell| cell.try_borrow().map_or(0, |cache| cache.total_entries))
+        .unwrap_or(0)
+}
+
+// Called only while detached on the invoking OS thread. No TLS borrow
+// survives activation, release, or the subsequent native call.
+fn cached_factory(class_str: &str, target_iid: GUID) -> dynwinrt::Result<CachedFactoryEntry> {
+    let current_owner = NativeOwner::current();
+
+    let (stale, hit) = APARTMENT_FACTORY_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.owner.is_some() && cache.owner != Some(current_owner) {
+                return (Some(cache.take_all()), None);
+            }
+            if cache.owner == Some(current_owner)
+                && let Some(list) = cache.by_class.get(class_str)
+                && let Some(entry) = list.iter().find(|e| e.iid == target_iid)
+            {
+                return (None, Some(entry.clone()));
+            }
+            (None, None)
+        })
+        .unwrap_or((None, None));
+
+    if let Some((old_owner, entries)) = stale {
+        dispose_factory_entries(FactoryRelease::Detached, old_owner, entries);
+    }
+
+    if let Some(entry) = hit {
+        return Ok(entry);
+    }
+
+    let hs = HSTRING::from(class_str);
+    let raw_factory = WINUI_MODULES.activation_factory(&hs)?;
+    let base = raw_factory.as_object().ok_or_else(|| {
+        dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+    })?;
+    let queried = dynwinrt::ComObject::query_interface(&base, &target_iid)?;
+    let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
+    let identity_raw = queried
+        .cast::<IUnknown>()
+        .ok()
+        .map(|unk| unk.as_raw() as usize)
+        .filter(|&addr| addr != 0);
+    let entry = CachedFactoryEntry {
+        iid: target_iid,
+        factory: Arc::new(queried),
+        is_agile,
+        identity_raw,
+    };
+
+    // Probe `NativeOwner::current()` AFTER `activation_factory` so an
+    // initially uninitialized thread records its active implicit MTA.
+    let post_owner = NativeOwner::current();
+    if !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
+        && !INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
+        && !python_is_finalizing()
+    {
+        let (stale_after, evicted) = APARTMENT_FACTORY_CACHE
+            .try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let stale_after = if cache.owner.is_some() && cache.owner != Some(post_owner) {
+                    Some(cache.take_all())
+                } else {
+                    None
+                };
+                cache.owner = Some(post_owner);
+                let evicted = cache.insert_bounded(class_str.to_owned(), entry.clone());
+                (stale_after, evicted)
+            })
+            .unwrap_or((None, None));
+        if let Some((old_owner, entries)) = stale_after {
+            dispose_factory_entries(FactoryRelease::Detached, old_owner, entries);
+        }
+        if let Some(evicted_entry) = evicted {
+            dispose_factory_entries(
+                FactoryRelease::Detached,
+                Some(post_owner),
+                vec![evicted_entry],
+            );
+        }
+    }
+    Ok(entry)
+}
+
+enum FactoryRelease<'py> {
+    Detached,
+    Drain(Option<Python<'py>>),
+}
+
 fn dispose_factory_entries(
-    py: Option<Python<'_>>,
+    release: FactoryRelease<'_>,
     owner: Option<NativeOwner>,
     entries: Vec<(Arc<dynwinrt::ComObject>, bool)>,
 ) {
@@ -1165,7 +1468,15 @@ fn dispose_factory_entries(
     }
     let mut to_release = Vec::with_capacity(entries.len());
     for (factory, is_agile) in entries {
-        if must_quarantine_owner(owner, is_agile) {
+        // An intentional detach is not a failed attempt to attach at teardown:
+        // PyGILState_Check would quarantine every eviction during a native call.
+        let quarantine = match release {
+            FactoryRelease::Detached => {
+                interpreter_shutting_down() || (!is_agile && owner != Some(NativeOwner::current()))
+            }
+            FactoryRelease::Drain(_) => must_quarantine_owner(owner, is_agile),
+        };
+        if quarantine {
             std::mem::forget(factory);
             log_unsafe_native_owner_drop();
         } else {
@@ -1173,7 +1484,7 @@ fn dispose_factory_entries(
         }
     }
     if !to_release.is_empty() {
-        if let Some(py) = py {
+        if let FactoryRelease::Drain(Some(py)) = release {
             detach_native(py, to_release, drop);
         } else {
             drop(to_release);
@@ -1193,7 +1504,7 @@ pub(crate) fn clear_activation_factory_cache_detached(py: Option<Python<'_>>) {
         })
         .unwrap_or(None);
     if let Some((owner, entries)) = taken {
-        dispose_factory_entries(py, owner, entries);
+        dispose_factory_entries(FactoryRelease::Drain(py), owner, entries);
     }
 }
 
@@ -1816,27 +2127,55 @@ pub fn init_winappsdk(
         Some(value) if !value.is_none() => parse_winappsdk_options(value)?,
         _ => dynwinrt::WinAppSdkInitializeOptions::NONE,
     };
-    py.detach(move || {
-        dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
-            major_version: major,
-            minor_version: minor,
-            build_version: 0,
-            revision_version: 0,
-            version_tag,
-            min_version,
-            options: options_flags,
-            bootstrap_dll_path,
-        })
+    let (bootstrap_dll_path, bootstrap_dll_digest) = py.detach(move || -> std::io::Result<_> {
+        let Some(path) = bootstrap_dll_path else {
+            return Ok((None, None));
+        };
+        let path = std::fs::canonicalize(path)?;
+        let mut file = std::fs::File::open(&path)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        Ok((
+            Some(path.to_string_lossy().into_owned()),
+            Some(digest.finalize().into()),
+        ))
+    })?;
+    let request = WinAppSdkRequestKey {
+        major,
+        minor,
+        version_tag: version_tag.filter(|tag| !tag.is_empty()),
+        min_version: min_version.unwrap_or(0),
+        options: options_flags,
+        bootstrap_dll_digest,
+    };
+    let context = WINAPP_SDK.acquire(
+        request,
+        |request| {
+            py.detach(move || {
+                dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
+                    major_version: request.major,
+                    minor_version: request.minor,
+                    version_tag: request.version_tag.clone(),
+                    min_version: Some(request.min_version),
+                    options: request.options,
+                    bootstrap_dll_path,
+                    ..Default::default()
+                })
+            })
+            .map_err(map_windows_error)
+        },
+        |sdk| py.detach(|| sdk.wait()),
+    )?;
+    Ok(WinAppSDKContext {
+        context,
+        released: AtomicBool::new(false),
     })
-    .map(WinAppSDKContext)
-    .map_err(map_windows_error)
 }
 
-/// Balance one active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`.
+/// Shut down the shared Windows App SDK bootstrap and invalidate all outstanding leases.
 #[pyfunction]
 pub fn shutdown_winappsdk(py: Python<'_>) -> PyResult<()> {
-    py.detach(dynwinrt::shutdown_winappsdk)
-        .map_err(map_windows_error)
+    shutdown_bootstrap(py, None)
 }
 
 #[pyfunction]
@@ -2562,7 +2901,9 @@ unsafe impl SameThreadNative for &dynwinrt::com::MethodHandle {}
 unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
+unsafe impl SameThreadNative for Arc<dynwinrt::ValueTypeData> {}
 unsafe impl SameThreadNative for &dynwinrt::ValueTypeData {}
+unsafe impl SameThreadNative for &mut dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for &dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for dynwinrt::AsyncCompletion {}
@@ -2902,6 +3243,10 @@ impl DetachedValue {
 #[pyclass(frozen)]
 pub struct DynWinRTMethodHandle(dynwinrt::MethodHandle);
 
+mod factory;
+mod struct_fields;
+pub use factory::DynWinRTFactoryMethodHandle;
+
 #[pyclass(frozen, module = "dynwinrt")]
 pub struct DynWinRTOverrideInterface {
     definition: dynwinrt::WinRtInterfaceDefinition,
@@ -3239,6 +3584,43 @@ fn attach_memory_buffer_parent(
     Ok(detached.with_weak_parent(weak_parent, parent_agile))
 }
 
+fn string_result<'py>(
+    py: Python<'py>,
+    out: Option<dynwinrt::WinRTValue>,
+) -> PyResult<Bound<'py, PyString>> {
+    let out = out.ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
+    match out {
+        dynwinrt::WinRTValue::HString(res_hs) => wide_to_py_str_preserving_surrogates(py, &res_hs),
+        other => {
+            let kind = other.get_type_kind();
+            if other.contains_com_references() {
+                detach_native(py, other, drop);
+            }
+            Err(PyRuntimeError::new_err(format!(
+                "invoke_hstring_to_str: expected HString result, got {:?}",
+                kind
+            )))
+        }
+    }
+}
+
+fn bool_result(py: Python<'_>, out: Option<dynwinrt::WinRTValue>) -> PyResult<bool> {
+    let out = out.ok_or_else(|| PyRuntimeError::new_err("invoke_obj_to_bool: no result"))?;
+    match out {
+        dynwinrt::WinRTValue::Bool(flag) => Ok(flag),
+        other => {
+            let kind = other.get_type_kind();
+            if other.contains_com_references() {
+                detach_native(py, other, drop);
+            }
+            Err(PyRuntimeError::new_err(format!(
+                "invoke_obj_to_bool: expected Bool result, got {:?}",
+                kind
+            )))
+        }
+    }
+}
+
 #[inline]
 fn invoke_handle_single_or_first(
     method: &dynwinrt::MethodHandle,
@@ -3260,6 +3642,30 @@ fn unbound_async_receiver_error(operation: &str) -> PyErr {
 }
 
 impl DynWinRTMethodHandle {
+    fn object_getter(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+    ) -> PyResult<DetachedValue> {
+        let method = &self.0;
+        let is_create_ref = method.is_memory_buffer_create_reference();
+        let (has_owner, release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, operation)?;
+        self.call_method_receiver(py, receiver, operation, move |object| {
+            let detached = DetachedValue::resolve(method.call_getter_object(object.as_raw())?)?;
+            if is_create_ref {
+                attach_memory_buffer_parent(detached, object, has_owner, release_any_thread)
+            } else {
+                Ok(detached)
+            }
+        })
+    }
+
     fn pin_object_arc(
         obj: &Bound<'_, DynWinRTValue>,
         operation: &str,
@@ -3334,18 +3740,60 @@ impl DynWinRTMethodHandle {
         }
     }
 
+    fn pin_argument(
+        method: &dynwinrt::MethodHandle,
+        operation: &str,
+        index: usize,
+        arg: &Bound<'_, PyAny>,
+    ) -> PyResult<PinnedArcReceiver> {
+        if let Ok(value) = arg.cast::<DynWinRTValue>() {
+            return value
+                .get()
+                .pin_input_arc(operation, InputSlot::Argument(index))
+                .map(PinnedArcReceiver);
+        }
+        let Some(typ) = method
+            .in_param_types()
+            .nth(index)
+            .filter(|t| matches!(t.kind(), dynwinrt::TypeKind::Struct(_)))
+        else {
+            return Err(PyTypeError::new_err(format!(
+                "{operation} argument {index} requires DynWinRTValue"
+            )));
+        };
+        let data = if let Ok(s) = arg.cast::<DynWinRTStruct>() {
+            s.get().with_pinned_data(arg.py(), |data| {
+                if data.type_handle() != &typ {
+                    return Err(PyTypeError::new_err(format!(
+                        "{operation} argument {index} expected {}, got {}",
+                        typ.display_name(),
+                        data.type_handle().display_name()
+                    )));
+                }
+                Ok(if typ.contains_com_references() {
+                    detach_native(arg.py(), data, Clone::clone)
+                } else {
+                    data.clone()
+                })
+            })?
+        } else {
+            struct_fields::pack(&typ, arg.cast::<PyTuple>()?)?
+        };
+        Ok(PinnedArcReceiver(Arc::new(dynwinrt::WinRTValue::Struct(
+            data,
+        ))))
+    }
+
     fn pin_input_arcs(
+        method: &dynwinrt::MethodHandle,
         py: Python<'_>,
         operation: &str,
-        args: &[Py<DynWinRTValue>],
+        args: &[Py<PyAny>],
     ) -> PyResult<Vec<PinnedArcReceiver>> {
         let mut pinned = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
-            match arg
-                .get()
-                .pin_input_arc(operation, InputSlot::Argument(index))
-            {
-                Ok(arc) => pinned.push(PinnedArcReceiver(arc)),
+            match Self::pin_argument(method, operation, index, arg.bind(py)) {
+                Ok(arc) => pinned.push(arc),
                 Err(err) => {
                     drop_pinned_receivers_off_gil(py, pinned);
                     return Err(err);
@@ -3418,12 +3866,13 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
         operation: &str,
         finish: impl FnOnce(&IUnknown, Vec<dynwinrt::WinRTValue>) -> dynwinrt::Result<O> + Send,
     ) -> PyResult<O> {
+        crate::tracking::preflight_active_scope_owner(py)?;
         let receiver = Self::pin_object_arc(obj, operation)?;
-        let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+        let pinned_args = match Self::pin_input_arcs(&self.0, py, operation, &args) {
             Ok(pinned) => pinned,
             Err(err) => {
                 drop_pinned_receiver_off_gil(py, receiver);
@@ -3480,9 +3929,10 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
         operation: &str,
     ) -> PyResult<Py<DynWinRTValue>> {
+        crate::tracking::preflight_active_scope_owner(py)?;
         let is_create_ref = self.0.is_memory_buffer_create_reference();
         let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
             obj.get().owner_agility()?
@@ -3506,8 +3956,8 @@ impl DynWinRTMethodHandle {
                 )
             }),
             [a0] => {
-                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg0 = match Self::pin_argument(method, operation, 0, a0.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
                         return Err(err);
@@ -3535,15 +3985,15 @@ impl DynWinRTMethodHandle {
                 })
             }
             [a0, a1] => {
-                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg0 = match Self::pin_argument(method, operation, 0, a0.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
                         return Err(err);
                     }
                 };
-                let arg1 = match a1.get().pin_input_arc(operation, InputSlot::Argument(1)) {
-                    Ok(arc) => PinnedArcReceiver(arc),
+                let arg1 = match Self::pin_argument(method, operation, 1, a1.bind(py)) {
+                    Ok(arc) => arc,
                     Err(err) => {
                         drop_pinned_receivers_off_gil(py, vec![receiver, arg0]);
                         return Err(err);
@@ -3570,7 +4020,7 @@ impl DynWinRTMethodHandle {
                 })
             }
             _ => {
-                let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+                let pinned_args = match Self::pin_input_arcs(method, py, operation, &args) {
                     Ok(pinned) => pinned,
                     Err(err) => {
                         drop_pinned_receiver_off_gil(py, receiver);
@@ -3672,6 +4122,23 @@ impl DynWinRTMethodHandle {
 
 #[pymethods]
 impl DynWinRTMethodHandle {
+    fn bind_factory(
+        &self,
+        class_name: &str,
+        iid: &WinGUID,
+    ) -> PyResult<DynWinRTFactoryMethodHandle> {
+        if iid.0 == GUID::zeroed() || self.0.interface_iid() != iid.0 {
+            return Err(PyRuntimeError::new_err(
+                "bind_factory(): iid does not match the method handle's registered interface IID",
+            ));
+        }
+        Ok(DynWinRTFactoryMethodHandle {
+            method: self.0.clone(),
+            class_name: Arc::from(class_name),
+            iid: iid.0,
+        })
+    }
+
     /// Invoke this method on a COM object, releasing the Python GIL on the
     /// caller's native thread so other Python threads and cross-thread native
     /// callbacks can run without blocking or deadlocking.
@@ -3679,7 +4146,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Py<DynWinRTValue>> {
         self.invoke_single(py, obj, args, "invoke()")
     }
@@ -3690,7 +4157,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Py<DynWinRTValue>> {
         self.invoke_single(py, obj, args, "invoke_detached()")
     }
@@ -3701,7 +4168,7 @@ impl DynWinRTMethodHandle {
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        args: Vec<Py<DynWinRTValue>>,
+        args: Vec<Py<PyAny>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
         let is_create_ref = self.0.is_memory_buffer_create_reference();
         let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
@@ -3975,28 +4442,16 @@ impl DynWinRTMethodHandle {
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let is_create_ref = self.0.is_memory_buffer_create_reference();
-        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
-            obj.get().owner_agility()?
-        } else {
-            (false, false)
-        };
-        let receiver = self.pin_method_receiver(obj, "get_obj()")?;
-        let method = &self.0;
-        let value = self.call_method_receiver(py, receiver, "get_obj()", move |object| {
-            let detached = DetachedValue::resolve(method.call_getter_object(object.as_raw())?)?;
-            if is_create_ref {
-                attach_memory_buffer_parent(
-                    detached,
-                    object,
-                    receiver_has_owner,
-                    receiver_release_any_thread,
-                )
-            } else {
-                Ok(detached)
-            }
-        })?;
-        tracked_detached_value(py, value)
+        tracked_detached_value(py, self.object_getter(py, obj, "get_obj()")?)
+    }
+
+    fn get_obj_or_none(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<Option<Py<DynWinRTValue>>> {
+        crate::tracking::preflight_active_scope_owner(py)?;
+        track_nullable_object(py, self.object_getter(py, obj, "get_obj_or_none()")?)
     }
 
     // --- Fused non-default interface getters: QI + call + deterministic Release in one detach ---
@@ -4356,23 +4811,8 @@ impl DynWinRTMethodHandle {
         let out = match result {
             Some(res) => res.map_err(map_dynwinrt_error)?,
             None => return Err(unbound_async_receiver_error("invoke_hstring_to_str()")),
-        }
-        .ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
-        match out {
-            dynwinrt::WinRTValue::HString(res_hs) => {
-                wide_to_py_str_preserving_surrogates(py, &res_hs)
-            }
-            other => {
-                let kind = other.get_type_kind();
-                if other.contains_com_references() {
-                    detach_native(py, other, drop);
-                }
-                Err(PyRuntimeError::new_err(format!(
-                    "invoke_hstring_to_str: expected HString result, got {:?}",
-                    kind
-                )))
-            }
-        }
+        };
+        string_result(py, out)
     }
 
     /// 1-arg invoke with i32 input → DynWinRTValue result
@@ -4530,21 +4970,8 @@ impl DynWinRTMethodHandle {
         let out = match result {
             Some(res) => res.map_err(map_dynwinrt_error)?,
             None => return Err(unbound_async_receiver_error("invoke_obj_to_bool()")),
-        }
-        .ok_or_else(|| PyRuntimeError::new_err("invoke_obj_to_bool: no result"))?;
-        match out {
-            dynwinrt::WinRTValue::Bool(flag) => Ok(flag),
-            other => {
-                let kind = other.get_type_kind();
-                if other.contains_com_references() {
-                    detach_native(py, other, drop);
-                }
-                Err(PyRuntimeError::new_err(format!(
-                    "invoke_obj_to_bool: expected Bool result, got {:?}",
-                    kind
-                )))
-            }
-        }
+        };
+        bool_result(py, out)
     }
 }
 
@@ -4574,11 +5001,10 @@ pub struct DynWinRTValue {
 
 impl Clone for DynWinRTValue {
     fn clone(&self) -> Self {
-        let (value_arc, lifecycle, async_state, weak_parent, com_context) = {
+        let (value_arc, async_state, weak_parent, com_context) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             (
                 state.value.as_ref().map(Arc::clone),
-                state.lifecycle,
                 state.async_state.clone(),
                 state.weak_parent.clone(),
                 state.com_context.clone(),
@@ -4587,8 +5013,10 @@ impl Clone for DynWinRTValue {
         let cloned_value = value_arc.map(|v| Arc::new((*v).clone()));
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: cloned_value
+                    .as_deref()
+                    .map_or(Lifecycle::Released, Lifecycle::live),
                 value: cloned_value,
-                lifecycle,
                 async_state,
                 weak_parent,
                 composition_link: None,
@@ -5038,7 +5466,7 @@ impl Drop for DynWinRTValue {
                 .async_state
                 .as_ref()
                 .is_none_or(|s| s.can_drop_on_foreign_thread());
-        if matches!(state.lifecycle, Lifecycle::Live)
+        if matches!(state.lifecycle, Lifecycle::Live { .. })
             && state
                 .value
                 .as_ref()
@@ -5131,6 +5559,16 @@ pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<(
         return Ok(());
     }
     crate::tracking::track_native_owner_bound(py, owner.bind(py), false)
+}
+
+fn track_nullable_object(
+    py: Python<'_>,
+    value: DetachedValue,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    if value.value.is_null_object() {
+        return Ok(None);
+    }
+    tracked_detached_value(py, value).map(Some)
 }
 
 /// Keep native COM ownership on the creating thread until the active lifetime
@@ -5318,13 +5756,24 @@ fn tracked_native_struct(
     Ok(output)
 }
 
-/// Whether a value still owns its native payload. `release()` is the only
-/// transition and leaves `WinRTValue::Null` behind, so this state is what
-/// distinguishes a released value from a WinRT null reference.
-#[derive(Clone, Copy)]
+/// A WinRT null reference is still a live value until released.
 enum Lifecycle {
-    Live,
+    Live {
+        _value: LiveGuard,
+        _event_token: Option<LiveGuard>,
+    },
     Released,
+}
+
+impl Lifecycle {
+    fn live(value: &dynwinrt::WinRTValue) -> Self {
+        let is_token = matches!(value, dynwinrt::WinRTValue::Struct(data)
+            if data.is_event_registration_token());
+        Self::Live {
+            _value: LiveGuard::new(&diagnostics::WINRT_VALUES),
+            _event_token: is_token.then(|| LiveGuard::new(&diagnostics::EVENT_TOKENS)),
+        }
+    }
 }
 
 impl DynWinRTValue {
@@ -5362,7 +5811,7 @@ impl DynWinRTValue {
         current: Option<NativeOwner>,
     ) -> PyResult<()> {
         match state.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
+            Lifecycle::Live { .. } => ensure_native_access_thread_for(
                 self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
@@ -5380,7 +5829,7 @@ impl DynWinRTValue {
         current: Option<NativeOwner>,
     ) -> PyResult<()> {
         match state.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
+            Lifecycle::Live { .. } => ensure_native_access_thread_for(
                 self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
@@ -5494,8 +5943,8 @@ impl DynWinRTValue {
         let shared = Self::async_state_for(&value);
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: Lifecycle::live(&value),
                 value: Some(Arc::new(value)),
-                lifecycle: Lifecycle::Live,
                 async_state: shared,
                 weak_parent: None,
                 composition_link: None,
@@ -5558,8 +6007,8 @@ impl DynWinRTValue {
         let shared = Self::async_state_for_with_agility(&value, access_any_thread);
         Self {
             state: Mutex::new(DynWinRTValueState {
+                lifecycle: Lifecycle::live(&value),
                 value: Some(Arc::new(value)),
-                lifecycle: Lifecycle::Live,
                 async_state: shared,
                 weak_parent,
                 composition_link: None,
@@ -5575,7 +6024,9 @@ impl DynWinRTValue {
     }
 
     pub(crate) fn is_null_fast(&self) -> bool {
-        self.snapshot_value_arc_infallible()
+        self.lock_state_infallible()
+            .value
+            .as_ref()
             .is_none_or(|value| value.is_null_object())
     }
 
@@ -7315,119 +7766,16 @@ impl DynWinRTValue {
     ) -> PyResult<Py<DynWinRTValue>> {
         let class_str = class_name.to_str()?;
         let target_iid = iid.0;
-        let current_owner = NativeOwner::current();
-
-        let (stale, hit) = APARTMENT_FACTORY_CACHE
-            .try_with(|cell| {
-                let mut cache = cell.borrow_mut();
-                if cache.owner.is_some() && cache.owner != Some(current_owner) {
-                    let stale = cache.take_all();
-                    return (Some(stale), None);
-                }
-                if cache.owner == Some(current_owner)
-                    && let Some(list) = cache.by_class.get(class_str)
-                    && let Some(entry) = list.iter().find(|e| e.iid == target_iid)
-                {
-                    return (
-                        None,
-                        Some((
-                            Arc::clone(&entry.factory),
-                            entry.is_agile,
-                            entry.identity_raw,
-                        )),
-                    );
-                }
-                (None, None)
-            })
-            .unwrap_or((None, None));
-
-        if let Some((old_owner, entries)) = stale {
-            dispose_factory_entries(Some(py), old_owner, entries);
-        }
-
-        if let Some((factory_arc, is_agile, identity_raw)) = hit {
-            let cloned = detach_native(py, factory_arc, |arc| dynwinrt::ComObject::clone(&arc));
-            let detached =
-                DetachedValue::with_known_agility(dynwinrt::WinRTValue::Object(cloned), is_agile)
-                    .with_identity_and_iid(identity_raw, Some(target_iid));
-            return tracked_detached_value_impl(py, detached, None, Some(current_owner));
-        }
-
-        let hs = py_str_to_hstring(class_name)?;
-        let (cached_arc, returned_factory, is_agile, identity_raw) =
-            detach_native(py, hs, move |hs| {
-                let raw_factory = WINUI_MODULES.activation_factory(&hs)?;
-                let base = raw_factory.as_object().ok_or_else(|| {
-                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
-                })?;
-                let queried = dynwinrt::ComObject::query_interface(&base, &target_iid)?;
-                let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
-                let identity_raw = queried
-                    .cast::<IUnknown>()
-                    .ok()
-                    .map(|unk| unk.as_raw() as usize)
-                    .filter(|&addr| addr != 0);
-                // Acquire the returned caller reference inside the same detached
-                // block so no COM `AddRef` runs with the Python GIL held.
-                let returned_clone = queried.clone();
-                Ok::<
-                    (
-                        Arc<dynwinrt::ComObject>,
-                        dynwinrt::ComObject,
-                        bool,
-                        Option<usize>,
-                    ),
-                    dynwinrt::Error,
-                >((Arc::new(queried), returned_clone, is_agile, identity_raw))
-            })
-            .map_err(map_dynwinrt_error)?;
-
-        // Probe `NativeOwner::current()` AFTER `activation_factory` so an
-        // initially uninitialized thread records its active implicit MTA.
+        let (returned_factory, is_agile, identity_raw) = detach_native(py, (), move |_| {
+            let entry = cached_factory(class_str, target_iid)?;
+            Ok::<_, dynwinrt::Error>((
+                dynwinrt::ComObject::clone(&entry.factory),
+                entry.is_agile,
+                entry.identity_raw,
+            ))
+        })
+        .map_err(map_dynwinrt_error)?;
         let post_owner = NativeOwner::current();
-        if !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
-            && !INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
-            && !python_is_finalizing()
-        {
-            let cached_entry = CachedFactoryEntry {
-                iid: target_iid,
-                factory: cached_arc,
-                is_agile,
-                identity_raw,
-            };
-            let class_owned = class_str.to_owned();
-            let mut unused_entry = Some(cached_entry);
-            let (stale_after, evicted) = APARTMENT_FACTORY_CACHE
-                .try_with(|cell| {
-                    let entry = unused_entry.take().expect("cached entry present");
-                    let mut cache = cell.borrow_mut();
-                    let stale_after = if cache.owner.is_some() && cache.owner != Some(post_owner) {
-                        Some(cache.take_all())
-                    } else {
-                        None
-                    };
-                    cache.owner = Some(post_owner);
-                    let evicted = cache.insert_bounded(class_owned, entry);
-                    (stale_after, evicted)
-                })
-                .unwrap_or((None, None));
-            if let Some(leftover) = unused_entry {
-                dispose_factory_entries(
-                    Some(py),
-                    Some(post_owner),
-                    vec![(leftover.factory, leftover.is_agile)],
-                );
-            }
-            if let Some((old_owner, entries)) = stale_after {
-                dispose_factory_entries(Some(py), old_owner, entries);
-            }
-            if let Some(evicted_entry) = evicted {
-                dispose_factory_entries(Some(py), Some(post_owner), vec![evicted_entry]);
-            }
-        } else {
-            dispose_factory_entries(Some(py), Some(post_owner), vec![(cached_arc, is_agile)]);
-        }
-
         let detached = DetachedValue::with_known_agility(
             dynwinrt::WinRTValue::Object(returned_factory),
             is_agile,
@@ -7984,8 +8332,7 @@ impl DynWinRTValue {
     }
 
     fn is_null(&self) -> bool {
-        self.snapshot_value_arc_infallible()
-            .is_none_or(|value| value.is_null_object())
+        self.is_null_fast()
     }
 
     /// Query `IInspectable::GetRuntimeClassName()` on a live COM object.
@@ -8175,7 +8522,7 @@ impl DynWinRTValue {
                 let dst = slf.get().lock_state()?;
                 (dst, src)
             };
-            if !matches!(dst.lifecycle, Lifecycle::Live)
+            if !matches!(dst.lifecycle, Lifecycle::Live { .. })
                 || !matches!(dst.value.as_deref(), Some(dynwinrt::WinRTValue::Object(_)))
             {
                 return Ok(());
@@ -8202,7 +8549,7 @@ impl DynWinRTValue {
         let live_count = owner_ref.linked_live_count.clone();
         let old = {
             let mut state = slf.get().lock_state()?;
-            if !matches!(state.lifecycle, Lifecycle::Live)
+            if !matches!(state.lifecycle, Lifecycle::Live { .. })
                 || !matches!(
                     state.value.as_deref(),
                     Some(dynwinrt::WinRTValue::Object(_))
@@ -8248,7 +8595,7 @@ impl DynWinRTValue {
             return;
         };
         let expected = link.live_count.load(Ordering::Acquire);
-        let should_disconnect = matches!(state.lifecycle, Lifecycle::Live)
+        let should_disconnect = matches!(state.lifecycle, Lifecycle::Live { .. })
             && matches!(
                 state.value.as_deref(),
                 Some(dynwinrt::WinRTValue::Object(_))
@@ -8305,7 +8652,7 @@ impl DynWinRTValue {
     }
 
     /// COM QueryInterface — cast to a different interface.
-    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
+    pub(crate) fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();
@@ -8649,6 +8996,21 @@ impl DynWinRTValue {
             .is_some_and(|value| value.as_struct().is_some())
     }
 
+    #[pyo3(signature = (expected_type=None))]
+    fn to_struct_fields<'py>(
+        &self,
+        py: Python<'py>,
+        expected_type: Option<&DynWinRTType>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let value = self.snapshot_live_arc()?;
+        let result = match &*value {
+            dynwinrt::WinRTValue::Struct(data) => struct_fields::unpack(py, data, expected_type),
+            _ => Err(PyRuntimeError::new_err("Value is not a Struct")),
+        };
+        drop_pinned_receiver_off_gil(py, PinnedArcReceiver(value));
+        result
+    }
+
     fn as_struct(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTStruct>> {
         let py = slf.py();
         let value_arc = slf.get().snapshot_live_arc()?;
@@ -8666,6 +9028,7 @@ impl DynWinRTValue {
 
 struct DynWinRTArrayState {
     data: Option<Arc<dynwinrt::ArrayData>>,
+    live: Option<LiveGuard>,
 }
 
 #[pyclass(frozen, weakref)]
@@ -8717,6 +9080,9 @@ impl DynWinRTArray {
     ) -> Self {
         Self {
             state: Mutex::new(DynWinRTArrayState {
+                live: data
+                    .as_ref()
+                    .map(|_| LiveGuard::new(&diagnostics::WINRT_ARRAYS)),
                 data: data.map(Arc::new),
             }),
             ownership,
@@ -9253,6 +9619,7 @@ impl DynWinRTArray {
                 current,
             )?;
             self.ensure_no_active_buffer_exports()?;
+            state.live = None;
             state.data.take()
         };
         drop(old);
@@ -9303,6 +9670,7 @@ impl Drop for StructMutationGuard {
 
 struct DynWinRTStructState {
     data: Option<Arc<dynwinrt::ValueTypeData>>,
+    live: Option<LiveGuard>,
     release_any_thread: bool,
     mutation_in_progress: bool,
 }
@@ -9342,6 +9710,9 @@ impl DynWinRTStruct {
     fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<NativeOwner>, agile: bool) -> Self {
         Self {
             state: Arc::new(Mutex::new(DynWinRTStructState {
+                live: data
+                    .as_ref()
+                    .map(|_| LiveGuard::new(&diagnostics::WINRT_STRUCTS)),
                 data: data.map(Arc::new),
                 release_any_thread: agile,
                 mutation_in_progress: false,
@@ -9399,6 +9770,21 @@ impl DynWinRTStruct {
     fn with_data<T>(&self, f: impl FnOnce(&dynwinrt::ValueTypeData) -> PyResult<T>) -> PyResult<T> {
         let data = self.snapshot_data()?;
         f(&data)
+    }
+
+    // A detached operation can race release() on an agile source, leaving
+    // this snapshot responsible for the final Release of every COM field.
+    fn with_pinned_data<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&dynwinrt::ValueTypeData) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let data = self.snapshot_data()?;
+        let result = f(&data);
+        if data.type_handle().contains_com_references() {
+            detach_native(py, data, drop);
+        }
+        result
     }
 
     fn with_data_mut<T>(
@@ -9509,6 +9895,20 @@ impl DynWinRTStruct {
 
 #[pymethods]
 impl DynWinRTStruct {
+    #[staticmethod]
+    fn from_fields(typ: &DynWinRTType, fields: &Bound<'_, PyAny>) -> PyResult<Py<Self>> {
+        tracked_native_struct(fields.py(), struct_fields::pack(&typ.0, fields)?)
+    }
+
+    #[pyo3(signature = (expected_type=None))]
+    fn to_fields<'py>(
+        &self,
+        py: Python<'py>,
+        expected_type: Option<&DynWinRTType>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        self.with_pinned_data(py, |data| struct_fields::unpack(py, data, expected_type))
+    }
+
     /// Create a zero-initialized struct of the given type.
     #[staticmethod]
     fn create(py: Python<'_>, typ: &DynWinRTType) -> PyResult<Py<DynWinRTStruct>> {
@@ -9783,14 +10183,8 @@ impl DynWinRTStruct {
     fn get_object(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let index = checked_index(index)?;
-        let value = slf.get().with_data(|data| {
-            match data.get_field_object(index).map_err(map_dynwinrt_error)? {
-                Some(object) => Ok(dynwinrt::WinRTValue::object(object)),
-                None => Ok(dynwinrt::WinRTValue::Null),
-            }
-        })?;
-        let detached = resolve_detached_value(py, value)?;
-        tracked_detached_value(py, detached)
+        slf.get()
+            .with_pinned_data(py, |data| struct_fields::object_field(py, data, index))
     }
 
     fn set_object(
@@ -9912,6 +10306,7 @@ impl DynWinRTStruct {
                 "DynWinRTStruct",
                 current,
             )?;
+            state.live = None;
             state.data.take()
         };
         drop(old);
@@ -10350,7 +10745,7 @@ impl DynWinRtElementFactory {
         Ok(())
     }
 
-    fn _release_apartment_owner(&self) -> PyResult<()> {
+    pub(crate) fn _release_apartment_owner(&self) -> PyResult<()> {
         ensure_native_owner_thread(
             self.ownership.thread_owner(),
             true,
@@ -10411,6 +10806,233 @@ pub(crate) mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    fn release_bootstrap(sdk: &GlobalWinAppSdk<u32>, lease: Option<&Arc<u32>>) -> Option<u32> {
+        let mut released = None;
+        sdk.release(lease, GlobalWinAppSdk::wait, |context| {
+            released = context.copied();
+            Ok(())
+        })
+        .unwrap();
+        released
+    }
+
+    #[test]
+    fn winappsdk_reuses_matching_leases_and_rejects_conflicts_without_acquiring() {
+        let sdk = GlobalWinAppSdk::new();
+        let key = WinAppSdkRequestKey {
+            major: 1,
+            minor: 8,
+            bootstrap_dll_digest: Some([1; 32]),
+            ..Default::default()
+        };
+        let acquire = |key| {
+            sdk.acquire(
+                key,
+                |_| panic!("unexpected native init"),
+                |_| unreachable!(),
+            )
+        };
+        let first = sdk
+            .acquire(key.clone(), |_| Ok(1), |_| unreachable!())
+            .unwrap();
+        let second = acquire(WinAppSdkRequestKey {
+            bootstrap_dll_digest: None,
+            ..key.clone()
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        for conflict in [
+            WinAppSdkRequestKey {
+                major: 2,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                minor: 7,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                version_tag: Some("preview".into()),
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                min_version: 1,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                options: 16,
+                ..key.clone()
+            },
+            WinAppSdkRequestKey {
+                bootstrap_dll_digest: Some([2; 32]),
+                ..key.clone()
+            },
+        ] {
+            assert!(acquire(conflict).is_err());
+        }
+        assert_eq!(release_bootstrap(&sdk, Some(&second)), None);
+        assert_eq!(release_bootstrap(&sdk, Some(&first)), Some(1));
+        assert_eq!(release_bootstrap(&sdk, None), None);
+    }
+
+    #[test]
+    fn winappsdk_discarded_and_stale_leases_do_not_affect_next_generation() {
+        let sdk = GlobalWinAppSdk::new();
+        let acquire = |minor| {
+            sdk.acquire(
+                WinAppSdkRequestKey {
+                    minor,
+                    ..Default::default()
+                },
+                |_| Ok(minor),
+                |_| unreachable!(),
+            )
+        };
+        drop(acquire(8).unwrap());
+        let stale = acquire(8).unwrap();
+        assert!(acquire(7).is_err());
+        assert_eq!(release_bootstrap(&sdk, None), Some(8));
+        let current = acquire(7).unwrap();
+        assert_eq!(release_bootstrap(&sdk, Some(&stale)), None);
+        assert_eq!(release_bootstrap(&sdk, Some(&current)), Some(7));
+    }
+
+    #[test]
+    fn winappsdk_first_call_reserves_native_initialization() {
+        Python::initialize();
+        for matching in [true, false] {
+            let sdk = GlobalWinAppSdk::new();
+            let init_calls = AtomicUsize::new(0);
+            let (waiting, observed) = std::sync::mpsc::channel();
+            let key = |minor| WinAppSdkRequestKey {
+                minor,
+                ..Default::default()
+            };
+            thread::scope(|scope| {
+                let first = sdk
+                    .acquire(
+                        key(8),
+                        |_| {
+                            init_calls.fetch_add(1, Ordering::Relaxed);
+                            scope.spawn(|| {
+                                let result = sdk.acquire(
+                                    key(if matching { 8 } else { 7 }),
+                                    |_| {
+                                        init_calls.fetch_add(1, Ordering::Relaxed);
+                                        Ok(7)
+                                    },
+                                    |sdk| {
+                                        waiting.send(()).unwrap();
+                                        sdk.wait();
+                                    },
+                                );
+                                if matching {
+                                    assert_eq!(*result.unwrap(), 8);
+                                } else {
+                                    Python::attach(|py| {
+                                        assert!(
+                                            result
+                                                .unwrap_err()
+                                                .is_instance_of::<pyo3::exceptions::PyValueError>(
+                                                    py
+                                                )
+                                        )
+                                    });
+                                }
+                            });
+                            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+                            Ok(8)
+                        },
+                        |_| unreachable!(),
+                    )
+                    .unwrap();
+                assert_eq!(*first, 8);
+            });
+            assert_eq!(init_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(release_bootstrap(&sdk, None), Some(8));
+        }
+    }
+
+    #[test]
+    fn winappsdk_shutdown_blocks_next_initialization_until_cleanup_finishes() {
+        for global in [false, true] {
+            let sdk = GlobalWinAppSdk::new();
+            let first = sdk
+                .acquire(Default::default(), |_| Ok(1), |_| unreachable!())
+                .unwrap();
+            let (waiting, observed) = std::sync::mpsc::channel();
+            let finished = AtomicBool::new(false);
+            thread::scope(|scope| {
+                sdk.release(
+                    (!global).then_some(&first),
+                    |_| unreachable!(),
+                    |context| {
+                        assert_eq!(context, Some(&1));
+                        scope.spawn(|| {
+                            sdk.acquire(
+                                Default::default(),
+                                |_| {
+                                    assert!(finished.load(Ordering::Acquire));
+                                    Ok(2)
+                                },
+                                |sdk| {
+                                    waiting.send(()).unwrap();
+                                    sdk.wait();
+                                },
+                            )
+                            .unwrap();
+                        });
+                        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+                        finished.store(true, Ordering::Release);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            });
+            assert_eq!(release_bootstrap(&sdk, None), Some(2));
+        }
+    }
+
+    #[test]
+    fn winappsdk_transitions_reject_reentry_and_recover_after_failure() {
+        Python::initialize();
+        let sdk = GlobalWinAppSdk::new();
+        let check_reentry = || {
+            let init = sdk.acquire(Default::default(), |_| unreachable!(), |_| unreachable!());
+            let shutdown = sdk.release(None, |_| unreachable!(), |_| unreachable!());
+            Python::attach(|py| {
+                assert!(init.unwrap_err().is_instance_of::<PyRuntimeError>(py));
+                assert!(shutdown.unwrap_err().is_instance_of::<PyRuntimeError>(py));
+            });
+        };
+        let failed = sdk.acquire(
+            Default::default(),
+            |_| {
+                check_reentry();
+                Err(PyRuntimeError::new_err("init failed"))
+            },
+            |_| unreachable!(),
+        );
+        assert!(failed.is_err());
+        let initialize = || {
+            sdk.acquire(Default::default(), |_| Ok(1), |_| unreachable!())
+                .unwrap()
+        };
+        initialize();
+        assert!(
+            sdk.release(
+                None,
+                |_| unreachable!(),
+                |_| {
+                    check_reentry();
+                    Err(PyRuntimeError::new_err("shutdown failed"))
+                }
+            )
+            .is_err()
+        );
+        initialize();
+        assert_eq!(release_bootstrap(&sdk, None), Some(1));
+    }
 
     struct LateDropProbe {
         apartment: Option<RoApartment>,
@@ -10781,6 +11403,9 @@ pub(crate) mod tests {
         releases: AtomicU32,
         wrong_thread_addrefs: AtomicU32,
         wrong_thread_releases: AtomicU32,
+        agile: bool,
+        pause_addref: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        releases_with_gil: AtomicU32,
     }
 
     #[repr(C)]
@@ -10802,7 +11427,14 @@ pub(crate) mod tests {
         };
 
         fn new() -> (IUnknown, Arc<QueryCounts>) {
-            let counts = Arc::new(QueryCounts::default());
+            Self::with_agility(false)
+        }
+
+        fn with_agility(agile: bool) -> (IUnknown, Arc<QueryCounts>) {
+            let counts = Arc::new(QueryCounts {
+                agile,
+                ..Default::default()
+            });
             let object = Box::new(Self {
                 vtable: &Self::VTABLE,
                 references: AtomicU32::new(1),
@@ -10827,7 +11459,9 @@ pub(crate) mod tests {
             object.counts.queries.fetch_add(1, Ordering::SeqCst);
             unsafe { *result = std::ptr::null_mut() };
             match unsafe { *iid } {
-                Self::SUPPORTED => {
+                iid if iid == Self::SUPPORTED
+                    || (object.counts.agile && iid == windows::core::imp::IAgileObject::IID) =>
+                {
                     unsafe { *result = this };
                     unsafe { Self::add_ref(this) };
                     windows::core::HRESULT(0)
@@ -10907,6 +11541,16 @@ pub(crate) mod tests {
 
         unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
             let object = unsafe { &*this.cast::<Self>() };
+            let pause = object
+                .counts
+                .pause_addref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((started, resume)) = pause {
+                let _ = started.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
             if thread::current().id() != object.owner_thread {
                 object
                     .counts
@@ -10919,6 +11563,12 @@ pub(crate) mod tests {
 
         unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let object = unsafe { &*this.cast::<Self>() };
+            if object.counts.agile && unsafe { pyo3::ffi::PyGILState_Check() != 0 } {
+                object
+                    .counts
+                    .releases_with_gil
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             if thread::current().id() != object.owner_thread {
                 object
                     .counts
@@ -10932,6 +11582,45 @@ pub(crate) mod tests {
             }
             remaining
         }
+    }
+
+    #[test]
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn get_object_drops_last_agile_struct_snapshot_off_gil() {
+        use std::sync::mpsc::channel;
+
+        Python::initialize();
+        let (first, first_counts) = QueryProbe::with_agility(true);
+        let (second, second_counts) = QueryProbe::with_agility(true);
+        let field = TABLE.interface(IUnknown::IID);
+        let mut data = TABLE
+            .struct_type("Tests.AgileSnapshot", &[field.clone(), field])
+            .default_value();
+        data.set_field_object(0, Some(&first)).unwrap();
+        data.set_field_object(1, Some(&second)).unwrap();
+        drop((first, second));
+        Python::attach(|py| {
+            let source = tracked_native_struct(py, data).unwrap();
+            assert!(source.get().is_agile_flag());
+            let (started, wait) = channel();
+            let (resume, paused) = channel();
+            *first_counts.pause_addref.lock().unwrap() = Some((started, paused));
+            let other = source.clone_ref(py);
+            let worker = thread::spawn(move || {
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                Python::attach(|_| other.get().release().unwrap());
+                resume.send(()).unwrap();
+            });
+            let result = DynWinRTStruct::get_object(source.bind(py), 0);
+            py.detach(move || worker.join().unwrap());
+            result.unwrap().get().release().unwrap();
+            assert!(source.get().is_released());
+            assert_eq!(
+                second_counts.releases.load(Ordering::SeqCst),
+                second_counts.addrefs.load(Ordering::SeqCst) + 1
+            );
+            assert_eq!(second_counts.releases_with_gil.load(Ordering::SeqCst), 0);
+        });
     }
 
     #[repr(C)]
@@ -14653,6 +15342,48 @@ state = {
     }
 
     #[test]
+    fn detached_factory_pin_survives_reentrant_drain_without_com_refcount_churn() {
+        Python::initialize();
+        thread::spawn(|| {
+            Python::attach(|py| {
+                let (probe, counts) = QueryProbe::new();
+                let iid = QueryProbe::SUPPORTED;
+                let name = "Tests.ReentrantFactory";
+                APARTMENT_FACTORY_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.owner = Some(NativeOwner::current());
+                    cache.insert_bounded(
+                        name.into(),
+                        CachedFactoryEntry {
+                            iid,
+                            factory: Arc::new(dynwinrt::ComObject::new(probe)),
+                            is_agile: false,
+                            identity_raw: None,
+                        },
+                    );
+                });
+                detach_native(py, (), |_| {
+                    let pin = cached_factory(name, iid).unwrap();
+                    assert_eq!(Arc::strong_count(&pin.factory), 2);
+                    let (owner, entries) =
+                        APARTMENT_FACTORY_CACHE.with(|cell| cell.borrow_mut().take_all());
+                    assert!(!interpreter_shutting_down());
+                    assert_eq!(owner, Some(NativeOwner::current()));
+                    dispose_factory_entries(FactoryRelease::Detached, owner, entries);
+                    assert_eq!(Arc::strong_count(&pin.factory), 1);
+                    assert_eq!(counts.addrefs.load(Ordering::SeqCst), 0);
+                    assert_eq!(counts.releases.load(Ordering::SeqCst), 0);
+                    drop(pin);
+                    assert_eq!(counts.releases.load(Ordering::SeqCst), 1);
+                    assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
+                });
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn activation_factory_cache_clears_on_apartment_leave_and_enforces_cap() {
         Python::initialize();
         thread::spawn(|| {
@@ -15052,7 +15783,14 @@ state = {
             let m_two = DynWinRTMethodHandle(iface.method(8).unwrap());
             assert!(
                 m_two
-                    .invoke(py, &recv, vec![arg.clone().unbind(), arg.clone().unbind()])
+                    .invoke(
+                        py,
+                        &recv,
+                        vec![
+                            arg.clone().into_any().unbind(),
+                            arg.clone().into_any().unbind()
+                        ]
+                    )
                     .unwrap()
                     .get()
                     .to_bool()
@@ -15060,7 +15798,11 @@ state = {
             );
             assert!(
                 m_two
-                    .invoke(py, &recv, vec![arg.clone().unbind(), released])
+                    .invoke(
+                        py,
+                        &recv,
+                        vec![arg.clone().into_any().unbind(), released.into_any()]
+                    )
                     .is_err()
             );
 

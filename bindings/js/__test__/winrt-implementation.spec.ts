@@ -549,7 +549,10 @@ test('recursive structs and arrays retain their HSTRING and interface fields', (
   const arrayType = DynWinRtType.arrayType(outerType)
   const { type, plan } = fixture(
     '6968bfa2-e195-4d07-9726-3442ee1d1133',
-    [{ name: 'Copy', vtableIndex: 6, signature: new DynWinRtMethodSig().addIn(arrayType).addOut(arrayType) }],
+    [
+      { name: 'Copy', vtableIndex: 6, signature: new DynWinRtMethodSig().addIn(arrayType).addOut(arrayType) },
+      { name: 'CopyOne', vtableIndex: 7, signature: new DynWinRtMethodSig().addIn(outerType).addOut(outerType) },
+    ],
     'Tests.IWinRtStructArrays',
   )
   const referenced = DynWinRtImplementation.create([stringPlan], textResult)
@@ -564,6 +567,21 @@ test('recursive structs and arrays retain their HSTRING and interface fields', (
   const view = viewOf(owner, type.iid())
   const input = DynWinRtArray.fromObjectValues([outer.toValue()], outerType).toValue()
   const result = type.method(6).invoke(view, [input])
+  const direct = type.method(7).invoke(view, [[['nested string', { _obj: object }], 19]])
+  const [snapshot] = type.method(7).invokeAll(view, [outer])
+  outer.release()
+  inner.release()
+  object.release()
+  for (const item of [direct, snapshot]) {
+    const [fields, n] = item.toStructFields()
+    item.release()
+    t.is(n, 19)
+    t.assert(Array.isArray(fields))
+    if (!Array.isArray(fields)) throw new Error('Expected nested fields')
+    t.is(fields[0], 'nested string')
+    t.is(toString.getString(fields[1]), 'standalone')
+    fields[1].release()
+  }
   input.release()
   const copied = result.asArray().get(0).asStruct()
   const copiedInner = copied.getStruct(0)
@@ -576,7 +594,6 @@ test('recursive structs and arrays retain their HSTRING and interface fields', (
   owner.dispose()
   view.release()
   referenced.dispose()
-  object.release()
 })
 
 test('managed WinRT reference categories are nullable and closed generic values stay owned', (t) => {

@@ -5,28 +5,40 @@ bindings for [dynwinrt](https://github.com/microsoft/dynwinrt):
 
 - WinRT JavaScript (`.js`) with TypeScript declarations (`.d.ts`)
 - WinRT Python (`.py`) with type stubs (`.pyi`) and a `py.typed` marker
-- Supported Classic COM APIs from `Windows.Win32.winmd` as JavaScript and
-  TypeScript
-- Contract-driven Win32 DLL exports from `Windows.Win32.winmd` as JavaScript
-  and TypeScript
+- Supported Classic COM APIs from `Windows.Win32.winmd` as JavaScript/TypeScript
+  and Python
+- Contract-driven Win32 DLL exports from `Windows.Win32.winmd` as JavaScript/TypeScript
+  and Python
 
 Python output uses an installable `src/<import_name>` project layout. Install the
 `--output` directory normally or editable; do not add its parent to the import
 path. Upgrading from preview.23 or earlier requires clean, complete regeneration
 and reinstallation; installed imports and the runtime ABI are unchanged. See the
-[Python layout and migration guide](python/README.md#generated-output).
+[Python layout and migration guide](../../docs/guides/python/generated-packages.md#generated-output).
 
 The command is available for Windows x64 and ARM64. Generated JavaScript uses
 `@microsoft/dynwinrt`; generated Python uses `dynwinrt`.
 
+See [Codegen benchmarks](../../docs/benchmarks/CODEGEN_BENCHMARKS.md) for generation time, file counts and output sizes.
+
 ## Install
+
+Choose the package for your target language. The npm CLI
+(`@microsoft/dynwinrt-codegen`) defaults to `js` and supports only JavaScript
+and TypeScript. The PyPI CLI (`dynwinrt-codegen`) defaults to `py` and supports
+only Python. Cargo builds support both languages and default to `js`.
+
+These defaults apply to `generate`, `search`, `inspect`, and the Classic COM
+census commands. For `generate`, an explicit `--lang` overrides `lang` in
+`--spec`. If the resolved language is unsupported, the CLI points to the
+other package before processing metadata or writing output.
 
 ### Python
 
 ```powershell
 python -m pip install --pre dynwinrt-codegen
 dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
-  --lang py --output .\generated
+  --output .\generated
 ```
 
 The Python distribution is a standalone native command. Its
@@ -47,10 +59,10 @@ npx dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
 
 ## Offline agent context
 
-The CLI embeds [SKILL.md](../../docs/agent-context/skills/dynwinrt/SKILL.md),
-its five references and [llms.txt](../../docs/agent-context/llms.txt).
-The npm package also exposes `@microsoft/dynwinrt-codegen/skill` and
-`@microsoft/dynwinrt-codegen/llms.txt` as file paths for `require.resolve`.
+Both CLI packages embed [SKILL.md](../../docs/agent-context/skills/dynwinrt/SKILL.md),
+five references and [llms.txt](../../docs/agent-context/llms.txt). The npm
+package also exposes `@microsoft/dynwinrt-codegen/skill` and
+`@microsoft/dynwinrt-codegen/llms.txt` for `require.resolve`.
 
 ```powershell
 dynwinrt-codegen skill print
@@ -71,8 +83,9 @@ relative links for that directory. `skill print --file llms.txt` retains
 the package-relative links and matches the bundled file's digest.
 Identical files are skipped. The workspace may be reached through a junction,
 but links and reparse points beneath `--target-dir` on installation paths are
-rejected. Differing files block the whole plan unless `--force` is given. `--dry-run` validates
-without writing; `writtenFiles` in its JSON receipt lists planned writes.
+rejected. Differing files block the whole plan unless `--force` is given.
+`--dry-run` validates without writing; `writtenFiles` in its JSON receipt
+lists planned writes.
 
 ## Generate
 
@@ -81,21 +94,22 @@ dynwinrt-codegen generate [OPTIONS]
 ```
 
 Use `npx dynwinrt-codegen` instead of `dynwinrt-codegen` when running the npm
-package.
+package. Run `dynwinrt-codegen --version` (or `-V`) to print the installed
+version reported by `capabilities --json`.
 
 | Option | Description |
 |---|---|
-| `--winmd PATH[;PATH...]` | Metadata file paths. Sibling `.winmd` files are discovered automatically. The Windows SDK is auto-detected when no input supplies `Windows.*` metadata. |
+| `--winmd PATH[;PATH...]` | Repeat for multiple metadata files. Sibling `.winmd` files are discovered automatically. The Windows SDK is auto-detected when no input supplies `Windows.*` metadata. |
 | `--winmd-list FILE` | Newline-separated metadata paths to emit; blank lines and `#` comments are ignored. |
 | `--folder DIR` | Load every `.winmd` file directly inside a directory. |
 | `--namespace NS` | Generate one or more namespaces. Repeat `--namespace` (or pass a comma-separated list) to generate multiple namespaces in one batch invocation. Without a selector, generate all non-`Windows.*` namespaces in the input. |
 | `--class-name NAME[,NAME...]` | Generate specific classes, public interfaces, non-generic WinRT delegates, or native `Apis` containers. Use fully qualified names, or unqualified names together with a single `--namespace`. Cannot be combined with multiple `--namespace` values. |
 | `--spec FILE` | Path to a JSON batch manifest (`{"version": 1, "namespaces": [...], "classes": [...]}`) selecting multiple namespaces and/or fully qualified classes in one shared-session, single-transaction invocation. Conflicts with `--namespace` and `--class-name`. |
 | `--target SPEC` | Repeat `Namespace` or `Namespace:Class1,Class2` for one atomic batch. Cannot be combined with `--namespace`, `--class-name`, or `--spec`. |
-| `--ref PATH[;PATH...]` | Metadata used only for type resolution. Sibling discovery is disabled for references. |
+| `--ref PATH[;PATH...]` | Repeat for multiple resolution-only metadata files. See the legacy sibling discovery rules below. |
 | `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
-| `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
-| `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
+| `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files; `py` emits `.py`, `.pyi`, and `py.typed`. See [package defaults](#install). |
+| `-o DIR`, `--output DIR` | Dedicated codegen-owned output directory (default `./generated`). Existing contents may be replaced or removed. |
 | `--import-name NAME` | Runtime imported by generated JavaScript (default `@microsoft/dynwinrt`). Bootstrap bundling requires an npm package name, not a file path or package subpath. |
 | `--dry-run` | Validate metadata, dependencies, ABI contracts, and layout without publishing output. |
 | `--json` | Print a single JSON receipt on success, sending progress and warnings to stderr. |
@@ -115,8 +129,11 @@ dynwinrt-codegen generate --target Windows.Foundation:Uri --output .\generated `
   --json --json-verbose --manifest .\receipt.json
 ```
 
-`capabilities` lists one feature per line by default. Its version 1 JSON object
+`capabilities` lists the installed command's supported languages and features,
+one per line by default. Its version 1 JSON object
 includes `codegenVersion`, the same `capabilities` list, and `runtimeAbi` versions.
+The npm CLI reports its published package version in `codegenVersion` and lists
+`runtime-dependency` in both plain text and JSON.
 The version 1 `generate` receipt includes the resolved options and output directory,
 `runtimeContract`, `entrypoints`, requested `exports` (not transitive dependencies),
 `importExamples`, `generatedFileCount`, `wheelPath`, and `warnings`. Check each
@@ -143,7 +160,7 @@ persisted, no callable export or success receipt is published.
 Generate two Windows SDK classes as JavaScript and TypeScript:
 
 ```powershell
-dynwinrt-codegen generate `
+npx dynwinrt-codegen generate `
   --namespace Windows.Storage `
   --class-name StorageFile,StorageFolder `
   --output .\generated
@@ -166,6 +183,9 @@ dynwinrt-codegen generate --target Windows.Foundation:Uri,PropertyValue `
   --target Windows.Storage.Streams:Buffer --target Windows.Data.Json
 ```
 
+In PowerShell, use `--winmd a.winmd --winmd b.winmd` or quote the separator
+(`--winmd "a.winmd;b.winmd"`). Both forms can be mixed, including for `--ref`.
+
 Or use a JSON `--spec` file. Version 1 still accepts just `namespaces` and/or
 `classes`. Optional `winmds` and `refs` contain one path per entry, relative
 to the spec file or absolute. They add to the CLI emit inputs (`--winmd`,
@@ -178,6 +198,16 @@ only emit paths trigger sibling discovery. References can resolve dependencies
 but cannot be selected as generation roots, even when they share an emit
 directory. Explicit emit inputs take precedence over duplicate references.
 Older invocations retain their existing sibling discovery behavior.
+
+Version 1 also accepts optional packaging defaults:
+
+- `no_pyi` and `emit_wheel` are booleans; `true` requires Python. `--pyi` restores
+  stubs, `--no-pyi` skips them, and `--emit-wheel` enables wheel output.
+- `winappsdk_version` (for example `"2.5"`) and `winappsdk_bootstrap_paths`
+  must be supplied together after CLI overrides. `native_dll_paths` is independent.
+  Both path arrays take one nonempty path per entry (no `;`), absolute or
+  relative to the spec. `--winappsdk-version` replaces the version; repeated
+  `--winappsdk-bootstrap-path` or `--native-dll-path` replace the corresponding array.
 
 ```json
 {
@@ -250,7 +280,7 @@ dynwinrt-codegen generate `
 
 ### Contract-driven flat Win32
 
-Generate JavaScript/TypeScript (`--lang js`, default) or Python (`--lang py`,
+Generate JavaScript/TypeScript (`--lang js`) or Python (`--lang py`,
 optionally with `--emit-wheel`) bindings and declarations for Win32 DLL exports
 from `Windows.Win32.winmd`. Built-in contracts are validated against the pinned
 `Microsoft.Windows.SDK.Win32Metadata` `71.0.14-preview` package. Metadata
@@ -259,7 +289,7 @@ ownership, buffer, and lifecycle evidence where required.
 
 ```powershell
 # JavaScript / TypeScript
-dynwinrt-codegen generate `
+npx dynwinrt-codegen generate `
   --winmd $env:DYNWINRT_WIN32_WINMD `
   --class-name "Windows.Win32.System.SystemInformation.Apis,Windows.Win32.System.Registry.Apis" `
   --output .\generated
@@ -280,8 +310,9 @@ under `win32/windows/win32/system/registry/` and
 `win32/windows/win32/system/system_information/`, outside the WinRT root.
 The runtime package must include the matching `win32` entrypoint
 (`@microsoft/dynwinrt/win32` or `dynwinrt.win32`). The deterministic
-`win32-census --winmd <PATH> --json` command reports eligible exports and
-complete projections. Support requires validated ABI, ownership, and lifecycle
+`win32-census --winmd <PATH> --json` command checks JS/Python plan parity and
+reports coverage and first rejection codes (`--include-omissions` for details).
+Support requires validated ABI, ownership, and lifecycle
 contracts; unsupported APIs remain explicit diagnostics.
 See the [supported capabilities and contract architecture](../../docs/architecture/flat-win32-contracts.md).
 
@@ -291,20 +322,30 @@ See the [supported capabilities and contract architecture](../../docs/architectu
 dynwinrt-codegen search uri --namespace Windows.Foundation --limit 10 --json
 dynwinrt-codegen inspect Windows.Foundation.Uri --lang py
 dynwinrt-codegen search TaskbarList --kind com --winmd .\Windows.Win32.winmd
+dynwinrt-codegen search GetCurrentProcessId --kind win32 --lang py --folder .\metadata --json
 dynwinrt-codegen inspect Windows.Win32.UI.Shell.SHCreateItemFromParsingName --winmd .\Windows.Win32.winmd --json
 ```
 
-Both commands read only the supplied `--winmd` files (separate paths with
-`;` inside quotes), defaulting to the installed Windows SDK. `search` matches
+`search` and `inspect` read only the files specified by repeatable `--winmd`
+and/or `--folder DIR` (all `.winmd` files directly inside, sorted).
+Discovery and census commands load each canonical path once, keeping the
+first spelling and input order. `com-census` accepts spaces around `;`.
+With neither option, `search --kind winrt` uses the installed Windows SDK;
+`--kind com` and `--kind win32` require `DYNWINRT_WIN32_WINMD` to point to
+`Windows.Win32.winmd`. `search --kind all` (the default) and `inspect` use
+both sources when available and require at least one. An invalid configured
+path is an error. `generate` never reads `DYNWINRT_WIN32_WINMD` implicitly.
+
+Both commands use the [package language](#install) for projected names and
+native support checks. `search` matches
 case-insensitive substrings of full names, filters by namespace prefix and
 `--kind all|winrt|com|win32`, and returns up to 50 sorted results by default.
 `--json` returns an array with `full_name`, `namespace`, `family`, and `kind`.
-Native results include JS `status` (`safe-complete` or `safe-incomplete`)
+Native results include `status` (`safe-complete` or `safe-incomplete`)
 and a `reason` for incomplete projections. Flat structs and enums are checked
 against exports of their namespace's `Apis` container, not standalone generation.
 `inspect` requires an exact name, returns one object with `--json`, and exits
-nonzero on a miss or when multiple kinds match the same full name. Signatures use metadata names; `--lang js|py` selects
-projected names and native checks (default `js`).
+nonzero on a miss or when multiple kinds match the same full name. Signatures use metadata names.
 
 `dynwinrt-codegen capabilities` prints the command's supported features, one
 machine-readable value per line.
@@ -365,8 +406,8 @@ Python packages register a `dynwinrt.winappsdk` entry point for explicit,
 no-argument `dynwinrt.init_winappsdk()`. JavaScript packages register configuration
 when imported, enabling the existing `initWinappsdk()` after the normal generated
 package/type import. Neither registration nor discovery initializes Bootstrap or
-COM automatically. See the [Python runtime](../../bindings/py/README.md#windows-app-sdk-initialization)
-and [Node runtime](../../bindings/js/README.md#windows-app-sdk-initialization) for
+COM automatically. See the [Python runtime](../../docs/guides/python/runtime-reference.md#windows-app-sdk-initialization)
+and [Node runtime](../../docs/guides/node/runtime-reference.md#windows-app-sdk-initialization) for
 the calling and override contracts.
 
 With JavaScript Bootstrap bundling, `--import-name` must be a scoped or unscoped
@@ -470,12 +511,12 @@ or corrupt producer metadata fails before changing existing output: manually
 clean the dedicated output and regenerate the entire selection, or use fresh
 output. Equal versions retain incremental behavior. This includes preview
 versions and downgrades, but cannot detect unversioned same-version development
-changes. See the [regeneration contract](python/README.md#producer-version-and-regeneration).
+changes. See the [regeneration contract](../../docs/guides/python/generated-packages.md#producer-version-and-regeneration).
 
 That component budget does not constrain an arbitrary output root. On Windows,
 Python generation warns once about final `.py`/`.pyi` paths of 260 or more
 UTF-16 code units, without rejecting generation or changing generated bytes.
-See [Python short-path guidance](python/README.md#windows-path-length) for
+See [Python short-path guidance](../../docs/guides/python/generated-packages.md#windows-path-length) for
 import, type-checking, build, and installation considerations.
 
 Implementation helper names are allocated alongside metadata types and follow
@@ -490,7 +531,7 @@ After `--no-pyi`, include the earlier types when regenerating with stubs enabled
 imports of missing retained declarations or dropping interfaces from the union.
 
 Closed generic Python interface markers also require a one-time
-[stub migration](python/README.md#closed-generic-stub-migration): regenerate
+[stub migration](../../docs/guides/python/generated-packages.md#closed-generic-stub-migration): regenerate
 complete affected packages together rather than mixing old projection-name
 markers with new semantic-identity markers, even for the same closed interface.
 

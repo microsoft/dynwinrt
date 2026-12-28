@@ -74,6 +74,13 @@ see [generated GDI capture and PNG export](desktop-agent.md).
 
 ## Generate only the export groups you need
 
+The pinned catalog covers 9,524 / 18,321 functions. In `Windows.Win32.System.Threading`,
+`GetCurrentProcess` and `GetCurrentThread` return pseudo-handles: never close them.
+For `GetThreadDescription`, call `getThreadDescription(getCurrentThread())` or
+`get_thread_description(get_current_thread())` from the generated module. Check
+`status < 0` for failure before reading `threadDescription` / `thread_description`;
+empty text is valid. See [Flat Win32 usage](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md).
+
 Example target: `Windows.Win32.System.SystemInformation.Apis`. For output
 under `generated`, use the projected namespace, not the runtime package:
 

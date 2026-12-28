@@ -807,6 +807,7 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
             ],
             required_ifaces: vec![],
             static_accessors: vec![],
+            factory_bindings: vec![],
             is_closable: false,
             composable: None,
             runtime_class_registration: None,
@@ -1004,6 +1005,9 @@ const runtime = {{
 const lifetime = {{
   impl: {{ tempValue: array => array.toValue() }},
   withActivationFactory(Value, name, iid, fn) {{ return fn(Value.activationFactory(name).cast(iid)); }},
+  bindFactoryMethodHandle(at, name, iid, withFactory) {{
+    return slot => ({{ invokeObj: arg => withFactory(o => at(slot).invokeObj(o, arg)), invoke: args => withFactory(o => at(slot).invoke(o, args)) }});
+  }},
   bindMethodHandle(m) {{ return {{ invoke: (o, a) => m.invoke(o, a), invokeObj: (o, a) => m.invoke(o, [a]) }}; }},
   withOwnedInputs(fn) {{ return fn(() => {{}}); }},
   boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {{ return toWinrtObject(value); }},

@@ -5,7 +5,7 @@ use super::ComModel;
 use super::abi::{
     BufferElement, BufferElementOwnership, CallingConvention, ComAbiType, Constness, ScalarType,
 };
-use super::contract::{BufferSizing, ComParamContract, CountRelation};
+use super::contract::{BufferSizing, CalleeRange, ComParamContract, CountRelation};
 use super::diagnostics::ModelError;
 use super::ids::{ComGuid, ParamIndex, TypeId};
 use super::ownership::{Cleanup, ComOwnership};
@@ -33,6 +33,15 @@ impl ComReturnKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::codegen::com) enum ComMethodSpecialContract {
+    Automation {
+        reserved_zero: Option<ParamIndex>,
+        empty_status: Option<i32>,
+    },
+    FlagRequiredPointers {
+        // Pointer, flags, exact masked value (None means any masked bit).
+        checks: [(ParamIndex, ParamIndex, Option<u32>); 2],
+        mask: u32,
+    },
     RestrictedActivation {
         iid_param: ParamIndex,
         context_param: ParamIndex,
@@ -267,6 +276,9 @@ impl ComMethodContract {
                             Some(CountRelation::CallerCapacity { .. }),
                             super::contract::Direction::Out,
                         ) => {}
+                        (BufferElement::Typed(_), BufferElementOwnership::ComOwned,
+                         Some(CountRelation::CalleeAllocated { range: CalleeRange::InterfaceArray, .. }),
+                         super::contract::Direction::Out) => {}
                         (_, BufferElementOwnership::Plain, _, _) => {}
                         _ => {
                             return Err(ModelError::Unsupported(
@@ -283,12 +295,14 @@ impl ComMethodContract {
                             Some(
                                 CountRelation::InputCount { .. }
                                     | CountRelation::EnumeratorNext { .. }
+                                    | CountRelation::CalleeAllocated { range: CalleeRange::PlainArray, .. }
+                                    | CountRelation::CallerCapacity { sizing: BufferSizing::CallerArray, .. }
                             )
                         )
                     {
                         return Err(ModelError::Unsupported(
                             super::diagnostics::UnsupportedReason::Other(
-                                "native struct counted buffers currently support input contracts only"
+                                "native struct counted buffers require an input or proven initialized output range"
                                     .into(),
                             ),
                         ));
@@ -323,7 +337,16 @@ impl ComMethodContract {
                                 ));
                             }
                         }
-                        CountRelation::CallerCapacity { .. } => {
+                        CountRelation::CallerCapacity { capacity_param, sizing, unit, .. } => {
+                            if *sizing == BufferSizing::CallerArray
+                                && (*unit != super::contract::CountUnit::Elements
+                                    || *element_ownership != BufferElementOwnership::Plain
+                                    || !matches!(self.return_kind, ComReturnKind::HResult | ComReturnKind::Void)
+                                    || self.params[capacity_param.index()].direction() != super::contract::Direction::In
+                                    || self.params[capacity_param.index()].optional())
+                            {
+                                return Err(ModelError::InvalidContract("caller arrays require plain elements, explicit input capacity and exact success semantics".into()));
+                            }
                             if pointer_depth.get() != 1 || *constness != Constness::Mutable {
                                 return Err(ModelError::InvalidContract(
                                     "caller-owned output buffers require an authoritative mutable T* contract"
@@ -357,7 +380,7 @@ impl ComMethodContract {
                                 ));
                             }
                         }
-                        CountRelation::CalleeAllocated { .. } => {
+                        CountRelation::CalleeAllocated { range, .. } => {
                             if pointer_depth.get() != 2 || *constness != Constness::Mutable {
                                 return Err(ModelError::InvalidContract(
                                     "callee-allocated buffers require an authoritative mutable T** contract"
@@ -375,7 +398,12 @@ impl ComMethodContract {
                                         super::diagnostics::UnsupportedReason::UnknownOwnership,
                                 ));
                             }
-                            if !matches!(element_ownership, BufferElementOwnership::Plain) {
+                            let expected = if *range == CalleeRange::InterfaceArray {
+                                BufferElementOwnership::ComOwned
+                            } else {
+                                BufferElementOwnership::Plain
+                            };
+                            if *element_ownership != expected {
                                 return Err(ModelError::Unsupported(
                                         super::diagnostics::UnsupportedReason::UnknownOwnership,
                                 ));
@@ -635,12 +663,20 @@ impl ComMethodContract {
         else {
             unreachable!()
         };
+        let offset = capacity_param.index();
+        let timed = offset == 1
+            && self.params[0].direction() == super::contract::Direction::In
+            && matches!(
+                model.types().get(self.params[0].abi_type())?.abi(),
+                ComAbiType::Scalar(ScalarType::I32)
+            )
+            && !fetched_optional_for_single;
         if self.return_kind != ComReturnKind::EnumeratorNextHResult
             || self.name != "Next"
-            || self.params.len() != 3
-            || values_index != 1
-            || capacity_param.index() != 0
-            || fetched_param.index() != 2
+            || (offset != 0 && !timed)
+            || self.params.len() != offset + 3
+            || values_index != offset + 1
+            || fetched_param.index() != offset + 2
             || values.direction() != super::contract::Direction::Out
         {
             return Err(ModelError::InvalidContract(
@@ -689,7 +725,11 @@ fn validate_relationship_directions(params: &[ComParamContract]) -> Result<(), M
                 }
             }
             Some(CountRelation::CalleeAllocated { count_param, .. }) => {
-                require_output(params, *count_param, "callee-allocated count")?;
+                if params[count_param.index()].direction() != super::contract::Direction::Out {
+                    return Err(ModelError::InvalidContract(
+                        "callee-allocated count must be Out".into(),
+                    ));
+                }
             }
             Some(CountRelation::CallerCapacity {
                 capacity_param,
@@ -1580,10 +1620,10 @@ mod tests {
     }
 
     #[test]
-    fn callee_allocated_buffer_counts_are_outputs() {
+    fn callee_allocated_counts_require_out() {
         let buffer_type = TypeId::from_index(0).unwrap();
         let count_type = TypeId::from_index(1).unwrap();
-        let make_method = |count_direction| {
+        let make_method = |range, count_direction| {
             ComMethodContract::new(
                 "Read",
                 ComGuid::from_bytes([1; 16]),
@@ -1597,6 +1637,7 @@ mod tests {
                         Some(CountRelation::CalleeAllocated {
                             count_param: ParamIndex::new(1),
                             unit: CountUnit::Elements,
+                            range,
                         }),
                     ),
                     param("count", count_type, count_direction, None),
@@ -1605,8 +1646,15 @@ mod tests {
             )
         };
 
-        assert!(make_method(Direction::Out).is_ok());
-        assert!(make_method(Direction::In).is_err());
+        for range in [
+            CalleeRange::Buffer,
+            CalleeRange::PlainArray,
+            CalleeRange::InterfaceArray,
+        ] {
+            assert!(make_method(range, Direction::Out).is_ok());
+            assert!(make_method(range, Direction::In).is_err());
+            assert!(make_method(range, Direction::InOut).is_err());
+        }
     }
 
     #[test]

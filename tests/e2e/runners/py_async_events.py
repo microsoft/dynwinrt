@@ -392,7 +392,12 @@ def main():
             finally:
                 loop.set_task_factory(None)
 
-    asyncio.run(run())
+    # Isolated mode (-I) omits the runner directory from sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from runtime_diagnostics import watch_diagnostics
+
+    with watch_diagnostics("winrt", dw.get_runtime_diagnostics):
+        asyncio.run(run())
     print(f"PASS async-events apartment={options.mode}")
 
 

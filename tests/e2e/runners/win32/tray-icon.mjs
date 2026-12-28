@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { watchDiagnostics } from "../runtime_diagnostics.cjs";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,8 @@ import {
   appendMenuW, copyIcon, createPopupMenu, createWindowExW, destroyIcon, destroyMenu, destroyWindow,
   findWindowW, IDI_APPLICATION, isMenu, loadIconW, setMenu,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
+
+using diagnostics = watchDiagnostics("win32");
 
 // A taskbar window can exist even when Explorer refuses notification icons.
 // Use a separate native window and layout, independent of the generated calls.

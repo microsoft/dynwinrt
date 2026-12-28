@@ -200,7 +200,8 @@ function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @()
 }
 
 function Invoke-PythonRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
-    return Invoke-ProcessRunner $pythonExe $runnerPath $runnerArguments $timeoutSeconds
+    $arguments = @($runnerPath) + $runnerArguments
+    return Invoke-ProcessRunner $pythonExe (Join-Path $runnersDir "runtime_diagnostics.py") $arguments $timeoutSeconds
 }
 
 # --------------------------------------------------------------------------
@@ -345,15 +346,18 @@ if ("com" -in $Lang -or "win32" -in $Lang) {
 $uiaWmiClasses = @(
     # CUIAutomation has no projected default interface. Activate it by CLSID.
     "Windows.Win32.UI.Accessibility.IUIAutomation",
+    "Windows.Win32.UI.Accessibility.IUIAutomation6",
     "Windows.Win32.UI.Accessibility.IUIAutomationElement",
     "Windows.Win32.UI.Accessibility.IUIAutomationCondition",
+    "Windows.Win32.UI.Accessibility.IUIAutomationAndCondition",
+    "Windows.Win32.UI.Accessibility.IUIAutomationOrCondition",
     "Windows.Win32.System.Wmi.WbemLocator",
     "Windows.Win32.System.Wmi.WbemContext",
-    "Windows.Win32.System.Com.IClientSecurity",
     "Windows.Win32.System.Wmi.IWbemLocator",
     "Windows.Win32.System.Wmi.IWbemServices",
     "Windows.Win32.System.Wmi.IEnumWbemClassObject",
-    "Windows.Win32.System.Wmi.IWbemClassObject"
+    "Windows.Win32.System.Wmi.IWbemClassObject",
+    "Windows.Win32.System.Wmi.IWbemQualifierSet"
 )
 
 if ("com" -in $Lang) {
@@ -363,7 +367,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.UI.Shell `
-        --class-name "TaskbarList,IShellLinkW,IDataTransferManagerInterop,FileOperation,FileOpenDialog,IFileDialogEvents" `
+        --class-name "TaskbarList,IShellLinkW,IShellItem2,IDataTransferManagerInterop,FileOperation,FileOpenDialog,IFileDialogEvents" `
         --output $comShellDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Shell generation failed"; exit 1 }
@@ -395,13 +399,14 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.Graphics.Imaging `
-        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder" `
+        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder,IWICBitmapFrameEncode,IWICPalette,IWICMetadataReader,IWICMetadataWriter" `
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
 
     $automationClasses = @(
         "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.StructuredStorage.IPropertyBag",
         "Windows.Win32.System.Ole.IEnumVARIANT",
         "Windows.Win32.System.Wmi.IWbemContext"
     ) + $uiaWmiClasses
@@ -419,6 +424,13 @@ if ("com" -in $Lang) {
         --output $comInfrastructureDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM infrastructure generation failed"; exit 1 }
+
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
+        --class-name Windows.Win32.Media.DirectShow.IMediaSeeking `
+        --output $comInfrastructureDir `
+        --import-name $comRuntimeImport
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM seeking generation failed"; exit 1 }
 
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -459,6 +471,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.StructuredStorage.IPropertyBag",
         "Windows.Win32.System.Wmi.IWbemContext",
         "Windows.Win32.System.Com.IDataObject",
         "Windows.Win32.System.Com.IMalloc",
@@ -469,10 +482,15 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
         "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
         "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
+        "Windows.Win32.Graphics.Imaging.IWICPalette",
         "Windows.Win32.Graphics.Imaging.IWICBitmap",
         "Windows.Win32.Graphics.Imaging.IWICStream",
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
         "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
+        "Windows.Win32.Graphics.Imaging.IWICBitmapFrameEncode",
+        "Windows.Win32.Graphics.Imaging.IWICMetadataReader",
+        "Windows.Win32.Graphics.Imaging.IWICMetadataWriter",
+        "Windows.Win32.Media.DirectShow.IMediaSeeking",
         "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
         "Windows.Win32.System.Ole.IDropTarget",
@@ -529,9 +547,10 @@ $win32Namespaces = @(
 )
 $win32Classes = $win32Namespaces | ForEach-Object { "$_.Apis" }
 
-# The ROT runners need only CreateItemMoniker from the flat COM exports.
+# The COM runners acquire monikers and Shell items through generated Win32 factories.
+$comFactoryClasses = @("Windows.Win32.System.Com.Apis", "Windows.Win32.UI.Shell.Apis")
 if ("win32" -in $Lang -or "com" -in $Lang) {
-    $jsClasses = if ("win32" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
+    $jsClasses = if ("win32" -in $Lang) { $win32Classes } else { $comFactoryClasses }
     Write-Host "`n--- Generate contract-driven flat Win32 (JS) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -542,7 +561,7 @@ if ("win32" -in $Lang -or "com" -in $Lang) {
 }
 
 if ("win32-py" -in $Lang -or "com-py" -in $Lang) {
-    $pyClasses = if ("win32-py" -in $Lang) { $win32Classes } else { "Windows.Win32.System.Com.Apis" }
+    $pyClasses = if ("win32-py" -in $Lang) { $win32Classes } else { $comFactoryClasses }
     Write-Host "`n--- Generate contract-driven flat Win32 (Python) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -635,6 +654,14 @@ if ("com" -in $Lang) {
         exit 1
     }
 
+    Write-Host "`n--- Classic COM TypeScript static type check ---" -ForegroundColor Yellow
+    $comTypecheck = Invoke-StrictTypeScriptTypecheck `
+        -Root $root `
+        -WorkingDir $e2eDir `
+        -ConfigFileName "tsconfig.com.json" `
+        -Include @("../typecheck/ts_com_generated_api.ts")
+    if (-not $comTypecheck.Ok) { Write-Error $comTypecheck.Error; exit 1 }
+
     Write-Host "`n--- Classic COM E2E ---" -ForegroundColor Yellow
     $comRunners = @(
         "pointer-reject-object.mjs",
@@ -651,6 +678,7 @@ if ("com" -in $Lang) {
         "sequential-stream-buffer.mjs",
         "data-object.mjs",
         "automation-values.mjs",
+        "metadata-values.mjs",
         "automation-dispatch.mjs",
         "automation-scripting.mjs",
         "uia-wmi.mjs",
@@ -706,6 +734,7 @@ if ("com-py" -in $Lang) {
         "taskbarlist.py",
         "shell_link_persist.py",
         "property_store.py",
+        "metadata_values.py",
         "stream.py",
         "automation_dispatch.py",
         "automation_scripting.py",

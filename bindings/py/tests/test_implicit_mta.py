@@ -33,6 +33,7 @@ def test_passive_import_and_zero_boilerplate_winrt():
             DynWinRTType,
             DynWinRTValue,
             WinGUID,
+            get_runtime_diagnostics,
             to_winrt_object,
             unbox_object,
         )
@@ -52,6 +53,10 @@ def test_passive_import_and_zero_boilerplate_winrt():
 
         # Importing dynwinrt must stay passive.
         assert apartment()[0] == -2147221008  # CO_E_NOTINITIALIZED
+        snapshot = get_runtime_diagnostics()
+        assert all(type(n) is int and n == 0 for group in snapshot for n in group)
+        assert get_runtime_diagnostics() == snapshot
+        assert apartment()[0] == -2147221008
         assert _managed_apartment_depth() == 0
 
         iid_factory = WinGUID.parse("44A9796F-723E-4FDF-A218-033E75B0C084")
@@ -580,7 +585,7 @@ def test_unclosed_projected_lifetime_scope_releases_active_count_on_drop():
     output = _run_child(r"""
         from contextvars import copy_context
         import gc
-        from dynwinrt import projected_lifetime_scope
+        from dynwinrt import get_runtime_diagnostics, projected_lifetime_scope
         from dynwinrt.dynwinrt import _active_projected_scope_count
 
         assert _active_projected_scope_count() == 0
@@ -591,9 +596,11 @@ def test_unclosed_projected_lifetime_scope_releases_active_count_on_drop():
         ctx = copy_context()
         ctx.run(lambda: projected_lifetime_scope().__enter__())
         assert _active_projected_scope_count() == 1
+        assert get_runtime_diagnostics().thread.active_projected_scopes == 1
         del ctx
         gc.collect()
         assert _active_projected_scope_count() == 0
+        assert get_runtime_diagnostics().thread.active_projected_scopes == 0
         print("scope-del-fallback-ok", flush=True)
     """)
     assert "scope-del-fallback-ok" in output

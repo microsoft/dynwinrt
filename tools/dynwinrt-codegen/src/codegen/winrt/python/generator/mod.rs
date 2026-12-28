@@ -147,6 +147,42 @@ fn emit_module_lazy_getattr(
     out.push_str(")\n");
 }
 
+fn emit_return_resolvers<'a>(
+    out: &mut String,
+    context: &PythonProjectionContext,
+    used: &HashSet<&str>,
+    methods: impl Iterator<Item = &'a MethodMeta>,
+) {
+    let mut resolvers = std::collections::BTreeMap::new();
+    for method in methods {
+        for (_, typ) in super::type_helpers::py_method_outputs(method) {
+            if !matches!(
+                typ,
+                TypeMeta::RuntimeClass { .. }
+                    | TypeMeta::Interface { .. }
+                    | TypeMeta::Parameterized { .. }
+            ) {
+                continue;
+            }
+            let resolver = super::signature::return_type_resolver(context, typ);
+            if used.contains(resolver.as_str()) {
+                resolvers.insert(resolver, typ);
+            }
+        }
+    }
+    if !resolvers.is_empty() {
+        out.push_str("from ._runtime import _dynwinrt_lazy_type\n");
+        for (resolver, typ) in resolvers {
+            out.push_str(&format!(
+                "{resolver} = _dynwinrt_lazy_type('{}', '{}')\n",
+                context.implementation_module_for_type(typ),
+                context.projected_name_for_type(typ)
+            ));
+        }
+        out.push('\n');
+    }
+}
+
 fn filtered_runtime_imports(
     context: &PythonProjectionContext,
     used: &HashSet<&str>,
@@ -333,7 +369,8 @@ pub fn generate_runtime_support_module_with_composable_overrides(
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = format!(
-        "{HEADER}import dynwinrt as _rt
+        "{HEADER}from __future__ import annotations
+import dynwinrt as _rt
 
 _require = getattr(_rt, '_require_runtime_contract', None)
 if not callable(_require):
@@ -377,15 +414,60 @@ _require({}, {}, ({required_caps}))
     // not the binder's local class variables or optional native fallback union.
     out.push_str(
         r#"
+from typing import Any as _Any
+from functools import cache as _cache
+
+def _dynwinrt_lazy_type(module: str, name: str) -> Callable[[], _Any]:
+    return _cache(lambda: _dynwinrt_symbol(module, name))
+
+class _LegacyMethod:
+    def __init__(self, method: _Any, class_name: str | None = None, iid: WinGUID | None = None) -> None:
+        self.method = method
+        self.class_name = class_name
+        self.iid = iid
+
+    def get_obj_or_none(self, *args: _Any) -> DynWinRTValue | None:
+        value: DynWinRTValue = self.get_obj(*args)
+        return None if value.is_null() else value
+
+    def __getattr__(self, name: str) -> Callable[..., _Any]:
+        call: Callable[..., _Any] = getattr(self.method, name)
+        class_name, iid = self.class_name, self.iid
+        if class_name is None or iid is None:
+            return call
+        def invoke(*args: _Any) -> _Any:
+            factory = _dynwinrt_cached_factory(class_name, iid)
+            try:
+                return call(factory, *args)
+            finally:
+                factory.release()
+        return invoke
+
+def _dynwinrt_make_slot_getter(slots: _Any, getter: Callable[[], DynWinRTType],
+                               class_name: str | None = None, iid: WinGUID | None = None) -> Callable[[int], _Any]:
+    def get_slot(slot: int) -> _Any:
+        handle = slots[slot] if isinstance(slots, list) else slots.get(slot)
+        if handle is None:
+            method = getter().method(slot)
+            if class_name is None or iid is None:
+                handle = _dynwinrt_bind_method(method)
+            elif hasattr(method, "bind_factory"):
+                handle = method.bind_factory(class_name, iid)
+            else:
+                handle = _LegacyMethod(_dynwinrt_bind_method(method), class_name, iid)
+            if not hasattr(handle, "get_obj_or_none"):
+                handle = _LegacyMethod(handle)
+            slots[slot] = handle
+        return handle
+    return get_slot
+
 if TYPE_CHECKING:
     from dynwinrt._projection_v1 import (
-        _SlotFactory, _SharedSlotFactory, _ProjectedBase, _RuntimeClassBase,
+        _SharedSlotFactory, _ProjectedBase, _RuntimeClassBase,
         _InterfaceBase, _UnsupportedInterfaceBase, _ImplementableInterfaceBase,
     )
-    _dynwinrt_make_slot_getter: _SlotFactory
     _dynwinrt_make_shared_slot_getter: _SharedSlotFactory
 else:
-    from dynwinrt._projection_v1 import _dynwinrt_make_slot_getter
 "#,
     );
     for (local, member) in DYNAMIC_BINDINGS {

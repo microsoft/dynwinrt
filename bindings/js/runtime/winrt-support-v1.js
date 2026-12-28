@@ -156,6 +156,10 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
         check('DynWinRtType', [], ['arrayType'])
         check('DynWinRtMethodSig', ['addOutFill'])
         break
+      case 'struct-fields':
+        check('DynWinRtStruct', ['toFields'], ['fromFields'])
+        check('DynWinRtValue', ['toStructFields'])
+        break
       case 'structs':
       case 'delegate-structs':
         check('DynWinRtValue', ['asStruct'])
@@ -236,6 +240,10 @@ function createWinrtSupport(runtime, version, capabilities) {
   let fallbackScope = null
   let fallbackRun = null
   let activeScopeCount = 0
+  const trackScope = Object.getOwnPropertyDescriptor(
+    runtime.getRuntimeDiagnostics ?? {},
+    Symbol.for('dynwinrt.trackProjectedScope'),
+  )?.value
   const trackedScopes = new WeakMap()
   const scopePendingCancelled = new WeakMap()
   function getActiveScope() {
@@ -788,6 +796,25 @@ function createWinrtSupport(runtime, version, capabilities) {
                 _releaseFallbackTemp(r)
               }
             },
+    }
+  }
+  function bindFactoryMethodHandle(methodAt, name, iid, withFactory) {
+    const slots = []
+    return (slot) => {
+      if (slots[slot]) return slots[slot]
+      const method = methodAt(slot)
+      return (slots[slot] =
+        typeof method.bindFactory === 'function'
+          ? method.bindFactory(name, iid)
+          : new Proxy(
+              {},
+              {
+                get:
+                  (_, key) =>
+                  (...args) =>
+                    withFactory((factory) => method[key](factory, ...args)),
+              },
+            ))
     }
   }
   function withActivationFactory(Value, name, iid, invoke) {
@@ -1905,10 +1932,12 @@ function createWinrtSupport(runtime, version, capabilities) {
     let runTracked = false
     let treeParentTracked = false
     let activeCounted = false
+    let untrackScope
     const releaseActiveCount = () => {
       if (activeCounted) {
         activeCounted = false
         if (activeScopeCount > 0) activeScopeCount -= 1
+        untrackScope?.(releaseActiveCount)
       }
     }
     const finalizeScope = () => {
@@ -2443,6 +2472,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     }
     activeScopeCount += 1
     activeCounted = true
+    untrackScope = trackScope?.(scope, releaseActiveCount)
     return scope
   }
   function createProjectedLifetimeScope() {
@@ -3002,6 +3032,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     withTemporaryCast,
     installInterfaceMixin,
     bindMethodHandle,
+    bindFactoryMethodHandle,
     withOwnedInputs,
     withActivationFactory,
     boxOwnedObject,

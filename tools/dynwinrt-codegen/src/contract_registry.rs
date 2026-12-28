@@ -452,6 +452,7 @@ pub(crate) fn validate_exact_entry_catalog(
 
 pub(crate) fn statically_declared_exact_entry_ids() -> Result<BTreeSet<String>, String> {
     let mut ids = registry()?.exact_entry_ids();
+    ids.extend(crate::com_metadata::automation::entry_ids());
     ids.extend(
         crate::com_metadata::borrowed::all_evidence()
             .iter()
@@ -466,6 +467,13 @@ pub(crate) fn statically_declared_exact_entry_ids() -> Result<BTreeSet<String>, 
 }
 
 const ADDITIONAL_EXACT_ENTRY_IDS: &[&str] = &[
+    "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1gradientstopcollection.2cd906a712e211dc9fed001143a055f9.getgradientstops.slot-5.param-0-gradientstops.v1",
+    "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1gradientstopcollection1.ae1572f45dd04777998b9279472ae63b.getgradientstops1.slot-8.param-0-gradientstops.v1",
+    "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgpointcollection.9dbe4c0d35724dd998255530813bb712.getpoints.slot-8.param-0-points.v1",
+    "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgstrokedasharray.f1c0ca5292a34f00b4cef35691efd9d9.getdashes.slot-9.param-0-dashes.v1",
+    "buffers.counted-buffer.entry.windows-win32-graphics-direct2d.id2d1svgstrokedasharray.f1c0ca5292a34f00b4cef35691efd9d9.getdashes.slot-10.param-0-dashes.v1",
+    "buffers.counted-buffer.entry.windows-win32-graphics-imaging.iwicpalette.00000040a8f24877ba0afd2b6645fb94.getcolors.slot-9.param-1-pcolors.v1",
+    "com.semantic-hresult.entry.windows-win32-devices-tapi.ienumaddress.1666fca1936311d0835c00aa003ccabd.skip.slot-5.v1",
     "com.ownership.entry.windows-win32-media-audio.immdevice.d666063f15874e4381f1b948e807363f.activate.slot-3.v1",
     "com.nullable-input.entry.windows-win32-media-devicemanager.imdspdevicecontrol.1dcb3a1433ed11d3847000c04f79dbc0.record.slot-6.v1",
     "com.nullable-input.entry.windows-win32-media-devicemanager.iwmdmdevicecontrol.1dcb3a0433ed11d3847000c04f79dbc0.record.slot-6.v1",
@@ -498,6 +506,10 @@ const ADDITIONAL_EXACT_ENTRY_IDS: &[&str] = &[
     "com.ownership.entry.windows-win32-ui-shell.ishelllinkw.000214f900000000c000000000000046.getidlist.slot-4.param-0-ppidl.v1",
     "com.semantic-hresult.entry.windows-win32-system-com.ipersistfile.0000010b00000000c000000000000046.getcurfile.slot-8.v1",
     "com.semantic-hresult.entry.windows-win32-system-com.idataobject.0000010e00000000c000000000000046.getcanonicalformatetc.slot-6.v1",
+    "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.checkcapabilities.slot-4.v1",
+    "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isformatsupported.slot-5.v1",
+    "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.isusingtimeformat.slot-8.v1",
+    "com.semantic-hresult.entry.windows-win32-media-directshow.imediaseeking.36b73880c2c811cf8b4600805f6cef60.setpositions.slot-14.v1",
     "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.read.slot-3.param-0-pv.v1",
     "com.sequential-stream-buffer.entry.windows-win32-system-com.isequentialstream.0c733a302a1c11ceade500aa0044773d.write.slot-4.param-0-pv.v1",
     "graphics.private-data-hazard.entry.windows-win32-ai-machinelearning-directml.idmlobject.c8263aac9e0c4a2d9b8e007521a3317c.getprivatedata.slot-3.v1",
@@ -1290,9 +1302,9 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(SCHEMA_JSON).unwrap();
         let registry = load_registry().unwrap();
         let ids = statically_declared_exact_entry_ids().unwrap();
-        assert_eq!(ids.len(), 532);
+        assert_eq!(ids.len(), 587);
         assert_eq!(registry.conditional_outputs.len(), 7);
-        assert_eq!(registry.ownership_outputs.len(), 149);
+        assert_eq!(registry.ownership_outputs.len(), 150);
         assert_eq!(
             registry.conditional_outputs[0].entry_id,
             "wmi.conditional-output.entry.windows-win32-system-wmi.iwbemservices.9556dc99828c11cfa37e00aa003240c7.opennamespace.slot-3.v1"

@@ -209,7 +209,7 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
     let stubs_dir = tmp.path().join("runtime_stubs");
     stage_python_runtime_stubs(&stubs_dir);
 
-    // Exercise 3 sequential explicit-root CLI passes across distinct Win32 namespaces
+    // Exercise sequential explicit-root CLI passes across distinct Win32 namespaces
     // into the same output directory to verify cross-namespace incremental retention,
     // manifest ownership, re-export preservation, and strict mypy/pyright/import parity.
     let namespace_batches = [
@@ -238,6 +238,21 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
             "Windows.Win32.System.WinRT",
             &["ISystemMediaTransportControlsInterop"][..],
         ),
+        (
+            "Windows.Win32.Graphics.Imaging",
+            &["IWICBitmapFrameEncode", "IWICPalette", "IWICMetadataWriter"][..],
+        ),
+        (
+            "Windows.Win32.Graphics.Direct2D",
+            &["ID2D1SvgStrokeDashArray"][..],
+        ),
+        ("Windows.Win32.System.Wmi", &["IEnumWbemClassObject"][..]),
+        (
+            "Windows.Win32.System.Com.StructuredStorage",
+            &["IPropertyBag"][..],
+        ),
+        ("Windows.Win32.Devices.Tapi", &["IEnumAddress"][..]),
+        ("Windows.Win32.Media.DirectShow", &["IMediaSeeking"][..]),
     ];
 
     for (ns, names) in namespace_batches {
@@ -302,7 +317,7 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
         }
     }
 
-    // Verify retained cross-namespace symbols remain importable after all 3 sequential passes.
+    // Verify retained cross-namespace symbols remain importable after all sequential passes.
     let import_probe = format!(
         "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
         r#"
@@ -395,6 +410,8 @@ from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
+    ID2D1SvgStrokeDashArray, D2D1_SVG_LENGTH, IWICPalette,
+    IEnumWbemClassObject, IWbemClassObject, IEnumAddress, ITAddress, IWICMetadataWriter, IPropertyBag,
     IClassFactory,
     IDataTransferManagerInterop,
     IEnumString,
@@ -406,6 +423,8 @@ from com import (
     IShellLinkW,
     ISystemMediaTransportControlsInterop,
     ITaskbarList3,
+    IMediaSeeking,
+    IWICBitmapFrameEncode,
     RECT,
     TBPFLAG,
     TaskbarList,
@@ -431,7 +450,41 @@ def check_positive(
     err_info: IErrorInfo,
     enum_str: IEnumString,
     init_win: IInitializeWithWindow,
+    frame: IWICBitmapFrameEncode,
+    seeking: IMediaSeeking,
+    dashes: ID2D1SvgStrokeDashArray,
+    palette: IWICPalette,
+    rows: IEnumWbemClassObject,
+    addresses: IEnumAddress,
+    writer: IWICMetadataWriter,
+    bag: IPropertyBag,
 ) -> None:
+    lengths: list[D2D1_SVG_LENGTH] = dashes.get_dashes_at_slot_9(3, 0)
+    floats: list[float] = dashes.get_dashes_at_slot_10(3, 0)
+    colors: list[int] = palette.get_colors(4)
+    batch: tuple[int, list[IWbemClassObject]] = rows.next(-1, 2)
+    row = batch[1][0]
+    row.put("Caption", 0, None, 0)
+    bag.write("Caption", row.get("Caption", 0)[0])
+    row.put("Caption", 0, bag.read("Caption", None), 0)
+    result = row.next(0)
+    if len(result) == 5:
+        result[2].release()
+    different: int = row.inherits_from("Base")
+    schema, prop_id, value = writer.get_value_by_index(0)
+    writer.set_value(None, prop_id, writer.get_value(schema, prop_id))
+    _ = different, value
+    contacts: list[ITAddress] = addresses.next(2)
+    skipped: int = addresses.skip(1)
+    _ = lengths, floats, colors, batch, contacts, skipped
+    fmt: WinGUID = frame.set_pixel_format("6fddc324-4e03-4bfe-b185-3d77768dc90f")
+    frame.set_pixel_format(fmt)
+    supported: int = seeking.is_format_supported(str(fmt))
+    active: int = seeking.is_using_time_format(str(fmt))
+    capabilities: tuple[int, int] = seeking.check_capabilities(1)
+    _ = supported, active, capabilities
+    positions: tuple[int, int | None, int | None] = seeking.set_positions(None, 0, 42, 1)
+    seeking.set_positions(0, 1, positions[2], 0)
     hwnd = HWND(1)
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         tb.hr_init()
@@ -508,7 +561,8 @@ def check_positive(
         r#"from __future__ import annotations
 
 from dynwinrt.com import HBITMAP, HICON, HWND
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
+from com import IEnumWbemClassObject, IWICPalette
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW, IMediaSeeking, IWICBitmapFrameEncode
 
 
 def check_negative(
@@ -519,7 +573,18 @@ def check_negative(
     hicon: HICON,
     hbitmap: HBITMAP,
     fd: WIN32_FIND_DATAW,
+    frame: IWICBitmapFrameEncode,
+    seeking: IMediaSeeking,
+    rows: IEnumWbemClassObject,
+    palette: IWICPalette,
 ) -> None:
+    rows.next(1)  # type: ignore[call-arg]
+    rows.next(-1, 1)[1][0].get("Caption", 0, None)  # type: ignore[call-arg]
+    palette.get_colors(b"external")  # type: ignore[arg-type]
+    frame.set_pixel_format(None)  # type: ignore[arg-type]
+    seeking.set_positions(None, 0, 0)  # type: ignore[call-arg]
+    current: int = seeking.set_positions(None, 0, 42, 1)[1]  # type: ignore[assignment]
+    _ = current
     tb.set_progress_value("not_hwnd", 1, 2)  # type: ignore[arg-type]
     tb.set_progress_value(hicon, 1, 2)  # type: ignore[arg-type]
     tb.set_progress_value(hbitmap, 1, 2)  # type: ignore[arg-type]
@@ -537,7 +602,8 @@ def check_negative(
         r#"from __future__ import annotations
 
 from dynwinrt.com import HBITMAP, HICON, HWND
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
+from com import IEnumWbemClassObject, IWICPalette
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW, IMediaSeeking, IWICBitmapFrameEncode
 
 
 def check_negative(
@@ -548,7 +614,18 @@ def check_negative(
     hicon: HICON,
     hbitmap: HBITMAP,
     fd: WIN32_FIND_DATAW,
+    frame: IWICBitmapFrameEncode,
+    seeking: IMediaSeeking,
+    rows: IEnumWbemClassObject,
+    palette: IWICPalette,
 ) -> None:
+    rows.next(1)  # pyright: ignore[reportCallIssue]
+    rows.next(-1, 1)[1][0].get("Caption", 0, None)  # pyright: ignore[reportCallIssue]
+    palette.get_colors(b"external")  # pyright: ignore[reportArgumentType]
+    frame.set_pixel_format(None)  # pyright: ignore[reportArgumentType]
+    seeking.set_positions(None, 0, 0)  # pyright: ignore[reportCallIssue]
+    current: int = seeking.set_positions(None, 0, 42, 1)[1]  # pyright: ignore[reportAssignmentType]
+    _ = current
     tb.set_progress_value("not_hwnd", 1, 2)  # pyright: ignore[reportArgumentType]
     tb.set_progress_value(hicon, 1, 2)  # pyright: ignore[reportArgumentType]
     tb.set_progress_value(hbitmap, 1, 2)  # pyright: ignore[reportArgumentType]
@@ -2952,6 +3029,49 @@ print("coinstall-beta-survived-ok")
 }
 
 #[test]
+fn com_censuses_preserve_distinct_inputs_and_validate_each_pinned_file() {
+    let (Some(win32), Some(sdk)) = (resolve_win32_winmd(), support::resolve_windows_winmd()) else {
+        return;
+    };
+    let spaced = format!("{};  ; {}", win32.display(), sdk.display());
+    let output = Command::new(codegen_bin())
+        .args(["com-census", "--winmd", &spaced, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let census: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        census["metadata"],
+        format!("{};{}", win32.display(), sdk.display())
+    );
+    assert_eq!(census["eligible_interfaces"], 7929);
+
+    let tmp = support::TempDir::new("capability-mixed");
+    let reports = tmp.path().join("reports");
+    for (first, second, diagnostic) in [
+        (&win32, &sdk, "requires the pinned Windows.Win32.winmd"),
+        (&sdk, &win32, "SHA-256 mismatch"),
+    ] {
+        let output = Command::new(codegen_bin())
+            .args(["com-capability-census", "--winmd"])
+            .arg(first)
+            .arg("--winmd")
+            .arg(second)
+            .arg("--output-dir")
+            .arg(&reports)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && !reports.exists(), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
 fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     let Some(win32_winmd) = resolve_win32_winmd() else {
         return;
@@ -2980,8 +3100,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
     assert_eq!(py_json["lang"], "py");
     assert_eq!(py_json["eligible_interfaces"], 7929);
-    assert_eq!(py_json["complete_interfaces"], 5718);
-    assert_eq!(py_json["incomplete_interfaces"], 2211);
+    assert_eq!(py_json["complete_interfaces"], 5699);
+    assert_eq!(py_json["incomplete_interfaces"], 2230);
 
     // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
     let js_census = Command::new(codegen_bin())
@@ -3001,17 +3121,22 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "default JS com-census JSON must stay backwards-compatible: {js_json}"
     );
     assert_eq!(js_json["eligible_interfaces"], 7929);
-    assert_eq!(js_json["complete_interfaces"], 5718);
+    assert_eq!(js_json["complete_interfaces"], 5699);
 
     // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
     let cap_dir = tmp.path().join("cap_py");
+    let pinned = tmp.path().join("Windows.Win32.winmd");
+    fs::copy(&win32_winmd, &pinned).unwrap();
     let cap_run = Command::new(codegen_bin())
+        .current_dir(tmp.path())
         .args([
             "com-capability-census",
             "--lang",
             "py",
             "--winmd",
-            win32_winmd.to_str().unwrap(),
+            "Windows.Win32.winmd",
+            "--winmd",
+            pinned.to_str().unwrap(),
             "--output-dir",
             cap_dir.to_str().unwrap(),
         ])
@@ -3027,8 +3152,8 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
     )
     .unwrap();
     assert_eq!(summary["eligible_interfaces"], 7929);
-    assert_eq!(summary["safe_complete"], 5718);
-    assert_eq!(summary["safe_incomplete"], 2211);
+    assert_eq!(summary["safe_complete"], 5699);
+    assert_eq!(summary["safe_incomplete"], 2230);
     assert!(
         summary["regeneration_command"]
             .as_str()
@@ -3037,15 +3162,21 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    // Python now consumes Phase 3 borrowed-copy and audio-context exact entries,
-    // reaching full 431 / 431 parity with JS safeConsumedExactEntries.
-    assert_eq!(summary["safeEvidence"]["safeComplete"], 5718);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5352);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 366);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 431);
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5699);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5305);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 394);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 502);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();
+    for name in ["IWICBitmapFrameEncode", "IMediaSeeking", "IWMDMProgress3"] {
+        assert!(
+            support_csv
+                .lines()
+                .any(|row| row.contains(&format!(",{name},")) && row.contains(",true,")),
+            "{name} must remain safe-complete"
+        );
+    }
     for copy_only_name in [
         "IAudioRenderClient",
         "IAudioCaptureClient",

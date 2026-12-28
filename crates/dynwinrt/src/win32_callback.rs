@@ -89,6 +89,7 @@ struct State {
 }
 
 struct Trampoline {
+    _live: crate::diagnostics::LiveGuard,
     cif: Box<Cif>,
     _state: Arc<State>,
     closure: *mut libffi_sys::ffi_closure,
@@ -215,6 +216,7 @@ impl Win32Callback {
             return Err("libffi callback allocation failed".into());
         }
         let trampoline = Trampoline {
+            _live: crate::diagnostics::LiveGuard::new(&crate::diagnostics::WIN32_CALLBACKS),
             cif,
             _state: state.clone(),
             closure: closure.cast(),

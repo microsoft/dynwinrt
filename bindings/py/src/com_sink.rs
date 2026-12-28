@@ -53,6 +53,7 @@ use crate::com_value::{
     PinnedComArg, RawComPtr, current_thread_foreign_drops, decrement_tracked_handle,
     drain_foreign_com_drops, increment_tracked_handle,
 };
+use crate::diagnostics::{self, LiveGuard};
 use crate::implementation::{InterpreterState, implementation_interpreter};
 use crate::runtime::{
     SameThreadNative, WinGUID, detach_native, ensure_python_callbacks_open,
@@ -1409,7 +1410,10 @@ fn create_com_sink_with_interpreter(
     let make_callback = {
         let cell = Arc::clone(&cell);
         move |weak_control: Weak<ComSinkControl>| -> dynwinrt::com::SinkCallback {
+            // Retained COM views can keep the callback connected after handle.release().
+            let live = LiveGuard::new(&diagnostics::COM_SINKS);
             Arc::new(move |iid, vtable_index, values, contract| {
+                let _live = &live;
                 invoke_sink_callback(
                     &cell,
                     &weak_control,

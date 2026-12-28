@@ -15,6 +15,7 @@ mod model;
 mod naming_tests;
 #[cfg(test)]
 mod native_call_outcome_tests;
+mod parity;
 #[cfg(test)]
 mod projection_semantics_tests;
 pub mod python;
@@ -34,6 +35,7 @@ pub use crate::win32_metadata::FlatFunctionIndex;
 use crate::win32_metadata::RawApis;
 
 pub use javascript::{GeneratedOutput, OmittedFunction, ProjectionResult};
+pub use parity::verify_host_parity;
 pub use python::{GeneratedPyOutput, PyProjectionResult};
 
 pub fn validate_container(namespace: &str, name: &str) -> Result<(), String> {
@@ -70,7 +72,9 @@ pub fn validate_function(function: &crate::win32_metadata::RawFunction) -> Resul
     if model::validate_enumeration(function).is_some() {
         return Ok(());
     }
-    model::validate_function(function).map(|_| ())
+    model::validate_function(function)
+        .map(|_| ())
+        .map_err(|e| e.reason)
 }
 
 #[cfg(test)]
@@ -78,7 +82,9 @@ pub(crate) fn validate_function_with_policy(
     function: &crate::win32_metadata::RawFunction,
     policy: &crate::win32_contracts::FunctionPolicy<'_>,
 ) -> Result<(), String> {
-    model::validate_function_with_policy(function, policy).map(|_| ())
+    model::validate_function_with_policy(function, policy)
+        .map(|_| ())
+        .map_err(|e| e.reason)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -525,6 +531,10 @@ mod tests {
         };
         let projection = project_apis(&raw);
         assert_eq!(projection.complete_count(), 0);
+        assert_eq!(
+            serde_json::to_value(projection.omitted[0].code).unwrap(),
+            "missing_handle_out_ownership"
+        );
         assert!(
             projection.omitted[0]
                 .reason
@@ -1482,22 +1492,54 @@ for (const entry of descriptors) {
 
     #[test]
     fn unsupported_enum_underlying_type_fails_closed() {
-        let mut function = synthetic_function("LargeEnum");
-        function.return_type = enum_type("Tests", "LARGE_ENUM", RawScalar::U64);
-        let projection = project_apis(&RawApis {
-            namespace: "Tests".into(),
-            class_name: "Apis".into(),
-            functions: vec![function],
-            constants: Vec::new(),
-        });
+        use super::test_support::{apis, parameter};
+
+        let wide = enum_type("Tests", "LARGE_ENUM", RawScalar::U64);
+        let mut returned = synthetic_function("LargeEnum");
+        returned.return_type = wide.clone();
+        let mut functions = vec![returned];
+        for (name, size) in [
+            ("ByValue", None),
+            ("Fixed", Some(RawBufferSize::Constant(4))),
+            ("Bytes", Some(RawBufferSize::ByteCountParam(1))),
+        ] {
+            let mut function = synthetic_function(name);
+            function
+                .parameters
+                .push(parameter("values", wide.clone(), RawDirection::In));
+            if let Some(size) = size {
+                let values = &mut function.parameters[0];
+                values.typ.pointer_depth = 1;
+                values.buffer = Some(RawBuffer {
+                    element: wide.clone(),
+                    size: size.clone(),
+                });
+                if matches!(size, RawBufferSize::ByteCountParam(_)) {
+                    function.parameters.push(parameter(
+                        "len",
+                        scalar(RawScalar::U32),
+                        RawDirection::In,
+                    ));
+                }
+            }
+            functions.push(function);
+        }
+        let raw = apis(functions);
+        let projection = project_apis(&raw);
+        verify_host_parity(&projection, &project_apis_py(&raw)).unwrap();
         assert_eq!(projection.complete_count(), 0);
-        assert!(
-            projection.omitted[0]
-                .reason
-                .contains("enum underlying type is not representable"),
-            "{:#?}",
-            projection.omitted
-        );
+        assert_eq!(projection.omitted.len(), raw.functions.len());
+        for omission in projection.omitted {
+            assert_eq!(
+                serde_json::to_value(omission.code).unwrap(),
+                "enum_abi",
+                "{omission:?}"
+            );
+            assert_eq!(
+                omission.reason,
+                "enum underlying type is not representable as a JS number enum"
+            );
+        }
     }
 
     #[test]
@@ -1908,6 +1950,14 @@ assert.deepEqual(called, [
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(omitted.len(), 5, "{omitted:#?}");
+        let mystery = omitted
+            .iter()
+            .find(|o| o.identity.ends_with("::MysteryAlloc"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(mystery.code).unwrap(),
+            "missing_handle_return_ownership"
+        );
         assert_eq!(
             omitted
                 .iter()

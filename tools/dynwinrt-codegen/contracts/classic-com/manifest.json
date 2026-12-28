@@ -15,7 +15,7 @@
       "familyIds": [
         "com.ownership.v1"
       ],
-      "sha256": "0D3A9B890BD89710B47487DAF12A1860C02DEE25279D2A82C1D228FB3AE727E6"
+      "sha256": "FE4BDB2F615492CDBA707334E8DC54B1581D9A1B0ECE21F7CEB240768924D43F"
     },
     {
       "path": "safearrays.json",
@@ -39,7 +39,7 @@
       "familyIds": [
         "com.parameter-direction.v1"
       ],
-      "sha256": "4358A8441AC9FE8EE62E2CFCAD9B949ED3BA384BFDD4081A68CE1D31E2F508B3"
+      "sha256": "4971264455F514F3E6EFD6CD9FF3CCEA42DB6E2F63C91E60B226549BF3DFE077"
     },
     {
       "path": "borrowed-handles.json",
@@ -55,7 +55,7 @@
       "familyIds": [
         "com.enumerator-next-exception.v1"
       ],
-      "sha256": "BAABAE6B25A575D54D774429B92BD9D2A970FCE1149234BB386160F62B1AB080"
+      "sha256": "828C11E23277BE66E5DF3353CD6108636E086DA0FAF63CAFFF07E05C3146E17A"
     }
   ]
 }

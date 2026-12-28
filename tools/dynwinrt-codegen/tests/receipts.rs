@@ -10,7 +10,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+    cmd.env_remove("DYNWINRT_CODEGEN_NPM_VERSION")
+        .env_remove("DYNWINRT_CODEGEN_PACKAGE_TARGET");
+    cmd
 }
 
 fn generate(winmd: &Path, dir: &Path) -> Command {
@@ -68,10 +71,109 @@ fn check_files(receipt: &Value, dir: &Path) {
 }
 
 #[test]
+fn version_flags_match_capabilities_with_and_without_npm_override() {
+    for version in [None, Some(""), Some("1.2.3-preview.4")] {
+        let run = |args: &[&str]| {
+            let mut cmd = cli();
+            if let Some(version) = version {
+                cmd.env("DYNWINRT_CODEGEN_NPM_VERSION", version);
+            }
+            cmd.args(args).output().unwrap()
+        };
+        let expected = match version {
+            _ if cfg!(feature = "package-py") => env!("CARGO_PKG_VERSION"),
+            None | Some("") => env!("CARGO_PKG_VERSION"),
+            Some(value) => value,
+        };
+        for flag in ["--version", "-V"] {
+            let out = run(&[flag]);
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert_eq!(
+                out.stdout,
+                format!("dynwinrt-codegen {expected}\n").as_bytes()
+            );
+        }
+        assert_eq!(
+            json(&run(&["capabilities", "--json"]))["codegenVersion"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn help_lists_only_public_commands_but_keeps_legacy_entrypoints() {
+    let help = |args: &[&str]| {
+        let out = cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let top = help(&["--help"]);
+    let mut commands: Vec<_> = top
+        .split_once("Commands:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    commands.sort_unstable();
+    assert_eq!(
+        commands,
+        ["capabilities", "generate", "inspect", "search", "skill"]
+    );
+    assert!(top.contains("--target"));
+    for command in ["com-census", "win32-census", "com-capability-census"] {
+        assert!(help(&[command, "--help"]).contains("--winmd"));
+    }
+
+    let generate = help(&["generate", "--help"]);
+    assert_eq!(help(&["help", "generate"]), generate);
+    for (heading, flag) in [
+        ("Metadata inputs:", "--winmd"),
+        ("Target selection:", "--target"),
+        ("Output and language:", "-o, --output"),
+        ("Bundling and automation:", "--manifest"),
+    ] {
+        let section = generate.split_once(heading).unwrap().1;
+        assert!(
+            section
+                .lines()
+                .skip(1)
+                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .any(|line| line.trim_start().starts_with(flag)),
+            "{heading} missing {flag}"
+        );
+    }
+    assert!(!generate.contains("--pyi"));
+    assert!(!generate.contains("--raw-object-returns"));
+    let conflict = cli()
+        .args(["generate", "--lang", "py", "--pyi", "--no-pyi"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("'--pyi' cannot be used with '--no-pyi'")
+    );
+}
+
+#[test]
 fn capabilities_match_plain_output() {
     let plain = cli().arg("capabilities").output().unwrap();
     let lines = String::from_utf8(plain.stdout).unwrap();
     assert!(lines.ends_with("inspect\ncapabilities.json\ngenerate.json\nskill\n"));
+    assert!(lines.lines().any(|name| name == "lang.py"));
+    assert!(lines.lines().any(|name| name == "python.emit-wheel"));
+    if cfg!(feature = "package-py") {
+        assert!(
+            !lines
+                .lines()
+                .any(|name| name == "lang.js" || name.starts_with("javascript."))
+        );
+    } else {
+        assert!(lines.lines().any(|name| name == "lang.js"));
+        assert!(lines.lines().any(|name| name == "javascript.module-format"));
+    }
     let value = json(&cli().args(["capabilities", "--json"]).output().unwrap());
     assert_eq!(
         value["capabilities"],
@@ -259,7 +361,7 @@ fn mixed_namespaces_resolve_each_surface_and_safety_level() {
                     "--lang",
                     lang,
                     "--target",
-                    &format!("{xml}:IXmlReader,IXmlWriter"),
+                    &format!("{xml}:IXmlReader,IXmlResolver"),
                     "--target",
                     &format!("{shell}:ITaskbarList,Apis"),
                 ])
@@ -284,7 +386,7 @@ fn mixed_namespaces_resolve_each_surface_and_safety_level() {
         }
         let mut checks = Vec::new();
         for (ns, bucket, symbol) in [
-            (xml, "com", "IXmlWriter"),
+            (xml, "com", "IXmlResolver"),
             (xml, "comUnsafe", "IXmlReaderUnsafe"),
             (shell, "com", "ITaskbarList"),
             (

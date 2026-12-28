@@ -395,6 +395,22 @@ pub(super) enum ComParamDirection {
     CalleeAllocatedBuffer,
 }
 
+impl ComType {
+    pub(super) fn is_plain_in_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Primitive(_)
+                | Self::NativeIsize
+                | Self::NativeUsize
+                | Self::Win32Bool
+                | Self::HResult
+                | Self::Guid
+                | Self::Enum { .. }
+                | Self::ScalarAlias { .. }
+        )
+    }
+}
+
 impl ComParamDirection {
     pub(super) fn is_input(self) -> bool {
         matches!(
@@ -412,6 +428,12 @@ pub(super) struct ProjectedComParam {
     pub(super) surface_input: bool,
     pub(super) surface_result: bool,
     pub(super) nullable: bool,
+}
+
+impl ProjectedComParam {
+    pub(super) fn is_plain_in_out(&self) -> bool {
+        self.direction == ComParamDirection::InOut && self.typ.is_plain_in_out()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +511,7 @@ pub(super) enum BufferCountUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypedBufferSizing {
     SingleCall,
+    CallerArray,
     FixedCapacity,
     TwoCall { max_retries: u8 },
 }
@@ -546,7 +569,15 @@ pub(super) struct ProjectedInterfaceRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProjectedComMethodKind {
+    Automation {
+        reserved_zero: Option<usize>,
+        empty_status: Option<i32>,
+    },
     Normal,
+    FlagRequiredPointers {
+        checks: [(usize, usize, Option<u32>); 2],
+        mask: u32,
+    },
     RestrictedActivation {
         iid_param_index: usize,
         context_param_index: usize,
@@ -574,12 +605,13 @@ pub(super) enum ProjectedComMethodKind {
     },
     EnumeratorNext {
         buffer_param_index: usize,
+        timed: bool,
         capacity_param_index: usize,
         fetched_param_index: usize,
         fetched_optional_for_single: bool,
         interface: Option<ProjectedInterfaceRef>,
     },
-    OwningCallerOutput {
+    CallerOutputArray {
         buffer_param_index: usize,
         capacity_param_index: usize,
     },

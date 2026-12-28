@@ -19,7 +19,7 @@ use super::abi::{
     HandleKind, QualifiedName, ScalarType, StringEncoding,
 };
 use super::contract::{
-    BufferSizing, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
+    BufferSizing, CalleeRange, ComParamContract, CountRelation, CountUnit, Direction, Nullability,
 };
 use super::diagnostics::{ModelError, UnsupportedReason};
 use super::ids::{ComGuid, EnumId, ParamIndex, TypeId};
@@ -302,6 +302,8 @@ fn map_method(
         .map_err(ModelError::InvalidContract)?;
     crate::com_metadata::validate_required_exact_contract_presence(raw)
         .map_err(ModelError::InvalidContract)?;
+    let seek_positions =
+        crate::com_metadata::validate_seeking_status(raw).map_err(ModelError::InvalidContract)?;
     if let Some(contract) = &raw.exact_contract {
         crate::com_metadata::validate_exact_method_contract(
             interface_namespace,
@@ -328,6 +330,20 @@ fn map_method(
         return Err(ModelError::InvalidContract(format!(
             "{} EnumeratorNext requires exact multiple-success HRESULT evidence",
             method.name
+        )));
+    }
+    let automation =
+        crate::com_metadata::automation::lookup(raw).map_err(ModelError::InvalidContract)?;
+    if automation.is_some()
+        && !crate::com_metadata::automation::audited_target(
+            raw,
+            interface_namespace,
+            interface_name,
+            interface_iid_text,
+        )
+    {
+        return Err(ModelError::InvalidContract(format!(
+            "{interface_name} requires a complete inherited Automation contract audit"
         )));
     }
     let dynamic_iid = dynamic_iid_contract(raw)?;
@@ -360,8 +376,46 @@ fn map_method(
             })
         })
         .collect::<Result<Vec<_>, ModelError>>()?;
-    let return_kind = map_return(model, raw)
+    for (index, param) in params.iter().enumerate() {
+        if param.direction() != Direction::InOut {
+            continue;
+        }
+        // Old MIDL declarations can label a pure output, an array, or a
+        // status-dependent cookie as a single initialized mutable slot.
+        let needs_proof = match output_value_type(model, param.abi_type())? {
+            ComAbiType::Guid => true,
+            ComAbiType::Scalar(_) | ComAbiType::Enum(_) => {
+                param.nullability() == Nullability::Nullable && !seek_positions
+            }
+            _ => false,
+        };
+        if needs_proof
+            && !raw
+                .exact_parameter_direction_contracts
+                .iter()
+                .any(|contract| {
+                    contract.parameter_index == index
+                        && contract.source_fingerprint
+                            == crate::com_metadata::raw_method_fingerprint(raw)
+                })
+        {
+            return Err(ModelError::InvalidContract(format!(
+                "{}.{} requires exact contract evidence for initialized [in, out] storage",
+                raw.metadata_name,
+                param.name()
+            )));
+        }
+    }
+    let mut return_kind = map_return(model, raw)
         .map_err(|error| error.context(format!("{} return", raw.projected_name)))?;
+    if automation.is_some_and(|plan| plan.preserve_status) {
+        if return_kind != ComReturnKind::HResult {
+            return Err(ModelError::InvalidContract(
+                "conflicting Automation return contract".into(),
+            ));
+        }
+        return_kind = ComReturnKind::SemanticHResult;
+    }
     if raw.semantic_hresult.is_some()
         && !matches!(
             return_kind,
@@ -384,7 +438,33 @@ fn map_method(
     if let Some(contract) = dynamic_iid {
         method = method.with_dynamic_iid_contract(contract)?;
     }
-    let method = if let Some(contract) = &raw.exact_interface_output_call {
+    let method = if automation.is_some_and(|plan| plan.qualifier_filter) {
+        // All three WBEM_FLAG_ONLY_IF_* conditions require a qualifier name.
+        // Only WBEM_FLAG_ONLY_IF_IDENTICAL also requires a comparison value.
+        method.with_special_contract(ComMethodSpecialContract::FlagRequiredPointers {
+            checks: [
+                (ParamIndex::new(0), ParamIndex::new(1), None),
+                (ParamIndex::new(2), ParamIndex::new(1), Some(3)),
+            ],
+            mask: 3,
+        })
+    } else if let Some(plan) = automation
+        && (plan.empty_status.is_some() || plan.reserved_zero.is_some())
+    {
+        method.with_special_contract(ComMethodSpecialContract::Automation {
+            reserved_zero: plan.reserved_zero.map(ParamIndex::new),
+            empty_status: plan.empty_status,
+        })
+    } else if seek_positions {
+        // AM_SEEKING_PositioningBitsMask | AM_SEEKING_ReturnTime.
+        method.with_special_contract(ComMethodSpecialContract::FlagRequiredPointers {
+            checks: [
+                (ParamIndex::new(0), ParamIndex::new(1), None),
+                (ParamIndex::new(2), ParamIndex::new(3), None),
+            ],
+            mask: 0x03 | 0x08,
+        })
+    } else if let Some(contract) = &raw.exact_interface_output_call {
         if contract.public_input_param_indices.len() > 3 {
             return Err(ModelError::InvalidContract(
                 "conditional interface output supports at most three public inputs".into(),
@@ -558,27 +638,92 @@ fn map_param(
             contract.kind == RawExactMethodContractKind::RestrictedEndpointActivation
                 && param_index == 2
         });
-    let effective_direction = documented_bstr_direction_override(
-        interface_namespace,
-        interface_name,
-        &raw_method.metadata_name,
-        &raw.name,
-    )
-    .or_else(|| {
-        raw_method.enumerator_next.as_ref().and_then(|enumerator| {
-            (enumerator.values_param_index == param_index
-                || enumerator.fetched_param_index == param_index)
+    let automation =
+        crate::com_metadata::automation::lookup(raw_method).map_err(ModelError::InvalidContract)?;
+    let nullable_input = automation.is_some_and(|plan| plan.nullable_inputs.contains(&param_index));
+    let requested_output = automation.is_some_and(|plan| plan.outputs.contains(&param_index));
+    let empty_inout = automation.is_some_and(|plan| plan.empty_inout.contains(&param_index));
+    let effective_direction = (requested_output || empty_inout)
+        .then_some(RawParamDirection::Out)
+        .or_else(|| {
+            documented_bstr_direction_override(
+                interface_namespace,
+                interface_name,
+                &raw_method.metadata_name,
+                &raw.name,
+            )
+        })
+        .or_else(|| {
+            raw_method.enumerator_next.as_ref().and_then(|enumerator| {
+                (enumerator.values_param_index == param_index
+                    || enumerator.fetched_param_index == param_index)
+                    .then_some(RawParamDirection::Out)
+            })
+        })
+        .or_else(|| {
+            raw.native_array
+                .as_ref()
+                .is_some_and(|array| array.two_call && raw.direction == RawParamDirection::InOut)
                 .then_some(RawParamDirection::Out)
         })
-    })
-    .or_else(|| {
-        raw.native_array
-            .as_ref()
-            .is_some_and(|array| array.two_call && raw.direction == RawParamDirection::InOut)
-            .then_some(RawParamDirection::Out)
-    })
-    .unwrap_or(raw.direction);
-    let (abi_type, count) = if exact_null_input {
+        .unwrap_or(raw.direction);
+    let callee = automation
+        .and_then(|plan| plan.callee_array)
+        .filter(|a| a.buffer == param_index);
+    let (abi_type, count) = if let Some(callee) = callee {
+        let count = raw_method
+            .params
+            .get(callee.count)
+            .ok_or(ModelError::Unsupported(
+                UnsupportedReason::MissingCountRelationship,
+            ))?;
+        let (element, element_ownership) = map_buffer_element(model, raw, true, false)?;
+        let range = match (callee.release_elements, element_ownership, count.direction) {
+            (true, BufferElementOwnership::ComOwned, RawParamDirection::Out) => {
+                CalleeRange::InterfaceArray
+            }
+            (false, BufferElementOwnership::Plain, RawParamDirection::Out) => {
+                CalleeRange::PlainArray
+            }
+            _ => {
+                return Err(ModelError::InvalidContract(
+                    "incompatible callee array range".into(),
+                ));
+            }
+        };
+        if raw.direction != RawParamDirection::Out
+            || raw.free_with.is_some()
+            || raw.native_array.as_ref().is_some_and(|a| {
+                a.count_param_index != Some(callee.count)
+                    || a.unit != RawCountUnit::Elements
+                    || a.actual_length_param_index.is_some()
+                    || a.two_call
+            })
+        {
+            return Err(ModelError::InvalidContract(
+                "conflicting callee array evidence".into(),
+            ));
+        }
+        let buffer = insert_abi(
+            model,
+            raw_native_name(&raw.typ)?,
+            None,
+            ComAbiType::CountedBuffer {
+                element,
+                element_ownership,
+                pointer_depth: nonzero_pointer_depth(raw.typ.pointer_depth)?,
+                constness: buffer_constness(raw),
+            },
+        )?;
+        (
+            buffer,
+            Some(CountRelation::CalleeAllocated {
+                count_param: ParamIndex::new(callee.count),
+                unit: CountUnit::Elements,
+                range,
+            }),
+        )
+    } else if exact_null_input {
         let interface_pointer = matches!(
             raw.typ.native_type,
             RawNativeType::Named {
@@ -735,6 +880,29 @@ fn map_param(
             array.two_call,
             array.projected_capacity,
         );
+        if let CountRelation::CallerCapacity {
+            actual_length_param,
+            unit: CountUnit::Elements,
+            sizing,
+            ..
+        } = &mut relation
+            && *sizing == BufferSizing::SingleCall
+            && count_direction == RawParamDirection::In
+            && element_ownership == BufferElementOwnership::Plain
+            && raw.typ.pointer_depth == 1
+            && !raw.optional
+            && raw.free_with.is_none()
+            && !matches!(raw.typ.native_type, RawNativeType::Void)
+        {
+            if let Some(contract) = crate::com_metadata::caller_array_contract(raw_method)
+                && contract.buffer == param_index
+            {
+                *actual_length_param = contract.actual.map(ParamIndex::new);
+                *sizing = BufferSizing::CallerArray;
+            } else if actual_length_param.is_some() && raw_method.semantic_hresult.is_none() {
+                *sizing = BufferSizing::CallerArray;
+            }
+        }
         if let Some(enumerator) = &raw_method.enumerator_next
             && param_index == enumerator.values_param_index
         {
@@ -760,6 +928,37 @@ fn map_param(
         (map_parameter_type(model, raw)?, None)
     };
     let direction = map_direction(effective_direction);
+    // Only these two native OutSlot kinds initialize storage to VT_EMPTY and
+    // own the replacement on both success and failure. Keep raw InOut evidence.
+    if empty_inout
+        && (raw.direction != RawParamDirection::InOut
+            || raw.typ.pointer_depth != 1
+            || raw.const_attribute
+            || raw.free_with.is_some()
+            || !matches!(
+                output_value_type(model, abi_type)?,
+                ComAbiType::Variant | ComAbiType::PropVariant
+            ))
+    {
+        return Err(ModelError::InvalidContract(format!(
+            "{} requires a mutable, caller-initialized Automation cell",
+            raw.name
+        )));
+    }
+    // WinMD interface values already include one native pointer. Only a validated
+    // counted buffer (above) can pass an additional indirection as an input.
+    if direction == Direction::In
+        && let ComAbiType::Pointer { pointee, .. } = model.types().get(abi_type)?.abi()
+        && matches!(
+            model.types().get(*pointee)?.abi(),
+            ComAbiType::ComInterface { .. }
+        )
+    {
+        return Err(ModelError::InvalidContract(format!(
+            "{}: indirect interface input requires exact contract evidence or a counted array",
+            raw.name
+        )));
+    }
     if direction == Direction::In && terminal_pointer_pointee_is_bstr(model, abi_type)? {
         return Err(ModelError::Unsupported(UnsupportedReason::Other(
             "input BSTR pointer chains have no proven pointee allocation or borrow contract".into(),
@@ -787,20 +986,24 @@ fn map_param(
             _ => false,
         })
     }
-    let (ownership, cleanup) = map_ownership(
-        model,
-        abi_type,
-        direction,
-        raw,
-        raw_method,
-        param_index,
-        dynamic_iid_output,
-    )?;
+    let (ownership, cleanup) = if callee.is_some() {
+        (ComOwnership::CoTaskMemOwned, Cleanup::CoTaskMemFree)
+    } else {
+        map_ownership(
+            model,
+            abi_type,
+            direction,
+            raw,
+            raw_method,
+            param_index,
+            dynamic_iid_output,
+        )?
+    };
     let exact_nullable_audio_input = raw_method.exact_contract.as_ref().is_some_and(|contract| {
         contract.kind == RawExactMethodContractKind::NullableAudioFormatInput
             && contract.buffer_param_index == param_index
     });
-    let nullable = if exact_nullable_audio_input {
+    let nullable = if exact_nullable_audio_input || nullable_input {
         Nullability::Nullable
     } else if !exact_null_input
         && (raw.optional
@@ -820,11 +1023,24 @@ fn map_param(
     } else {
         Nullability::Required
     };
+    if direction == Direction::In
+        && nullable == Nullability::Nullable
+        && matches!(
+            output_value_type(model, abi_type)?,
+            ComAbiType::Variant | ComAbiType::PropVariant
+        )
+        && !nullable_input
+    {
+        return Err(ModelError::InvalidContract(format!(
+            "{} requires exact evidence for a nullable Automation input",
+            raw.name
+        )));
+    }
     ComParamContract::new(
         raw.name.clone(),
         abi_type,
         direction,
-        raw.optional && !exact_null_input,
+        raw.optional && !exact_null_input && !requested_output && !empty_inout,
         nullable,
         count,
         ownership,
@@ -1999,8 +2215,14 @@ fn map_ownership(
                     .into(),
             ));
         }
-        // Check the declaring interface, not the derived interface inheriting Invoke.
+        // Optional cells are either always requested by an audited caller
+        // plan or selected by the compound IDispatch::Invoke contract.
         if raw.optional
+            && !crate::com_metadata::automation::lookup(raw_method)
+                .map_err(ModelError::InvalidContract)?
+                .is_some_and(|plan| {
+                    plan.outputs.contains(&param_index) || plan.empty_inout.contains(&param_index)
+                })
             && !(raw_method.declaring_namespace == "Windows.Win32.System.Com"
                 && raw_method.declaring_interface == "IDispatch"
                 && raw_method
@@ -2011,7 +2233,7 @@ fn map_ownership(
                 && param_index == 5)
         {
             return Err(ModelError::InvalidOwnership(
-                "optional VARIANT output requires the IDispatch::Invoke result contract".into(),
+                "optional VARIANT output requires an exact result contract".into(),
             ));
         }
         return Ok((ComOwnership::VariantOwned, Cleanup::VariantClear));
@@ -2470,7 +2692,11 @@ fn map_count_relation(
                     BufferSizing::SingleCall
                 },
             },
-            RawParamDirection::Out => CountRelation::CalleeAllocated { count_param, unit },
+            RawParamDirection::Out => CountRelation::CalleeAllocated {
+                count_param,
+                unit,
+                range: CalleeRange::Buffer,
+            },
         },
     }
 }
@@ -3422,6 +3648,89 @@ mod tests {
     }
 
     #[test]
+    fn unverified_automation_replacement_and_nullable_inputs_fail_closed() {
+        for (namespace, name) in [
+            ("Windows.Win32.System.Variant", "VARIANT"),
+            ("Windows.Win32.System.Com.StructuredStorage", "PROPVARIANT"),
+        ] {
+            let mut param = raw_void_output("pVal", 1);
+            param.typ = raw_named_type(namespace, name, 1);
+            param.typ.constness = RawConstness::Mutable;
+            param.direction = RawParamDirection::InOut;
+            let method = raw_dynamic_method(vec![param.clone()]);
+            let result = map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &param,
+                &method,
+                false,
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Automation BYREF/InOut")
+            );
+            param.direction = RawParamDirection::In;
+            param.optional = true;
+            let method = raw_dynamic_method(vec![param.clone()]);
+            let result = map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &param,
+                &method,
+                false,
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nullable Automation input")
+            );
+        }
+    }
+
+    #[test]
+    fn interface_input_is_already_a_pointer() {
+        let mut param = raw_void_output("value", 0);
+        param.direction = RawParamDirection::In;
+        param.typ.native_type = RawNativeType::Named {
+            namespace: "Windows.Win32.System.Com".into(),
+            name: "IUnknown".into(),
+            kind: RawNamedKind::Interface,
+            iid: Some("00000000-0000-0000-c000-000000000046".into()),
+            layout: None,
+        };
+        for depth in [0, 1, 2] {
+            param.typ.pointer_depth = depth;
+            let method = raw_dynamic_method(vec![param.clone()]);
+            let result = map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &param,
+                &method,
+                false,
+            );
+            if depth == 0 {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("indirect interface input")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn variant_output_requires_one_mutable_pointer() {
         let mut param = raw_void_output("value", 1);
         param.typ = raw_named_type("Windows.Win32.System.Variant", "VARIANT", 1);
@@ -3441,6 +3750,14 @@ mod tests {
         let output = map(&param).unwrap();
         assert_eq!(output.ownership(), &ComOwnership::VariantOwned);
         assert_eq!(output.cleanup(), &Cleanup::VariantClear);
+        param.optional = true;
+        assert!(
+            map(&param)
+                .unwrap_err()
+                .to_string()
+                .contains("optional VARIANT output")
+        );
+        param.optional = false;
         for depth in [0, 2] {
             param.typ.pointer_depth = depth;
             assert!(map(&param).is_err());
@@ -3814,20 +4131,30 @@ mod tests {
                 crate::com_metadata::parse_com_interface(&winmd, namespace, interface_name)
                     .unwrap()
                     .unwrap();
-            let semantic = map_interface(&interface).unwrap_or_else(|error| {
-                panic!("{namespace}.{interface_name} failed to map: {error}")
-            });
-            let method = semantic
-                .methods()
+            let method = interface
+                .raw_methods
+                .as_ref()
+                .unwrap()
                 .iter()
-                .find(|method| method.name() == method_name)
+                .find(|method| method.metadata_name == method_name)
                 .unwrap();
             for parameter_name in parameter_names {
-                let parameter = method
-                    .params()
+                let (index, raw) = method
+                    .params
                     .iter()
-                    .find(|parameter| parameter.name() == *parameter_name)
+                    .enumerate()
+                    .find(|(_, parameter)| parameter.name == *parameter_name)
                     .unwrap();
+                let parameter = map_param(
+                    &mut ComModel::default(),
+                    namespace,
+                    interface_name,
+                    index,
+                    raw,
+                    method,
+                    false,
+                )
+                .unwrap();
                 assert_eq!(parameter.direction(), Direction::Out);
                 assert_eq!(parameter.ownership(), &ComOwnership::BstrOwned);
                 assert_eq!(parameter.cleanup(), &Cleanup::SysFreeString);
@@ -3996,6 +4323,71 @@ mod tests {
             Some(crate::com_metadata::RawEvidence::ExactRegistry { ref citation, .. })
                 if citation.contains("ipersistfile-getcurfile")
         ));
+    }
+
+    #[test]
+    fn caller_array_requires_a_proven_initialized_prefix() {
+        let mut values = raw_void_output("values", 1);
+        values.native_array = Some(crate::com_metadata::RawArrayRelation {
+            count_param_index: Some(1),
+            count_const: None,
+            actual_length_param_index: Some(2),
+            unit: RawCountUnit::Elements,
+            two_call: false,
+            projected_capacity: false,
+            constness: None,
+            evidence: vec![],
+        });
+        let mut capacity = raw_void_output("capacity", 0);
+        capacity.typ.native_type = RawNativeType::U32;
+        capacity.direction = RawParamDirection::In;
+        let mut actual = raw_void_output("actual", 1);
+        actual.typ.native_type = RawNativeType::U32;
+        let mut method = raw_dynamic_method(vec![values, capacity, actual]);
+        let project = |raw: &RawComMethod| {
+            map_param(
+                &mut ComModel::default(),
+                "Test",
+                "ITest",
+                0,
+                &raw.params[0],
+                raw,
+                false,
+            )
+        };
+        for typ in [
+            RawNativeType::U8,
+            RawNativeType::F32,
+            raw_guid_param("id", 1).typ.native_type,
+        ] {
+            method.params[0].typ.native_type = typ;
+            assert!(matches!(
+                project(&method).unwrap().count(),
+                Some(CountRelation::CallerCapacity {
+                    sizing: BufferSizing::CallerArray,
+                    actual_length_param: Some(_),
+                    ..
+                })
+            ));
+        }
+        method.params[0]
+            .native_array
+            .as_mut()
+            .unwrap()
+            .actual_length_param_index = None;
+        assert!(matches!(
+            project(&method).unwrap().count(),
+            Some(CountRelation::CallerCapacity {
+                sizing: BufferSizing::SingleCall,
+                ..
+            })
+        ));
+        method.params[0]
+            .native_array
+            .as_mut()
+            .unwrap()
+            .count_param_index = None;
+        assert!(project(&method).is_err());
     }
 
     #[test]

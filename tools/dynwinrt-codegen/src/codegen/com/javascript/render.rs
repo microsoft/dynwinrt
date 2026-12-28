@@ -1453,8 +1453,10 @@ fn render_js(
                 emit_restricted_activation_js(&mut out, method, &iface_var)
             }
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
-            | ProjectedComMethodKind::OwningCallerOutput { .. }
+            | ProjectedComMethodKind::CallerOutputArray { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
@@ -1792,6 +1794,13 @@ fn build_method_sig_js(method: &ProjectedComMethod) -> String {
         ComReturnConvention::Void => parts.push(".returnsVoid()".into()),
         ComReturnConvention::Direct(typ) => parts.push(format!(".returns({})", abi_type_js(typ))),
     }
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        parts.push(format!(".outputsOnSuccess({status})"));
+    }
     if let ProjectedComMethodKind::CanonicalFormatEtc {
         input_param_index,
         output_param_index,
@@ -1831,13 +1840,24 @@ fn param_abi_type_js(param: &ProjectedComParam) -> String {
 }
 
 fn wrap_param_arg_js(param: &ProjectedComParam, variable: &str) -> String {
+    if param.is_plain_in_out() {
+        let wrapped = if param.typ == ComType::Guid {
+            format!(
+                "DynCom.guid(typeof {variable} === 'string' ? WinGuid.parse({variable}) : {variable})"
+            )
+        } else {
+            wrap_arg_js(&param.typ, variable)
+        };
+        // Preserve null before BOOL/number coercion; the signature enforces required slots.
+        return format!("{variable} == null ? DynCom.nullComValue() : {wrapped}");
+    }
     let wrapped = wrap_arg_js(&param.typ, variable);
     if param.nullable {
         return match param.typ {
             ComType::NativePodPointer { .. } => {
                 format!("{variable} === null ? DynCom.nullNativeStructPointer() : {wrapped}")
             }
-            ComType::ManagedInterface { .. } => {
+            ComType::ManagedInterface { .. } | ComType::Variant | ComType::PropVariant => {
                 format!("{variable} === null ? DynCom.nullComValue() : {wrapped}")
             }
             ComType::AllocatorPointer
@@ -1875,6 +1895,18 @@ fn wrap_callback_result_js(
 }
 
 fn param_input_type_dts(param: &ProjectedComParam) -> String {
+    if param.is_plain_in_out() {
+        let typ = if param.typ == ComType::Guid {
+            "WinGuid | string".into()
+        } else {
+            input_type_dts(&param.typ)
+        };
+        return if param.nullable {
+            format!("{typ} | null | undefined")
+        } else {
+            typ
+        };
+    }
     let typ = input_type_dts(&param.typ);
     if param.nullable {
         format!("{typ} | null")
@@ -2144,6 +2176,7 @@ fn emit_enumerator_next_method_js(
     let method = &js_method.semantic;
     let ProjectedComMethodKind::EnumeratorNext {
         buffer_param_index,
+        timed,
         fetched_param_index,
         fetched_optional_for_single,
         ..
@@ -2162,13 +2195,20 @@ fn emit_enumerator_next_method_js(
         .find(|result| result.source == ResultSource::Param(*buffer_param_index))
         .expect("EnumeratorNext values result");
     emit_method_doc_js(out, &js_method.doc);
-    out.push_str(&format!("    {}(count) {{\n", js_method.js_name));
+    let prefix = if *timed { "timeout, " } else { "" };
+    out.push_str(&format!("    {}({prefix}count) {{\n", js_method.js_name));
+    if *timed {
+        out.push_str("        if (!Number.isInteger(timeout) || timeout < -2147483648 || timeout > 2147483647) throw new RangeError('timeout must be an int32');\n");
+    }
     out.push_str("        if (!Number.isInteger(count) || count <= 0 || count > 0xFFFFFFFF) throw new RangeError('IEnum::Next count must be an integer from 1 through 4294967295');\n");
     out.push_str(&format!(
         "        const _values = DynCom.enumeratorOutputArray({}, BigInt(count));\n",
         abi_type_js(&plan.element)
     ));
     let mut args = vec!["_values".to_string()];
+    if *timed {
+        args.insert(0, "DynCom.i32(timeout)".into());
+    }
     if *fetched_optional_for_single {
         assert_eq!(
             method.params[*fetched_param_index].direction,
@@ -2181,10 +2221,14 @@ fn emit_enumerator_next_method_js(
         method.vtable_index,
         args.join(", ")
     ));
-    out.push_str(&format!(
-        "        return {};\n",
-        unwrap_method_result_js(method, result, "_out[1]", self_identity)
-    ));
+    let items = unwrap_method_result_js(method, result, "_out[1]", self_identity);
+    if *timed {
+        out.push_str(&format!(
+            "        return [DynCom.toNumber(_out[0]), {items}];\n"
+        ));
+    } else {
+        out.push_str(&format!("        return {items};\n"));
+    }
     out.push_str("    }\n");
 }
 
@@ -2230,17 +2274,45 @@ fn emit_method_js_named(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!("    {js_name}({}) {{\n", params.join(", ")));
+    if let ProjectedComMethodKind::Automation {
+        reserved_zero: Some(index),
+        ..
+    } = method.kind
+    {
+        let flags = &params[index];
+        out.push_str(&format!(
+            "        if ({flags} !== 0) throw new RangeError('{flags} must be zero');\n"
+        ));
+    }
+    if let ProjectedComMethodKind::FlagRequiredPointers { checks, mask } = method.kind {
+        for (pointer, flags, expected) in checks {
+            let (value, flags) = (&params[pointer], &params[flags]);
+            let test = expected.map_or_else(|| "!== 0".into(), |bits| format!("=== {bits}"));
+            out.push_str(&format!(
+                "        if ({value} == null && ({flags} & {mask}) {test}) throw new TypeError('{flags} requires {value}');\n"
+            ));
+        }
+    }
+    if let Some(last) = inputs
+        .iter()
+        .rposition(|(_, param)| param.nullable && param.is_plain_in_out())
+    {
+        out.push_str(&format!(
+            "        if (arguments.length < {}) throw new TypeError('Missing nullable in/out argument');\n",
+            last + 1
+        ));
+    }
     if let Some(plan) = &method.string_buffer {
         emit_string_buffer_method_body(out, method, plan, &inputs, iface_var, self_identity);
         out.push_str("    }\n");
         return;
     }
-    if let ProjectedComMethodKind::OwningCallerOutput {
+    if let ProjectedComMethodKind::CallerOutputArray {
         buffer_param_index,
         capacity_param_index,
     } = method.kind
     {
-        emit_owning_caller_output_method_body(
+        emit_caller_output_array_method_body(
             out,
             method,
             buffer_param_index,
@@ -2459,7 +2531,7 @@ fn emit_method_js_named(
     out.push_str("    }\n");
 }
 
-fn emit_owning_caller_output_method_body(
+fn emit_caller_output_array_method_body(
     out: &mut String,
     method: &ProjectedComMethod,
     buffer_param_index: usize,
@@ -2472,20 +2544,20 @@ fn emit_owning_caller_output_method_body(
         .typed_buffers
         .iter()
         .find(|plan| plan.buffer_param_index == buffer_param_index)
-        .expect("owning caller-output buffer plan");
+        .expect("caller-output buffer plan");
     let capacity_surface = inputs
         .iter()
         .position(|(index, _)| *index == capacity_param_index)
-        .expect("owning caller-output capacity is visible");
+        .expect("caller-output capacity is visible");
     let capacity_name = js_param_name(&method.params[capacity_param_index].name, capacity_surface);
     let capacity_expression = if count_type_uses_bigint(&method.params[capacity_param_index].typ) {
         out.push_str(&format!(
-            "        if (typeof {capacity_name} !== 'bigint' || {capacity_name} < 0n) throw new RangeError('Owning COM array capacity must be a non-negative bigint');\n"
+            "        if (typeof {capacity_name} !== 'bigint' || {capacity_name} < 0n) throw new RangeError('COM array capacity must be a non-negative bigint');\n"
         ));
         capacity_name.clone()
     } else {
         out.push_str(&format!(
-            "        if (!Number.isSafeInteger({capacity_name}) || {capacity_name} < 0) throw new RangeError('Owning COM array capacity must be a non-negative safe integer');\n"
+            "        if (!Number.isSafeInteger({capacity_name}) || {capacity_name} < 0) throw new RangeError('COM array capacity must be a non-negative safe integer');\n"
         ));
         format!("BigInt({capacity_name})")
     };
@@ -2900,6 +2972,16 @@ fn emit_invocation_and_results(
                     unwrap_method_result_js(method, result, &format!("_r[{index}]"), self_identity)
                 })
                 .collect::<Vec<_>>();
+            if let ProjectedComMethodKind::Automation {
+                empty_status: Some(status),
+                ..
+            } = method.kind
+            {
+                out.push_str(&format!(
+                    "        if ({} === {status}) return [{status}];\n",
+                    values[0]
+                ));
+            }
             out.push_str(&format!("        return [{}];\n", values.join(", ")));
         }
     }
@@ -3826,8 +3908,10 @@ fn render_dts(
         let (params, ret) = match method.kind {
             ProjectedComMethodKind::RestrictedActivation { .. } => unreachable!("emitted above"),
             ProjectedComMethodKind::Normal
+            | ProjectedComMethodKind::Automation { .. }
+            | ProjectedComMethodKind::FlagRequiredPointers { .. }
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
-            | ProjectedComMethodKind::OwningCallerOutput { .. }
+            | ProjectedComMethodKind::CallerOutputArray { .. }
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
@@ -3853,8 +3937,12 @@ fn render_dts(
                 );
                 (params, "{ result?: DynComVariant }".into())
             }
-            ProjectedComMethodKind::EnumeratorNext { .. } => {
-                (vec!["count: number".into()], dts_return_type(method))
+            ProjectedComMethodKind::EnumeratorNext { timed, .. } => {
+                let mut params = vec!["count: number".into()];
+                if timed {
+                    params.insert(0, "timeout: number".into());
+                }
+                (params, dts_return_type(method))
             }
             ProjectedComMethodKind::FlagSelectedString { .. } => {
                 unreachable!("flag-selected string declarations are emitted above")
@@ -3962,6 +4050,18 @@ fn dts_params(method: &ProjectedComMethod) -> Vec<String> {
 }
 
 fn dts_return_type(method: &ProjectedComMethod) -> String {
+    if let ProjectedComMethodKind::Automation {
+        empty_status: Some(status),
+        ..
+    } = method.kind
+    {
+        let outputs = method.results[1..]
+            .iter()
+            .map(|result| method_result_type_dts(method, result))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("[0, {outputs}] | [{status}]");
+    }
     if method.string_buffer.is_some() {
         return if method.results.is_empty() {
             "string".into()
@@ -4010,6 +4110,20 @@ fn unwrap_method_result_js(
     expression: &str,
     self_identity: (&str, &str),
 ) -> String {
+    if let ResultSource::Param(index) = result.source
+        && method.params[index].is_plain_in_out()
+    {
+        let converted = if result.typ == ComType::Guid {
+            format!("{expression}.toGuid()")
+        } else {
+            unwrap_result_js(result, expression, self_identity)
+        };
+        return if method.params[index].nullable {
+            format!("({expression}.isNull() ? null : {converted})")
+        } else {
+            converted
+        };
+    }
     match nullable_result_param(method, result).map(|param| &param.typ) {
         Some(ComType::NativePodPointer { .. }) => {
             let converted = unwrap_result_js(result, "value", self_identity);
@@ -4026,7 +4140,13 @@ fn unwrap_method_result_js(
 }
 
 fn method_result_type_dts(method: &ProjectedComMethod, result: &ProjectedComResult) -> String {
-    let typ = result_type_dts(result);
+    let typ = if matches!(result.source, ResultSource::Param(index) if method.params[index].direction == ComParamDirection::InOut)
+        && result.typ == ComType::Guid
+    {
+        "WinGuid".into()
+    } else {
+        result_type_dts(result)
+    };
     if nullable_result_param(method, result).is_some() {
         format!("{typ} | null")
     } else {

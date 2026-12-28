@@ -2762,7 +2762,8 @@ def test_memory_buffer_and_reference_zero_copy_memoryview_and_close_guard():
     # Leasing ONLY a child IMemoryBufferReference created via create_reference()
     # (with NO parent memoryview held) must guard BOTH ref.close() AND parent.close().
     parent_mem, parent_create_ref, parent_close, _, _, _ = _create_memory_buffer_handles(24)
-    child_ref = parent_create_ref.invoke(parent_mem.cast(iid_mem_buf), [])
+    child_ref = parent_create_ref.get_obj_or_none(parent_mem.cast(iid_mem_buf))
+    assert child_ref is not None
     child_wrap = MemoryBufferRefWrapper(child_ref)
     child_closable = child_ref.cast(iid_closable)
     parent_closable = parent_mem.cast(iid_closable)

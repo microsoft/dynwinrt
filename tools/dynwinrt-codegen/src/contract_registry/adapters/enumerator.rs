@@ -25,6 +25,7 @@ pub(crate) struct EnumeratorContract {
     pub interface_name: &'static str,
     pub interface_iid: &'static str,
     pub next_vtable_index: usize,
+    pub capacity_index: usize,
     pub element_namespace: &'static str,
     pub element_name: &'static str,
     pub element_kind: EnumeratorElementKind,
@@ -107,6 +108,7 @@ pub(crate) fn contracts() -> &'static [EnumeratorContract] {
                     interface_name: &selector.interface.name,
                     interface_iid: &selector.declaring_iid,
                     next_vtable_index: selector.absolute_slot,
+                    capacity_index: semantics.capacity_parameter_index,
                     element_namespace: &semantics.element.namespace,
                     element_name: &semantics.element.name,
                     element_kind: match semantics.element.kind {

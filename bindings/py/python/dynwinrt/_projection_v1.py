@@ -64,6 +64,8 @@ _property = property
 _weakref_ref = ref
 
 if TYPE_CHECKING:
+    from dynwinrt import DynWinRTFactoryMethodHandle
+
     if sys.version_info >= (3, 13):
         from warnings import deprecated
     else:
@@ -219,6 +221,7 @@ class _Exact(Protocol):
         *,
         closable: bool = False,
         full_name: str | None = None,
+        collection_iid: WinGUID | None = None,
     ) -> _T: ...
 
 
@@ -520,6 +523,22 @@ def _dynwinrt_bind_method(method: DynWinRTMethodHandle) -> _Handle:
         _FULL_METHOD_HANDLE_TYPE = mt
         return method
     return _DynWinRTMethodHandleFallback(method)
+
+
+def _dynwinrt_make_factory_slot_getter(
+    slots: list[DynWinRTFactoryMethodHandle | None] | dict[int, DynWinRTFactoryMethodHandle],
+    getter: Callable[[], DynWinRTType],
+    class_name: str,
+    iid: WinGUID,
+) -> Callable[[int], DynWinRTFactoryMethodHandle]:
+    def get_slot(slot: int) -> DynWinRTFactoryMethodHandle:
+        handle = slots[slot] if isinstance(slots, list) else slots.get(slot)
+        if handle is None:
+            handle = getter().method(slot).bind_factory(class_name, iid)
+            slots[slot] = handle
+        return handle
+
+    return get_slot
 
 
 def _dynwinrt_make_slot_getter(
@@ -1459,9 +1478,14 @@ class _Package:
             def _from_native_exact(cls, obj: DynWinRTValue) -> Self:
                 if (
                     _dynwinrt_projected_from_native_exact is not None
-                    and cls._dynwinrt_collection_iid is None
                     and cls._set_native is _ProjectedBase._set_native
                 ):
+                    if cls._dynwinrt_collection_iid is not None:
+                        return _dynwinrt_projected_from_native_exact(
+                            cls, obj, closable=cls._dynwinrt_closable,
+                            full_name=cls._dynwinrt_full_name,
+                            collection_iid=cls._dynwinrt_collection_iid,
+                        )
                     return _dynwinrt_projected_from_native_exact(
                         cls,
                         obj,

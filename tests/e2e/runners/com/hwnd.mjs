@@ -13,9 +13,6 @@
 // and destroys it cleanly on process exit.
 
 import { DynWin32, DynWin32Function } from '../../../../bindings/js/dist/win32-unsafe.js';
-import { roInitialize } from '../../../../bindings/js/dist/winrt.js';
-
-roInitialize(1);
 
 const WS_POPUP = 0x80000000;
 let cachedHwnd = 0n;

@@ -35,9 +35,9 @@ of **each applicable row**, not every document associated with a directory.
 | Flat Win32, `dynwinrt-win32-contracts`, `contracts/win32`, IOCP | [Flat Win32](../../../docs/architecture/flat-win32-contracts.md) |
 | WinRT collections | [Collection producers](../../../docs/architecture/winrt-collections.md) |
 | WinRT reverse calls | [Implementations and delegates](../../../docs/architecture/winrt-interface-implementations.md) |
-| Host conversions, callbacks, lifetimes or public APIs | [Host bindings](references/host-bindings.md) plus the relevant [JS](../../../docs/architecture/javascript-binding-internals.md) or [Python](../../../bindings/py/README.md) contract |
+| Host conversions, callbacks, lifetimes or public APIs | [Host bindings](references/host-bindings.md) plus the relevant [JS](../../../docs/architecture/javascript-binding-internals.md) or [Python](../../../docs/guides/python/runtime-reference.md) contract |
 | Codegen, declarations or existing consumers | [Projection and compatibility](references/codegen-and-compat.md) |
-| Tests, CI, packaging or releases | [Test and artifact evidence](references/ci-packaging-tests.md) |
+| Tests, CI, packaging, published READMEs or releases | [Test and artifact evidence](references/ci-packaging-tests.md), including [package README scope and links](references/ci-packaging-tests.md#will-the-package-readme-work-on-npm-or-pypi) |
 | System DLL resolution or import policy | [Lazy helpers](../../../docs/architecture/lazy-system-helpers.md) |
 
 Keep WinRT, Classic COM and flat Win32 contracts separate. The JS and Python

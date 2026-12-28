@@ -43,7 +43,7 @@ fn property_value_guid(value: GUID) -> String {
   crate::winrt_types::format_guid(&value)
 }
 
-fn to_unknown<'env, T: ToNapiValue>(env: Env, value: T) -> napi::Result<Unknown<'env>> {
+pub(crate) fn to_unknown<'env, T: ToNapiValue>(env: Env, value: T) -> napi::Result<Unknown<'env>> {
   let value = unsafe { T::to_napi_value(env.raw(), value) }?;
   unsafe { Unknown::from_napi_value(env.raw(), value) }
 }

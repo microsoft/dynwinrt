@@ -214,10 +214,13 @@ fn snapshot_uri_class() {
     assert!(uri_js.contains("_mIUriRuntimeClass(19).getI32(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClass(11).getString(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)"));
-    assert!(uri_js.contains("Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(6).invokeHstring(__factory, uri)))"));
-    assert!(uri_js.contains(
-        "Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(7).invokeHstringToString(__factory, toEscape))"
-    ));
+    assert!(
+        uri_js.contains(
+            "Uri._fromNativeExact(_fb$Uri$f_IUriRuntimeClassFactory(6).invokeHstring(uri))"
+        )
+    );
+    assert!(!uri_js.contains("__factory =>"));
+    assert!(uri_js.contains("_fb$Uri$s_IUriEscapeStatics(7).invokeHstringToString(toEscape)"));
     assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj :"));
     assert!(uri_js.contains("(__get_WwwFormUrlDecoder())._fromNativeExact(v)"));
 
@@ -440,12 +443,13 @@ fn snapshot_uri_py_class() {
         .map(|i| i.name.clone())
         .collect();
     let shared_iids: HashSet<String> = HashSet::new();
-    let context = common::projection_context(
+    let mut context = common::projection_context(
         &all_classes,
         &all_interfaces,
         &known_types,
         &delegate_type_names,
     );
+    context.register_unsealed_classes(&all_classes);
 
     let mut generated: HashMap<String, String> = HashMap::new();
     for iface in &all_interfaces {

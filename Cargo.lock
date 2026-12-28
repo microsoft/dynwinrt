@@ -392,6 +392,7 @@ dependencies = [
  "pyo3",
  "pyo3-build-config",
  "serde_json",
+ "sha2",
  "tokio",
  "windows",
 ]

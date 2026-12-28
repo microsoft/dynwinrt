@@ -229,16 +229,16 @@ JavaScript / TypeScript v2 examples:
 
 ```ts
 import { DynComRawMemory, WinGuid } from "@microsoft/dynwinrt/com/unsafe";
+import { projectAs } from "@microsoft/dynwinrt/com";
 import {
   IWinMLEvaluationContextUnsafe,
-  IShellItem2Unsafe,
   IDXGIObjectUnsafe,
   ID3DX11FFTUnsafe,
   IExtractImageUnsafe,
   IExtractIconWUnsafe,
   IStillImageWUnsafe,
 } from "./generated/com/unsafe/index.mjs";
-import { IPropertyStore } from "./generated/com/index.mjs";
+import { IShellItem2 } from "./generated/com/index.mjs";
 
 const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
 
@@ -253,21 +253,10 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
   void bindingDesc;
 }
 
-// 2. Documented CoTaskMem output (`IShellItem2::GetString`) + COM output (`GetPropertyStore` / `IDXGIObject::GetParent`)
+// 2. Use the safe Shell projection for a PROPERTYKEY and an owned PWSTR.
 {
-  using shellItem2 = IShellItem2Unsafe.from(existingShellItem2);
-
-  // CoTaskMem-allocated NUL-terminated PWSTR -> UnsafeOwnedPointer with anchored, lease-checked .view()
-  using ownedStr = shellItem2.getString(pkeyMemory, { ownership: "coTaskMem" });
-  // Only the first UTF-16 code unit (2 bytes, e.g. "" -> 0x0000) is guaranteed without measuring length first.
-  using view = ownedStr.view(2, 2); // Invalidated automatically when `ownedStr` is released!
-  const firstCodeUnit = view.readU16(0);
-
-  // COM-owned output projected directly to a registered safe interface wrapper via `as:`
-  using propStore = shellItem2.getPropertyStore(0, iidPropertyStoreMemory, {
-    ownership: "com",
-    as: IPropertyStore,
-  });
+  using shellItem2 = projectAs(existingShellItem2, IShellItem2);
+  const name = shellItem2.getString(fileNameKey); // decoded and freed with CoTaskMemFree
 
   // COM-owned output validated by explicit IID (`IDXGIObject::GetParent` -> managed DynWinRtValue)
   using dxgiObj = IDXGIObjectUnsafe.from(existingDxgiObject);
@@ -276,7 +265,7 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
     iid: IID_IDXGIFactory,
   });
   try {
-    void [firstCodeUnit, propStore, parentFactory];
+    void [name, parentFactory];
   } finally {
     parentFactory.release();
   }
@@ -313,16 +302,15 @@ Python v2 examples:
 ```python
 from contextlib import ExitStack
 from dynwinrt import WinGUID
-from dynwinrt.com import DynComOwnedHandle
+from dynwinrt.com import DynComOwnedHandle, project_as
 from dynwinrt.com.unsafe import DynComRawMemory
-from generated_py.com import IPropertyStore
+from generated_py.com import IShellItem2
 from generated_py.com.unsafe import (
     HandleOutput,
     ID3DX11FFTUnsafe,
     IDXGIObjectUnsafe,
     IExtractIconWUnsafe,
     IExtractImageUnsafe,
-    IShellItem2Unsafe,
     IWinMLEvaluationContextUnsafe,
 )
 
@@ -337,22 +325,9 @@ with (
     binding_desc = ctx.get_value_by_name(name_storage, ownership="borrowed")
     _ = binding_desc
 
-# 2. Documented CoTaskMem output (`IShellItem2::GetString`) + COM output (`GetPropertyStore` / `IDXGIObject::GetParent`)
-with IShellItem2Unsafe.from_value(existing_shell_item2) as shell_item2:
-    # CoTaskMem-allocated NUL-terminated PWSTR -> UnsafeOwnedPointer with anchored UnsafeOwnedMemoryView
-    with shell_item2.get_string(pkey_memory, ownership="co_task_mem") as owned_str:
-        # Only the first UTF-16 code unit (2 bytes) is guaranteed without measuring string length first.
-        with owned_str.view(2, 2) as view:
-            first_code_unit = view.read_u16(0)
-
-    # COM-owned output projected to a registered safe wrapper via as_type=
-    with shell_item2.get_property_store(
-        0,
-        iid_property_store_memory,
-        ownership="com",
-        as_type=IPropertyStore,
-    ) as prop_store:
-        _ = (first_code_unit, prop_store)
+# 2. Use the safe Shell projection for a PROPERTYKEY and an owned PWSTR.
+with project_as(existing_shell_item2, IShellItem2) as shell_item_2:
+    name = shell_item_2.get_string(file_name_key)  # decoded and freed with CoTaskMemFree
 
 with IDXGIObjectUnsafe.from_value(existing_dxgi_object) as dxgi_obj:
     # COM-owned output validated by explicit IID -> managed DynComValue
@@ -976,6 +951,29 @@ clean-regeneration version gates in [section 4.2](#42-generate-files) (JS
 manifest **8**, Python manifest **2**, support schema **14**) apply when
 upgrading older output.
 
+### 5.9 Mutable scalar and GUID pointers
+
+Pass the initial value of an `[in, out]` scalar or GUID, not a pointer. The
+generated method returns the updated value in output order. For example,
+`frame.setPixelFormat(format)` returns a `WinGuid` and
+`frame.set_pixel_format(format)` returns a `WinGUID`. Both accept a GUID
+string or the corresponding GUID object. Use the returned format because
+the encoder may negotiate a different one.
+
+Nullable slots still take an argument. For `IMediaSeeking::SetPositions`,
+`seeking.setPositions(null, 0, 42n, 1)` in JS or
+`seeking.set_positions(None, 0, 42, 1)` in Python passes a native `NULL` for
+the current position. The result is `[status, null, stop]` in JS or
+`(status, None, stop)` in Python. The first value preserves the success
+HRESULT, including `S_FALSE` (1) for no position change. The time slots
+contain their input values unless the callee updates them. JS also accepts
+explicit `undefined`. Zero is a real value with writable storage. Positioning
+or requesting `AM_SEEKING_ReturnTime` requires a non-null slot for that time.
+
+`isUsingTimeFormat` and `isFormatSupported` return `S_OK` (0) for yes and
+`S_FALSE` (1) for no; compare explicitly rather than testing truthiness.
+`checkCapabilities` returns the status followed by the updated capability mask.
+
 ## 6. JavaScript projections of common native types
 
 | Native semantics                  | JavaScript/TypeScript                                                 |
@@ -1483,7 +1481,8 @@ Available builders:
 | `addIn(type)`                           | `[in]`                                                          |
 | `addOut(type)`                          | Required `[out]`                                                |
 | `addOptionalOut(type)`                  | Nullable `[out]`                                                |
-| `addInOut(type)`                        | `[in, out]` replacement                                         |
+| `addInOut(type)`                        | Required `[in, out]` storage                                    |
+| `addNullableInOut(type)`                | Nullable scalar, GUID, or validated native POD pointer storage   |
 | `returns(type)`                         | Direct native return value                                      |
 | `returnsVoid()`                         | Native `void` return                                            |
 | `preserveHresult()`                     | Preserves a successful HRESULT as a semantic result             |

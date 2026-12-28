@@ -41,10 +41,10 @@ assume all UIA clients require STA: the repository's console UIA clients
 explicitly use **MTA** (`enterComApartment(1)` / `ComApartment(COINIT_MULTITHREADED)`).
 An apartment lease alone does not marshal objects or pump messages.
 
-For safe-only UIA, require a host-provided `IUIAutomationElement`, condition
-and `IUIAutomationCacheRequest` usable on the calling thread. Generate the
-safe interfaces under `Windows.Win32.UI.Accessibility`. The pinned metadata
-does not give a complete safe `IUIAutomation` factory. Without these inputs,
+Generate `IUIAutomation`, `IUIAutomationElement`, `IUIAutomationCondition`
+and `IUIAutomationCacheRequest` under `Windows.Win32.UI.Accessibility`.
+On the worker, activate CUIAutomation and project to `IUIAutomation`.
+Create the condition and cache request there. If the provider is unavailable,
 stop at window metadata or request permission for a cropped capture.
 
 1. Set budgets **before** calling the provider, for example depth 2, 50
@@ -63,14 +63,15 @@ stop at window metadata or request permission for a cropped capture.
    and accept an incomplete result. Never tear down an apartment from a
    different thread.
 
-**WMI:** When the host supplies a safe `IWbemServices` and `WbemContext`,
-use `execQuery` / `exec_query` with `"WQL"`, a fixed local query such as
+**WMI:** Connect to local `ROOT\CIMV2` with `WbemLocator` and default
+credentials. Set [proxy impersonation](com.md) on that trusted connection.
+Use `IWbemServices` and `WbemContext` with `execQuery` / `exec_query`,
+`"WQL"`, a fixed local query such as
 `SELECT Caption, BuildNumber FROM Win32_OperatingSystem`, and the
 `WBEM_FLAG_FORWARD_ONLY` and `WBEM_FLAG_RETURN_IMMEDIATELY` flags from
 `WBEM_GENERIC_FLAG_TYPE`. The result is an enumeration, not a list.
-Require a safe host adapter for connection and bounded row retrieval;
-the native WMI samples do not provide an end-to-end safe path. Otherwise
-skip WMI and use ToolHelp for process IDs. Do not invent credentials or
+Project it to `IEnumWbemClassObject`, call `next(5000, 1)` and check
+the returned batch before accessing a row. Do not invent credentials or
 enable remote access.
 
 ## 3. Capture only the approved rectangle

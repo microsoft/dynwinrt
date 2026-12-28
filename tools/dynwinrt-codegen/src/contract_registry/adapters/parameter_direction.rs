@@ -4,7 +4,8 @@
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExactOutParameterEvidence {
+pub(crate) struct ExactParameterDirectionEvidence {
+    pub direction: crate::contract_registry::OutputDirection,
     pub selector: &'static crate::contract_registry::ContractSelector,
     pub declaring_namespace: &'static str,
     pub declaring_interface: &'static str,
@@ -19,7 +20,7 @@ pub(crate) struct ExactOutParameterEvidence {
     pub citation: &'static str,
 }
 
-impl ExactOutParameterEvidence {
+impl ExactParameterDirectionEvidence {
     pub(crate) fn entry_id(&self) -> String {
         crate::contract_registry::exact_parameter_entry_id(
             self.family_id(),
@@ -42,15 +43,16 @@ impl ExactOutParameterEvidence {
     }
 }
 
-pub(crate) fn entries() -> &'static [ExactOutParameterEvidence] {
-    static EVIDENCE: OnceLock<Vec<ExactOutParameterEvidence>> = OnceLock::new();
+pub(crate) fn entries() -> &'static [ExactParameterDirectionEvidence] {
+    static EVIDENCE: OnceLock<Vec<ExactParameterDirectionEvidence>> = OnceLock::new();
     EVIDENCE.get_or_init(|| {
         crate::contract_registry::parameter_direction_contracts()
             .expect("embedded parameter-direction contract registry must validate")
             .iter()
             .map(|entry| {
                 let selector = &entry.selector;
-                ExactOutParameterEvidence {
+                ExactParameterDirectionEvidence {
+                    direction: entry.contract.direction,
                     selector,
                     declaring_namespace: &selector.interface.namespace,
                     declaring_interface: &selector.interface.name,
@@ -78,7 +80,7 @@ mod tests {
     #[test]
     fn entries_are_unique_selector_specific_and_cited() {
         let mut selectors = BTreeSet::new();
-        assert_eq!(entries().len(), 3);
+        assert_eq!(entries().len(), 5);
         for entry in entries() {
             assert!(selectors.insert((
                 entry.declaring_namespace,

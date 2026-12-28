@@ -751,10 +751,67 @@ impl LoweredFunction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// First failed check, independent of the diagnostic text and host language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionCode {
+    AggregateField,
+    AggregateOutput,
+    AggregatePointerDepth,
+    ArchitecturePolicy,
+    Bitfield,
+    BufferContract,
+    ByValueAggregate,
+    Callback,
+    CallingConvention,
+    Cleanup,
+    ComInterfaceParam,
+    ContractValidation,
+    DataPointerDepth,
+    DoubleNulString,
+    EnumAbi,
+    EnumCollision,
+    EnumPointerDepth,
+    ExplicitFunctionContract,
+    FlexibleArray,
+    FunctionPointerDepth,
+    FunctionPolicy,
+    GuidShape,
+    HandlePointerDepth,
+    LayoutCollision,
+    MetadataCollision,
+    MissingHandleOutOwnership,
+    MissingHandleReturnOwnership,
+    MissingStringOutOwnership,
+    ModulePolicy,
+    PointerAggregate,
+    PointerReturn,
+    ReservedParameter,
+    ScalarPointerDepth,
+    StringPointerDepth,
+    UnboundedWritablePointer,
+    UnknownNativeType,
+    Variadic,
+    VoidPointer,
+    WritableHandleArray,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OmittedFunction {
     pub identity: String,
+    pub code: OmissionCode,
     pub reason: String,
+}
+
+impl OmittedFunction {
+    pub(crate) fn layout_collision(identity: String) -> Self {
+        Self {
+            identity,
+            code: OmissionCode::LayoutCollision,
+            reason: "referenced native aggregate layout identifier is ambiguous across namespaces"
+                .into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,5 +821,5 @@ pub struct LoweredApis {
     pub functions: Vec<LoweredFunction>,
     pub enumerations: Vec<Enumeration>,
     pub async_functions: Vec<LoweredAsyncFunction>,
-    pub omitted: Vec<(String, String)>,
+    pub omitted: Vec<OmittedFunction>,
 }

@@ -143,7 +143,7 @@ exit $LASTEXITCODE
     } $namespaces.Count
     $native = Invoke-GenerationCase "e2e_test.ps1" @{
         SkipBuild = $true; Suite = "standard"; Lang = @("com", "win32"); Python = $shell
-    } 12 $prebuilt
+    } 13 $prebuilt
     foreach ($record in @($winrt) + @($native)) {
         if ($record.kind -ne "prebuilt" -or $record.arguments[0] -ne "generate") {
             throw "Artifact mode invoked Cargo or lost generation arguments"
@@ -153,6 +153,9 @@ exit $LASTEXITCODE
         $index = [Array]::IndexOf($_.arguments, "--namespace")
         if ($index -ge 0) { $_.arguments[$index + 1] }
     })) { throw "COM interop lost WinRT generation" }
+    if (-not ($native | Where-Object { ($_.arguments -join " ") -match '\bIWICPalette\b' })) {
+        throw "Classic COM WIC generation lost the caller-sized palette output"
+    }
     if (($native[-1].arguments -join " ") -notlike "*Windows.Win32.System.Registry.Apis*") {
         throw "Flat Win32 generation did not use the prebuilt path"
     }

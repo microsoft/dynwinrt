@@ -30,9 +30,13 @@ On Windows, install the runtime and generator in the consuming project:
   `npm install -D @microsoft/dynwinrt-codegen`. Prefix the CLI below with `npx`.
 - Python: `python -m pip install --pre dynwinrt dynwinrt-codegen` in the active environment.
 
-The example uses auto-detected Windows SDK metadata. For other metadata, pass
-the same `--winmd` path to all three commands. Check `dynwinrt-codegen capabilities --json`
-when working with an unfamiliar generator version.
+Check `dynwinrt-codegen --version` (`-V`) and `dynwinrt-codegen capabilities --json`.
+npm supports only `js`, PyPI only `py`; Cargo source supports both (default `js`).
+Use the same `--lang` for search, inspection and generation, or keep the package default.
+The example uses the installed Windows SDK. For other inputs repeat `--winmd`
+or use `--folder` for a directory of metadata. With no explicit inputs, search
+and inspection can use `DYNWINRT_WIN32_WINMD` for COM and Win32; generation
+requires explicit native metadata. Repeat `--ref` for resolution-only files.
 
 1. **Search** by substring. Use the fully qualified result, not a guessed class name.
 
@@ -43,18 +47,22 @@ when working with an unfamiliar generator version.
 2. **Inspect** signatures and support for the intended language (`js` or `py`).
 
    ```powershell
-   dynwinrt-codegen inspect --json Windows.Foundation.Uri --lang js
+   dynwinrt-codegen inspect --json Windows.Foundation.Uri
    ```
 
 3. **Generate** into a dedicated directory. Choose one command for your language.
 
    ```powershell
-   dynwinrt-codegen generate --target Windows.Foundation:Uri --output .\generated --json
-   dynwinrt-codegen generate --target Windows.Foundation:Uri --lang py --output .\generated_uri --json
+   dynwinrt-codegen generate --target Windows.Foundation:Uri --lang js -o .\generated --json
+   dynwinrt-codegen generate --target Windows.Foundation:Uri --lang py -o .\generated_uri --json
    ```
 
    Repeat `--target` for additional selections or use `--spec` instead for a
-   batch manifest. Codegen owns the output and may remove files. Check exit
+   batch manifest. Version 1 accepts `classes` or `namespaces`, `winmds`, `refs`,
+   `lang`, `output`, Python `no_pyi` and `emit_wheel`, `native_dll_paths`, and
+   paired `winappsdk_version` / `winappsdk_bootstrap_paths`. Input paths are
+   spec-relative; `-o` (`--output`) is working-directory relative.
+   Codegen owns the output and may remove files. Check exit
    status before reading stdout as JSON. Review `warnings`, `exports` and
    `entrypoints`; `unsafe_companion_only` is not a safe export. JS receipt
    examples are relative to the output directory. For Python, run
@@ -63,6 +71,8 @@ when working with an unfamiliar generator version.
 4. **Call** the generated binding, checking `.d.ts` or `.pyi` for exact names
    and overloads. Test on the target Windows version. Return plain data from
    scopes; don't return wrappers that will be released at scope exit.
+   Compare root `getRuntimeDiagnostics()` / `get_runtime_diagnostics()` snapshots
+   before and after teardown. They neither collect garbage nor drain pending work.
 
 ## Working templates
 

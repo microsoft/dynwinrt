@@ -1,146 +1,119 @@
-# Native Layer Performance Analysis
+# Runtime performance
 
-> **Recorded benchmark snapshot (December 2026 — Perf Wave P0–P8).** These
-> measurements document specific revisions and hardware, not permanent
-> performance guarantees. Re-run the commands below before making current
-> performance decisions.
+For CLI time, generated files and package sizes, see [Codegen benchmarks](CODEGEN_BENCHMARKS.md).
 
-## Perf Wave Recorded Benchmark Snapshot (December 2026)
+## Perf Wave (December 2026)
 
-End-to-end `--release` (`opt-level = 3`, `lto = true`, `codegen-units = 1`) comparison of **`origin/main` (`38885356`, including Wave 7 Python Classic COM)** against **Perf Wave P0–P8 (`origin/dev/perf` `7064a869`, PRs `#307`–`#311` and `#316`–`#321`)**, measured sequentially on the same host with live Windows API assertions before every timing loop.
+**Before** is pre-Perf `main` (`38885356`); **Perf Wave** is P0–P8 (`7064a869`).
+These are recorded snapshots, not predictions for current builds.
 
-### Host & Toolchain
+| Environment | Details |
+|---|---|
+| Host | Xeon Platinum 8370C, Windows 11 x64 build 26300 |
+| Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit |
+| Perf Wave | Node.js 26.13.0, CPython 3.13.17, Windows SDK 10.0.26100.0, Win32Metadata 71.0.14-preview |
 
-| Component | Version / Details |
-|-----------|-------------------|
-| CPU | Intel(R) Xeon(R) Platinum 8370C @ 2.80 GHz (8 cores / 16 logical processors) |
-| OS | Microsoft Windows 11 Enterprise 10.0.26300 (Build 26300) |
-| Rust | `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1` (`--release`, LTO, `codegen-units = 1`) |
-| Node.js | `v26.13.0` (`npm 11.20.0`) |
-| Python | `CPython 3.13.17`, `maturin 1.16.0` |
-| Windows SDK WinRT metadata | `Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd` |
-| Win32 metadata | `Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview` (`Windows.Win32.winmd`, 24,355,840 B) |
+The recorded Node.js and Python loops checked live results, warmed up 500 times and timed 10,000 calls. Startup is the median of five fresh processes.
 
----
+### Node.js · WinRT
 
-### 1. Core Rust (`crates/dynwinrt` — `core_micro`)
+CommonJS getters sped up **3.24x–6.62x**. ESM showed the same trend (3.26x–7.54x); loading `Uri` barely changed in either format.
 
-`crates/dynwinrt/benches/core_micro.rs` was introduced in P0 (`#307`). Because `origin/main` (`38885356`) predates P0, the `38885356` column was measured by overlaying P0's initial `core_micro.rs` (`10b79277`) and its `[[bench]]` entry onto a temporary detached `38885356` worktree under the identical `--release` LTO profile. By contrast, `7064a869` runs the current `core_micro.rs`, which includes P4b's (`#320`) updates to use typed `IUriRuntimeClass` interface signatures (`table.interface(uri_iid)` at lines 56, 63, 97, and 104) and a QI-verified `IInspectable` argument (`WinRTValue::query_interface` at line 398) for `property_value/create_inspectable`. Consequently, rows marked `¹` compare the pre-P4b unverified path against the P4b QI-verified end-to-end path rather than identical harness inputs. All values are Criterion point estimates.
+| Getter | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| `uri.port` | 3,311.5 ns | 762.4 ns | **4.34x** |
+| `uri.host` | 3,923.8 ns | 823.7 ns | **4.76x** |
+| `uri.suspicious` | 3,614.9 ns | 662.6 ns | **5.46x** |
+| `uri.queryParsed (no scope)` | 9,759.3 ns | 3,010.2 ns | **3.24x** |
+| `uri.absoluteCanonicalUri` | 7,801.5 ns | 1,179.1 ns | **6.62x** |
 
-| Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|-----------|--------------------:|-----------------------:|--------:|
-| `handle_bind/i_uri_method_slot_19_get_port` | 183.63 ns | 48.52 ns | **3.78x** |
-| `handle_bind/i_uri_method_slot_22_combine_uri` | 207.76 ns | 48.35 ns | **4.30x** |
-| `fast_getters/call_getter_i32/get_Port` | 7.55 ns | 5.03 ns | **1.50x** |
-| `fast_getters/call_getter_bool/get_Suspicious` | 7.88 ns | 6.55 ns | **1.20x** |
-| `fast_getters/call_getter_hstring/get_Host` | 22.22 ns | 20.50 ns | **1.08x** |
-| `fast_getters/call_getter_object/get_QueryParsed` | 33.66 ns | 33.80 ns | 1.00x |
-| `metadata_iid/ivector_hstring_iid` | 1,907.20 ns | 19.27 ns | **98.98x** |
-| `value_type_data/basic_geoposition_24b_alloc_set3_drop` | 340.45 ns | 40.05 ns | **8.50x** |
-| `property_value/create_string` | 1,295.30 ns | 348.72 ns | **3.71x** |
-| `property_value/create_int32` | 314.38 ns | 326.83 ns | 0.96x |
-| `property_value/create_inspectable`¹ | 184.93 ns | 135.24 ns | **1.37x** |
-| `uri_methods/create_uri`¹ | 1,717.00 ns | 703.59 ns | **2.44x** |
-| `uri_methods/equals`¹ | 479.09 ns | 417.72 ns | **1.15x** |
-| `geopoint/create` | 1,658.70 ns | 600.41 ns | **2.76x** |
-| `win32_call_plan/get_current_process_id` | 197.16 ns | 27.61 ns | **7.14x** |
+| Method | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| `uri.equals(uri2)` | 15,562.1 ns | 5,106.5 ns | **3.05x** |
+| `uri.combineUri("/sub")` | 21,458.7 ns | 8,867.8 ns | **2.42x** |
 
-> ¹ Harness evolved in P4b (`#320`): `38885356` used P0 `core_micro.rs` (`10b79277`) with untyped `table.object()` URI signatures (`CreateUri`, `CreateWithRelativeUri`, `Equals`, `CombineUri`) and unverified `WinRTValue::Object` input for `property_value/create_inspectable`, whereas `7064a869` registers `table.interface(uri_iid)` and passes `WinRTValue::query_interface(..., &IInspectable::IID)`. These rows compare the end-to-end pre-P4b unverified path against the P4b QI-verified path rather than identical harness inputs.
+| Factory | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| `Uri.createUri (no scope)` | 19,895.0 ns | 7,062.5 ns | **2.82x** |
+| `PropertyValue.createInt32` | 11,129.2 ns | 4,766.0 ns | **2.34x** |
+| `PropertyValue.createDouble` | 10,882.6 ns | 6,629.2 ns | **1.64x** |
+| `PropertyValue.createString` | 13,521.6 ns | 6,810.9 ns | **1.99x** |
+| `Geopoint.create` | 20,738.7 ns | 12,038.6 ns | **1.72x** |
+| `Buffer.create(64) + length` | 17,488.7 ns | 3,997.1 ns | **4.38x** |
 
----
+| Lifetime scope | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| `uri.port (active scope)` | 3,676.0 ns | 709.1 ns | **5.18x** |
+| `uri.queryParsed (active scope)` | 10,394.2 ns | 4,650.4 ns | **2.24x** |
+| `Uri.createUri (active scope)` | 22,474.5 ns | 8,512.4 ns | **2.64x** |
+| `withProjectedLifetimeScope(Uri.createUri)` | 29,706.8 ns | 16,929.8 ns | **1.75x** |
 
-### 2. Generated JavaScript & Flat Win32 (`bindings/js`)
-
-#### Generated WinRT JS (`benchmarks/js/bench_generated.mjs`, 10,000 iters, 500 warmup, 5 cold startup runs)
-
-| Benchmark | CJS `main` | CJS Perf Wave | CJS Speedup | ESM `main` | ESM Perf Wave | ESM Speedup |
-|-----------|-----------:|--------------:|------------:|-----------:|--------------:|------------:|
-| `uri.port` | 3,311.5 ns | 762.4 ns | **4.34x** | 3,003.4 ns | 716.4 ns | **4.19x** |
-| `uri.host` | 3,923.8 ns | 823.7 ns | **4.76x** | 3,585.8 ns | 771.7 ns | **4.65x** |
-| `uri.suspicious` | 3,614.9 ns | 662.6 ns | **5.46x** | 3,332.4 ns | 652.0 ns | **5.11x** |
-| `uri.queryParsed (no scope)` | 9,759.3 ns | 3,010.2 ns | **3.24x** | 9,474.8 ns | 2,907.7 ns | **3.26x** |
-| `uri.absoluteCanonicalUri` | 7,801.5 ns | 1,179.1 ns | **6.62x** | 8,173.7 ns | 1,083.6 ns | **7.54x** |
-| `uri.equals(uri2)` | 15,562.1 ns | 5,106.5 ns | **3.05x** | 15,130.1 ns | 5,310.2 ns | **2.85x** |
-| `uri.combineUri("/sub")` | 21,458.7 ns | 8,867.8 ns | **2.42x** | 20,744.7 ns | 8,604.9 ns | **2.41x** |
-| `Uri.createUri (no scope)` | 19,895.0 ns | 7,062.5 ns | **2.82x** | 19,241.1 ns | 7,586.3 ns | **2.54x** |
-| `PropertyValue.createInt32` | 11,129.2 ns | 4,766.0 ns | **2.34x** | 11,128.6 ns | 4,672.1 ns | **2.38x** |
-| `PropertyValue.createDouble` | 10,882.6 ns | 6,629.2 ns | **1.64x** | 10,800.4 ns | 4,212.9 ns | **2.56x** |
-| `PropertyValue.createString` | 13,521.6 ns | 6,810.9 ns | **1.99x** | 13,526.2 ns | 5,214.9 ns | **2.59x** |
-| `Geopoint.create` | 20,738.7 ns | 12,038.6 ns | **1.72x** | 20,692.8 ns | 10,388.8 ns | **1.99x** |
-| `Buffer.create(64) + length` | 17,488.7 ns | 3,997.1 ns | **4.38x** | 17,265.1 ns | 3,715.2 ns | **4.65x** |
-| `uri.port (active scope)` | 3,676.0 ns | 709.1 ns | **5.18x** | 3,798.5 ns | 694.6 ns | **5.47x** |
-| `uri.queryParsed (active scope)` | 10,394.2 ns | 4,650.4 ns | **2.24x** | 10,182.5 ns | 4,158.9 ns | **2.45x** |
-| `Uri.createUri (active scope)` | 22,474.5 ns | 8,512.4 ns | **2.64x** | 21,779.5 ns | 7,591.1 ns | **2.87x** |
-| `withProjectedLifetimeScope(Uri.createUri)` | 29,706.8 ns | 16,929.8 ns | **1.75x** | 29,104.4 ns | 16,822.8 ns | **1.73x** |
-
-| Cold Startup (fresh Node subprocesses, median of 5) | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|-----------------------------------------------------|--------------------:|-----------------------:|--------:|
+| Startup | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
 | `cold_require_runtime` (CJS run) | 26.39 ms | 25.90 ms | 1.02x |
 | `cold_load_uri_cjs` | 30.82 ms | 30.72 ms | 1.00x |
 | `cold_require_runtime` (ESM run) | 25.51 ms | 29.88 ms | 0.85x |
 | `cold_load_uri_esm` | 49.48 ms | 49.60 ms | 1.00x |
 
-#### Flat Win32 JS (standalone script, 10,000 iters, 500 warmup)
+### Node.js · Flat Win32
 
-Measured with a standalone Node.js `--release` timing script (not emitted by `benchmarks/js/bench_generated.mjs`) against generated `Windows.Win32.System.Threading.Apis` / `Windows.Win32.System.SystemInformation.Apis` and direct `DynWin32Function.bind` (`kernel32.dll!GetCurrentProcessId`), verifying exact `process.pid` / non-zero tick values before timing:
+The generated PID call improved **17.86x**. The generic plan includes `DynWin32.toNumber`; `invokeU32` arrived in P2.
 
-| Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|-----------|--------------------:|-----------------------:|--------:|
-| `getCurrentProcessId()` (generated) | 4,771.5 ns | 267.1 ns | **17.86x** |
-| `GetCurrentProcessId` (`plan.invoke([])` + `DynWin32.toNumber`) | 4,097.2 ns | 3,647.7 ns | **1.12x** |
-| `GetCurrentProcessId` (`plan.invokeU32([])`, added in P2) | — | 536.8 ns | — |
-| `getTickCount64()` (generated) | 5,020.2 ns | 4,228.8 ns | **1.19x** |
+| Call | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| Generated `getCurrentProcessId()` | 4,771.5 ns | 267.1 ns | **17.86x** |
+| PID via `plan.invoke([])` | 4,097.2 ns | 3,647.7 ns | **1.12x** |
+| PID via `plan.invokeU32([])` | — | 536.8 ns | — |
+| Generated `getTickCount64()` | 5,020.2 ns | 4,228.8 ns | **1.19x** |
 
----
+### Python · WinRT
 
-### 3. Generated Python WinRT (`bindings/py` — `benchmarks/py/bench_generated.py`)
+With an implicit MTA, `uri.port` improved **5.43x** and `Buffer` construction plus a length assignment improved **5.21x**.
 
-Measured with 10,000 timed iterations, 500 warmup, and 5 cold subprocess runs per import probe.
-
-#### Implicit MTA
-
-| Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|-----------|--------------------:|-----------------------:|--------:|
+| Getter | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
 | `uri.port` | 1,406.2 ns | 258.9 ns | **5.43x** |
 | `uri.host` | 1,314.0 ns | 317.9 ns | **4.13x** |
 | `uri.suspicious` | 971.7 ns | 247.1 ns | **3.93x** |
 | `uri.query_parsed` | 4,482.9 ns | 1,884.2 ns | **2.38x** |
 | `uri.absolute_canonical_uri` | 2,109.2 ns | 361.7 ns | **5.83x** |
+
+| Method | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
 | `uri.equals(uri2)` | 5,864.7 ns | 4,434.5 ns | **1.32x** |
-| `Uri.create_uri` | 18,146.2 ns | 6,778.9 ns | **2.68x** |
 | `uri.combine_uri('/sub')` | 14,722.6 ns | 6,881.8 ns | **2.14x** |
+
+| Factory | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| `Uri.create_uri` | 18,146.2 ns | 6,778.9 ns | **2.68x** |
 | `PropertyValue.create_int32` | 6,327.9 ns | 2,287.3 ns | **2.77x** |
 | `PropertyValue.create_double` | 6,463.6 ns | 2,265.2 ns | **2.85x** |
 | `PropertyValue.create_string` | 7,771.9 ns | 2,353.1 ns | **3.30x** |
 | `Geopoint.create` | 16,227.3 ns | 3,667.9 ns | **4.42x** |
 | `Buffer.create(64) + length` | 12,968.2 ns | 2,489.5 ns | **5.21x** |
 
-#### Managed `RoApartment()` + `projected_lifetime_scope()`
+#### Managed: `RoApartment()` + `projected_lifetime_scope()`
 
-| Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|-----------|--------------------:|-----------------------:|--------:|
+| Operation | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
 | `uri.port` | 1,024.1 ns | 246.9 ns | **4.15x** |
 | `uri.host` | 1,251.4 ns | 286.4 ns | **4.37x** |
 | `uri.query_parsed` | 20,263.1 ns | 3,543.0 ns | **5.72x** |
 | `Uri.create_uri` | 34,919.4 ns | 7,391.1 ns | **4.72x** |
 | `projected_lifetime_scope(Uri.create_uri)` | 59,153.2 ns | 14,142.8 ns | **4.18x** |
 
-#### Cold Startup (fresh Python 3.13 subprocesses, median of 5)
+| Startup | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| Import `dynwinrt` | 241.11 ms | 145.79 ms | **1.65x** |
+| Import `Uri` | 261.20 ms | 156.57 ms | **1.67x** |
+| Import XAML `FrameworkElement` | 320.94 ms | 188.11 ms | **1.71x** |
 
-| Startup Probe | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup | Notes |
-|---------------|--------------------:|-----------------------:|--------:|-------|
-| `cold_import_dynwinrt` | 241.11 ms | 145.79 ms | **1.65x** | `asyncio` loaded eagerly: `True` → `False` |
-| `cold_import_uri` | 261.20 ms | 156.57 ms | **1.67x** | `from bench_pkg.windows.foundation import Uri` |
-| `cold_import_xaml_FrameworkElement` | 320.94 ms | 188.11 ms | **1.71x** | Standalone script (not in `bench_generated.py`): `from xaml_pkg.windows.ui.xaml import FrameworkElement` on `--namespace Windows.UI.Xaml --lang py`, median of 5 fresh subprocesses (run 1 uncached `.pyc`: 514.07 ms → 306.77 ms, 1.68x) |
+### Python · Classic COM
 
----
+Stock Windows objects in a single-threaded apartment. `IStream.seek` saw the largest gain (**4.37x**).
 
-### 4. Generated Python Classic COM (`bindings/py` + `dynwinrt-codegen --lang py`, standalone script)
-
-Measured with a standalone Python `--release` timing script (not emitted by `benchmarks/py/bench_generated.py`) inside `ComApartment(COINIT_APARTMENTTHREADED)` with 10,000 timed iterations after 500 warmup iterations against live stock-Windows COM objects (`CreateStreamOnHGlobal`, `CLSID_ShellLink`, `PSCreateMemoryPropertyStore`, `TaskbarList`, `CoGetMalloc`), asserting exact return values before each timing loop.
-
-| Interface & Method | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
-|--------------------|--------------------:|-----------------------:|--------:|
+| Method | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
 | `IStream.revert()` | 970.7 ns | 472.2 ns | **2.06x** |
 | `IStream.commit(0)` | 1,980.2 ns | 751.5 ns | **2.64x** |
 | `IStream.set_size(64)` | 2,033.5 ns | 854.9 ns | **2.38x** |
@@ -153,68 +126,119 @@ Measured with a standalone Python `--release` timing script (not emitted by `ben
 | `ITaskbarList3.hr_init()` | 997.1 ns | 508.4 ns | **1.96x** |
 | `IMalloc.heap_minimize()` | 1,421.2 ns | 533.0 ns | **2.67x** |
 
----
+### Core Rust
 
-### 5. Codegen CLI (`benchmarks/codegen/bench_codegen.ps1`) & Output Size
+Criterion point estimates. Caching the `IVector<String>` IID cut lookup time from **1,907.20 ns to 19.27 ns**.
 
-Measured with 3 timed runs and 1 warmup run per target using `--release` `dynwinrt-codegen.exe` (`Windows.winmd` 10.0.26100.0 + `Windows.Win32.winmd` 71.0.14-preview).
+| Benchmark | Before | Perf Wave | Speedup |
+|---|---:|---:|---:|
+| Bind `Port` | 183.63 ns | 48.52 ns | **3.78x** |
+| Bind `CombineUri` | 207.76 ns | 48.35 ns | **4.30x** |
+| Get `Port` | 7.55 ns | 5.03 ns | **1.50x** |
+| Get `Suspicious` | 7.88 ns | 6.55 ns | **1.20x** |
+| Get `Host` | 22.22 ns | 20.50 ns | **1.08x** |
+| Get `QueryParsed` | 33.66 ns | 33.80 ns | 1.00x |
+| Compute `IVector<String>` IID | 1,907.20 ns | 19.27 ns | **98.98x** |
+| Allocate, set and drop `BasicGeoposition` | 340.45 ns | 40.05 ns | **8.50x** |
+| Box string | 1,295.30 ns | 348.72 ns | **3.71x** |
+| Box Int32 | 314.38 ns | 326.83 ns | 0.96x |
+| Box inspectable | 184.93 ns | 135.24 ns | **1.37x** |
+| Create URI | 1,717.00 ns | 703.59 ns | **2.44x** |
+| Compare URIs | 479.09 ns | 417.72 ns | **1.15x** |
+| Create geopoint | 1,658.70 ns | 600.41 ns | **2.76x** |
+| Win32 PID call plan | 197.16 ns | 27.61 ns | **7.14x** |
 
-| Target | `main` Median | Perf Wave Median | Speedup | Files | Output Size (`main` → Perf Wave) |
-|--------|--------------:|-----------------:|--------:|------:|---------------------------------:|
-| `uri_js` | 123.05 ms | 108.31 ms | **1.14x** | 24 → 24 | 135,427 B → 139,775 B |
-| `uri_js_esm` | 113.87 ms | 106.74 ms | **1.07x** | 22 → 22 | 129,381 B → 133,814 B |
-| `uri_py` | 219.48 ms | 169.21 ms | **1.30x** | 46 → 46 | 126,936 B → 148,425 B |
-| `windows_foundation_js` | 205.37 ms | 181.58 ms | **1.13x** | 70 → 70 | 354,254 B → 346,487 B |
-| `windows_foundation_py` | 358.60 ms | 313.67 ms | **1.14x** | 138 → 138 | 317,887 B → 363,150 B |
-| `windows_ui_xaml_js` | 4,729.36 ms | 4,635.47 ms | 1.02x | 2,326 → 2,326 | **20,392,899 B → 14,547,008 B (−28.7%)** |
-| `windows_ui_xaml_py` | 8,235.88 ms | 8,475.06 ms | 0.97x | 4,896 → 4,896 | 15,987,894 B → 17,932,262 B |
-| `com_istream_js` | 197.46 ms | 197.31 ms | 1.00x | 11 → 11 | 17,574 B → 17,555 B |
-| `com_census` | 6,182.68 ms | 1,816.40 ms | **3.40x** | — | — |
+The baseline used P0’s `core_micro` harness (`10b79277`). Perf Wave used typed URI signatures and a QueryInterface-verified inspectable, so the URI and inspectable rows compare different call paths.
 
-#### `windows_ui_xaml_js` Bundle Size Breakdown (standalone extension sum)
+## Waves 17 and 18 (December 25, 2026)
 
-`bench_codegen.ps1` reports total files and total bytes; the `.js` vs `.d.ts` split below was computed directly across the generated `--namespace Windows.UI.Xaml --lang js` output directory.
+We rebuilt each revision with its own release generator and bindings. The benchmark scripts were unchanged across revisions. All measurements below are from the same host, not the Perf Wave snapshot above.
 
-| File Category | Files | `main` (`38885356`) | Perf Wave (`7064a869`) | Change |
-|---------------|------:|--------------------:|-----------------------:|-------:|
-| Total output | 2,326 | 20,392,899 B (19.45 MiB) | 14,547,008 B (13.87 MiB) | **−28.7%** (−5,845,891 B) |
-| `.js` files | 1,162 | 15,430,781 B (14.72 MiB) | 9,584,890 B (9.14 MiB) | **−37.9%** (−5,845,891 B) |
-| `.d.ts` files | 1,160 | 3,380,722 B (3.22 MiB) | 3,380,722 B (3.22 MiB) | 0.0% |
-| Other (manifests/indexes) | 4 | 1,581,396 B (1.51 MiB) | 1,581,396 B (1.51 MiB) | 0.0% |
+| Environment | Details |
+|---|---|
+| Host | Intel Xeon Platinum 8370C @ 2.80 GHz, 8 cores / 16 logical processors, Windows 11 Enterprise x64 build 26300 |
+| Release | Rust 1.99.1, opt-level 3, LTO, one codegen unit, Windows SDK 10.0.26100.0 |
+| Runtimes | Node.js 26.15.1 x64, CPython 3.13.17 x64 |
+| PyWinRT | Static: runtime and projections 3.2.1. Dynamic: runtime 4.2.1, projections `4!10.0.28000.3231` |
+| Pre-Wave 17 | `eee1f1c7` |
+| Pre-struct | `b38082e1` (Wave 17 plus the subsequent JS apartment fix and documentation changes) |
+| Wave 18 | `3199b7d8` (includes both struct changes) |
 
-### Reproducing the Perf Wave Benchmarks
+### Python vs PyWinRT (December 2026)
 
-The commands below directly reproduce the **Perf Wave (`7064a869`)** numbers emitted by the four checked-in benchmark harnesses (Core Rust `core_micro`, Generated JS WinRT CJS/ESM + `cold_require_runtime`/`cold_load_uri_*`, Generated Python WinRT + `cold_import_dynwinrt`/`cold_import_uri`, and Codegen CLI wall-clock/total-size targets):
+We ran each projection in a separate CPython 3.13 environment on the same host. Each round checks live results after 500 warmups. Times are medians of five rounds of 10,000 calls.
+
+All five columns include release of owned results inside the timed loop (`release_projected` for dynwinrt, dropping the last reference for PyWinRT). Each `Geopoint` call constructs a fresh `BasicGeoposition`. The position read checks the result outside the timer.
+
+| API (ns/call) | PyWinRT v3 (static) | PyWinRT v4 (dynamic) | Pre-Wave 17 | Pre-struct | Wave 18 |
+|---|---:|---:|---:|---:|---:|
+| `uri.port` | 197.1 | 222.0 | 287.2 | 299.6 | 309.8 |
+| `uri.host` | 241.6 | 260.4 | 340.7 | 354.9 | 367.8 |
+| `uri.suspicious` | 186.9 | 209.2 | 279.1 | 298.4 | 309.7 |
+| `uri.query_parsed` | 326.5 | 344.6 | 3,704.5 | 2,373.8 | 2,419.1 |
+| `uri.equals(uri2)` | 3,946.0 | 3,929.0 | 4,197.1 | 4,258.8 | 4,343.0 |
+| `uri.combine_uri('/sub')` | 5,122.9 | 5,229.4 | 8,296.8 | 7,336.4 | 7,443.5 |
+| `Uri.create_uri(url)` | 3,938.2 | 4,560.4 | 7,260.0 | 5,663.5 | 5,783.7 |
+| `PropertyValue.create_int32(42)` | 568.9 | 824.5 | 3,084.3 | 1,781.2 | 1,816.0 |
+| `PropertyValue.create_double(3.14)` | 591.2 | 813.5 | 3,033.7 | 1,821.1 | 1,797.4 |
+| `PropertyValue.create_string('hello')` | 724.1 | 911.3 | 3,138.9 | 1,852.5 | 1,881.5 |
+| `Geopoint(BasicGeoposition(...))` | 917.4 | 1,104.2 | 5,200.0 | 3,853.3 | 3,255.4 |
+| `Buffer(64)` + `length = 16` | 611.5 | 1,077.6 | 3,579.8 | 2,190.3 | 2,230.8 |
+
+Wave 17 moved `release_projected` to Rust ([#424](https://github.com/microsoft/dynwinrt/pull/424)) and fused factory lookup and dispatch in `DynWinRTFactoryMethodHandle` ([#425](https://github.com/microsoft/dynwinrt/pull/425)). From `eee1f1c7` to `b38082e1`, the three `PropertyValue` calls took **40–42% less time** and `query_parsed` took **36% less**. The latter returns an object but calls no factory. Scalar getters did not improve.
+
+Generated Python factories now pass field tuples directly to native dispatch ([#433](https://github.com/microsoft/dynwinrt/pull/433)). `Geopoint` time fell another **15.5%**. The largest remaining gap was `query_parsed`: **7.41x** the v3 time and **7.02x** the v4 time.
+
+| Import (ms) | PyWinRT v3 | PyWinRT v4 | Pre-Wave 17 | Pre-struct | Wave 18 |
+|---|---:|---:|---:|---:|---:|
+| Runtime | 174.97 | 181.53 | 97.13 | 96.48 | 96.06 |
+| `Uri` | 176.71 | 178.61 | 125.43 | 126.28 | 123.89 |
+
+Live imports use warm `.pyc` files and five fresh processes per probe. Each timer starts inside Python and measures only the import (`winrt.system` or `dynwinrt` for the runtime). `Uri` includes its dependencies.
+
+### Node.js · Generated WinRT factories
+
+Generated JS passes `BasicGeoposition` fields as an array in the native invocation ([#432](https://github.com/microsoft/dynwinrt/pull/432)). `Geopoint.create` took **42.8% less time in CommonJS** and **42.5% less in ESM**. The other factories did not show a comparable change.
+
+| Factory (ns/call) | CJS `b38082e1` | CJS `3199b7d8` | ESM `b38082e1` | ESM `3199b7d8` |
+|---|---:|---:|---:|---:|
+| `Uri.createUri (no scope)` | 11,799.60 | 11,891.04 | 11,894.42 | 11,681.09 |
+| `PropertyValue.createInt32` | 9,480.01 | 9,702.95 | 9,508.54 | 9,718.22 |
+| `PropertyValue.createDouble` | 8,845.84 | 9,041.57 | 9,119.31 | 9,093.14 |
+| `PropertyValue.createString` | 9,344.80 | 9,411.12 | 9,308.09 | 9,212.94 |
+| `Geopoint.create` | 16,221.07 | 9,282.91 | 16,164.64 | 9,299.17 |
+| `Buffer.create(64) + length` | 8,474.39 | 8,339.01 | 8,382.23 | 8,465.42 |
+
+Each case warms up 500 times before the first of five 10,000-call rounds. Unlike the Python comparison, JS reuses the position and releases batches of 500 results outside the timer. The harness verifies `position` separately, so neither table measures unpacking speed.
+
+## How to reproduce
+
+From the repository root, follow the [release build steps](CODEGEN_BENCHMARKS.md#release-artifacts). For the Wave 17/18 tables, repeat the two Node.js `bench_generated.mjs` commands and the Python `bench_vs_pywinrt.py` comparison in separate checkouts of the indicated revisions. Install each checkout’s wheel in its own clean venv. The other commands exercise the older Perf Wave workloads.
 
 ```powershell
-# 1. Build --release binaries (LTO + codegen-units=1)
-cargo build -p dynwinrt-codegen --release
-Push-Location bindings\js; npm install; npm run build; Pop-Location
-Push-Location bindings\py; maturin build --release; Pop-Location
-# Install the built wheel from target\wheels\*.whl into your Python 3.11+ venv
-
-# 2. Core Rust microbenchmarks
+$cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
+$env:DYNWINRT_WIN32_WINMD = Join-Path $cache 'microsoft.windows.sdk.win32metadata\71.0.14-preview\Windows.Win32.winmd'
 cargo bench -p dynwinrt --bench core_micro
-
-# 3. Generated JS WinRT benchmarks (CJS + ESM)
-node benchmarks\js\bench_generated.mjs --module-format cjs --iterations 10000 --warmup 500 --startup-runs 5
-node benchmarks\js\bench_generated.mjs --module-format esm --iterations 10000 --warmup 500 --startup-runs 5
-
-# 4. Generated Python WinRT benchmarks
-python benchmarks\py\bench_generated.py --iterations 10000 --warmup 500 --startup-runs 5
-
-# 5. Codegen CLI benchmarks (requires Windows.Win32.winmd for Classic COM targets)
-.\benchmarks\codegen\bench_codegen.ps1 -Runs 3 -Warmup 1
+node benchmarks\js\bench_generated.mjs --module-format cjs --rounds 5 --startup-runs 5
+node benchmarks\js\bench_generated.mjs --module-format esm --rounds 5 --startup-runs 5
+node benchmarks\js\bench_win32.mjs
+python benchmarks\py\bench_generated.py --rounds 5 --startup-runs 5
+python benchmarks\py\bench_com.py
+python benchmarks\py\bench_vs_pywinrt.py dynwinrt --rounds 5
 ```
 
-**Notes on reproducing the historical `origin/main` (`38885356`) baseline and standalone measurements:**
+Append `--xaml` to the dynwinrt comparison to also run the Perf Wave `FrameworkElement` import probe.
 
-- **Historical `38885356` baseline:** `origin/main` (`38885356`) predates the P0 (`#307`) benchmark harnesses. Reproducing its baseline requires checking out `38885356` in a separate worktree, building its `--release` `dynwinrt-codegen`, JS addon, and Python wheel, overlaying P0's `crates/dynwinrt/benches/core_micro.rs` (`10b79277`) plus its `[[bench]]` stanza in `crates/dynwinrt/Cargo.toml` for `cargo bench -p dynwinrt --bench core_micro`, and pointing the checked-in `benchmarks/` scripts (`--codegen`, `--runtime`, `-Codegen`, and an isolated Python venv) at `38885356`'s built artifacts.
-- **Standalone script measurements (not emitted by the four commands above):**
-  - **Flat Win32 JS (`getCurrentProcessId`, `getTickCount64`, `plan.invoke`/`plan.invokeU32`):** standalone Node.js script generating `Windows.Win32.System.Threading.Apis` and `Windows.Win32.System.SystemInformation.Apis` from `Windows.Win32.winmd` and timing 10,000 iterations after 500 warmup iterations against each revision's `--release` JS addon.
-  - **Generated Python Classic COM (11-method table across `IStream`, `IShellLinkW`, `IPropertyStore`, `ITaskbarList3`, `IMalloc`):** standalone Python script generating those interfaces from `Windows.Win32.winmd` (`--lang py`) and timing 10,000 iterations after 500 warmup iterations inside `ComApartment(COINIT_APARTMENTTHREADED)` against each revision's `--release` wheel.
-  - **Cold `Windows.UI.Xaml.FrameworkElement` Python import (`cold_import_xaml_FrameworkElement`):** standalone Python script generating `--namespace Windows.UI.Xaml --lang py` and taking the median across 5 fresh Python 3.13 subprocesses executing `from xaml_pkg.windows.ui.xaml import FrameworkElement`.
-  - **`windows_ui_xaml_js` `.js` vs `.d.ts` byte breakdown:** file-extension byte sums computed over the `--namespace Windows.UI.Xaml --lang js` generated output directory.
+For PyWinRT, run the following in **two separate clean venvs**, selecting one version pair per environment. The comparison script generates Foundation, Devices.Geolocation and Storage.Streams only for dynwinrt.
+
+```powershell
+$runtime = '3.2.1'; $projection = '3.2.1'
+# For v4 instead: $runtime = '4.2.1'; $projection = '4!10.0.28000.3231'
+$packages = 'Foundation','Foundation.Collections','Devices.Geolocation','Storage.Streams' |
+    ForEach-Object { "winrt-Windows.$_==$projection" }
+python -m pip install "winrt-runtime==$runtime" $packages
+python benchmarks\py\bench_vs_pywinrt.py pywinrt --rounds 5
+```
 
 ---
 

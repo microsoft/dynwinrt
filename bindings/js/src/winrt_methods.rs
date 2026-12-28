@@ -10,7 +10,7 @@ use crate::{
 };
 use napi::{
   bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Function, PromiseRaw, Unknown},
-  Env, ValueType,
+  Env, JsValue, ValueType,
 };
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, GUID};
@@ -77,6 +77,133 @@ native_class! {
 }
 unsafe impl Send for DynWinRTMethodHandle {}
 unsafe impl Sync for DynWinRTMethodHandle {}
+
+native_class! {
+  /// A factory slot resolved in the calling thread's current apartment.
+  pub struct DynWinRTFactoryMethodHandle {
+    method: DynWinRTMethodHandle,
+    key: crate::activation_factory::Key,
+  }
+}
+
+impl DynWinRTFactoryMethodHandle {
+  fn call<T>(
+    &self,
+    env: Env,
+    invoke: impl FnOnce(&DynWinRTValue) -> napi::Result<T>,
+  ) -> napi::Result<T> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let factory = crate::activation_factory::borrow_cached(env, &self.key)?;
+    invoke(&factory)
+  }
+}
+
+// Forward directly to the instance implementation, including its argument
+// validation, input leases, result ownership and restricted-error capture.
+macro_rules! factory_methods {
+  ($($(#[napi($attr:meta)])? fn $name:ident($($(#[napi($param:meta)])? $arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    #[napi]
+    impl DynWinRTFactoryMethodHandle {
+      $(
+        #[napi $(($attr))?]
+        pub fn $name(&self, env: Env, $($(#[napi($param)])? $arg: $ty),*) -> napi::Result<$ret> {
+          self.call(env, |factory| self.method.$name(env, factory, $($arg),*))
+        }
+      )*
+    }
+  };
+}
+
+factory_methods! {
+  fn invoke(#[napi(ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]")] args: Array<'_>) -> DynWinRTValue;
+  fn invoke_all(#[napi(ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]")] args: Array<'_>) -> Vec<DynWinRTValue>;
+  #[napi(ts_return_type = "string")]
+  fn get_string() -> JsHString;
+  fn get_i32() -> i32;
+  fn get_u32() -> u32;
+  fn get_i64() -> BigInt;
+  fn get_u64() -> BigInt;
+  fn get_f32() -> f64;
+  fn get_f64() -> f64;
+  fn get_bool() -> bool;
+  fn get_obj() -> DynWinRTValue;
+  fn set_hstring(#[napi(ts_arg_type = "string")] value: JsHString) -> ();
+  fn set_bool(value: bool) -> ();
+  fn set_i32(value: f64) -> ();
+  fn set_u32(value: f64) -> ();
+  fn set_i64(value: Either<BigInt, f64>) -> ();
+  fn set_u64(value: Either<BigInt, f64>) -> ();
+  fn set_f32(value: f64) -> ();
+  fn set_f64(value: f64) -> ();
+  fn set_obj(value: &DynWinRTValue) -> ();
+  fn invoke_hstring(#[napi(ts_arg_type = "string")] arg: JsHString) -> DynWinRTValue;
+  #[napi(ts_return_type = "string")]
+  fn invoke_hstring_to_string(#[napi(ts_arg_type = "string")] arg: JsHString) -> JsHString;
+  fn invoke_2_hstring(#[napi(ts_arg_type = "string")] arg1: JsHString, #[napi(ts_arg_type = "string")] arg2: JsHString) -> DynWinRTValue;
+  fn invoke_i32(arg: f64) -> DynWinRTValue;
+  fn invoke_u32(arg: f64) -> DynWinRTValue;
+  fn invoke_f64(arg: f64) -> DynWinRTValue;
+  fn invoke_bool(arg: bool) -> DynWinRTValue;
+  fn invoke_obj(arg: &DynWinRTValue) -> DynWinRTValue;
+  fn invoke_obj_to_bool(arg: &DynWinRTValue) -> bool;
+}
+
+#[napi]
+impl DynWinRTFactoryMethodHandle {
+  #[napi]
+  pub fn invoke_scheduled<'env>(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
+  ) -> napi::Result<PromiseRaw<'env, ()>> {
+    self.call(env, |factory| {
+      self.method.invoke_scheduled(env, factory, args)
+    })
+  }
+
+  #[napi]
+  pub fn set_string(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "string")] value: JsHString,
+  ) -> napi::Result<()> {
+    self.set_hstring(env, value)
+  }
+
+  #[napi]
+  pub fn invoke_i64(&self, env: Env, arg: Either<BigInt, f64>) -> napi::Result<DynWinRTValue> {
+    self.call(env, |factory| {
+      invoke_single_value(
+        env,
+        &self.method.0,
+        factory,
+        "invoke_i64: not an Object",
+        "invoke_i64: no result",
+        &[dynwinrt::WinRTValue::I64(crate::js_numbers::js_i64(
+          arg,
+          "invokeI64",
+        )?)],
+      )
+    })
+  }
+
+  #[napi]
+  pub fn invoke_u64(&self, env: Env, arg: Either<BigInt, f64>) -> napi::Result<DynWinRTValue> {
+    self.call(env, |factory| {
+      invoke_single_value(
+        env,
+        &self.method.0,
+        factory,
+        "invoke_u64: not an Object",
+        "invoke_u64: no result",
+        &[dynwinrt::WinRTValue::U64(crate::js_numbers::js_u64(
+          arg,
+          "invokeU64",
+        )?)],
+      )
+    })
+  }
+}
 
 enum BorrowedRawReceiver<'a> {
   Borrowed(ReceiverBorrowGuard<'a>),
@@ -225,6 +352,7 @@ fn read_inputs<'a>(
   env: Env,
   method: &dynwinrt::MethodHandle,
   args: Array<'a>,
+  pins: &mut Vec<crate::com_input::InputBindings>,
 ) -> napi::Result<Vec<Input<'a>>> {
   let mut types = method.in_param_types();
   let mut inputs = Vec::new();
@@ -234,35 +362,53 @@ fn read_inputs<'a>(
       .ok_or_else(|| napi::Error::from_reason("Missing WinRT value"))?;
     let typ = types.next();
     let kind = item.get_type()?;
-    let input = if kind == ValueType::Object {
-      // The array element's local handle roots this checked native reference for the call.
-      Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!(
-            "argument {index}: expected DynWinRtValue for {:?}: {}",
-            typ.map(|t| t.kind()),
-            e.reason
-          ),
-        )
-      })?)
-    } else {
-      let typ = typ.ok_or_else(|| {
-        crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
-      })?;
-      Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
-        crate::winrt_error::throw_type_error(
-          env,
-          format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
-        )
-      })?)
+    let input = match (kind, typ.as_ref()) {
+      (ValueType::Object, Some(typ))
+        if matches!(typ.kind(), dynwinrt::TypeKind::Struct(_))
+          && (item.is_array()?
+            || crate::winrt_implementation::require_instance::<DynWinRTValue>(&item, "")
+              .is_err()) =>
+      {
+        let packed = crate::winrt_struct::read_struct(env, typ, item, 0).map_err(|mut e| {
+          e.reason = format!("argument {index}: {}", e.reason);
+          e
+        })?;
+        if let Some(inputs) = packed.inputs {
+          pins.push(inputs);
+        }
+        Input::Plain(dynwinrt::WinRTValue::Struct(packed.data))
+      }
+      (ValueType::Object, _) => {
+        // The array element's local handle roots this checked native reference for the call.
+        Input::Wrapped(<&DynWinRTValue>::from_unknown(item).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!(
+              "argument {index}: expected DynWinRtValue for {:?}: {}",
+              typ.as_ref().map(|t| t.kind()),
+              e.reason
+            ),
+          )
+        })?)
+      }
+      _ => {
+        let typ = typ.ok_or_else(|| {
+          crate::winrt_error::throw_type_error(env, format!("Unexpected argument {index}"))
+        })?;
+        Input::Plain(plain_value(&typ, item, kind).map_err(|e| {
+          crate::winrt_error::throw_type_error(
+            env,
+            format!("argument {index}: expected {:?}: {}", typ.kind(), e.reason),
+          )
+        })?)
+      }
     };
     inputs.push(input);
   }
   Ok(inputs)
 }
 
-fn plain_value(
+pub(crate) fn plain_value(
   typ: &dynwinrt::TypeHandle,
   item: Unknown,
   kind: ValueType,
@@ -384,17 +530,38 @@ fn attach_memory_buffer_parent(
 
 #[napi]
 impl DynWinRTMethodHandle {
+  /// Bind metadata only; activation remains lazy and apartment-local.
+  #[napi]
+  pub fn bind_factory(
+    &self,
+    class_name: String,
+    iid: &WinGUID,
+  ) -> napi::Result<DynWinRTFactoryMethodHandle> {
+    if iid.0 == GUID::zeroed() || self.0.interface_iid() != iid.0 {
+      return Err(napi::Error::from_reason(
+        "bindFactory(): iid does not match the method handle's registered interface IID",
+      ));
+    }
+    Ok(DynWinRTFactoryMethodHandle {
+      method: DynWinRTMethodHandle(self.0.clone()),
+      key: (class_name, Some(iid.0)),
+    })
+  }
+
   /// Invoke this method on a COM object.
   #[napi]
   pub fn invoke(
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -458,11 +625,14 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    #[napi(ts_arg_type = "readonly (DynWinRTValue | number | bigint | boolean | string | null)[]")]
+    #[napi(
+      ts_arg_type = "readonly (DynWinRTValue | DynWinRTStruct | readonly unknown[] | number | bigint | boolean | string | null)[]"
+    )]
     args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
-    let args = read_inputs(env, &self.0, args)?;
+    let mut pins = Vec::new();
+    let args = read_inputs(env, &self.0, args, &mut pins)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -1509,6 +1679,7 @@ mod tests {
       destroyed: Arc<AtomicUsize>,
       reentered: AtomicUsize,
       owner_value: Cell<*const DynWinRTValue>,
+      owner_struct: Cell<*const crate::DynWinRTStruct>,
       release_on_addref: bool,
       release_on_qi: bool,
     }
@@ -1542,6 +1713,15 @@ mod tests {
     unsafe extern "system" fn re_add_ref(this: *mut c_void) -> u32 {
       let obj = unsafe { &*this.cast::<ReentrantComObject>() };
       if obj.release_on_addref {
+        let structure = obj.owner_struct.replace(std::ptr::null());
+        if !structure.is_null() {
+          obj.reentered.fetch_add(1, Ordering::SeqCst);
+          let structure = unsafe { &*structure };
+          assert!(structure.set_i32(1.0, 0.0).is_err());
+          structure.release().unwrap();
+          assert!(structure.is_released());
+          assert!(structure.to_value().is_err());
+        }
         let owner = obj.owner_value.get();
         if !owner.is_null() {
           obj.reentered.fetch_add(1, Ordering::SeqCst);
@@ -1584,11 +1764,59 @@ mod tests {
         destroyed: Arc::clone(&destroyed),
         reentered: AtomicUsize::new(0),
         owner_value: Cell::new(std::ptr::null()),
+        owner_struct: Cell::new(std::ptr::null()),
         release_on_addref,
         release_on_qi,
       }));
       (raw, destroyed)
     };
+
+    // Snapshot both carriers while AddRef releases each source. Bookkeeping
+    // must follow the copied object even after logical release.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let object = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      object
+        .copy_input_bindings()
+        .unwrap()
+        .bind_current_apartment()
+        .unwrap();
+      let table = dynwinrt::MetadataTable::new();
+      let typ = crate::DynWinRTType(table.struct_type(
+        "Tests.ReentrantFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      let structure = crate::DynWinRTStruct::create(&typ).unwrap();
+      structure.set_object(0.0, &object).unwrap();
+      structure.set_i32(1.0, 42.0).unwrap();
+      object.release().unwrap();
+      unsafe { &*raw }.owner_struct.set(&structure);
+      let snapshot = structure.to_value().unwrap();
+      assert!(structure.is_released());
+      assert!(snapshot.has_apartment_bound_inputs());
+      unsafe { &*raw }.owner_value.set(&snapshot);
+      let other = crate::DynWinRTType(table.struct_type(
+        "Tests.OtherFields",
+        &[table.interface(TARGET_IID), table.i32_type()],
+      ));
+      assert!(snapshot
+        .checked_struct_data_with_bindings(Some(&other))
+        .is_err());
+      assert!(!snapshot.is_released(), "schema mismatch must not AddRef");
+      let restored = snapshot.as_struct().unwrap();
+      unsafe { &*raw }.owner_value.set(std::ptr::null());
+      assert!(snapshot.is_released());
+      assert_eq!(unsafe { &*raw }.reentered.load(Ordering::SeqCst), 2);
+      assert_eq!(restored.get_i32(1.0).unwrap(), 42);
+      let field = restored.get_object(0.0).unwrap();
+      assert!(field.has_apartment_bound_inputs());
+      restored.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      field.release().unwrap();
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
 
     // 1. Reentrant `value.release()` inside AddRef during `clone_checked_winrt_value`.
     {

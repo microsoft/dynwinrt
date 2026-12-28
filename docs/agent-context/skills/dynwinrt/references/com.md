@@ -104,20 +104,23 @@ once, with the correct IID and valid output status.
   STA, pump messages there, create and release STA-bound objects there,
   and exchange plain records, not wrappers, with other threads. Do not
   move an existing STA object to an MTA worker.
-- The inspectors activate CUIAutomation by CLSID and use `IUIAutomationUnsafe`
-  for the root and condition. `IUIAutomationElement`, `IUIAutomationCondition`,
-  `IUIAutomationElementArray` and `IUIAutomationCacheRequest` have safe
-  projections in the pinned metadata. Request the cache interface explicitly;
-  generating it does not create a request. With host-supplied objects, limit
+- The pinned catalog covers 5,699 / 7,929 interfaces, including `IUIAutomation`
+  through `IUIAutomation6`, WIC `IWICImagingFactory` and Shell `IShellItem2`
+  (`getString` / `get_string` returns decoded text). Check interface availability
+  on the actual object. The inspectors activate CUIAutomation by CLSID and
+  project to `IUIAutomation` for the root and condition. Generate
+  `IUIAutomationCacheRequest` explicitly and create a request. Limit
   properties and scope, use the element's `FindFirstBuildCache` contract,
   then read cached fields rather than polling current properties.
   See [bounded observation](desktop-agent.md).
 - **WMI:** The local samples query `ROOT\CIMV2` in MTA with a `WbemLocator`,
   `WbemContext` and `IWbemServices`. `services.execQuery('WQL', query, flags, context)`
   / `services.exec_query("WQL", query, flags, context)` returns an enumeration
-  value, not rows. The samples use ABI adapters for native NULL credentials
-  and proxy security, plus `IEnumWbemClassObjectUnsafe` and
-  `IWbemClassObjectUnsafe` for one row. Do not present this as safe-only.
+  value, not rows. Pass `null` / `None` for default credentials to
+  `connectServer` / `connect_server`. Call `setProxyImpersonation(connection)`
+  / `set_proxy_impersonation(connection)` only on the trusted local connection.
+  Project the query result to `IEnumWbemClassObject`; `next(5000, 1)` returns
+  status and items. Check for an empty batch and dispose each row and variant.
   Keep queries local, read-only, field-limited and time-bounded.
 
 ## Borrowed buffers and one-shot completions

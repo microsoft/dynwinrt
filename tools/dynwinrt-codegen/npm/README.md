@@ -2,7 +2,7 @@
 
 **Generate typed JavaScript + TypeScript bindings for Windows Runtime (WinRT) APIs from `.winmd` metadata.**
 
-Pair this with the [`@microsoft/dynwinrt`](https://www.npmjs.com/package/@microsoft/dynwinrt) runtime to call modern Windows APIs (WinAppSDK, Windows AI, notifications, storage, networking, …) **directly from JavaScript / TypeScript** — full IntelliSense, no native build step, no C# projection, no per-Windows-version recompile.
+Pair this with the [`@microsoft/dynwinrt`](https://github.com/microsoft/dynwinrt/blob/main/bindings/js/README.md) runtime to call modern Windows APIs (WinAppSDK, Windows AI, notifications, storage, networking, …) **directly from JavaScript / TypeScript** — full IntelliSense, no native build step, no C# projection, no per-Windows-version recompile.
 
 ## Why use this?
 
@@ -12,7 +12,7 @@ Until now, the choices for calling a Windows API from Node.js or Electron were:
 - **Write a C# addon via `node-api-dotnet`** — needs the .NET SDK, a `csproj` build step, and a hand-maintained C# wrapper for every API surface.
 - **Wait for an official projection** — Windows ships `.winmd` metadata months before a JavaScript-friendly projection appears.
 
-`dynwinrt-codegen` reads the same `.winmd` metadata the Windows SDK already ships and emits **typed JavaScript + `.d.ts` wrappers** that call WinRT through [`@microsoft/dynwinrt`](https://www.npmjs.com/package/@microsoft/dynwinrt) at runtime. There is no native build in your Electron / Node project. You generate the bindings once, commit them (or regenerate on demand), and import them like any other module:
+`dynwinrt-codegen` reads the same `.winmd` metadata the Windows SDK already ships and emits **typed JavaScript + `.d.ts` wrappers** that call WinRT through `@microsoft/dynwinrt` at runtime. There is no native build in your Electron / Node project. You generate the bindings once, commit them (or regenerate on demand), and import them like any other module:
 
 ```ts
 import { LanguageModel, LanguageModelOptions } from './bindings/winrt';
@@ -30,7 +30,8 @@ and lifecycle management.
 ## CLI usage
 
 ```bash
-npm install -D @microsoft/dynwinrt-codegen @microsoft/dynwinrt
+npm install @microsoft/dynwinrt
+npm install -D @microsoft/dynwinrt-codegen
 
 # A single class (auto-detects the Windows SDK winmd)
 npx dynwinrt-codegen generate \
@@ -58,7 +59,7 @@ npx dynwinrt-codegen generate \
 | `--namespace NAMESPACE` | Metadata namespace to generate (omit for all non-`Windows.*` namespaces) |
 | `--class-name CLASS` | Specific classes, interfaces, or native `Apis` containers (comma-separated; transitively pulls in dependencies) |
 | `--ref PATH` | Additional `.winmd` files for type resolution only (no code emitted) |
-| `--lang LANG` | `js` (default, emits `.js` + `.d.ts`) or `py` (Python) |
+| `--lang js` | Optional. The npm package targets JavaScript and TypeScript only (`js` by default). For Python, install [`dynwinrt-codegen`](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/python/README.md) from PyPI. |
 | `--output DIR` | Output directory (default `./generated`) |
 | `--dry-run` | Validate input, don't write files |
 
@@ -108,17 +109,18 @@ exports produce diagnostics. Supported wrappers include managed resource
 cleanup and IOCP-backed asynchronous file I/O. Subsystem initialization remains
 explicit, with lifecycle DLLs loaded on demand.
 See the [Win32 capabilities and contract boundary](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/flat-win32-contracts.md)
-and [JavaScript samples](https://github.com/microsoft/dynwinrt/tree/main/samples/js/win32).
+and [JavaScript samples](https://github.com/microsoft/dynwinrt/blob/main/samples/js/win32/README.md).
 
 ## Platform
 
 - **Windows only** (x64 / arm64) — the binary is built per architecture and selected automatically by the npm install
-- The generated bindings depend on [`@microsoft/dynwinrt`](https://www.npmjs.com/package/@microsoft/dynwinrt) at runtime
+- The generated bindings depend on `@microsoft/dynwinrt` at runtime
 
 ## Links
 
-- 📦 [`@microsoft/dynwinrt`](https://www.npmjs.com/package/@microsoft/dynwinrt) — the runtime the generated code targets
-- 🐛 [Source on GitHub](https://github.com/microsoft/dynwinrt) — issues, contributions, internal design docs
+- 📦 [`@microsoft/dynwinrt`](https://github.com/microsoft/dynwinrt/blob/main/bindings/js/README.md) — the runtime the generated code targets
+- [Node.js runtime reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md)
+- [Project overview](https://github.com/microsoft/dynwinrt/blob/main/README.md)
 
 ## License
 

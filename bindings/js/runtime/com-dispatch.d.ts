@@ -18,4 +18,5 @@ export declare class DynComDispatch extends _DisposableComResourceBase {
   putRef(name: string, value: DispatchArgument, ...indexArgs: DispatchArgument[]): void
   release(): void
   close(): void
+  dispose(): void
 }

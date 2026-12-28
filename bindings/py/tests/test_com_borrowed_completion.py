@@ -1198,10 +1198,13 @@ def test_fixture_native_completion_modes_cancellation_and_teardown() -> None:
 
             # Cancellation releases pending record cleanly before held job fires.
             configure("held")
+            before = dynwinrt.get_runtime_diagnostics().com.pending_completions
             fut = activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+            assert dynwinrt.get_runtime_diagnostics().com.pending_completions == before + 1
             fut.cancel()
             await asyncio.sleep(0)
             assert stats()["pending"] == 0
+            assert dynwinrt.get_runtime_diagnostics().com.pending_completions == before
             release_held()
             await wait_clean(0)
 

@@ -111,6 +111,7 @@ class DynComDispatch {
   }
 
   release() { this.#obj.release() }
+  dispose() { this.release() }
   close() { this.release() }
   [Symbol.dispose ?? Symbol.for('nodejs.dispose')]() { this.release() }
 

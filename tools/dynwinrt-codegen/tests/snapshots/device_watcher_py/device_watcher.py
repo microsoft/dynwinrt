@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from .windows__devices__enumeration__device_watcher_event_kind import DeviceWatcherEventKind  # noqa: F401
     from .windows__devices__enumeration__device_watcher_status import DeviceWatcherStatus  # noqa: F401
 
+from ._runtime import _dynwinrt_lazy_type
+_dynwinrt_resolve_55_windows__application_model__background_53ec09f52c1141c1_DeviceWatcherTrigger = _dynwinrt_lazy_type('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')
+
 IID_IDeviceWatcher = WinGUID.parse('c9eab97d-8f6b-4f96-a9f4-abc814e22271')
 IID_IDeviceWatcher2 = WinGUID.parse('ff08456e-ed14-49e9-9a69-8117c54ae971')
 IID_ARG_Windows_Devices_Enumeration_DeviceInformation = WinGUID.parse('aba0fb95-4398-489d-8e44-e6130927011f')
@@ -85,7 +88,17 @@ class EventRegistrationToken:
         return _dynwinrt_struct_replace(self, self.__match_args__, changes)
 
 
+def _struct_fields_event_registration_token(v):
+    return (v.value,)
+
+def _struct_from_fields_event_registration_token(fields):
+    return EventRegistrationToken(*fields)
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
+
 def unpack_event_registration_token(v: DynWinRTValue) -> EventRegistrationToken:
+    if _has_struct_fields:
+        return _struct_from_fields_event_registration_token(v.to_struct_fields(EventRegistrationToken_TYPE))
     s = v.as_struct()
     return EventRegistrationToken(value=s.get_i64(0))
 _unpack_event_registration_token = unpack_event_registration_token
@@ -93,10 +106,18 @@ EventRegistrationToken_TYPE = DynWinRTType.struct_type('Windows.Foundation.Event
 _EventRegistrationToken_TYPE = EventRegistrationToken_TYPE
 
 def pack_event_registration_token(v: EventRegistrationToken) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(EventRegistrationToken_TYPE, _struct_fields_event_registration_token(v))
     s = DynWinRTStruct.create(EventRegistrationToken_TYPE)
     s.set_i64(0, v.value)
     return s
 _pack_event_registration_token = pack_event_registration_token
+
+if _has_struct_fields:
+    _struct_arg_event_registration_token = _struct_fields_event_registration_token
+else:
+    def _struct_arg_event_registration_token(v):
+        return _pack_event_registration_token(v).to_value()
 
 
 class DeviceWatcher(_RuntimeClassBase):
@@ -175,7 +196,8 @@ class DeviceWatcher(_RuntimeClassBase):
         (_s_IDeviceWatcher[18] or _m_IDeviceWatcher(18)).invoke(self._obj, [])
 
     def get_background_trigger(self, requested_event_kinds: Iterable['DeviceWatcherEventKind']) -> DeviceWatcherTrigger | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))(_dynwinrt_invoke_iid(self._obj, IID_IDeviceWatcher2, (_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)), [_dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid())]))
+        _value = _dynwinrt_invoke_iid(self._obj, IID_IDeviceWatcher2, (_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)), [_dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid())])
+        return None if _value.is_null() else _dynwinrt_resolve_55_windows__application_model__background_53ec09f52c1141c1_DeviceWatcherTrigger()._from_native_exact(_value)
 
 
 class IDeviceWatcher2(_InterfaceBase):
@@ -184,7 +206,8 @@ class IDeviceWatcher2(_InterfaceBase):
     _dynwinrt_interface_iid = IID_IDeviceWatcher2
 
     def get_background_trigger(self, requested_event_kinds: Iterable['DeviceWatcherEventKind']) -> DeviceWatcherTrigger | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))((_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)).invoke_obj(self._obj, _dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid())))
+        _value = (_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)).invoke_obj(self._obj, _dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid()))
+        return None if _value.is_null() else _dynwinrt_resolve_55_windows__application_model__background_53ec09f52c1141c1_DeviceWatcherTrigger()._from_native_exact(_value)
 
 DeviceWatcherLike = DeviceWatcher
 

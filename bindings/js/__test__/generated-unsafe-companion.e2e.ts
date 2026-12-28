@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runCodegen } from '../scripts/run-codegen.mjs'
 
-test.serial('generated IUIAutomation unsafe companion parses and registers without native calls', (t) => {
+test.serial('generated safe IUIAutomation uses verified by-value layouts in CJS and ESM', (t) => {
   const winmd = process.env.DYNWINRT_WIN32_WINMD
   t.truthy(winmd, 'DYNWINRT_WIN32_WINMD is required')
   const packageRoot = resolve(process.cwd())
@@ -32,7 +32,7 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     )
     t.is(generation.status, 0, generation.stderr)
 
-    const modulePath = join(output, 'com', 'unsafe', 'windows', 'win32', 'ui', 'accessibility', 'IUIAutomationUnsafe.js')
+    const modulePath = join(output, 'com', 'windows', 'win32', 'ui', 'accessibility', 'IUIAutomation.js')
     const syntax = spawnSync(process.execPath, ['--check', modulePath], { encoding: 'utf8', windowsHide: true })
     t.is(syntax.status, 0, syntax.stderr)
 
@@ -41,16 +41,12 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     symlinkSync(packageRoot, join(packageScope, 'dynwinrt'), 'junction')
     const assertions = [
       "const assert = require('node:assert/strict')",
-      "const { readFileSync } = require('node:fs')",
       "const { DynComRawStructLayout } = require('@microsoft/dynwinrt/com/unsafe/raw')",
-      "assert.equal(typeof IUIAutomationUnsafe, 'function')",
-      'assert.equal(IUIAutomationUnsafe.prototype.rectToVariant.length, 2)',
-      'assert.equal(IUIAutomationUnsafe.prototype.variantToRect.length, 2)',
-      "assert.equal(typeof IUIAutomationUnsafe.prototype.elementFromPoint, 'function')",
-      "assert.deepEqual(Object.keys(IUIAutomationUnsafe.support.methods[0].targets).sort(), ['arm64', 'i686', 'x64'])",
-      `const source = readFileSync(${JSON.stringify(modulePath)}, 'utf8')`,
-      'const descriptors = [...source.matchAll(/^const _layout\\d+ = DynComRawStructLayout.fromDescriptor\\((.+)\\);$/gm)].map(match => JSON.parse(JSON.parse(match[1])))',
-      'assert.ok(descriptors.length > 0)',
+      "assert.equal(typeof IUIAutomation, 'function')",
+      'assert.equal(IUIAutomation.prototype.rectToVariant.length, 1)',
+      'assert.equal(IUIAutomation.prototype.variantToRect.length, 1)',
+      "assert.equal(typeof IUIAutomation.prototype.elementFromPoint, 'function')",
+      "const descriptors = ['POINT', 'RECT'].map(name => JSON.parse(require(`./com/windows/win32/foundation/${name}.js`)[`_nativeLayout_${name}`]))",
       'for (const descriptor of descriptors) {',
       "  assert.deepEqual(Object.keys(descriptor).sort(), ['arm64', 'name', 'x64', 'x86'])",
       '  assert.ok(DynComRawStructLayout.fromDescriptor(JSON.stringify(descriptor)).byValueType())',
@@ -65,11 +61,11 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
       "console.log('uia-import-ok')",
     ].join('\n')
     for (const [mode, load] of [
-      ['commonjs', `const { IUIAutomationUnsafe } = require(${JSON.stringify(modulePath)})`],
+      ['commonjs', `const { IUIAutomation } = require(${JSON.stringify(modulePath)})`],
       [
         'module',
         "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\n" +
-          `import { IUIAutomationUnsafe } from ${JSON.stringify(pathToFileURL(join(output, 'com', 'unsafe', 'index.mjs')).href)}`,
+          `import { IUIAutomation } from ${JSON.stringify(pathToFileURL(join(output, 'com', 'index.mjs')).href)}`,
       ],
     ]) {
       const execution = spawnSync(process.execPath, [`--input-type=${mode}`, '--eval', `${load}\n${assertions}`], {
@@ -85,15 +81,14 @@ test.serial('generated IUIAutomation unsafe companion parses and registers witho
     writeFileSync(
       consumer,
       [
-        `import type { IUIAutomationUnsafe } from './com/unsafe/windows/win32/ui/accessibility/IUIAutomationUnsafe.js'`,
-        `import type { DynWinRtValue, DynComRawMemory } from '@microsoft/dynwinrt/com/unsafe'`,
-        'declare const automation: IUIAutomationUnsafe',
-        'declare const value: DynWinRtValue',
-        'declare const storage: DynComRawMemory',
-        'automation.rectToVariant(value, storage)',
-        'automation.variantToRect(value, storage)',
-        'automation.elementFromPoint(value, storage)',
-        'automation.dispose()',
+        `import type { IUIAutomation, POINT, RECT } from './com/index.js'`,
+        'declare const automation: IUIAutomation',
+        'declare const point: POINT, rect: RECT',
+        'const result: RECT = automation.variantToRect(automation.rectToVariant(rect))',
+        'automation.elementFromPoint(point)',
+        '// @ts-expect-error POINT is not RECT',
+        'automation.rectToVariant(point)',
+        'automation.release()',
       ].join('\n'),
     )
     const tsc = spawnSync(
@@ -225,7 +220,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
     const oleCacheBase = join(output, 'com', 'windows', 'win32', 'system', 'ole', 'IOleCache')
     const oleCache2Base = join(output, 'com', 'windows', 'win32', 'system', 'ole', 'IOleCache2')
     const wbemCallResultBase = join(output, 'com', 'windows', 'win32', 'system', 'wmi', 'IWbemCallResult')
-    const wbemClassObjectBase = join(output, 'com', 'unsafe', 'windows', 'win32', 'system', 'wmi', 'IWbemClassObjectUnsafe')
+    const wbemClassObjectBase = join(output, 'com', 'windows', 'win32', 'system', 'wmi', 'IWbemClassObject')
     const thumbnailBase = join(output, 'com', 'windows', 'win32', 'ui', 'shell', 'IThumbnailProvider')
     const audioBase = join(output, 'com', 'windows', 'win32', 'media', 'audio', 'IAudioClient')
     const mmDeviceBase = join(output, 'com', 'windows', 'win32', 'media', 'audio', 'IMMDevice')
@@ -290,7 +285,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         "  assert.equal(typeof oleCache.IOleCache, 'function')",
         "  assert.equal(typeof oleCache2.IOleCache2, 'function')",
         "  assert.equal(typeof wbemCallResult.IWbemCallResult, 'function')",
-        "  assert.equal(typeof wbemClassObject.IWbemClassObjectUnsafe, 'function')",
+        "  assert.equal(typeof wbemClassObject.IWbemClassObject, 'function')",
         "  assert.equal(typeof thumbnail.IThumbnailProvider, 'function')",
         "  assert.equal(typeof audio.IAudioClient, 'function')",
         "  assert.equal(typeof mmDevice.IMMDevice, 'function')",
@@ -316,7 +311,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '  assert.equal(cjsBarrel.UnsafeOwnedPointer, UnsafeOwnedPointer)',
         '  assert.equal(cjsBarrel.UnsafeOwnedHandle, UnsafeOwnedHandle)',
         '  assert.equal(cjsBarrel.UnsafeInterfaceReplacementResult, UnsafeInterfaceReplacementResult)',
-        '  assert.equal(cjsBarrel.IWbemClassObjectUnsafe, wbemClassObject.IWbemClassObjectUnsafe)',
+        '  assert.equal(safeBarrel.IWbemClassObject, wbemClassObject.IWbemClassObject)',
         "  for (const legacy of ['UnsafePointee', 'UnsafeCountedBuffer', 'UnsafeRawCall', 'UnsafePointerOutput', 'UnsafeHandleOutput', 'UnsafeInterfaceReplacement']) {",
         '    assert.equal(legacy in cjsBarrel, false)',
         '    assert.equal(legacy in esmBarrel, false)',
@@ -333,7 +328,7 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '  assert.equal(esmOleCache.IOleCache, oleCache.IOleCache)',
         '  assert.equal(esmOleCache2.IOleCache2, oleCache2.IOleCache2)',
         '  assert.equal(esmWbemCallResult.IWbemCallResult, wbemCallResult.IWbemCallResult)',
-        '  assert.equal(esmWbemClassObject.IWbemClassObjectUnsafe, wbemClassObject.IWbemClassObjectUnsafe)',
+        '  assert.equal(esmWbemClassObject.IWbemClassObject, wbemClassObject.IWbemClassObject)',
         '  assert.equal(esmThumbnail.IThumbnailProvider, thumbnail.IThumbnailProvider)',
         '  assert.equal(esmSafeBarrel.IWbemServices, wbem.IWbemServices)',
         '  assert.equal(esmSafeBarrel.IMMDevice, mmDevice.IMMDevice)',
@@ -400,14 +395,14 @@ test.serial('generated safe COM and unsafe WinML companions preserve exact contr
         '    assert.equal(readStats().openNamespaceCalls, 4)',
         '    setConditionalMode(0)',
         "    const object = wrapper.getObject('root', { mode: 'sync' })",
-        '    const classObject = wbemClassObject.IWbemClassObjectUnsafe.from(object)',
+        '    const classObject = wbemClassObject.IWbemClassObject._fromNative(object)',
         '    classObject.endEnumeration()',
         "    wrapper.putClass(object, { mode: 'sync' })",
         "    wrapper.deleteClass('Class', { mode: 'sync' })",
         "    wrapper.putInstance(object, { mode: 'sync' })",
         "    wrapper.deleteInstance('root', { mode: 'sync' })",
         "    const methodOutput = wrapper.execMethod('root', 'Method', object, { mode: 'sync' })",
-        '    const methodClassObject = wbemClassObject.IWbemClassObjectUnsafe.from(methodOutput)',
+        '    const methodClassObject = wbemClassObject.IWbemClassObject._fromNative(methodOutput)',
         '    methodClassObject.endEnumeration()',
         '    methodClassObject.release()',
         '    methodOutput.release()',

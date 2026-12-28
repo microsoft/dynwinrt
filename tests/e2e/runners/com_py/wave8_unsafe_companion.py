@@ -165,6 +165,9 @@ def main() -> None:
                                         )
                                     except ValueError as exc:
                                         assert "overlap" in str(exc).lower()
+                                        # The generated rollback frame holds both the error and
+                                        # its temporary pointer arguments. Break the cycle now.
+                                        exc.__traceback__ = None
 
                 # --------------------------------------------------------------
                 # 3. Live IWICBitmapEncoderUnsafe
@@ -217,6 +220,7 @@ def main() -> None:
                                         )
                                     except ValueError as exc:
                                         assert "overlap" in str(exc).lower()
+                                        exc.__traceback__ = None
                                     assert owner.is_released is False
                                     assert owner.address == orig_addr
 

@@ -4,11 +4,14 @@ from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue, _RuntimeClassBase,
     _InterfaceBase, _dynwinrt_cached_factory, _dynwinrt_make_slot_getter,
     _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap, _dynwinrt_ctor_error, _property,
-    _dynwinrt_bind_overload, _dynwinrt_symbol,
+    _dynwinrt_bind_overload,
 )
 
 if TYPE_CHECKING:
     from .windows__foundation__www_form_url_decoder import WwwFormUrlDecoder  # noqa: F401
+
+from ._runtime import _dynwinrt_lazy_type
+_dynwinrt_resolve_41_windows__foundation__www_form_url_decoder_WwwFormUrlDecoder = _dynwinrt_lazy_type('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')
 
 IID_IUriRuntimeClass = WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
 IID_IUriRuntimeClassFactory = WinGUID.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
@@ -60,7 +63,7 @@ def _get_IUriRuntimeClassFactory():
         )
     return _c_IUriRuntimeClassFactory
 
-_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory)
+_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory, 'Windows.Foundation.Uri', IID_IUriRuntimeClassFactory)
 
 _c_IUriEscapeStatics = None
 _s_IUriEscapeStatics = [None] * 8
@@ -75,7 +78,7 @@ def _get_IUriEscapeStatics():
         )
     return _c_IUriEscapeStatics
 
-_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics)
+_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics, 'Windows.Foundation.Uri', IID_IUriEscapeStatics)
 
 _c_IUriRuntimeClassWithAbsoluteCanonicalUri = None
 _s_IUriRuntimeClassWithAbsoluteCanonicalUri = [None] * 8
@@ -150,35 +153,19 @@ class Uri(_RuntimeClassBase):
 
     @staticmethod
     def create_uri(uri: str) -> 'Uri':
-        _factory = Uri._get_f_IUriRuntimeClassFactory()
-        try:
-            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[6] or _m_IUriRuntimeClassFactory(6)).invoke_hstring(_factory, uri), full_name='Windows.Foundation.Uri')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[6] or _m_IUriRuntimeClassFactory(6)).invoke_hstring(uri), full_name='Windows.Foundation.Uri')
 
     @staticmethod
     def create_with_relative_uri(base_uri: str, relative_uri: str) -> 'Uri':
-        _factory = Uri._get_f_IUriRuntimeClassFactory()
-        try:
-            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[7] or _m_IUriRuntimeClassFactory(7)).invoke_2_hstring(_factory, base_uri, relative_uri), full_name='Windows.Foundation.Uri')
-        finally:
-            _factory.release()
+        return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[7] or _m_IUriRuntimeClassFactory(7)).invoke_2_hstring(base_uri, relative_uri), full_name='Windows.Foundation.Uri')
 
     @staticmethod
     def unescape_component(to_unescape: str) -> str:
-        _factory = Uri._get_s_IUriEscapeStatics()
-        try:
-            return (_s_IUriEscapeStatics[6] or _m_IUriEscapeStatics(6)).invoke_hstring_to_str(_factory, to_unescape)
-        finally:
-            _factory.release()
+        return (_s_IUriEscapeStatics[6] or _m_IUriEscapeStatics(6)).invoke_hstring_to_str(to_unescape)
 
     @staticmethod
     def escape_component(to_escape: str) -> str:
-        _factory = Uri._get_s_IUriEscapeStatics()
-        try:
-            return (_s_IUriEscapeStatics[7] or _m_IUriEscapeStatics(7)).invoke_hstring_to_str(_factory, to_escape)
-        finally:
-            _factory.release()
+        return (_s_IUriEscapeStatics[7] or _m_IUriEscapeStatics(7)).invoke_hstring_to_str(to_escape)
 
     @_property
     def absolute_uri(self) -> str:
@@ -218,7 +205,7 @@ class Uri(_RuntimeClassBase):
 
     @_property
     def query_parsed(self) -> WwwFormUrlDecoder | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')._from_native(value))((_s_IUriRuntimeClass[15] or _m_IUriRuntimeClass(15)).get_obj(self._obj))
+        return None if (_value := (_s_IUriRuntimeClass[15] or _m_IUriRuntimeClass(15)).get_obj_or_none(self._obj)) is None else _dynwinrt_resolve_41_windows__foundation__www_form_url_decoder_WwwFormUrlDecoder()._from_native_exact(_value)
 
     @_property
     def raw_uri(self) -> str:
@@ -244,7 +231,8 @@ class Uri(_RuntimeClassBase):
         return (_s_IUriRuntimeClass[21] or _m_IUriRuntimeClass(21)).invoke_obj_to_bool(self._obj, getattr(p_uri, '_obj', p_uri))
 
     def combine_uri(self, relative_uri: str) -> Uri | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__uri', 'Uri')._from_native(value))((_s_IUriRuntimeClass[22] or _m_IUriRuntimeClass(22)).invoke_hstring(self._obj, relative_uri))
+        _value = (_s_IUriRuntimeClass[22] or _m_IUriRuntimeClass(22)).invoke_hstring(self._obj, relative_uri)
+        return None if _value.is_null() else Uri._from_native_exact(_value)
 
     @_property
     def absolute_canonical_uri(self) -> str:

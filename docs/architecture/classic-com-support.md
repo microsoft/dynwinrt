@@ -4,8 +4,8 @@
 general Automation or native Win32 projection.
 
 > **Status: preview, under active development.** The current CI baseline against
-> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,718 complete safe
-> interface projections out of 7,929 eligible interfaces (72.12%). Earlier
+> `Microsoft.Windows.SDK.Win32Metadata` 71.0.14-preview is 5,699 complete safe
+> interface projections out of 7,929 eligible interfaces (71.88%). Earlier
 > inventory and demand-snapshot sections retain the metadata versions and dates
 > stated in those sections.
 
@@ -316,7 +316,7 @@ or `Unlock` independently. WIC retains its previously complete native interface
 surface (including acquisition of an opaque owned lock) and adds the copy
 operation. An external lock never gains byte access or writable rights from
 this operation. The three copy-only facades remain excluded from the current
-**5,718 / 7,929** complete safe census.
+**5,699 / 7,929** complete safe census.
 
 ### Private context and lifecycle
 
@@ -716,7 +716,7 @@ The implemented Automation subset now provides:
 - dedicated `EXCEPINFO` output storage with exact BSTR cleanup and one-shot
   deferred-fill handling;
 - dedicated COM-only JavaScript wrappers and range-checked conversions; and
-- fail-closed BYREF/InOut, unknown VARTYPE, and unsupported nested ownership.
+- fail-closed BYREF, unproven InOut, unknown VARTYPE, and unsupported nested ownership.
 
 Complete inherited `IDispatch` now projects from real metadata.
 `GetIDsOfNames` retains its natural shared-count array surface, and `Invoke`
@@ -744,9 +744,22 @@ outputs. Expanding payload tags adds no interfaces. Rejecting the optional
 `InvokeEx.pvarRes` output removes `IDispatchEx`, `IIE70DispatchEx` and
 `IIE80DispatchEx` from complete safe generation, leaving **5,718 / 7,929**
 (delta **-3**). `IWbemContext`, `IXMLDOMDocument`, `ITaskService`
-and `ITaskFolder` are complete. `IWbemClassObject.Get` still has InOut
-metadata and `IRegisteredTask` still fails complete projection; neither is
-promoted by scalar support.
+and `ITaskFolder` are complete. Scalar support alone does not establish
+replacement or output contracts.
+
+The [Automation slot audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#automation-caller-storage-audit)
+distinguishes optional WMI outputs from caller-initialized InOut values.
+`IWbemClassObject` and `IWbemQualifierSet` request every output cell. Their
+`next` calls and `nextMethod` / `next_method` return `[0, ...outputs]` or
+`[0x40005]` (tuples in Python). The COM planner preserves the HRESULT and
+discards owned cells without decoding them on exhaustion or failure. Unknown
+positive statuses are rejected. This plan is outbound only.
+
+`IPropertyBag.Read` and the WIC metadata getters use private, independently
+initialized `VT_EMPTY` cells. They return managed values, not borrowed views
+or replacements for caller objects. Type coercion through a nonempty input
+and arbitrary InOut mutation remain unsupported. A nullable input passes an
+actual null pointer, distinct from a pointer to `VT_EMPTY` or `VT_NULL`.
 
 ### 6. SAFEARRAY
 
@@ -1079,7 +1092,7 @@ the separate [Win32 contract layer](flat-win32-contracts.md).
 | Native `void` returns | Supported | Used by interfaces such as `IMalloc`. |
 | Direct scalar returns | Supported | Includes signed/unsigned integers, floating point values, and enums. |
 | Direct pointer returns | Exact-contract support | `IMalloc` returns opaque allocator-bound values. Other direct pointer returns fail closed until ownership and cleanup are proven. |
-| `[in]`, `[out]`, and `[in, out]` parameters | Supported for modeled types | Scalars and validated native POD storage are supported. Other composite in/out types fail generation. |
+| `[in]`, `[out]`, and `[in, out]` parameters | Supported for modeled types | Outbound scalar and GUID InOut pointers use initialized, writable storage. A nullable slot still takes an argument; a null input passes native `NULL` and preserves a null result at that position. Validated native POD storage retains its separate pointer contract. Nullable InOut callbacks and unmodeled ownership transfers fail closed. |
 | Primitive integer and floating-point types | Supported | `i8` through `u64`, `f32`, `f64`, `BOOL`, and `HRESULT`. |
 | `ISize` / `USize` | Supported | Projected with the target pointer width; verified by an i686 compile check. |
 | GUID values and `REFIID`/`REFGUID` pointers | Supported | GUID out storage uses the full 16-byte layout. |
@@ -1101,7 +1114,7 @@ the separate [Win32 contract layer](flat-win32-contracts.md).
 | Caller-owned typed output buffers | Supported for validated plain elements | Capacity is derived from supplied backing storage; separate or in/out actual lengths trim the returned `Buffer` to the initialized range. |
 | Generated fixed-capacity byte output | Supported only for registered documented shapes | `IMFAttributes::GetBlob(guidKey, capacity)` allocates exclusive storage in the runtime; capacity is bounded to the projected Buffer limit and native counts remain hidden. |
 | Exact two-call sizing | Supported only for registered documented shapes | Generated wrappers start with the documented null/zero query and retry at most twice. Continued size races fail explicitly. |
-| Callee-allocated typed buffers | Supported for plain elements with known CoTaskMem ownership | The runtime copies the exact count, calls `CoTaskMemFree` once, and returns an owned Node `Buffer`. |
+| Callee-allocated typed buffers | Supported with exact CoTaskMem ownership and count contracts | Ordinary byte buffers remain buffers. Audited integer and POD arrays are copied into typed results; UIA child arrays transfer each owned reference before freeing the outer table. |
 | Callee-allocated `PWSTR` / `PSTR` outputs | Supported | Generated code decodes and frees `CoTaskMem` storage. |
 | By-value `[in] BSTR` | Supported | Generated JavaScript accepts `string` (or `null` only for metadata-proven optional input). The runtime creates a uniquely owned call-local `SysAllocStringLen` allocation, preserving embedded NUL and exact UTF-16 length; the callee only borrows it. |
 | Scalar `[out] BSTR*` | Supported | Generated code converts the BSTR and releases it with `SysFreeString`. |
@@ -1188,7 +1201,7 @@ of every type in the 24 MB metadata file.
 | Unsupported `FORMATETC` / `STGMEDIUM` alternatives | `IDataObject`, clipboard, drag-and-drop | `DVTARGETDEVICE`, combined media, GDI, metafile, storage, custom release owners and callback shapes remain closed. | Win32 winmd + Microsoft FORMATETC/STGMEDIUM contracts |
 | Untagged/by-value/output/nested unions, bitfields, flexible arrays, and nested owned-resource structs | `STRRET`, `BINDPTR`, audio/media formats | Dedicated STGMEDIUM handling does not generalize to arbitrary unions. Tagged pointer-input unions support only safely POD fields. Missing discriminants, nested unions, BSTR/interfaces/resources, bitfields, and flexible tails fail closed. | Win32 winmd + codegen diagnostics |
 | Unknown packing or non-authoritative explicit offsets | Explicit/packed native records | Exact x86/x64/ARM64 size, alignment, and field offsets are mandatory. Missing facts fail closed rather than assuming the host compiler's defaults. | Layout validation policy |
-| Writable caller-sized native arrays outside the modeled subset | Owning, pointer-element, native-POD, or incompletely described arrays | `IDispatch::GetIDsOfNames` is supported in the complete interface when one metadata count unambiguously groups borrowed string pointers with plain scalar output. Missing count direction, element layout/ownership, or an unambiguous group still fails closed. | Win32 winmd `NativeArrayInfo` + semantic validation |
+| Writable caller-sized native arrays outside the modeled subset | Unproven owning, pointer-element or incompletely described arrays | `IDispatch::GetIDsOfNames` has a shared input count. Independent scalar/POD output arrays require an input capacity and a proven initialized range. Missing direction, layout, ownership or range still fails closed. | Win32 winmd `NativeArrayInfo` + semantic validation |
 | Unsupported BSTR pointer nesting, replacement arrays, or callee-allocated outer arrays | Automation collection APIs | Exact counted input/caller-output BSTR arrays are supported; deeper/replacement shapes still require authoritative outer allocation and per-element contracts. | Win32 winmd signature + ownership analysis |
 | Caller-owned ANSI output buffers | `PSTR` output-buffer APIs | Safe sizing and decoding are not yet projected. | Win32 winmd signature + projection limitation |
 | Private-data bytes or interface pointer | `IDXGIObject`, `ID3D10DeviceChild`, `ID3D10Device`, `ID3D11DeviceChild`, `ID3D11Device`, `ID3D12Object`, and `IDMLObject` `GetPrivateData` | The same GUID-keyed method may return ordinary bytes or an AddRef'd interface pointer. A `Buffer` projection would lose the interface ownership transfer; Direct3D 10 NULL calls are destructive, and DXGI's data parameter is required. | Exact Win32 winmd identities + Microsoft method documentation |
@@ -1256,10 +1269,19 @@ IUIAutomation.createPropertyCondition(
 `IAccessible` (IID `618736e0-3c3d-11cf-810c-00aa00389b71`) now generates
 completely, including `accSelect` at slot 21.
 `IUIAutomation::CreatePropertyCondition` (IID
-`30cbe57d-d9d0-452a-ab13-7ac5ac4825ee`) projects in isolation at slot 23;
-the complete interface now passes its exact runtime-ID SAFEARRAY methods and
-stops later at `ElementFromPoint.pt` because `POINT` has not reached the
-validated native-layout projection.
+`30cbe57d-d9d0-452a-ab13-7ac5ac4825ee`) projects at slot 23.
+The [full-vtable audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md#callee-allocated-output-audit)
+covers the by-value POINT and RECT layouts and the counted conversions that
+complete `IUIAutomation` through `IUIAutomation6`.
+
+For audited callee arrays the COM plan initializes the pointer and output count
+to null and zero. Reject negative or oversized counts and nonempty null
+ranges before reading elements. A non-null allocation
+is freed even on failure or invalid count. Only a valid count authorizes
+scanning UIA child pointers: release the entire initialized range on failure,
+including slots after a null entry. Successful callers own each returned
+wrapper independently. Native POD conversions require the same nominal name,
+size, alignment and field definitions, even when the layout cache is full.
 
 ## Complete-interface census after safe dynamic-IID generalization
 
@@ -1357,9 +1379,9 @@ method; 38 were inherited descendants. The complete-interface result is:
 
 The simulated bucket was larger because 18 replacement candidates expose another
 unsupported contract after BSTR replacement becomes valid.
-`IPhotoAcquireDeviceSelectionDialog` is one example: its BSTR is correctly
-normalized to Out, but `pnDeviceType` remains an optional scalar InOut
-contract without a safe nullable lowering. `IDiscRecorder` becomes complete
+`IPhotoAcquireDeviceSelectionDialog` was one example: its BSTR was correctly
+normalized to Out, but `pnDeviceType` lacks proof of initialized InOut
+storage. `IDiscRecorder` becomes complete
 and returns its three display-name strings deterministically.
 Separately, `IFileSearchBand` deliberately moves from complete to incomplete:
 its scalar input `BSTR*` had previously degraded to a raw pointer even though
@@ -1539,6 +1561,8 @@ and borrowed while those wrappers remain alive. Shared authoritative counts
 may describe parallel input/output arrays, and signed count ABIs are accepted
 only through checked non-negative conversions.
 
+Independent owning output arrays require an actual-length or fetched output
+at both generation and method registration. A capacity alone is insufficient.
 Caller output storage is zeroed across the full capacity; VARIANT slots are
 additionally `VariantInit`-initialized. Successful calls validate
 `actual/fetched <= capacity`, transfer only that initialized range, and clean
@@ -1558,11 +1582,26 @@ array API or projecting unsafe members.
 
 Enumerator projection is keyed by exact namespace, interface IID, and element
 type; an `IEnum*` name is not ownership evidence. The exact enumerator registry
-contains 97 declarations, including `IEnumUnknown`, `IEnumVdsObject`,
+contains 99 declarations, including `IEnumUnknown`, `IEnumVdsObject`,
 `IEnumEventObject`, and `IEnumITfCompositionView`. Likewise, only
 NUL-terminated `*STR` aliases are automatic strings. `PWCHAR`, `PCWCHAR`,
 `LPWCH`, `LPCWCH`, `LPCH`, and `LPCCH` require an explicit counted-character
 contract.
+
+The timed `IEnumWbemClassObject::Next` exception exposes `next(timeout, count)`
+as `[hr, rows]` in JS and `(hr, rows)` in Python. Timeout is signed; capacity
+and mandatory fetched length are ULONGs. Preserve `WBEM_S_NO_ERROR` (0),
+`WBEM_S_FALSE` (1) and `WBEM_S_TIMEDOUT` (0x40004), including rows returned
+with a timeout. Standard `next(count)` still returns just the items.
+
+For non-owning element outputs, `NativeArrayInfo` binds an explicit input
+capacity but does not prove a full write. A linked actual length bounds the
+returned array (for example, `IWICPalette::GetColors`). Without one, only
+fingerprinted exact-fill operations such as Direct2D gradient-stop and SVG
+getters use the capacity as the result length. Counts that must match the
+receiver's `GetInputCount()` are not caller capacities. Both hosts allocate
+checked, zeroed, aligned storage and return copied elements, never a borrowed
+native view. See the [SDK audit](../status/CLASSIC_COM_API_SUPPORT_PLAN.md).
 
 The complete-interface census moved from 5,399 to **5,531** of 7,930 eligible
 interfaces: **+132 complete** and **-132 incomplete**. Seven owning-array first
@@ -1718,13 +1757,20 @@ audio method contracts promote five more interfaces, bringing that census to
 complete interface, bringing that census to 5,697, unchanged by PR2 completion
 and PR3 copy-only facades. PR4's explicit overload names move 24 previously
 raw-metadata-complete interfaces into the safe set, bringing that census to
-5,721. Rejecting unmodeled optional VARIANT outputs brings the current
-literal census to **5,718 / 7,929 = 72.115021%**. The result remains above the
+5,721. Rejecting unmodeled optional VARIANT outputs reduced the census to
+5,718. Mutable GUID and nullable scalar InOut projections require exact
+evidence of initialized storage. Two WIC direction contracts and four
+DirectShow success-status contracts cover six interfaces including inherited
+declarations. Rejecting unproven indirect interface inputs and counted text
+without storage bounds withdraws 36, bringing the census to 5,688.
+The caller-array audit adds six and withdraws nine. The Automation caller-storage
+audit adds five complete interfaces and the callee-array audit adds nine, bringing the census to
+**5,699 / 7,929 = 71.875394%**. The result remains above the
 70% target without admitting any unmodeled target-device, storage-medium,
 audio-output ownership, ownership-transfer, or callback shape.
 
 CI reproduces this number with `dynwinrt-codegen com-census --json` and fails
-if the denominator changes, complete generation drops below 5,718, or coverage
+if the denominator changes, complete generation drops below 5,699, or coverage
 falls below 70%.
 
 ## Public-code frequency snapshot
@@ -1916,7 +1962,7 @@ meaningful `argErr`, and generate an `Error` with `hresult` plus optional
 | `FileOperation` | Node E2E | Coclass construction, unsigned flags, and state query. |
 | `FileOpenDialog` / `IFileDialogEvents` | Core + Node E2E | STA coclass construction, generated synchronous JS implementation, self-vtable callback dispatch, public native-value bridge, and real `Advise`/`Unadvise` without showing UI. |
 | `IDropTarget` | Core + Node E2E | Dynamic libffi callbacks, interface/scalar/POD/InOut parameters, generated multi-interface composition, and QueryInterface to the additional view. |
-| `IWICImagingFactory` | Node E2E | Explicit CLSID activation and typed interface output. |
+| `IWICImagingFactory`, `IWICBitmapFrameEncode` | Node + Python E2E | Explicit CLSID activation, typed interface output, pixel format negotiation and in-memory PNG encoding. |
 | `IDataTransferManagerInterop` | Core + Node E2E | `IUnknown` base, HWND, REFIID, and WinRT interface output. |
 | `ISystemMediaTransportControlsInterop` | Node E2E | `IInspectable` base and meaningful use of the returned WinRT projection. |
 

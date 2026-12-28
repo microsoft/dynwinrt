@@ -21,7 +21,10 @@ import runpy
 import subprocess
 import sys
 import os
+import textwrap
 import threading
+
+from runtime_diagnostics import watch_diagnostics
 
 
 _WINRT_UINT_SUFFIXES = {'int8', 'int16', 'int32', 'int64'}
@@ -82,6 +85,40 @@ def generated_type(package_name: str, type_name: str):
     return getattr(package, type_name)
 
 
+def check_struct_identity(pkg_name, dw, moment):
+    from datetime import timedelta
+
+    def foundation(name):
+        return importlib.import_module(
+            implementation_module_name(pkg_name, 'Windows.Foundation', name)
+        )
+
+    date, span = foundation('DateTime'), foundation('TimeSpan')
+    point, rect = foundation('Point'), foundation('Rect')
+    position = point.Point(1.5, 2.5)
+    assert date.unpack_date_time(date.pack_date_time(moment).to_value()) == moment
+    assert point.unpack_point(point.pack_point(position).to_value()) == position
+    with dw.projected_lifetime_scope():
+        holder = dw.DynWinRTType.struct_type('Tests.Holder', [dw.DynWinRTType.object()])
+        boxed = dw.DynWinRTValue.box_reference(
+            dw.DynWinRTValue.from_u32(42), dw.DynWinRTType.u32_type()
+        )
+        reference = dw.DynWinRTStruct.from_fields(holder, (boxed,)).to_value()
+        for unpack, value in (
+            (date.unpack_date_time, span.pack_time_span(timedelta(seconds=1)).to_value()),
+            (point.unpack_point, rect.pack_rect(rect.Rect(1, 2, 3, 4)).to_value()),
+            (point.unpack_point, reference),
+        ):
+            try:
+                unpack(value)
+            except TypeError as error:
+                if 'expected' not in str(error) or 'got' not in str(error):
+                    raise
+            else:
+                raise AssertionError(f'{unpack.__name__} accepted a mismatched struct')
+    assert reference.is_released() and boxed.is_released()
+
+
 def literal_arg(val):
     """Convert a JSON value to a Python value."""
     if isinstance(val, str):
@@ -126,11 +163,19 @@ def wrap_arg(val):
     return val
 
 
-def run_isolated_apartment_check(generated_dir, package, script, marker, *args):
+def run_isolated_apartment_check(generated_dir, package, script, marker, *args, check_teardown=True):
     env = os.environ.copy()
     parent = os.path.join(os.path.abspath(generated_dir), "src")
     env['PYTHONPATH'] = os.pathsep.join(filter(None, (parent, env.get('PYTHONPATH'))))
     env['DYNWINRT_E2E_PACKAGE_PARENT'] = parent
+    if check_teardown:
+        script = (
+            f'sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n'
+            'from runtime_diagnostics import watch_diagnostics\n'
+            'from dynwinrt import get_runtime_diagnostics\n'
+            'with watch_diagnostics("winrt", get_runtime_diagnostics):\n'
+            + textwrap.indent(script, '    ')
+        )
     child = subprocess.run(
         [
             sys.executable, '-B', '-c',
@@ -3290,7 +3335,8 @@ async def run_check(
             for mode in ('del', 'shutdown'):
                 marker = f'unscoped-uri-{mode}'
                 error = run_isolated_apartment_check(
-                    generated_dir, pkg_name, _UNSCOPED_URI_APARTMENT, marker, mode
+                    generated_dir, pkg_name, _UNSCOPED_URI_APARTMENT, marker, mode,
+                    check_teardown=mode != 'shutdown',
                 )
                 if error is not None:
                     cr['error'] = error
@@ -3327,7 +3373,10 @@ async def run_check(
                 ('agile', 'agile-pending-work'),
             ):
                 error = run_isolated_apartment_check(
-                    generated_dir, pkg_name, _THREADPOOL_ASYNC_APARTMENT, marker, mode
+                    generated_dir, pkg_name, _THREADPOOL_ASYNC_APARTMENT, marker, mode,
+                    # The agile case intentionally lets native work outlive the
+                    # apartment. Its final signal precedes the delegate's return.
+                    check_teardown=mode != 'agile',
                 )
                 if error is not None:
                     cr['error'] = error
@@ -3379,6 +3428,8 @@ async def run_check(
             rect = generated_type(pkg_name, 'Rect')
             uri = generated_type(pkg_name, 'Uri').create_uri('https://example.com/boxed')
             moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=timezone.utc)
+            if hasattr(dw.DynWinRTValue, 'to_struct_fields'):
+                check_struct_identity(pkg_name, dw, moment)
             v = dw.values
             cases = [
                 # (factory, argument, PropertyType, unboxed with preserve_type=True)
@@ -4027,6 +4078,22 @@ async def run_check(
             from dynwinrt import release_projected
 
             position_type = generated_type(pkg_name, 'BasicGeoposition')
+            geopoint = generated_type(pkg_name, 'Geopoint')
+            pack = importlib.import_module(position_type.__module__).pack_basic_geoposition
+
+            class Interrupted(int):
+                def __float__(self):
+                    raise failure
+
+            for failure in (KeyboardInterrupt(), asyncio.CancelledError()):
+                for convert in (pack, geopoint.create):
+                    try:
+                        convert(position_type(Interrupted(1), 2, 3))
+                    except (KeyboardInterrupt, asyncio.CancelledError) as error:
+                        assert error is failure
+                    else:
+                        raise AssertionError('struct field conversion swallowed an interrupt')
+
             positions = [
                 position_type(latitude=10, longitude=20, altitude=30),
                 position_type(latitude=11, longitude=21, altitude=40),
@@ -4817,9 +4884,7 @@ def main():
         gen_pkg = json.load(stamp)["layout"]["import_name"]
     sys.path.insert(0, gen_parent)
 
-    # Init WinRT
     import dynwinrt as dw
-    dw.ro_initialize(1)
 
     # Load specs
     with open(args.specs) as f:
@@ -4828,17 +4893,22 @@ def main():
     specs = [s for s in data['specs'] if 'py' in s.get('langs', ['py', 'ts']) and not s.get('skip_reason')]
 
     results = []
-    passed = 0
-    failed = 0
 
     async def run_all_specs():
-        all_results = []
         for spec in specs:
-            all_results.append(await run_spec(spec, args.generated, gen_pkg))
-        return all_results
+            results.append(await run_spec(spec, args.generated, gen_pkg))
 
-    results = asyncio.run(run_all_specs())
+    try:
+        with watch_diagnostics("winrt", dw.get_runtime_diagnostics), dw.RoApartment(1):
+            asyncio.run(run_all_specs())
+    finally:
+        failed = report_results(results, args.output)
+    sys.exit(1 if failed else 0)
 
+
+def report_results(results, output_path):
+    passed = 0
+    failed = 0
     for r in results:
         if r['pass']:
             passed += 1
@@ -4859,11 +4929,11 @@ def main():
         'results': results,
     }
 
-    if args.output:
-        with open(args.output, 'w') as f:
+    if output_path:
+        with open(output_path, 'w') as f:
             json.dump(output, f, indent=2)
 
-    sys.exit(1 if failed > 0 else 0)
+    return failed
 
 
 if __name__ == '__main__':

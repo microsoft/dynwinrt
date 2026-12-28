@@ -3,7 +3,8 @@
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { coGetObject, DynComClsCtx, getRunningObjectTable, projectAs } from '../../../../bindings/js/dist/com.js';
+import { watchDiagnostics } from '../runtime_diagnostics.cjs';
+import { coGetObject, DynComClsCtx, enterComApartment, getRunningObjectTable, projectAs } from '../../../../bindings/js/dist/com.js';
 import { DynCom } from '../../../../bindings/js/dist/com-abi.js';
 import { createItemMoniker } from '../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js';
 import {
@@ -13,6 +14,7 @@ import {
   IID_IClassFactory,
   IID_IErrorInfo,
   IMalloc,
+  IMediaSeeking,
   IRunningObjectTable,
   ROT_FLAGS,
 } from '../../e2e_generated/com/infrastructure/com/index.mjs';
@@ -26,7 +28,8 @@ import {
 const CLSID_TASKBAR_LIST = '56fdf344-fd6d-11d0-958a-006097c9a090';
 const ERROR_GUID = '12345678-1234-5678-90ab-1234567890ab';
 
-DynCom.initialize(1);
+using diagnostics = watchDiagnostics('com');
+using apartment = enterComApartment(1);
 
 function projectOwned(value, type) {
   try {
@@ -34,6 +37,15 @@ function projectOwned(value, type) {
   } finally {
     value.release();
   }
+}
+
+{
+  const filterGraph = 'e436ebb3-524f-11ce-9f53-0020af0ba770';
+  using seeking = projectOwned(DynCom.coCreateInstance(filterGraph, IMediaSeeking.IID), IMediaSeeking);
+  assert.equal(seeking.isUsingTimeFormat('7b785574-8c82-11cf-bc0c-00aa00ac74f6'), 0); // TIME_FORMAT_MEDIA_TIME
+  assert.equal(seeking.isUsingTimeFormat('00000000-0000-0000-0000-000000000000'), 1);
+  assert.throws(() => seeking.setPositions(null, 1, 0n, 0), /requires pCurrent/);
+  assert.throws(() => seeking.setPositions(0n, 0, undefined, 8), /requires pStop/);
 }
 
 {

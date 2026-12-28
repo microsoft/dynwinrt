@@ -30,6 +30,7 @@ import {
   toWinrtObjectWithOwnership,
   typedPropertyValue,
   unboxObject,
+  withByteView,
   winrtDateTimeToDate,
   winrtDateTimeToEpochMs,
   winrtTimeSpanToMs,
@@ -229,6 +230,50 @@ test('round-trip WinRT arrays through PropertyValue', (t) => {
   }
 })
 
+test('struct fields follow metadata recursively and reject invalid snapshots', (t) => {
+  const T = DynWinRtType
+  const flags = T.enumType('Tests.FieldFlags', [], [], T.u32())
+  const inner = T.structType('Tests.InnerFields', [T.boolType(), T.i64(), T.u64(), T.char16(), flags])
+  const outer = T.structType('Tests.OuterFields', [T.hstring(), inner, T.guidType(), T.f32(), T.hresult()])
+  const guid = WinGuid.parse('db6b8d33-76bd-4e30-8af7-a844dc37b7a0')
+  const fields = [true, -(1n << 63n), (1n << 64n) - 1n, 0xd800, 0xffffffff] as const
+  const nested = DynWinRtStruct.fromFields(inner, fields)
+  for (const value of [nested, fields]) {
+    const record = DynWinRtStruct.fromFields(outer, ['a\ud800\0', value, guid, 1.25, -1])
+    const raw = own(t, record.toValue())
+    for (const expected of [inner, T.i32()]) {
+      t.throws(() => record.toFields(expected), { message: /Expected struct/ })
+      t.throws(() => raw.toStructFields(expected), { message: /Expected struct/ })
+    }
+    // @ts-expect-error an expected schema must be a DynWinRtType
+    t.throws(() => raw.toStructFields(record))
+    // @ts-expect-error null is not an expected type
+    t.throws(() => record.toFields(null))
+    for (const result of [record.toFields(), raw.toStructFields(), record.toFields(outer), raw.toStructFields(outer)]) {
+      t.true(result[2] instanceof WinGuid)
+      t.is(String(result[2]), guid.toString())
+      t.deepEqual(result.slice(0, 2), ['a\ud800\0', [...fields]])
+      t.deepEqual(result.slice(3), [1.25, -1])
+    }
+    record.release()
+    t.throws(() => record.toFields(), { message: /released/ })
+    raw.release()
+    t.throws(() => raw.toStructFields(), { message: /released/ })
+  }
+  nested.release()
+  t.throws(() => DynWinRtStruct.fromFields(outer, ['', nested, guid, 0, 0]), { message: /field 1.*released/ })
+  t.throws(() => DynWinRtStruct.fromFields(T.i32(), []), { message: /struct type/ })
+  // @ts-expect-error field lists must be arrays
+  t.throws(() => DynWinRtStruct.fromFields(inner, { length: 5 }), { message: /Array/ })
+  t.throws(() => DynWinRtStruct.fromFields(inner, fields.slice(1)), { message: /requires 5/ })
+  t.throws(() => DynWinRtStruct.fromFields(outer, ['x', [true, 0, -1n, 0, 0], guid, 0, 0]), {
+    message: /field 1.*field 2/,
+  })
+  t.throws(() => DynWinRtStruct.fromFields(inner, [true, 2 ** 53, 0, 0, 0]), { message: /field 1/ })
+  t.throws(() => DynWinRtStruct.fromFields(outer, ['', fields, {}, 0, 0]), { message: /field 2/ })
+  t.throws(() => own(t, DynWinRtValue.i32(1)).toStructFields(), { message: /not a Struct/ })
+})
+
 test('round-trip WinRT structs through Geopoint', (t) => {
   const positionType = DynWinRtType.structType('Windows.Devices.Geolocation.BasicGeoposition', [
     DynWinRtType.f64(),
@@ -247,6 +292,14 @@ test('round-trip WinRT structs through Geopoint', (t) => {
   )
   const activationFactory = own(t, DynWinRtValue.activationFactory('Windows.Devices.Geolocation.Geopoint'))
   const factory = own(t, activationFactory.cast(factoryIid))
+  const create = factoryType.method(6)
+  const bound = create.bindFactory('Windows.Devices.Geolocation.Geopoint', factoryIid)
+  t.throws(() => bound.invoke([[1, 2, '3']]), { message: /argument 0.*field 2/ })
+  const wrong = DynWinRtStruct.create(DynWinRtType.structType('Tests.OtherPosition', Array(3).fill(DynWinRtType.f64())))
+  t.throws(() => create.invoke(factory, [wrong]), { message: /Expected struct/ })
+  wrong.release()
+  t.throws(() => create.invokeAll(factory, [wrong]), { message: /released/ })
+  t.throws(() => create.invoke(factory, [[1, 2, '3']]), { message: /argument 0.*field 2/ })
 
   for (const expected of [
     [47.643, -122.131, 100],
@@ -256,6 +309,13 @@ test('round-trip WinRT structs through Geopoint', (t) => {
     const input = DynWinRtStruct.create(positionType)
     expected.forEach((value, index) => input.setF64(index, value))
     const inputValue = own(t, input.toValue())
+    for (const arg of [input, expected] as const) {
+      const [result] = create.invokeAll(factory, [arg])
+      const direct = own(t, create.invoke(factory, [arg]))
+      for (const item of [own(t, result), direct, own(t, bound.invoke([arg]))]) {
+        t.deepEqual(own(t, geopointType.method(6).invoke(item, [])).toStructFields(), expected)
+      }
+    }
     const point = own(t, factoryType.method(6).invoke(factory, [inputValue]))
 
     // BasicGeoposition is passed by value, not retained as caller-owned storage.
@@ -408,6 +468,32 @@ test('all 10 scalar TypedArray constructors and single-memcpy exports round-trip
 
   const shared = new Int32Array(new SharedArrayBuffer(16))
   t.throws(() => DynWinRtArray.fromInt32Array(shared), { message: /SharedArrayBuffer/ })
+})
+
+test('withByteView shares a scoped lease across raw and projected IBuffer inputs', (t) => {
+  const raw = own(t, DynWinRtValue.fromBuffer(Buffer.from([7])))
+  const projected = { _obj: raw }
+  const escaped = withByteView(projected, (view) => {
+    view[0] += 1
+    return view
+  })
+  t.is(escaped.byteLength, 0)
+  t.is(withByteView(raw, (view) => view[0]), 8)
+  // @ts-expect-error Exercise JavaScript callers passing async functions.
+  t.throws(() => withByteView(projected, async () => 1), { message: /synchronous function/ })
+  // @ts-expect-error A synchronous function must not return a Promise either.
+  t.throws(() => withByteView(projected, () => Promise.resolve(1)), { message: /Promise\/thenable/ })
+})
+
+test('withByteView rejects invalid or released projections before invoking the callback', (t) => {
+  const callback = () => t.fail('unexpected byte view')
+  for (const invalid of [null, {}, { _obj: null }, { _obj: 42 }]) {
+    // @ts-expect-error Exercise malformed JavaScript inputs.
+    t.throws(() => withByteView(invalid, callback), { message: /DynWinRtValue/ })
+  }
+  const raw = DynWinRtValue.fromBuffer(Buffer.from([1]))
+  raw.release()
+  t.throws(() => withByteView({ _obj: raw }, callback), { message: /released/ })
 })
 
 test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and handles transfer/exceptions safely', (t) => {
@@ -563,7 +649,7 @@ test('IMemoryBuffer and IMemoryBufferReference withByteView share storage and en
 
   // IMemoryBufferReference.withByteView() sees the written bytes and blocks Close() on BOTH ref and parent mb!
   let leakedRef: Uint8Array | undefined
-  const observed = ref.withByteView((view) => {
+  const observed = withByteView({ _obj: ref }, (view) => {
     leakedRef = view
     t.is(view.byteLength, 16)
     t.is(view[0], 0xde)

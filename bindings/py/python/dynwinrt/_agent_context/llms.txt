@@ -20,14 +20,15 @@
 
 ## CLI
 
-- `dynwinrt-codegen capabilities --json`: check features and ABI requirements.
-- `dynwinrt-codegen search Uri --json`: find names.
+- `dynwinrt-codegen -V` and `dynwinrt-codegen capabilities --json`: check version, languages and ABI requirements. npm targets JS only, PyPI Python only; Cargo source supports both.
+- `dynwinrt-codegen search Uri --json`: find names. Use `--lang` for the projection; `search` and `inspect` accept `--folder`.
 - `dynwinrt-codegen inspect Windows.Foundation.Uri --json`: verify signatures.
-- `dynwinrt-codegen generate --json --target Windows.Foundation:Uri --output generated`: emit JS and declarations; add `--lang py` for Python.
+- `dynwinrt-codegen generate --json --target Windows.Foundation:Uri -o generated`: emit bindings for the package language. Repeat `--target` or use `--spec`.
 - `dynwinrt-codegen skill print` or `dynwinrt-codegen skill install --dry-run`: read or preview the offline skill.
 
 ## Optional
 
 - [Generator guide](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md)
+- [Flat Win32 usage](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md)
 - [Samples](https://github.com/microsoft/dynwinrt/tree/main/samples)
 - [Troubleshooting](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md)

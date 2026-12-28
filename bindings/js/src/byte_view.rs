@@ -22,8 +22,6 @@ use napi::{
 use napi_derive::napi;
 use windows::core::{Interface, HRESULT};
 
-use crate::DynWinRTValue;
-
 const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 
 /// Upper pre-check ceiling (`i32::MAX`, matching `isize::MAX` on 32-bit `i686`
@@ -483,14 +481,14 @@ fn winrt_object_is_agile(winrt: &dynwinrt::WinRTValue) -> bool {
 
 /// Borrow a WinRT `IBuffer`, `IMemoryBuffer`, or `IMemoryBufferReference`'s
 /// backing bytes as a scoped zero-copy `Uint8Array` for the synchronous
-/// duration of `callback(view)`.
+/// duration of `callback(view)`. Accepts a raw value or a projected wrapper with `_obj`.
 ///
 /// Acquires the native lease inside a short `with_ref` scope that exits before
 /// invoking JavaScript, so re-entrant `value.release()` calls inside `callback`
 /// never alias an active `&DynWinRTValue` borrow.
 #[napi(
   ts_generic_types = "T",
-  ts_args_type = "value: DynWinRtValue, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T",
+  ts_args_type = "value: DynWinRtValue | { readonly _obj: DynWinRtValue }, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T",
   ts_return_type = "T"
 )]
 pub fn with_byte_view<'env>(
@@ -498,8 +496,9 @@ pub fn with_byte_view<'env>(
   value: Unknown<'env>,
   callback: Unknown<'env>,
 ) -> napi::Result<Unknown<'env>> {
-  let lease = unsafe {
-    crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
+  let lease = {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    crate::interop::with_native_value(env, &value, "withByteView", |raw| {
       let winrt = raw.clone_checked_winrt_value()?;
       let apartment_bound = raw.com_binding().is_some() || raw.has_apartment_bound_inputs();
       match dynwinrt::acquire_ibuffer_lease(&winrt) {

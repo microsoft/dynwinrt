@@ -113,6 +113,106 @@ fn add_ro_prop(file: &mut writer::File, name: &str, ty: Type) {
     );
 }
 
+#[test]
+fn factory_bindings_preserve_root_imports_and_static_getters() {
+    let tmp = support::TempDir::new("factory-bindings");
+    let winmd = tmp.path().join("Factories.winmd");
+    let mut file = writer::File::new("Factories");
+    let ns = "Contoso";
+    let object = file.TypeRef("System", "Object");
+    let flags = TypeAttributes::Public | TypeAttributes::WindowsRuntime;
+    let iface = flags | TypeAttributes::Abstract | TypeAttributes::Interface;
+    for (id, name, statics, prop, ty) in [
+        (1, "Zoo", "IZooStatics", "Current", Type::named(ns, "Zoo")),
+        (2, "Widget", "_IWidgetStatics", "Count", Type::I32),
+        (3, "Button", "IButtonStatics", "_activate", Type::I32),
+        (
+            4,
+            "Gadget",
+            "IGadgetStatics",
+            "_s_IGadgetStatics",
+            Type::I32,
+        ),
+    ] {
+        let default = format!("I{name}");
+        let def = file.TypeDef(ns, &default, writer::TypeDefOrRef::default(), iface);
+        add_guid(&mut file, writer::HasAttribute::TypeDef(def), id);
+        let stat = file.TypeDef(ns, statics, writer::TypeDefOrRef::default(), iface);
+        add_guid(&mut file, writer::HasAttribute::TypeDef(stat), id + 10);
+        add_ro_prop(&mut file, prop, ty);
+        let class = file.TypeDef(
+            ns,
+            name,
+            writer::TypeDefOrRef::TypeRef(object),
+            flags | TypeAttributes::Sealed,
+        );
+        add_static_attr(
+            &mut file,
+            writer::HasAttribute::TypeDef(class),
+            &format!("{ns}.{statics}"),
+        );
+        let implementation = file.InterfaceImpl(class, &Type::named(ns, &default));
+        add_default_attr(
+            &mut file,
+            writer::HasAttribute::InterfaceImpl(implementation),
+        );
+        if name == "Button" {
+            let attr = file.TypeRef("Windows.Foundation.Metadata", "ActivatableAttribute");
+            let ctor = file.MemberRef(
+                ".ctor",
+                &Signature {
+                    flags: MethodCallAttributes::HASTHIS,
+                    return_type: Type::Void,
+                    types: vec![Type::U32],
+                },
+                writer::MemberRefParent::TypeRef(attr),
+            );
+            file.Attribute(
+                writer::HasAttribute::TypeDef(class),
+                writer::AttributeType::MemberRef(ctor),
+                &[(String::new(), Value::U32(0x10000))],
+            );
+        }
+    }
+    fs::write(&winmd, file.into_stream()).unwrap();
+    for format in ["cjs", "esm"] {
+        for (selection, value) in [("--namespace", ns), ("--class-name", "Contoso.Widget")] {
+            let out = tmp.path().join(format!("{format}{selection}"));
+            let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+                .args(["generate", "--winmd"])
+                .arg(&winmd)
+                .args([selection, value, "--module-format", format, "--output"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            super::javascript_bundle_dedup::write_mock_runtime(&out, format == "esm");
+            // Import the barrel first: importing Zoo directly hides the ESM cycle.
+            let result = Command::new("node").current_dir(&out).args(["--input-type=module", "-e", r#"
+                import assert from 'node:assert/strict';
+                const root = await import('./index.js');
+                const api = root.default ?? root;
+                const runtime = await import('@microsoft/dynwinrt');
+                const { DynWinRtValue } = runtime.default ?? runtime;
+                DynWinRtValue._cachedActivationFactory = () => ({ release() {} });
+                assert.equal(api.Widget.count, -1);
+                if (process.argv[1] === 'namespace') {
+                    for (const [type, key] of [[api.Zoo, 'current'], [api.Button, '_activate'], [api.Gadget, '_s_IGadgetStatics']]) {
+                        assert.equal(typeof Object.getOwnPropertyDescriptor(type, key)?.get, 'function', key);
+                    }
+                    assert.equal(api.Button._activate, -1);
+                    assert.equal(api.Gadget._s_IGadgetStatics, -1);
+                }
+            "#, selection.trim_start_matches('-')]).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{format} {selection}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
 fn add_rw_prop(file: &mut writer::File, name: &str, ty: Type) {
     let flags = MethodAttributes::Public
         | MethodAttributes::Virtual

@@ -18,6 +18,7 @@ mod com_sink;
 mod com_structs;
 mod com_value;
 mod delegate_method;
+mod diagnostics;
 mod errors;
 mod implementation;
 mod interop;
@@ -42,6 +43,10 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(
+            super::diagnostics::_get_runtime_diagnostics,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(super::errors::_inspect_error, m)?)?;
         m.add_function(wrap_pyfunction!(
             super::errors::_dynwinrt_mark_cancelled,
@@ -50,6 +55,7 @@ mod dynwinrt {
         // Register Rust weakref tracking classes before defining ProjectedLifetimeScope.
         m.add_class::<super::tracking::NativeWeakRegistry>()?;
         m.add_class::<super::tracking::ApartmentRegistryView>()?;
+        m.add_function(wrap_pyfunction!(super::tracking::release_projected, m)?)?;
         m.add_function(wrap_pyfunction!(
             super::tracking::_dynwinrt_apartment_registry,
             m
@@ -422,13 +428,6 @@ def project_as(value, wrapper_type):
         borrowed.release()
         raise TypeError('The generated type returned an invalid projection.')
     return projected
-
-def release_projected(value):
-    native_values = _dynwinrt_projected_native_values(value)
-    if not native_values:
-        raise TypeError('release_projected requires a generated projected wrapper.')
-    for native in reversed(native_values):
-        _dynwinrt_release_owned_native(native)
 
 def _dynwinrt_guid(value):
     if isinstance(value, WinGUID):
@@ -1794,6 +1793,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::StringCollectionReader>()?;
         m.add_class::<super::runtime::DynWinRTMethodSig>()?;
         m.add_class::<super::runtime::DynWinRTMethodHandle>()?;
+        m.add_class::<super::runtime::DynWinRTFactoryMethodHandle>()?;
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;
         m.add_class::<super::runtime::DynWinRTCompositionOwner>()?;
         m.add_class::<super::runtime::DynWinRTXamlRegistration>()?;
@@ -1975,6 +1975,11 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;
             m.add_class::<super::winui_test_hooks::TestSlowCancelOpProbe>()?;
             m.add_class::<super::winui_test_hooks::TestComposablePanelFixture>()?;
+            m.add_function(wrap_pyfunction!(super::com_value::_test_callee_array, m)?)?;
+            m.add_function(wrap_pyfunction!(
+                super::com_value::_test_wbem_enumerator,
+                m
+            )?)?;
             m.add_function(wrap_pyfunction!(
                 super::winui_test_hooks::_test_winui_owned_references,
                 m

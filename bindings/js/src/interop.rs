@@ -213,7 +213,7 @@ fn is_dynwinrt_value(value: &Unknown<'_>) -> bool {
     && crate::winrt_implementation::require_instance::<DynWinRTValue>(value, "").is_ok()
 }
 
-fn with_native_value<T>(
+pub(crate) fn with_native_value<T>(
   env: Env,
   value: &Unknown<'_>,
   operation: &str,

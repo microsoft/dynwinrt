@@ -13,6 +13,8 @@ pub use crate::contract_registry::ExactFamilyId as RawExactFamilyId;
 use crate::contract_registry::adapters;
 use crate::types::TypeMeta;
 
+#[path = "com_automation_contracts.rs"]
+pub(crate) mod automation;
 #[path = "com_borrowed_metadata.rs"]
 pub mod borrowed;
 #[path = "com_completion_metadata.rs"]
@@ -1823,9 +1825,19 @@ fn parse_methods(
         );
         apply_safe_array_evidence(&mut raw);
         apply_exact_parameter_direction_overrides(&mut compatibility, &mut raw);
-        apply_exact_out_parameter_contracts(&mut compatibility, &mut raw);
+        apply_exact_direction_contracts(&mut compatibility, &mut raw);
         apply_exact_output_ownership_contracts(&mut compatibility, &mut raw);
         apply_exact_null_input_contracts(&mut raw);
+        if let Some(evidence) = address_skip_evidence(&raw) {
+            raw.semantic_hresult = Some(evidence);
+            compatibility.preserve_hresult = true;
+        }
+        if let Some(contract) = seeking_status_contract(&raw)
+            && raw_method_fingerprint(&raw) == contract.fingerprint
+        {
+            raw.semantic_hresult = Some(contract.evidence(&raw));
+            compatibility.preserve_hresult = true;
+        }
         methods.push(compatibility);
         raw_methods.push(raw);
     }
@@ -1903,6 +1915,102 @@ pub(crate) fn raw_method_fingerprint(method: &RawComMethod) -> String {
     )
 }
 
+const ADDRESS_SKIP_SOURCE: &str =
+    "9694E26D2E8495A80140053BC399C897621039A9061459364CE31F665298EA99";
+
+fn address_skip_evidence(raw: &RawComMethod) -> Option<RawEvidence> {
+    use crate::contract_registry::{ContractKind, ExactFamilyId, exact_method_entry_id};
+    (raw.declaring_interface == "IEnumAddress" && raw.metadata_name == "Skip"
+        && raw_method_fingerprint(raw) == ADDRESS_SKIP_SOURCE).then(|| RawEvidence::exact_registry(
+        exact_method_entry_id(ExactFamilyId::SemanticHresult, &raw.declaring_namespace,
+            &raw.declaring_interface, &raw.declaring_iid, "Skip", 5),
+        ExactFamilyId::SemanticHresult, ContractKind::SemanticHresult,
+        "S_FALSE means fewer addresses than requested were skipped.",
+        "https://learn.microsoft.com/windows/win32/api/tapi3if/nf-tapi3if-ienumaddress-skip",
+    ))
+}
+
+pub(crate) struct CallerArrayContract {
+    pub buffer: usize,
+    pub actual: Option<usize>,
+    citation: &'static str,
+}
+
+// NativeArrayInfo proves capacity, not which slots are initialized. The pre-contract
+// fingerprint includes the declaring IID, absolute slot, directions and count link.
+pub(crate) fn caller_array_contract(raw: &RawComMethod) -> Option<CallerArrayContract> {
+    if !matches!(
+        raw.declaring_namespace.as_str(),
+        "Windows.Win32.Graphics.Direct2D" | "Windows.Win32.Graphics.Imaging"
+    ) || !raw
+        .params
+        .iter()
+        .any(|p| p.direction == RawParamDirection::Out && p.native_array.is_some())
+    {
+        return None;
+    }
+    let (buffer, actual, citation) = match raw_method_fingerprint(raw).as_str() {
+        "3BA51B1F63EEC8C1295BBEB35C92F76AC5BF4294F70D5677FEB365C2E4E01833" => (
+            0,
+            None,
+            "https://learn.microsoft.com/windows/win32/api/d2d1/nf-d2d1-id2d1gradientstopcollection-getgradientstops",
+        ),
+        "817AA7E241D003A5DA515AC71D05939145B181061D8C0D4749167C949F742C72" => (
+            0,
+            None,
+            "https://learn.microsoft.com/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1gradientstopcollection1-getgradientstops1",
+        ),
+        "A6A59FB75EF534E123B85CD37B6550CF05470C31856B10420EE1C93C6EAB06EB" => (
+            0,
+            None,
+            "https://learn.microsoft.com/windows/win32/api/d2d1svg/nf-d2d1svg-id2d1svgpointcollection-getpoints",
+        ),
+        "32FD33A5EC037FBDB03E69F27A5A6C566314492DBA57A8292AD1579013798754"
+        | "183059890CADE65775099FAADBF64E23CF0E25BD9B420358FF4C5A4D2576F3C7" => (
+            0,
+            None,
+            "https://learn.microsoft.com/windows/win32/api/d2d1svg/nn-d2d1svg-id2d1svgstrokedasharray",
+        ),
+        "24E395FDDAF687469DDA8C99CD69B46401B3871D3F41E93645AE39E5FFC47AFB" => (
+            1,
+            Some(2),
+            "https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicpalette-getcolors",
+        ),
+        _ => return None,
+    };
+    Some(CallerArrayContract {
+        buffer,
+        actual,
+        citation,
+    })
+}
+
+impl CallerArrayContract {
+    fn evidence(&self, raw: &RawComMethod) -> RawEvidence {
+        use crate::contract_registry::{ContractKind, ExactFamilyId, exact_parameter_entry_id};
+        RawEvidence::exact_registry(
+            exact_parameter_entry_id(
+                ExactFamilyId::CountedBuffer,
+                &raw.declaring_namespace,
+                &raw.declaring_interface,
+                &raw.declaring_iid,
+                &raw.metadata_name,
+                raw.vtable_index,
+                self.buffer,
+                &raw.params[self.buffer].name,
+            ),
+            ExactFamilyId::CountedBuffer,
+            ContractKind::CountedBuffer,
+            if self.actual.is_some() {
+                "pcActualColors bounds the initialized WICColor prefix."
+            } else {
+                "The caller supplies the exact element count for non-owning output storage."
+            },
+            self.citation,
+        )
+    }
+}
+
 pub(crate) fn collect_evidence_dependencies(
     interface: &ComInterfaceMeta,
 ) -> crate::contract_registry::EvidenceDependencies {
@@ -1926,6 +2034,13 @@ pub(crate) fn collect_evidence_dependencies(
         }
         if let Some(enumerator) = &method.enumerator_next {
             dependencies.consume_raw_evidence(&enumerator.evidence);
+        }
+        if let Some(contract) = caller_array_contract(method) {
+            dependencies.consume_raw_evidence(&contract.evidence(method));
+        }
+        let automation = automation::lookup(method).ok().flatten();
+        if let Some(contract) = automation {
+            dependencies.consume_raw_evidence(&contract.evidence(method));
         }
         if let Some(contract) = &method.exact_contract {
             dependencies.add_exact(
@@ -1975,7 +2090,16 @@ pub(crate) fn collect_evidence_dependencies(
                 dependencies.consume_raw_evidence(evidence);
             }
             if let Some(free_with) = &parameter.free_with {
-                dependencies.consume_raw_evidence(&free_with.evidence);
+                if automation.is_some_and(|plan| plan.outputs.contains(&parameter_index))
+                    && matches!(
+                        free_with.evidence,
+                        RawEvidence::ComStandard(ComStandardRule::BstrReplacement)
+                    )
+                {
+                    dependencies.add_standard(ComStandardRule::BstrOutputOwnershipCleanup);
+                } else {
+                    dependencies.consume_raw_evidence(&free_with.evidence);
+                }
                 dependencies.add_standard(ComStandardRule::MatchingStandardCleanup);
             }
             if let Some(safe_array) = &parameter.safe_array_evidence {
@@ -2069,8 +2193,29 @@ pub(crate) fn collect_exact_registry_entries(
             })
         };
 
+        if let Some(contract) = automation::lookup(method)?
+            && let Some(mut entry) = record(&contract.evidence(method), None)
+        {
+            entry.source_fingerprint = contract.fingerprint.into();
+            entries.push(entry);
+        }
+        if let Some(contract) = caller_array_contract(method) {
+            entries.extend(record(
+                &contract.evidence(method),
+                Some((contract.buffer, &method.params[contract.buffer])),
+            ));
+        }
         if let Some(evidence) = &method.semantic_hresult {
-            entries.extend(record(evidence, None));
+            if let Some(mut entry) = record(evidence, None) {
+                if let Some(contract) = seeking_status_contract(method) {
+                    entry.source_fingerprint = contract.fingerprint.into();
+                } else if method.declaring_interface == "IEnumAddress"
+                    && method.metadata_name == "Skip"
+                {
+                    entry.source_fingerprint = ADDRESS_SKIP_SOURCE.into();
+                }
+                entries.push(entry);
+            }
         }
         if let Some(enumerator) = &method.enumerator_next {
             entries.extend(record(&enumerator.evidence, None));
@@ -2437,10 +2582,7 @@ fn apply_exact_output_ownership_contracts(
     attached
 }
 
-fn apply_exact_out_parameter_contracts(
-    compatibility: &mut MethodMeta,
-    raw: &mut RawComMethod,
-) -> bool {
+fn apply_exact_direction_contracts(compatibility: &mut MethodMeta, raw: &mut RawComMethod) -> bool {
     let mut source_fingerprint: Option<String> = None;
     let mut attached = false;
     for entry in adapters::parameter_direction::entries() {
@@ -2469,8 +2611,10 @@ fn apply_exact_out_parameter_contracts(
         {
             continue;
         }
-        raw.params[entry.parameter_index].direction = RawParamDirection::Out;
-        compatibility.params[entry.parameter_index].direction = ParamDirection::Out;
+        if entry.direction == crate::contract_registry::OutputDirection::Out {
+            raw.params[entry.parameter_index].direction = RawParamDirection::Out;
+            compatibility.params[entry.parameter_index].direction = ParamDirection::Out;
+        }
         raw.exact_parameter_direction_contracts
             .push(RawExactParameterDirectionContract {
                 parameter_index: entry.parameter_index,
@@ -3578,6 +3722,22 @@ fn raw_hresult(typ: &RawComType) -> bool {
 }
 
 pub(crate) fn validate_required_exact_contract_presence(raw: &RawComMethod) -> Result<(), String> {
+    for entry in adapters::parameter_direction::entries() {
+        if entry.direction == crate::contract_registry::OutputDirection::InOut
+            && ((raw.declaring_namespace == entry.declaring_namespace
+                && raw.declaring_interface == entry.declaring_interface)
+                || raw.declaring_iid.eq_ignore_ascii_case(entry.declaring_iid))
+            && (raw.metadata_name == entry.method_name || raw.vtable_index == entry.vtable_index)
+            && (raw_method_fingerprint(raw) != entry.source_fingerprint
+                || !raw.exact_parameter_direction_contracts.iter().any(|contract| {
+                    contract.parameter_index == entry.parameter_index
+                        && contract.source_fingerprint == entry.source_fingerprint
+                        && matches!(&contract.evidence, RawEvidence::ExactRegistry { entry_id, .. } if entry_id == &entry.entry_id())
+                }))
+        {
+            return Err(format!("{}.{} requires exact contract evidence for its mutable GUID", raw.declaring_interface, raw.metadata_name));
+        }
+    }
     let required = registered_exact_method_contract(
         &raw.declaring_namespace,
         &raw.declaring_interface,
@@ -3943,13 +4103,14 @@ fn known_array_contract_override(
 ) -> Option<RawArrayRelation> {
     if metadata.is_none()
         && method_name == "Next"
-        && param_index == 1
         && let Some(contract) = adapters::enumerator::exact_contract(
             interface_namespace,
             interface_name,
             interface_iid,
             vtable_index,
         )
+        && contract.capacity_index == 0
+        && param_index == 1
     {
         return Some(RawArrayRelation {
             count_param_index: Some(0),
@@ -4148,7 +4309,8 @@ fn known_enumerator_next_override(
             && matches!(param.typ.native_type, RawNativeType::U32)
             && param.typ.underlying.is_none()
     };
-    let exact_element = params.get(1).is_some_and(|param| {
+    let offset = expected.capacity_index;
+    let exact_element = params.get(offset + 1).is_some_and(|param| {
         let exact_known_type = match &param.typ.native_type {
             RawNativeType::Named {
                 namespace,
@@ -4199,7 +4361,7 @@ fn known_enumerator_next_override(
             && param.typ.constness == RawConstness::Mutable
             && exact_known_type
             && param.native_array.as_ref().is_some_and(|relation| {
-                relation.count_param_index == Some(0)
+                relation.count_param_index == Some(offset)
                 && relation.actual_length_param_index.is_none()
                 && relation.unit == RawCountUnit::Elements
                 && !relation.two_call
@@ -4227,12 +4389,12 @@ fn known_enumerator_next_override(
             })
     });
     let exact_shape = method_name == "Next"
-        && params.len() == 3
+        && params.len() == offset + 3
         && params
-            .first()
+            .get(offset)
             .is_some_and(|param| exact_count(param, RawParamDirection::In, 0) && !param.optional)
         && exact_element
-        && params.get(2).is_some_and(|param| {
+        && params.get(offset + 2).is_some_and(|param| {
             exact_count(param, expected_fetched_direction, 1)
                 && param.optional == expected_fetched_optional
                 && param.typ.constness == RawConstness::Mutable
@@ -4241,9 +4403,9 @@ fn known_enumerator_next_override(
         })
         && exact_hresult;
     exact_shape.then_some(RawEnumeratorNext {
-        capacity_param_index: 0,
-        values_param_index: 1,
-        fetched_param_index: 2,
+        capacity_param_index: offset,
+        values_param_index: offset + 1,
+        fetched_param_index: offset + 2,
         fetched_optional_for_single: expected_fetched_optional,
         evidence: enumerator_contract_evidence(expected, expected.reason),
     })
@@ -4324,6 +4486,39 @@ pub(crate) fn validate_attached_enumerator_evidence(raw: &RawComMethod) -> Resul
 }
 
 pub(crate) fn validate_migrated_source_shape(raw: &RawComMethod) -> Result<(), String> {
+    let caller_array_slot = match raw.declaring_interface.as_str() {
+        "ID2D1GradientStopCollection" => {
+            raw.vtable_index == 5 || raw.metadata_name == "GetGradientStops"
+        }
+        "ID2D1GradientStopCollection1" => {
+            raw.vtable_index == 8 || raw.metadata_name == "GetGradientStops1"
+        }
+        "ID2D1SvgPointCollection" => raw.vtable_index == 8 || raw.metadata_name == "GetPoints",
+        "ID2D1SvgStrokeDashArray" => {
+            matches!(raw.vtable_index, 9 | 10) || raw.metadata_name == "GetDashes"
+        }
+        "IWICPalette" => raw.vtable_index == 9 || raw.metadata_name == "GetColors",
+        _ => false,
+    };
+    if caller_array_slot && caller_array_contract(raw).is_none() {
+        return Err(format!(
+            "{}.{} requires exact caller-array evidence",
+            raw.declaring_interface, raw.metadata_name
+        ));
+    }
+    if (raw
+        .declaring_iid
+        .eq_ignore_ascii_case("1666fca1-9363-11d0-835c-00aa003ccabd")
+        || (raw.declaring_namespace == "Windows.Win32.Devices.Tapi"
+            && raw.declaring_interface == "IEnumAddress"))
+        && (raw.vtable_index == 5 || raw.metadata_name == "Skip")
+    {
+        let mut source = raw.clone();
+        let evidence = source.semantic_hresult.take();
+        if evidence.is_none() || address_skip_evidence(&source) != evidence {
+            return Err("IEnumAddress.Skip requires exact success HRESULT evidence".into());
+        }
+    }
     let enumerator = adapters::enumerator::contract_for_declaration(
         &raw.declaring_namespace,
         &raw.declaring_interface,
@@ -4537,6 +4732,106 @@ fn known_free_with(
         direction,
     )
     .map(|free_with| free_with.function)
+}
+
+struct SeekingStatusContract {
+    slot: usize,
+    method: &'static str,
+    fingerprint: &'static str,
+    reason: &'static str,
+}
+
+impl SeekingStatusContract {
+    fn evidence(&self, raw: &RawComMethod) -> RawEvidence {
+        use crate::contract_registry::{ContractKind, ExactFamilyId, exact_method_entry_id};
+        RawEvidence::exact_registry(
+            exact_method_entry_id(
+                ExactFamilyId::SemanticHresult,
+                &raw.declaring_namespace,
+                &raw.declaring_interface,
+                &raw.declaring_iid,
+                self.method,
+                self.slot,
+            ),
+            ExactFamilyId::SemanticHresult,
+            ContractKind::SemanticHresult,
+            self.reason,
+            format!(
+                "https://learn.microsoft.com/windows/win32/api/strmif/nf-strmif-imediaseeking-{}",
+                self.method.to_ascii_lowercase()
+            ),
+        )
+    }
+}
+
+// Pre-override fingerprints from Microsoft.Windows.SDK.Win32Metadata 71.0.14-preview
+// (OFFICIAL_METADATA_SHA256). Match the declaration, including inherited slots.
+const SEEKING_STATUS_CONTRACTS: &[SeekingStatusContract] = &[
+    SeekingStatusContract {
+        slot: 4,
+        method: "CheckCapabilities",
+        fingerprint: "F3C3371B1BDE69824F29CF3BCD3B1297BD3F3E0349EF024ADFEAB2E8BDE2930E",
+        reason: "S_FALSE means the updated mask contains only some requested capabilities.",
+    },
+    SeekingStatusContract {
+        slot: 5,
+        method: "IsFormatSupported",
+        fingerprint: "CA089FB81A1D24EB8217A68DB952C97505DE51D9E64C78B64AA02A1D6C396421",
+        reason: "S_FALSE means the requested time format is unsupported.",
+    },
+    SeekingStatusContract {
+        slot: 8,
+        method: "IsUsingTimeFormat",
+        fingerprint: "D05719962DDE10016FF4B83018960E812DEEC1A12F63598AE4B2E7232B1A4B74",
+        reason: "S_FALSE means the requested time format is not current.",
+    },
+    SeekingStatusContract {
+        slot: 14,
+        method: "SetPositions",
+        fingerprint: "4DCAEAAB17995CE715A6B64D7071CAA1779D8811610C8F6D61149C9BDD40DA4F",
+        reason: "S_FALSE means neither position changed. Each initialized time slot is optional only for NoPositioning without ReturnTime.",
+    },
+];
+const SEEKING_IID: &str = "36b73880-c2c8-11cf-8b46-00805f6cef60";
+
+fn seeking_declaration(raw: &RawComMethod) -> bool {
+    raw.declaring_namespace == "Windows.Win32.Media.DirectShow"
+        && raw.declaring_interface == "IMediaSeeking"
+}
+
+fn seeking_status_contract(raw: &RawComMethod) -> Option<&'static SeekingStatusContract> {
+    if !seeking_declaration(raw) || !raw.declaring_iid.eq_ignore_ascii_case(SEEKING_IID) {
+        return None;
+    }
+    SEEKING_STATUS_CONTRACTS
+        .iter()
+        .find(|entry| entry.slot == raw.vtable_index && entry.method == raw.metadata_name)
+}
+
+pub(crate) fn validate_seeking_status(raw: &RawComMethod) -> Result<bool, String> {
+    let Some(contract) = seeking_status_contract(raw) else {
+        if (seeking_declaration(raw) || raw.declaring_iid.eq_ignore_ascii_case(SEEKING_IID))
+            && SEEKING_STATUS_CONTRACTS
+                .iter()
+                .any(|entry| entry.slot == raw.vtable_index || entry.method == raw.metadata_name)
+        {
+            return Err(format!(
+                "{} no longer matches exact contract evidence for its success HRESULT",
+                raw.metadata_name
+            ));
+        }
+        return Ok(false);
+    };
+    let mut source = raw.clone();
+    if source.semantic_hresult.take() != Some(contract.evidence(raw))
+        || raw_method_fingerprint(&source) != contract.fingerprint
+    {
+        return Err(format!(
+            "{} requires exact contract evidence for its success HRESULT",
+            raw.metadata_name
+        ));
+    }
+    Ok(contract.method == "SetPositions")
 }
 
 fn known_semantic_hresult_override(
@@ -7083,7 +7378,6 @@ mod tests {
         assert!(validate_attached_enumerator_evidence(&element_iid_drift).is_err());
 
         for (namespace, name) in [
-            ("Windows.Win32.System.Wmi", "IEnumWbemClassObject"),
             ("Windows.Win32.System.WindowsSync", "IEnumItemIds"),
             ("Windows.Win32.Web.MsHtml", "IEnumPrivacyRecords"),
         ] {
@@ -7103,6 +7397,83 @@ mod tests {
                 "{namespace}.{name}"
             );
         }
+    }
+
+    #[test]
+    fn callee_array_contracts_reject_drift_before_projection() {
+        let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+            return;
+        };
+        let index = crate::meta::load_index(&winmd).unwrap();
+        for (ns, name, slot) in [
+            ("UI.Accessibility", "IUIAutomation6", 43),
+            ("UI.Accessibility", "IUIAutomation6", 46),
+            ("UI.Accessibility", "IUIAutomationAndCondition", 4),
+            ("UI.Accessibility", "IUIAutomationOrCondition", 4),
+        ] {
+            let iface =
+                parse_com_interface_from_index(&index, &format!("Windows.Win32.{ns}"), name)
+                    .unwrap()
+                    .unwrap();
+            let raw = iface
+                .raw_methods
+                .unwrap()
+                .into_iter()
+                .find(|m| m.vtable_index == slot)
+                .unwrap();
+            let array = automation::lookup(&raw)
+                .unwrap()
+                .unwrap()
+                .callee_array
+                .unwrap();
+            let mut changed = raw.clone();
+            changed.params[array.buffer].typ.pointer_depth -= 1;
+            assert!(automation::lookup(&changed).is_err());
+            let mut changed = raw.clone();
+            changed.params[array.count].direction = RawParamDirection::In;
+            assert!(automation::lookup(&changed).is_err());
+            let mut changed = raw;
+            changed.declaring_iid = "00000000-0000-0000-c000-000000000046".into();
+            assert!(automation::lookup(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn timed_enumerator_and_caller_array_evidence_reject_drift() {
+        let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+            return;
+        };
+        let index = crate::meta::load_index(&winmd).unwrap();
+        let method = |ns, name, slot| {
+            parse_com_interface_from_index(&index, ns, name)
+                .unwrap()
+                .unwrap()
+                .raw_methods
+                .unwrap()
+                .into_iter()
+                .find(|m| m.vtable_index == slot)
+                .unwrap()
+        };
+        let mut next = method("Windows.Win32.System.Wmi", "IEnumWbemClassObject", 4);
+        validate_migrated_source_shape(&next).unwrap();
+        next.params[0].typ.native_type = RawNativeType::U32;
+        assert!(validate_migrated_source_shape(&next).is_err());
+        let mut skip = method("Windows.Win32.Devices.Tapi", "IEnumAddress", 5);
+        validate_migrated_source_shape(&skip).unwrap();
+        skip.semantic_hresult = None;
+        assert!(validate_migrated_source_shape(&skip).is_err());
+        let mut getter = method(
+            "Windows.Win32.Graphics.Direct2D",
+            "ID2D1GradientStopCollection1",
+            5,
+        );
+        assert_eq!(caller_array_contract(&getter).unwrap().buffer, 0);
+        getter.params[1].direction = RawParamDirection::InOut;
+        assert!(caller_array_contract(&getter).is_none());
+        assert!(validate_migrated_source_shape(&getter).is_err());
+        let mut colors = method("Windows.Win32.Graphics.Imaging", "IWICPalette", 9);
+        colors.params[1].native_array = None;
+        assert!(validate_migrated_source_shape(&colors).is_err());
     }
 
     #[test]

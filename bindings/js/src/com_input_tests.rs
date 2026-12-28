@@ -83,7 +83,7 @@ fn owned_variant_output_preserves_nested_media_identity_after_transfer() {
   let array = DynComSafeArray::unknown(vec![&source], None).unwrap();
   let output = method_output(
     dynwinrt::com::Value::Variant(
-      dynwinrt::com::VariantValue::from_safe_array(array.value().unwrap()).unwrap(),
+      dynwinrt::com::VariantValue::from_safe_array(&*array.value().unwrap()).unwrap(),
     ),
     dynwinrt::com::PointerOutputKind::None,
     &None,
@@ -231,6 +231,7 @@ struct TestObject {
 struct TestVtable {
   base: IUnknown_Vtbl,
   call: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+  update: unsafe extern "system" fn(*mut c_void, *mut GUID, *mut i64, *mut GUID) -> HRESULT,
 }
 
 unsafe extern "system" fn test_query(
@@ -283,6 +284,38 @@ unsafe extern "system" fn test_call(this: *mut c_void, _: *mut c_void, _: *mut c
   HRESULT(0)
 }
 
+unsafe extern "system" fn test_update(
+  this: *mut c_void,
+  required: *mut GUID,
+  position: *mut i64,
+  optional: *mut GUID,
+) -> HRESULT {
+  let call = unsafe { &*this.cast::<TestObject>() }
+    .counts
+    .calls
+    .fetch_add(1, Ordering::SeqCst);
+  if required.is_null()
+    || unsafe { *required } != TEST_IID
+    || position.is_null() != (call == 0)
+    || optional.is_null() != (call == 0)
+  {
+    return HRESULT(0x80070057u32 as i32);
+  }
+  unsafe {
+    *required = IUnknown::IID;
+    if let Some(position) = position.as_mut() {
+      *position += 1;
+    }
+    if let Some(guid) = optional.as_mut() {
+      if *guid != IUnknown::IID {
+        return HRESULT(0x80070057u32 as i32);
+      }
+      *guid = TEST_IID;
+    }
+  }
+  HRESULT(0)
+}
+
 static TEST_VTABLE: TestVtable = TestVtable {
   base: IUnknown_Vtbl {
     QueryInterface: test_query,
@@ -290,7 +323,47 @@ static TEST_VTABLE: TestVtable = TestVtable {
     Release: test_release,
   },
   call: test_call,
+  update: test_update,
 };
+
+#[test]
+fn managed_guid_and_nullable_scalar_in_out() {
+  let (object, counts) = test_object();
+  let signature = DynComMethodSig::new()
+    .add_in_out(&DynCom::guid_type())
+    .add_nullable_in_out(&DynCom::i64_type())
+    .add_nullable_in_out(&DynCom::guid_type());
+  let method = DynComMethodHandle(
+    dynwinrt::com::register_interface(
+      &TABLE,
+      "Test.IInOut",
+      TEST_IID,
+      dynwinrt::com::InterfaceBase::IUnknown,
+    )
+    .add_method_at(4, "Update", signature.0)
+    .unwrap()
+    .method(4)
+    .unwrap(),
+  );
+  let required = DynCom::guid(&WinGUID(TEST_IID));
+  let null = DynCom::null_com_value();
+  let absent = method
+    .invoke_managed(None, &object, vec![&required, &null, &null])
+    .unwrap();
+  assert_eq!(absent[0].to_guid().unwrap().0, IUnknown::IID);
+  assert!(absent[1].is_null() && absent[2].is_null());
+  let position = DynCom::i64(BigInt::from(-1i64)).unwrap();
+  let optional = DynCom::guid(&WinGUID(IUnknown::IID));
+  let present = method
+    .invoke_managed(None, &object, vec![&required, &position, &optional])
+    .unwrap();
+  assert_eq!(DynCom::to_i64_bigint(&present[1]).unwrap().get_i64().0, 0);
+  assert_eq!(present[2].to_guid().unwrap().0, TEST_IID);
+  assert!(method
+    .invoke_managed(None, &object, vec![&null, &position, &optional])
+    .is_err());
+  assert_eq!(counts.calls.load(Ordering::SeqCst), 2);
+}
 
 fn test_object() -> (DynWinRTValue, Arc<Counts>) {
   let (mut value, counts) = unbound_test_object();
@@ -366,7 +439,7 @@ fn unbound_winrt_bookkeeping_allows_cross_thread_use_and_frees_on_drop() {
     let array =
       DynWinRTArray::from_object_values(vec![&alias], &DynWinRTType(TABLE.interface(TEST_IID)))
         .unwrap();
-    let mut structure = DynWinRTStruct::create(&DynWinRTType(
+    let structure = DynWinRTStruct::create(&DynWinRTType(
       TABLE.struct_type("UnboundTransferField", &[TABLE.interface(TEST_IID)]),
     ))
     .unwrap();
@@ -446,7 +519,7 @@ fn unbound_winrt_values_first_enter_com_on_the_consumer_thread() {
       DynWinRTArray::from_object_values(vec![&value], &DynWinRTType(TABLE.interface(TEST_IID)))
         .unwrap();
     let array_value = array.to_value().unwrap();
-    let mut structure = DynWinRTStruct::create(&DynWinRTType(
+    let structure = DynWinRTStruct::create(&DynWinRTType(
       TABLE.struct_type("ConsumerAdmissionField", &[TABLE.interface(TEST_IID)]),
     ))
     .unwrap();
@@ -497,7 +570,7 @@ fn com_argument_apartment_rejection_precedes_all_interface_refcount_and_qi_actio
   )
   .unwrap();
   let extracted = winrt_array.get(0.0).unwrap();
-  let mut structure = super::super::DynWinRTStruct::create(&DynWinRTType(
+  let structure = super::super::DynWinRTStruct::create(&DynWinRTType(
     TABLE.struct_type("ApartmentGuardField", &[TABLE.interface(TEST_IID)]),
   ))
   .unwrap();
@@ -698,9 +771,9 @@ fn com_argument_typed_struct_fields_keep_independent_snapshot_bindings() {
   let mut value = media(&fixture);
   let typ = DynWinRTType(TABLE.struct_type("InputInterfaceField", &[TABLE.interface(MF_BUFFER)]));
   let outer_type = DynWinRTType(TABLE.struct_type("InputNestedField", &[typ.0.clone()]));
-  let mut inner = DynWinRTStruct::create(&typ).unwrap();
+  let inner = DynWinRTStruct::create(&typ).unwrap();
   inner.set_object(0.0, &value).unwrap();
-  let mut outer = DynWinRTStruct::create(&outer_type).unwrap();
+  let outer = DynWinRTStruct::create(&outer_type).unwrap();
   outer.set_struct(0.0, &inner).unwrap();
   let snapshot = outer.to_value().unwrap();
   let field = snapshot

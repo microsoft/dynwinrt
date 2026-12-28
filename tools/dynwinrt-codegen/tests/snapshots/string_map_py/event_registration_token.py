@@ -22,7 +22,17 @@ class EventRegistrationToken:
         return _dynwinrt_struct_replace(self, self.__match_args__, changes)
 
 
+def _struct_fields_event_registration_token(v):
+    return (v.value,)
+
+def _struct_from_fields_event_registration_token(fields):
+    return EventRegistrationToken(*fields)
+
+_has_struct_fields = hasattr(DynWinRTStruct, 'from_fields') and hasattr(DynWinRTValue, 'to_struct_fields')
+
 def unpack_event_registration_token(v: DynWinRTValue) -> EventRegistrationToken:
+    if _has_struct_fields:
+        return _struct_from_fields_event_registration_token(v.to_struct_fields(EventRegistrationToken_TYPE))
     s = v.as_struct()
     return EventRegistrationToken(value=s.get_i64(0))
 _unpack_event_registration_token = unpack_event_registration_token
@@ -30,7 +40,15 @@ EventRegistrationToken_TYPE = DynWinRTType.struct_type('Windows.Foundation.Event
 _EventRegistrationToken_TYPE = EventRegistrationToken_TYPE
 
 def pack_event_registration_token(v: EventRegistrationToken) -> DynWinRTStruct:
+    if _has_struct_fields:
+        return DynWinRTStruct.from_fields(EventRegistrationToken_TYPE, _struct_fields_event_registration_token(v))
     s = DynWinRTStruct.create(EventRegistrationToken_TYPE)
     s.set_i64(0, v.value)
     return s
 _pack_event_registration_token = pack_event_registration_token
+
+if _has_struct_fields:
+    _struct_arg_event_registration_token = _struct_fields_event_registration_token
+else:
+    def _struct_arg_event_registration_token(v):
+        return _pack_event_registration_token(v).to_value()
