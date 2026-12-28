@@ -11,6 +11,8 @@ projections and isolated 3-layer runtime subpaths (`@microsoft/dynwinrt/com{,/ab
 `dynwinrt.com{,.abi,.unsafe}`, `@microsoft/dynwinrt/win32{,/abi,/unsafe}`, and
 `dynwinrt.win32{,.abi,.unsafe}`). Flat Win32 DLL exports use an independent
 native ABI and contract model; see [the Win32 architecture](docs/architecture/flat-win32-contracts.md).
+For examples, see [Classic COM](docs/guides/windows/classic-com-usage.md) and
+[flat Win32](docs/guides/windows/flat-win32-usage.md).
 Run `.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32,win32-py` for its JS and
 Python E2E suites with `DYNWINRT_WIN32_WINMD` pointing to the pinned Win32
 metadata.
@@ -65,12 +67,22 @@ cd bindings/py && python -m pytest tests/ -v
 # Build dynwinrt-codegen in release mode
 cargo build -p dynwinrt-codegen --release
 
-# Generate JS bindings (.js + .d.ts) — default --lang is "js"
-cargo run -p dynwinrt-codegen -- generate --namespace Windows.Foundation --class-name Uri --output ./generated
-
-# Generate Python bindings (.pyi stubs are emitted by default)
-cargo run -p dynwinrt-codegen -- generate --namespace Windows.Foundation --class-name Uri --lang py --output ./generated
+# Check the CLI version and generate JS and Python bindings from the repo root
+cargo run -p dynwinrt-codegen -- --version
+cargo run -p dynwinrt-codegen -- generate --target Windows.Foundation:Uri -o generated_js
+cargo run -p dynwinrt-codegen -- generate --target Windows.Foundation:Uri --lang py -o generated_py
 ```
+
+The [codegen CLI](tools/dynwinrt-codegen/README.md) supports both languages
+under Cargo (default `js`). npm `@microsoft/dynwinrt-codegen` defaults to `js`
+and rejects `py`; the PyPI `dynwinrt-codegen` wheel (`package-py`) defaults
+to `py` and rejects `js`.
+
+Repeat `--target` or use a v1 JSON `--spec` for batch generation. Repeat
+`--winmd` for generation inputs and `--ref` for resolution-only metadata.
+Use `search --lang py <query>` for Python support checks. `search` and `inspect`
+accept `--folder` and can fall back to `DYNWINRT_WIN32_WINMD` for COM and
+Win32; `generate` requires explicit Win32 metadata.
 
 ## Environment Setup
 
@@ -126,7 +138,7 @@ PyO3 binding exposing: `DynWinRTType`, `DynWinRTMethodSig`, `DynWinRTMethodHandl
 ### Code Generation Tool (`dynwinrt-codegen`, source in `tools/dynwinrt-codegen/`)
 
 Reads .winmd metadata and generates typed wrapper code:
-- `--lang js` (default): emits CommonJS `.js`, ESM index facades, and `.d.ts` declarations using the `DynWinRtType`/`DynWinRtValue` API; no tsc step is required
+- `--lang js`: emits CommonJS `.js`, ESM index facades, and `.d.ts` declarations using the `DynWinRtType`/`DynWinRtValue` API; no tsc step is required
 - `--lang py`: Python classes using the `DynWinRTType`/`DynWinRTValue` API, with `.pyi` stubs and a `py.typed` marker by default; `--no-pyi` opts out
 - Handles: classes, interfaces, enums, structs (pack/unpack), delegates (IID, param types, and `NameCreate`/`NameFromValue` full-signature helpers), async operations (with `AbortSignal`/cancellation), generic collections, events
 - Auto-detects Windows SDK winmd, auto-discovers sibling `.winmd` files in the same directory, resolves transitive dependencies

@@ -50,7 +50,7 @@ Safe generation must never fall back to or import Tier 3.
 
 ## Shared pure-Rust core (`crates/dynwinrt/src/com_raw.rs`)
 
-Wave 8 consolidates all memory, descriptor, and cleanup invariants into
+The v2 unsafe contract consolidates memory, descriptor, and cleanup invariants in
 `crates/dynwinrt/src/com_raw.rs` (`dynwinrt::com::raw`, never exposed on the
 WinRT public surface) and unifies `OwnedHandleCleanup` in
 `crates/dynwinrt/src/com.rs` across all 6 Win32 handle cleanups
