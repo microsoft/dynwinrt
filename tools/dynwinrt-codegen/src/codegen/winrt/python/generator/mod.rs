@@ -365,6 +365,13 @@ pub fn generate_runtime_support_module() -> String {
 pub fn generate_runtime_support_module_with_composable_overrides(
     require_composable_overrides: bool,
 ) -> String {
+    generate_package_runtime_support_module(require_composable_overrides, false)
+}
+
+pub fn generate_package_runtime_support_module(
+    require_composable_overrides: bool,
+    install_interface_mixins: bool,
+) -> String {
     let required_caps = crate::codegen::package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
         .copied()
@@ -400,6 +407,8 @@ _require({}, {}, ({required_caps}))
             && name != "_dynwinrt_install_interface_mixins"
         {
             shared.push(match name.as_str() {
+                // Mixin packages always have _runtime.pyi for explicit re-exports.
+                _ if install_interface_mixins => name,
                 "_DynWinRTObject"
                 | "_DynWinRTObjectReturn"
                 | "_DynWinRTObjectInput"
@@ -427,14 +436,22 @@ from functools import cache as _cache
 
 def _dynwinrt_lazy_type(module: str, name: str) -> Callable[[], _Any]:
     return _cache(lambda: _dynwinrt_symbol(module, name))
-
+"#,
+    );
+    if install_interface_mixins {
+        out.push_str(
+            r#"
 def _dynwinrt_install_interface_mixins(cls: type, *sources: tuple[str, str]) -> None:
     for module, names in sources:
         descriptors = vars(_dynwinrt_symbol(module, '_dynwinrt_cast_mixin'))
         for name in names.split():
             if name not in cls.__dict__:
                 setattr(cls, name, descriptors[name])
-
+"#,
+        );
+    }
+    out.push_str(
+        r#"
 class _LegacyMethod:
     def __init__(self, method: _Any, class_name: str | None = None, iid: WinGUID | None = None) -> None:
         self.method = method

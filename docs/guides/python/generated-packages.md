@@ -216,6 +216,7 @@ with the matching runtime and stubs.
 
 - **Stamp:** `.dynwinrt-generator.json` records layout, import identity and the exact `generator_version`, including preview suffixes. This is not the distribution, dependency or inventory schema version.
 - **Incremental builds:** A matching stamp allows incremental generation. New directories and handwritten content need no stamp. Use fresh output for unversioned development changes that the stamp cannot detect.
+- **Shared interfaces:** Use a clean output directory and regenerate the full selection before changing `--raw-object-returns` for a shared interface or replacing it with a class. Switching to `--no-pyi` must regenerate every class that uses shared members because those classes need inline definitions once the stubs are removed. Conflicting appends leave the existing package unchanged.
 - **Mismatch:** A missing, corrupt or different stamp on generated output stops generation before changes, even on downgrade or `--dry-run`. Codegen never migrates incompatible files. Do not edit or delete just the stamp.
 - **Editable installs:** Same-path regeneration is atomic. Reinstall after moving or renaming the project, changing package or dependency versions, or changing entry points.
 - **Renames:** The next generation moves only recorded package files, checks for conflicts, updates manifests and preserves the type inventory. The old import name gets no alias.

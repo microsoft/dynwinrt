@@ -29,6 +29,17 @@ pub fn generate_class_pair(
     shared_iids: &std::collections::HashSet<String>,
     pyi: bool,
 ) -> (String, Option<String>) {
+    let (code, stub, _) = generate_class_pair_with_mixins(context, class, shared_iids, pyi);
+    (code, stub)
+}
+
+/// Also report whether this class needs stubs for dynamically installed members.
+pub fn generate_class_pair_with_mixins(
+    context: &PythonProjectionContext,
+    class: &crate::meta::ClassMeta,
+    shared_iids: &std::collections::HashSet<String>,
+    pyi: bool,
+) -> (String, Option<String>, bool) {
     let used_structs =
         crate::codegen::winrt::shared::structs::collect_used_structs_from_class_and_callbacks(
             class,
@@ -60,8 +71,13 @@ pub fn generate_class_pair(
             &plan,
         )
     });
-    (code, stub)
+    (code, stub, !mixins.sources.is_empty())
 }
+
+pub fn has_cast_members(interface: &crate::meta::InterfaceMeta) -> bool {
+    !member_plan::cast_members(interface).is_empty()
+}
+
 pub fn implementation_helper_records(
     context: &PythonProjectionContext,
     interface: &crate::meta::InterfaceMeta,
