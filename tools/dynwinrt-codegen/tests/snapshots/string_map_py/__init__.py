@@ -78,14 +78,6 @@ else:
             raise _builtins.AttributeError(
                 f"module {__name__!r} has no attribute {name!r}"
             ) from None
-        parent_name = module_name.rpartition(".")[0]
-        if parent_name.strip("."):
-            parent_mod = _import_module(parent_name, __name__)
-            if symbol_name in _builtins.getattr(parent_mod, "__all__", ()):
-                candidate = _builtins.getattr(parent_mod, symbol_name)
-                if not _builtins.isinstance(candidate, _builtins.type(parent_mod)):
-                    _builtins.globals()[name] = candidate
-                    return candidate
         value = _builtins.getattr(_import_module(module_name, __name__), symbol_name)
         _builtins.globals()[name] = value
         return value

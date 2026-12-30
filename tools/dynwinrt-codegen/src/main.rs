@@ -8888,9 +8888,12 @@ fn validate_python_generator_version_against(
                 ));
             }
             let layout = python_output_layout(output_dir)?;
+            // Only WinRT owns these inventories and the src/<import_name> tree.
+            // A partial copy can retain any one of them without _runtime.py.
             if metadata.layout.is_some_and(|layout| layout.version == 1)
                 && (path_entry_exists(&output_dir.join(PYTHON_TYPE_INVENTORY))
-                    || path_entry_exists(&layout.package_root().join("_runtime.py")))
+                    || path_entry_exists(&output_dir.join(PYTHON_GENERATED_INVENTORY))
+                    || path_entry_exists(&layout.package_root()))
             {
                 return Err(python_regeneration_error(
                     output_dir,

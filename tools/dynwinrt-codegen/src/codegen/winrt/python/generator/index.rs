@@ -9,18 +9,22 @@ use super::super::native_types::foundation_type;
 use super::structs::py_struct_export_names;
 use super::*;
 
-fn collect_reserved_index_names(exports: &BTreeMap<String, (String, String)>) -> HashSet<String> {
+fn collect_reserved_index_names(
+    exports: &BTreeMap<String, (String, String)>,
+) -> (HashSet<String>, bool) {
     let mut reserved: HashSet<String> = exports.keys().cloned().collect();
+    let mut has_child_collision = false;
     for (module, _) in exports.values() {
         if let Some(first_segment) = module
             .strip_prefix('.')
             .and_then(|rest| rest.split('.').next())
             .filter(|seg| !seg.is_empty())
         {
+            has_child_collision |= exports.contains_key(first_segment);
             reserved.insert(first_segment.to_string());
         }
     }
-    reserved
+    (reserved, has_child_collision)
 }
 
 fn alloc_lazy_index_internal(preferred: &str, reserved: &mut HashSet<String>) -> String {
@@ -42,7 +46,7 @@ pub fn render_lazy_index_with_contract(
     exports: &BTreeMap<String, (String, String)>,
     runtime_contract: Option<(u32, u32, &[&str])>,
 ) -> String {
-    let mut reserved = collect_reserved_index_names(exports);
+    let (mut reserved, has_child_collision) = collect_reserved_index_names(exports);
     let builtins_var = alloc_lazy_index_internal("_builtins", &mut reserved);
     let import_mod_var = alloc_lazy_index_internal("_import_module", &mut reserved);
     let (typing_import_line, type_checking_expr) = if reserved.insert("TYPE_CHECKING".to_string()) {
@@ -66,14 +70,6 @@ pub fn render_lazy_index_with_contract(
     let contract_fn = runtime_contract
         .as_ref()
         .map(|_| alloc_lazy_index_internal("_check_runtime_contract", &mut reserved));
-
-    let has_multi_segment = exports
-        .values()
-        .any(|(module, _)| module.trim_start_matches('.').contains('.'));
-    let has_sibling_leaf_collision = exports.iter().any(|(name, (module, _))| {
-        let rest = module.strip_prefix('.').unwrap_or(module);
-        !rest.contains('.') && rest != name && exports.contains_key(rest)
-    });
 
     let mut out = String::from(HEADER);
     out.push_str(&format!("import builtins as {builtins_var}\n"));
@@ -160,42 +156,31 @@ pub fn render_lazy_index_with_contract(
          \x20       except {builtins_var}.KeyError:\n\
          \x20           raise {builtins_var}.AttributeError(\n\
          \x20               f\"module {{__name__!r}} has no attribute {{name!r}}\"\n\
-         \x20           ) from None\n",
+         \x20           ) from None\n\
+         \x20       value = {builtins_var}.getattr({import_mod_var}(module_name, __name__), symbol_name)\n\
+         \x20       {builtins_var}.globals()[name] = value\n\
+         \x20       return value\n",
     ));
-    if has_multi_segment {
+    // importlib sets parent.child even when a dependency bypasses __getattr__.
+    // Protect the export at that assignment, not just around lazy lookups.
+    if has_child_collision {
+        let sys = alloc_lazy_index_internal("_sys", &mut reserved);
+        let module_type = alloc_lazy_index_internal("_ModuleType", &mut reserved);
+        let package = alloc_lazy_index_internal("_ExportPackage", &mut reserved);
         out.push_str(&format!(
-            "\x20       parent_name = module_name.rpartition(\".\")[0]\n\
-             \x20       if parent_name.strip(\".\"):\n\
-             \x20           parent_mod = {import_mod_var}(parent_name, __name__)\n\
-             \x20           if symbol_name in {builtins_var}.getattr(parent_mod, \"__all__\", ()):\n\
-             \x20               candidate = {builtins_var}.getattr(parent_mod, symbol_name)\n\
-             \x20               if not {builtins_var}.isinstance(candidate, {builtins_var}.type(parent_mod)):\n\
-             \x20                   {builtins_var}.globals()[name] = candidate\n\
-             \x20                   return candidate\n",
-        ));
-    }
-    if has_sibling_leaf_collision {
-        out.push_str(&format!(
-            "\x20       parent_name, _, leaf_name = module_name.rpartition(\".\")\n\
-             \x20       namespace = {builtins_var}.globals()\n\
-             \x20       preserve_leaf = not parent_name and leaf_name != name and leaf_name in {exports_var}\n\
-             \x20       had_leaf = preserve_leaf and leaf_name in namespace\n\
-             \x20       prev_leaf = namespace[leaf_name] if had_leaf else None\n\
-             \x20       target_mod = {import_mod_var}(module_name, __name__)\n\
-             \x20       value = {builtins_var}.getattr(target_mod, symbol_name)\n\
-             \x20       namespace[name] = value\n\
-             \x20       if preserve_leaf and namespace.get(leaf_name) is target_mod:\n\
-             \x20           if had_leaf:\n\
-             \x20               namespace[leaf_name] = prev_leaf\n\
-             \x20           else:\n\
-             \x20               del namespace[leaf_name]\n\
-             \x20       return value\n",
-        ));
-    } else {
-        out.push_str(&format!(
-            "\x20       value = {builtins_var}.getattr({import_mod_var}(module_name, __name__), symbol_name)\n\
-             \x20       {builtins_var}.globals()[name] = value\n\
-             \x20       return value\n",
+            r#"
+    import sys as {sys}
+    from types import ModuleType as {module_type}
+
+    class {package}({module_type}):
+        def __setattr__(self, name: str, value: object) -> None:
+            if (name in {exports_var} and {builtins_var}.isinstance(value, {module_type})
+                    and value.__name__ == f"{{__name__}}.{{name}}"):
+                return
+            {module_type}.__setattr__(self, name, value)
+
+    {sys}.modules[__name__].__class__ = {package}
+"#,
         ));
     }
     out

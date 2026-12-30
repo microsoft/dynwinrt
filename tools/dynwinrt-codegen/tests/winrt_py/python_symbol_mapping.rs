@@ -68,11 +68,15 @@ fn success(output: Output) {
     );
 }
 
-fn available(arguments: &[&str], description: &str) -> bool {
+fn native_runtime_available() -> bool {
     static NATIVE_RUNTIME_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    let description = "native Python projection operations";
     let available = *NATIVE_RUNTIME_AVAILABLE.get_or_init(|| {
         Command::new(python())
-            .args(arguments)
+            .args([
+                "-c",
+                "import dynwinrt; assert hasattr(dynwinrt, 'DynWinRTImplementationHandle')",
+            ])
             .output()
             .is_ok_and(|output| output.status.success())
     });
@@ -221,13 +225,7 @@ impl MypyBatch {
 }
 
 fn runtime(directory: &Path, source: &str) {
-    if available(
-        &[
-            "-c",
-            "import dynwinrt; assert hasattr(dynwinrt, 'DynWinRTImplementationHandle')",
-        ],
-        "native Python projection operations",
-    ) {
+    if native_runtime_available() {
         fs::write(directory.join("runtime_probe.py"), source).unwrap();
         success(
             Command::new(python())
@@ -974,6 +972,94 @@ fn structure(file: &mut writer::File, namespace: &str, name: &str, fields: &[(&s
     );
     for (name, typ) in fields {
         file.Field(name, typ, FieldAttributes::Public);
+    }
+}
+
+#[test]
+fn dependency_imports_do_not_shadow_lowercase_namespace_exports() {
+    if !native_runtime_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let winmd = fixture.0.join("Dependencies.winmd");
+    let mut file = writer::File::new("Dependencies");
+    structure(&mut file, "Example", "payload", &[("Value", Type::I32)]);
+    for (namespace, name) in [("Example", "Envelope"), ("Other", "Packet")] {
+        structure(
+            &mut file,
+            namespace,
+            name,
+            &[("Item", Type::named("Example", "payload"))],
+        );
+    }
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    for wheel in [false, true] {
+        let project = fixture
+            .0
+            .join(if wheel { "wheel" } else { "typed" })
+            .join("fixture");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        command
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--lang",
+                "py",
+                "--target",
+                "Example:Envelope",
+                "--target",
+                "Other:Packet",
+                "-o",
+            ])
+            .arg(&project);
+        if wheel {
+            command.args(["--no-pyi", "--emit-wheel"]);
+        }
+        success(command.output().unwrap());
+        let path = if wheel {
+            fs::read_dir(project.join("dist"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "whl"))
+                .unwrap()
+        } else {
+            project.join("src")
+        };
+        for load in [
+            "from fixture.example import Envelope as Container",
+            "from fixture.other import Packet as Container",
+            "from fixture._runtime import _dynwinrt_symbol\n_dynwinrt_symbol('example.payload', 'payload')",
+            "from fixture._runtime import _dynwinrt_lazy_type\n_dynwinrt_lazy_type('example.payload', 'payload')()",
+            "from fixture.example.payload import payload as Direct",
+        ] {
+            for first in ["", "from fixture.example import payload as First"] {
+                let script = format!(
+                    r#"
+import sys
+{first}
+{load}
+assert 'fixture.example.payload' in sys.modules
+from fixture.example import payload
+from fixture import payload as RootPayload
+from fixture.example.payload import payload as PerTypePayload
+assert payload is RootPayload is PerTypePayload
+assert payload().value == 0
+if 'First' in globals():
+    assert First is payload
+if 'Container' in globals():
+    assert type(Container().item) is payload
+"#
+                );
+                success(
+                    Command::new(python())
+                        .args(["-B", "-c", &script])
+                        .env("PYTHONPATH", &path)
+                        .output()
+                        .unwrap(),
+                );
+            }
+        }
     }
 }
 
