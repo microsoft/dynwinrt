@@ -266,7 +266,7 @@ fn python_spec_receipt_observes_stubs_wheel_and_deprecation() {
     let spec = tmp.path().join("spec.json");
     fs::write(
         &spec,
-        r#"{"version":1,"classes":["Windows.Foundation.Uri","Windows.Globalization.Language"],"lang":"py"}"#,
+        r#"{"version":1,"classes":["Windows.Foundation.Uri","Windows.Globalization.Language","Windows.Foundation.DeferralCompletedHandler","Windows.Foundation.DateTime"],"lang":"py"}"#,
     ).unwrap();
     for pyi in [true, false] {
         let dir = tmp.path().join(if pyi { "with_stubs" } else { "no_stubs" });
@@ -290,13 +290,16 @@ fn python_spec_receipt_observes_stubs_wheel_and_deprecation() {
         check_files(&value, &dir);
         assert!(Path::new(value["wheelPath"].as_str().unwrap()).is_file());
         assert_eq!(value["entrypoints"]["types"].is_string(), pyi);
-        assert_eq!(value["exports"].as_array().unwrap().len(), 2);
-        assert_eq!(value["exports"][0]["symbol"], "Uri");
+        let exports = value["exports"].as_array().unwrap();
+        assert_eq!(exports.len(), 4);
+        assert_eq!(exports[0]["symbol"], "DateTime_TYPE");
+        assert_eq!(exports[1]["symbol"], "DeferralCompletedHandlerCreate");
+        assert_eq!(exports[2]["symbol"], "Uri");
         assert!(
             value["importExamples"]["python"]
                 .as_str()
                 .unwrap()
-                .ends_with(".windows.foundation.uri import Uri")
+                .ends_with(".windows.foundation.date_time import DateTime_TYPE")
         );
         assert!(!value["warnings"].as_array().unwrap().is_empty());
     }

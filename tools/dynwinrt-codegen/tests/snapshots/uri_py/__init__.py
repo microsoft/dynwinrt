@@ -20,19 +20,19 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, tuple[str, str]] = {
-    "IID_IIterator_IWwwFormUrlDecoderEntry": (".windows__foundation__collections__i_ite_027702629a2c4eac", "IID_IIterator_IWwwFormUrlDecoderEntry"),
-    "IID_IStringable": (".windows__foundation__i_stringable", "IID_IStringable"),
-    "IID_IUriRuntimeClassWithAbsoluteCanonicalUri": (".windows__foundation__i_uri_runtime_clas_6102c75aa36ada61", "IID_IUriRuntimeClassWithAbsoluteCanonicalUri"),
-    "IID_IWwwFormUrlDecoderEntry": (".windows__foundation__i_www_form_url_decoder_entry", "IID_IWwwFormUrlDecoderEntry"),
-    "IIterator_IWwwFormUrlDecoderEntry": (".windows__foundation__collections__i_ite_027702629a2c4eac", "IIterator_IWwwFormUrlDecoderEntry"),
-    "IStringable": (".windows__foundation__i_stringable", "IStringable"),
-    "IStringableHandlers": (".windows__foundation__i_stringable", "IStringableHandlers"),
-    "IUriRuntimeClassWithAbsoluteCanonicalUri": (".windows__foundation__i_uri_runtime_clas_6102c75aa36ada61", "IUriRuntimeClassWithAbsoluteCanonicalUri"),
-    "IUriRuntimeClassWithAbsoluteCanonicalUriHandlers": (".windows__foundation__i_uri_runtime_clas_6102c75aa36ada61", "IUriRuntimeClassWithAbsoluteCanonicalUriHandlers"),
-    "IWwwFormUrlDecoderEntry": (".windows__foundation__i_www_form_url_decoder_entry", "IWwwFormUrlDecoderEntry"),
-    "IWwwFormUrlDecoderEntryHandlers": (".windows__foundation__i_www_form_url_decoder_entry", "IWwwFormUrlDecoderEntryHandlers"),
-    "Uri": (".windows__foundation__uri", "Uri"),
-    "WwwFormUrlDecoder": (".windows__foundation__www_form_url_decoder", "WwwFormUrlDecoder"),
+    "IID_IIterator_IWwwFormUrlDecoderEntry": (".windows.foundation.collections.i_iterat_027702629a2c4eac", "IID_IIterator_IWwwFormUrlDecoderEntry"),
+    "IID_IStringable": (".windows.foundation.i_stringable", "IID_IStringable"),
+    "IID_IUriRuntimeClassWithAbsoluteCanonicalUri": (".windows.foundation.i_uri_runtime_class_6102c75aa36ada61", "IID_IUriRuntimeClassWithAbsoluteCanonicalUri"),
+    "IID_IWwwFormUrlDecoderEntry": (".windows.foundation.i_www_form_url_decoder_entry", "IID_IWwwFormUrlDecoderEntry"),
+    "IIterator_IWwwFormUrlDecoderEntry": (".windows.foundation.collections.i_iterat_027702629a2c4eac", "IIterator_IWwwFormUrlDecoderEntry"),
+    "IStringable": (".windows.foundation.i_stringable", "IStringable"),
+    "IStringableHandlers": (".windows.foundation.i_stringable", "IStringableHandlers"),
+    "IUriRuntimeClassWithAbsoluteCanonicalUri": (".windows.foundation.i_uri_runtime_class_6102c75aa36ada61", "IUriRuntimeClassWithAbsoluteCanonicalUri"),
+    "IUriRuntimeClassWithAbsoluteCanonicalUriHandlers": (".windows.foundation.i_uri_runtime_class_6102c75aa36ada61", "IUriRuntimeClassWithAbsoluteCanonicalUriHandlers"),
+    "IWwwFormUrlDecoderEntry": (".windows.foundation.i_www_form_url_decoder_entry", "IWwwFormUrlDecoderEntry"),
+    "IWwwFormUrlDecoderEntryHandlers": (".windows.foundation.i_www_form_url_decoder_entry", "IWwwFormUrlDecoderEntryHandlers"),
+    "Uri": (".windows.foundation.uri", "Uri"),
+    "WwwFormUrlDecoder": (".windows.foundation.www_form_url_decoder", "WwwFormUrlDecoder"),
 }
 
 def __dir__() -> list[str]:
@@ -42,12 +42,12 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from .windows__foundation__collections__i_ite_027702629a2c4eac import IID_IIterator_IWwwFormUrlDecoderEntry as IID_IIterator_IWwwFormUrlDecoderEntry, IIterator_IWwwFormUrlDecoderEntry as IIterator_IWwwFormUrlDecoderEntry
-    from .windows__foundation__i_stringable import IID_IStringable as IID_IStringable, IStringable as IStringable, IStringableHandlers as IStringableHandlers
-    from .windows__foundation__i_uri_runtime_clas_6102c75aa36ada61 import IID_IUriRuntimeClassWithAbsoluteCanonicalUri as IID_IUriRuntimeClassWithAbsoluteCanonicalUri, IUriRuntimeClassWithAbsoluteCanonicalUri as IUriRuntimeClassWithAbsoluteCanonicalUri, IUriRuntimeClassWithAbsoluteCanonicalUriHandlers as IUriRuntimeClassWithAbsoluteCanonicalUriHandlers
-    from .windows__foundation__i_www_form_url_decoder_entry import IID_IWwwFormUrlDecoderEntry as IID_IWwwFormUrlDecoderEntry, IWwwFormUrlDecoderEntry as IWwwFormUrlDecoderEntry, IWwwFormUrlDecoderEntryHandlers as IWwwFormUrlDecoderEntryHandlers
-    from .windows__foundation__uri import Uri as Uri
-    from .windows__foundation__www_form_url_decoder import WwwFormUrlDecoder as WwwFormUrlDecoder
+    from .windows.foundation.collections.i_iterat_027702629a2c4eac import IID_IIterator_IWwwFormUrlDecoderEntry as IID_IIterator_IWwwFormUrlDecoderEntry, IIterator_IWwwFormUrlDecoderEntry as IIterator_IWwwFormUrlDecoderEntry
+    from .windows.foundation.i_stringable import IID_IStringable as IID_IStringable, IStringable as IStringable, IStringableHandlers as IStringableHandlers
+    from .windows.foundation.i_uri_runtime_class_6102c75aa36ada61 import IID_IUriRuntimeClassWithAbsoluteCanonicalUri as IID_IUriRuntimeClassWithAbsoluteCanonicalUri, IUriRuntimeClassWithAbsoluteCanonicalUri as IUriRuntimeClassWithAbsoluteCanonicalUri, IUriRuntimeClassWithAbsoluteCanonicalUriHandlers as IUriRuntimeClassWithAbsoluteCanonicalUriHandlers
+    from .windows.foundation.i_www_form_url_decoder_entry import IID_IWwwFormUrlDecoderEntry as IID_IWwwFormUrlDecoderEntry, IWwwFormUrlDecoderEntry as IWwwFormUrlDecoderEntry, IWwwFormUrlDecoderEntryHandlers as IWwwFormUrlDecoderEntryHandlers
+    from .windows.foundation.uri import Uri as Uri
+    from .windows.foundation.www_form_url_decoder import WwwFormUrlDecoder as WwwFormUrlDecoder
 else:
     def __getattr__(name: str) -> object:
         try:

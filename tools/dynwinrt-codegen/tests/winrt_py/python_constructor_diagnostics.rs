@@ -64,8 +64,8 @@ fn generated_constructor_errors_preserve_valid_calls_and_native_failures() {
             .expect("generate constructor test package"),
     );
     let package_dir = common::python_package_dir(&generated.0);
-    let uri = fs::read_to_string(package_dir.join("windows__foundation__uri.py")).unwrap();
-    let stub = fs::read_to_string(package_dir.join("windows__foundation__uri.pyi")).unwrap();
+    let uri = fs::read_to_string(package_dir.join("windows/foundation/uri.py")).unwrap();
+    let stub = fs::read_to_string(package_dir.join("windows/foundation/uri.pyi")).unwrap();
     for params in ["uri: str", "base_uri: str, relative_uri: str"] {
         assert!(uri.contains(&format!("Uri({params})")), "{uri}");
         assert!(

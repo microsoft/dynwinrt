@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -187,7 +187,7 @@ pub fn python_package_dir(project: &std::path::Path) -> std::path::PathBuf {
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(project.join(".dynwinrt-generator.json")).unwrap())
             .unwrap();
-    assert_eq!(metadata["layout"]["version"], 1);
+    assert_eq!(metadata["layout"]["version"], 2);
     project
         .join("src")
         .join(metadata["layout"]["import_name"].as_str().unwrap())
@@ -269,6 +269,48 @@ pub fn python_module(identity: TypeIdentity) -> String {
     PythonProjectionContext::packaged([identity.clone()])
         .unwrap()
         .implementation_module(&identity)
+}
+
+pub fn python_module_file(package: &Path, module: &str, extension: &str) -> PathBuf {
+    python_fixture_package(package)
+        .join(module.split('.').collect::<PathBuf>())
+        .with_extension(extension)
+}
+
+pub fn python_files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files);
+            } else if matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("py" | "pyi")
+            ) {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    let directory = python_fixture_package(directory);
+    visit(&directory, &directory, &mut files);
+    files
+}
+
+pub fn write_python_module_file(package: &Path, module: &str, extension: &str, source: &str) {
+    let path = python_module_file(package, module, extension);
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+    for directory in parent.ancestors().take(module.matches('.').count()) {
+        let init = directory.join("__init__.py");
+        if !init.exists() {
+            std::fs::write(init, "").unwrap();
+        }
+    }
+    std::fs::write(path, source).unwrap();
 }
 
 /// Generated `on_`, `subscribe_` and `once_` signatures for an event. `on_` and

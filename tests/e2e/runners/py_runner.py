@@ -74,10 +74,7 @@ def namespace_module_name(package_name: str, namespace: str) -> str:
 
 
 def implementation_module_name(package_name: str, namespace: str, type_name: str) -> str:
-    namespace_part = '__'.join(
-        to_snake_case(segment) for segment in namespace.split('.')
-    )
-    return f"{package_name}.{namespace_part}__{to_snake_case(type_name)}"
+    return f"{namespace_module_name(package_name, namespace)}.{to_snake_case(type_name)}"
 
 
 def generated_type(package_name: str, type_name: str):
@@ -4410,7 +4407,7 @@ async def run_check(
             runtime_module = importlib.import_module(f'{pkg_name}._runtime')
             module_paths = [
                 path
-                for path in sorted((Path(generated_dir) / 'src' / pkg_name).glob('*.py'))
+                for path in sorted((Path(generated_dir) / 'src' / pkg_name).rglob('*.py'))
                 if path.name not in ('__init__.py', '_runtime.py')
             ]
             shared_definitions = (

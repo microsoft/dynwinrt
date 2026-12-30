@@ -8,10 +8,10 @@ from streams_generated.windows.storage.streams import (
     IBuffer,
     InputStreamOptions,
 )
-from streams_generated.windows__storage__streams__data_reader import DataReaderLike
-from streams_generated.windows__storage__streams__data_writer import DataWriterLike
-from streams_generated.windows__storage__streams__i_data_reader import IDataReader
-from streams_generated.windows__storage__streams__i_data_writer import IDataWriter
+from streams_generated.windows.storage.streams.data_reader import DataReaderLike
+from streams_generated.windows.storage.streams.data_writer import DataWriterLike
+from streams_generated.windows.storage.streams.i_data_reader import IDataReader
+from streams_generated.windows.storage.streams.i_data_writer import IDataWriter
 
 
 def unguarded(

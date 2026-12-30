@@ -434,10 +434,8 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
             name,
         );
         let implementation = context.implementation_module(&identity);
-        let source = fs::read_to_string(
-            common::python_package_dir(&output).join(format!("{implementation}.py")),
-        )
-        .unwrap();
+        let source =
+            fs::read_to_string(common::python_module_file(&output, &implementation, "py")).unwrap();
         assert!(source.contains(&format!("class {name}(")), "{source}");
     }
 

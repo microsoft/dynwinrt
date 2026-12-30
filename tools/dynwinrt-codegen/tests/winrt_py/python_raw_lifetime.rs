@@ -169,7 +169,7 @@ print('escaped-raw-shutdown', flush=True)
         "direct-native-outputs",
         r#"
 from dynwinrt import DynWinRTValue, RoApartment, projected_lifetime_scope
-from PY_PACKAGE.windows__foundation__property_value import (
+from PY_PACKAGE.windows.foundation.property_value import (
     IID_IPropertyValueStatics, _get_IPropertyValueStatics, _m_IPropertyValueStatics,
 )
 with RoApartment(), projected_lifetime_scope():
@@ -194,7 +194,7 @@ print('direct-native-outputs', flush=True)
         "borrowed-source-retains-ownership",
         r#"
 from dynwinrt import DynWinRTValue, RoApartment, projected_lifetime_scope
-from PY_PACKAGE.windows__foundation__property_value import IID_IPropertyValueStatics
+from PY_PACKAGE.windows.foundation.property_value import IID_IPropertyValueStatics
 with RoApartment():
     source = DynWinRTValue.activation_factory('Windows.Foundation.PropertyValue')
     with projected_lifetime_scope():

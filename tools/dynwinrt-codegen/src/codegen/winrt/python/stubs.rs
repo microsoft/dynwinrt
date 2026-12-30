@@ -100,7 +100,7 @@ fn filtered_stub_header(
         "_DynWinRTRuntimeClass".into(),
     ];
     out.push_str(&format_filtered_from_import(
-        "._typing",
+        &context.relative_module("_typing"),
         &typing_candidates,
         used,
     ));
@@ -136,9 +136,10 @@ fn filtered_stub_header(
         used,
     ));
     if include_impl_pairs && used.contains("_PackageImplementationPair") {
-        out.push_str(
-            "from ._implementation_types import _ImplementationPair as _PackageImplementationPair\n",
-        );
+        out.push_str(&format!(
+            "from {} import _ImplementationPair as _PackageImplementationPair\n",
+            context.relative_module("_implementation_types"),
+        ));
     }
     out
 }
@@ -315,7 +316,7 @@ pub fn generate_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> 
                 ))
             }),
     );
-    let imports = filter_relative_import_lines(imports, &used);
+    let imports = filter_relative_import_lines(context, imports, &used);
 
     let mut out = String::new();
     out.push_str(HEADER);
@@ -353,7 +354,8 @@ pub fn generate_enum_stub(context: &PythonProjectionContext, en: &TypeMeta) -> O
     }
     if deprecated.is_some() {
         out.push_str(&format!(
-            "from ._typing import deprecated as {}\n",
+            "from {} import deprecated as {}\n",
+            context.for_enum_module(en).relative_module("_typing"),
             context.support_symbol_reference(PythonSupportSymbol::Deprecated)
         ));
     }
@@ -506,7 +508,7 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
                 ));
             }
         }
-        let relative_imports = filter_relative_import_lines(relative_imports, &used);
+        let relative_imports = filter_relative_import_lines(context, relative_imports, &used);
 
         let mut out = String::new();
         out.push_str(HEADER);
@@ -1146,7 +1148,7 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     }
 
     let used = collect_identifiers(&out);
-    let relative_imports = filter_relative_import_lines(relative_imports, &used);
+    let relative_imports = filter_relative_import_lines(context, relative_imports, &used);
     let mut final_out = String::new();
     final_out.push_str(HEADER);
     final_out.push_str(FUTURE_ANNOTATIONS);
@@ -1300,7 +1302,7 @@ pub(crate) fn generate_class_stub_with_plan<'a>(
     }
 
     // Shared required interfaces are explicitly re-exported (PEP 484 `as`
-    // syntax) together with their `IID_*` constants so flat class `.pyi`
+    // syntax) together with their `IID_*` constants so class `.pyi`
     // surfaces match `.py` even when the same interface also appears in
     // `class_type_imports` (e.g. `StorageFolder` / `IStorageItem`).
     let mut shared_required_identities = HashSet::new();
@@ -1852,7 +1854,7 @@ pub(crate) fn generate_class_stub_with_plan<'a>(
 
     let _ = py_dynwinrt_type; // keep import referenced
     let used = collect_identifiers(&out);
-    let relative_imports = filter_relative_import_lines(relative_imports, &used);
+    let relative_imports = filter_relative_import_lines(context, relative_imports, &used);
     shared_required_imports.sort();
     shared_required_imports.dedup();
     let mut final_out = String::new();

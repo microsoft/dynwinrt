@@ -775,7 +775,7 @@ fn projected_namespace_and_private_build_hook_remain_distinct() {
     let projected =
         fs::read_to_string(fixture.package("py").join("dynwinrt_build/wheel.py")).unwrap();
     let build_backend = fs::read_to_string(fixture.output.join("_dynwinrt_build.py")).unwrap();
-    assert!(projected.contains(" import Wheel"));
+    assert!(projected.contains("class Wheel:"));
     assert!(!projected.contains("def build_wheel("));
     assert!(build_backend.contains("def build_wheel("));
 }
@@ -789,7 +789,7 @@ fn python_project_rename_relocates_owned_package_and_bundle_without_changing_typ
         let old_source = fs::read(
             fixture
                 .package("py")
-                .join("windows__bootstrap_test__widget.py"),
+                .join("windows/bootstrap_test/widget.py"),
         )
         .unwrap();
         fs::write(
@@ -810,7 +810,7 @@ fn python_project_rename_relocates_owned_package_and_bundle_without_changing_typ
         let package = fixture.package("py");
         assert!(package.ends_with("src/renamed_bindings"));
         assert_eq!(
-            fs::read(package.join("windows__bootstrap_test__widget.py")).unwrap(),
+            fs::read(package.join("windows/bootstrap_test/widget.py")).unwrap(),
             old_source
         );
         assert_eq!(

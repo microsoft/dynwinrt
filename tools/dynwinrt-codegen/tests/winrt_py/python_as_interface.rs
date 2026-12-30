@@ -411,11 +411,11 @@ fn colliding_metadata_declarations_alias_the_as_interface_helper() {
             .unwrap(),
     );
     let source = fs::read_to_string(
-        common::python_package_dir(&packaged.join("pyviews")).join("audit__widget.py"),
+        common::python_package_dir(&packaged.join("pyviews")).join("audit/widget.py"),
     )
     .unwrap();
     assert_aliased_as_interface(&source, 2);
     if run_runtime {
-        probe(&packaged, "audit__widget");
+        probe(&packaged, "audit.widget");
     }
 }

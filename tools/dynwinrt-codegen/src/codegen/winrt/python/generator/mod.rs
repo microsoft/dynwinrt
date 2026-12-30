@@ -171,7 +171,10 @@ fn emit_return_resolvers<'a>(
         }
     }
     if !resolvers.is_empty() {
-        out.push_str("from ._runtime import _dynwinrt_lazy_type\n");
+        out.push_str(&format!(
+            "from {} import _dynwinrt_lazy_type\n",
+            context.relative_module("_runtime")
+        ));
         for (resolver, typ) in resolvers {
             out.push_str(&format!(
                 "{resolver} = _dynwinrt_lazy_type('{}', '{}')\n",
@@ -188,8 +191,11 @@ fn filtered_runtime_imports(
     used: &HashSet<&str>,
     body: &str,
 ) -> String {
-    let mut imports =
-        imports::format_filtered_from_import("._runtime", &runtime_imports(context), used);
+    let mut imports = imports::format_filtered_from_import(
+        &context.relative_module("_runtime"),
+        &runtime_imports(context),
+        used,
+    );
     // A projected method named WithoutFillCount is not a signature builder.
     if body
         .lines()
@@ -581,8 +587,8 @@ pub fn generate_runtime_classes_stub() -> String {
 pub use class::generate_class;
 pub(crate) use class::generate_class_with_plan;
 pub use index::{
-    append_to_index, generate_facade_index_lines, generate_index, generate_public_index,
-    generate_public_struct_index, generate_struct_facade_index_lines, generate_struct_index,
+    append_to_index, generate_index, generate_namespace_imports, generate_public_index,
+    generate_public_struct_index, generate_struct_index, namespace_interface_imports,
     render_lazy_index_with_contract,
 };
 pub use structs::generate_struct;

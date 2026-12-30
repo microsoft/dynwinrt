@@ -208,11 +208,7 @@ fn write_standalone(root: &Path, classes: &[ClassMeta]) -> Modules {
         let module = context.implementation_module(&class_identity(class));
         let source = python::generate_class(&context, class, &Default::default());
         assert_collision_safe(&source, &module);
-        fs::write(
-            common::python_fixture_package(&package).join(format!("{module}.py")),
-            source,
-        )
-        .unwrap();
+        fs::write(common::python_module_file(&package, &module, "py"), source).unwrap();
     }
     modules(&context)
 }
@@ -249,10 +245,8 @@ fn generate_packaged(
         (&modules.vector_class, "vector operations"),
         (&modules.map_class, "map operations"),
     ] {
-        let source = fs::read_to_string(
-            common::python_fixture_package(&package).join(format!("{module}.py")),
-        )
-        .unwrap();
+        let source =
+            fs::read_to_string(common::python_module_file(&package, &module, "py")).unwrap();
         assert_collision_safe(&source, operation);
     }
     modules
@@ -361,8 +355,7 @@ print("collection-helper-collision-ok")
 
 fn old_hardcoded_binding_fails(root: &Path, modules: &Modules) {
     for module in [&modules.vector_class, &modules.map_class] {
-        let path =
-            common::python_fixture_package(&root.join("pyviews")).join(format!("{module}.py"));
+        let path = common::python_module_file(&root.join("pyviews"), &module, "py");
         let source = fs::read_to_string(&path).unwrap();
         let old = source
             .replace(
@@ -542,25 +535,13 @@ fn assert_incremental_parity(
         }
         success(command.output().unwrap());
     }
-    let modules = |directory: &Path| {
-        let mut files = fs::read_dir(common::python_package_dir(directory))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| {
-                Path::new(name)
-                    .extension()
-                    .is_some_and(|ext| ext == "py" || ext == "pyi")
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
-    let files = modules(&complete.join("pyviews"));
-    assert_eq!(modules(&incremental), files);
-    for file in files {
+    let files = common::python_files(&complete.join("pyviews"));
+    let actual = common::python_files(&incremental);
+    assert!(actual.keys().eq(files.keys()));
+    for (file, expected) in files {
         assert_eq!(
-            fs::read(common::python_package_dir(&complete.join("pyviews")).join(&file)).unwrap(),
-            fs::read(common::python_package_dir(&incremental).join(&file)).unwrap(),
+            expected,
+            actual[&file],
             "incremental helper surface drift: {}",
             file.to_string_lossy()
         );
@@ -620,10 +601,8 @@ fn string_result_helper_yields_to_map_and_vector_class_names() {
             .unwrap();
             let module = projection_context(std::slice::from_ref(&class), true)
                 .implementation_module(&class_identity(&class));
-            let source = fs::read_to_string(
-                common::python_fixture_package(&package).join(format!("{module}.py")),
-            )
-            .unwrap();
+            let source =
+                fs::read_to_string(common::python_module_file(&package, &module, "py")).unwrap();
             assert!(
                 source.contains("_dynwinrt_string as _dynwinrt_string_2"),
                 "{source}"
@@ -701,15 +680,9 @@ fn collection_helper_aliases_execute_for_packaged_and_standalone_outputs() {
         true,
     );
     assert!(
-        fs::read_dir(common::python_package_dir(&no_pyi.join("pyviews")))
-            .unwrap()
-            .all(|entry| {
-                entry
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| ext != "pyi")
-            })
+        common::python_files(&no_pyi.join("pyviews"))
+            .keys()
+            .all(|path| path.extension().unwrap() != "pyi")
     );
     strict_typecheck(&no_pyi, &modules, true);
     if runtime_available() {

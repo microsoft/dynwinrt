@@ -220,7 +220,7 @@ fn class_default_required_and_inherited_identity_views_share_generic_markers() {
     assert!(stub.contains("def _dynwinrt_class_boxes_holder(self) -> None: ..."));
     let stub = python_stub::generate_class_stub(&context, &derived, &HashSet::new());
     assert!(
-        stub.contains("from .boxes__holder import _HolderIdentity"),
+        stub.contains("from ..boxes.holder import _HolderIdentity"),
         "{stub}"
     );
     assert!(

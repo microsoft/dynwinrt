@@ -1397,8 +1397,13 @@ pub(crate) fn py_has_permissive_guard(typ: &TypeMeta, context: &PythonProjection
 pub(super) fn return_type_resolver(context: &PythonProjectionContext, typ: &TypeMeta) -> String {
     let module = context.implementation_module_for_type(typ);
     let name = context.projected_name_for_type(typ);
-    // Both components can contain underscores, so delimit the module by length.
-    format!("_dynwinrt_resolve_{}_{module}_{name}", module.len())
+    // Length-prefix each component so dots never enter the identifier and
+    // underscores in namespace or module names cannot alias another resolver.
+    let mut resolver = String::from("_dynwinrt_resolve");
+    for segment in module.split('.') {
+        resolver.push_str(&format!("_{}_{segment}", segment.len()));
+    }
+    format!("{resolver}_{name}")
 }
 
 /// Dynamic Object/class projection and callable delegates handle null themselves.
@@ -1992,7 +1997,7 @@ mod tests {
             iid: "905a0fe6-bc53-11df-8c49-001e4fc686da".into(),
         };
         let context = PythonProjectionContext::packaged([stream.type_identity()]).unwrap();
-        let exact = "isinstance(value, _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream'))";
+        let exact = "isinstance(value, _dynwinrt_symbol('windows.storage.streams.i_output_stream', 'IOutputStream'))";
 
         assert_eq!(py_type_guard("value", &stream, &context), exact);
         assert_eq!(
@@ -2065,7 +2070,7 @@ mod tests {
         let context = PythonProjectionContext::packaged([mode.type_identity()]).unwrap();
         assert_eq!(
             py_type_guard("value", &mode, &context),
-            "isinstance(value, _dynwinrt_symbol('contoso__mode', 'Mode'))"
+            "isinstance(value, _dynwinrt_symbol('contoso.mode', 'Mode'))"
         );
         assert_eq!(
             py_type_guard(

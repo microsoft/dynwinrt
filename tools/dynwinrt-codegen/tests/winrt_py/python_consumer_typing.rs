@@ -562,30 +562,34 @@ fn generate_fixture(fixture: &Fixture, package: &str) {
     let shared = interfaces.iter().map(|iface| iface.iid.clone()).collect();
     for iface in interfaces {
         let module = context.implementation_module(&iface.type_identity());
-        fs::write(
-            directory.join(format!("{module}.py")),
-            python::generate_interface(&context, &iface),
-        )
-        .unwrap();
-        fs::write(
-            directory.join(format!("{module}.pyi")),
-            python_stub::generate_interface_stub(&context, &iface),
-        )
-        .unwrap();
+        common::write_python_module_file(
+            &directory,
+            &module,
+            "py",
+            &python::generate_interface(&context, &iface),
+        );
+        common::write_python_module_file(
+            &directory,
+            &module,
+            "pyi",
+            &python_stub::generate_interface_stub(&context, &iface),
+        );
     }
     for class in classes {
         let identity = TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name);
         let module = context.implementation_module(&identity);
-        fs::write(
-            directory.join(format!("{module}.py")),
-            python::generate_class(&context, &class, &shared),
-        )
-        .unwrap();
-        fs::write(
-            directory.join(format!("{module}.pyi")),
-            python_stub::generate_class_stub(&context, &class, &shared),
-        )
-        .unwrap();
+        common::write_python_module_file(
+            &directory,
+            &module,
+            "py",
+            &python::generate_class(&context, &class, &shared),
+        );
+        common::write_python_module_file(
+            &directory,
+            &module,
+            "pyi",
+            &python_stub::generate_class_stub(&context, &class, &shared),
+        );
     }
 }
 
@@ -607,8 +611,8 @@ fn strict_consumers_separate_instances_factories_and_native_object_inputs() {
     let nullable_keys_mypy = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
 from first._typing import _DynWinRTObjectReturn
-from first.contoso__resource import Resource
-from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
+from first.contoso.resource import Resource
+from first.windows.foundation.collections.i_map_object_object import IMap_Object_Object
 from first.__RESOURCE_MAP_MODULE__ import IMap_Resource_Resource
 
 def nullable_reference_keys(
@@ -628,8 +632,8 @@ def nullable_reference_keys(
     .replace("__RESOURCE_MAP_MODULE__", &resource_map_module);
     let nullable_keys_pyright = r#"from typing import assert_type
 from first._typing import _DynWinRTObjectReturn  # pyright: ignore[reportPrivateUsage]
-from first.contoso__resource import Resource
-from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
+from first.contoso.resource import Resource
+from first.windows.foundation.collections.i_map_object_object import IMap_Object_Object
 from first.__RESOURCE_MAP_MODULE__ import IMap_Resource_Resource
 
 def nullable_reference_keys(
@@ -643,8 +647,8 @@ def nullable_reference_keys(
     assert_type(resources[None], Resource | None)
 "#
     .replace("__RESOURCE_MAP_MODULE__", &resource_map_module);
-    let invalid_key_mypy = r#"from first.windows__foundation__collections__i_map_guid_object import IMap_Guid_Object
-from first.windows__foundation__collections__i_map_string_object import IMap_String_Object
+    let invalid_key_mypy = r#"from first.windows.foundation.collections.i_map_guid_object import IMap_Guid_Object
+from first.windows.foundation.collections.i_map_string_object import IMap_String_Object
 from uuid import UUID
 
 def invalid_key(guid: IMap_Guid_Object, string: IMap_String_Object) -> None:
@@ -657,8 +661,8 @@ def invalid_key(guid: IMap_Guid_Object, string: IMap_String_Object) -> None:
     string.update({None: None})
     string.setdefault(None, None)
 "#;
-    let invalid_key_pyright = r#"from first.windows__foundation__collections__i_map_guid_object import IMap_Guid_Object
-from first.windows__foundation__collections__i_map_string_object import IMap_String_Object
+    let invalid_key_pyright = r#"from first.windows.foundation.collections.i_map_guid_object import IMap_Guid_Object
+from first.windows.foundation.collections.i_map_string_object import IMap_String_Object
 
 def invalid_key(guid: IMap_Guid_Object, string: IMap_String_Object) -> None:
     guid[None] = None
@@ -677,16 +681,16 @@ def invalid_key(guid: IMap_Guid_Object, string: IMap_String_Object) -> None:
             (
                 r#"from typing import assert_type
 from dynwinrt import DynWinRTValue, _DynWinRTProjector
-from first.contoso__i_item import IItem
-from first.contoso__resource import Resource, ResourceLike
+from first.contoso.i_item import IItem
+from first.contoso.resource import Resource, ResourceLike
 from first._typing import _DynWinRTObjectReturn
-from first.contoso__derived_resource import DerivedResource
-from first.contoso__content import Content
-from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
-from first.windows__foundation__collections__i_vector_object import IVector_Object
-from first.windows__foundation__collections__i_vector_resource import IVector_Resource
-from second.contoso__i_item import IItem as OtherItem
-from second.contoso__derived_resource import DerivedResource as OtherDerived
+from first.contoso.derived_resource import DerivedResource
+from first.contoso.content import Content
+from first.windows.foundation.collections.i_map_object_object import IMap_Object_Object
+from first.windows.foundation.collections.i_vector_object import IVector_Object
+from first.windows.foundation.collections.i_vector_resource import IVector_Resource
+from second.contoso.i_item import IItem as OtherItem
+from second.contoso.derived_resource import DerivedResource as OtherDerived
 
 def use_item(value: IItem) -> str:
     return value.name
@@ -748,15 +752,15 @@ def collections(resource: Resource, derived: OtherDerived, raw: DynWinRTValue,
             ),
             (
                 r#"from dynwinrt import DynWinRTValue, DynWinRtDelegate
-from first.contoso__i_item import IItem
-from first.contoso__i_unrelated import IUnrelated
-from first.contoso__resource import Resource, ResourceLike
-from first.contoso__unrelated import Unrelated
-from first.contoso__content import Content
-from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
-from first.windows__foundation__collections__i_vector_object import IVector_Object
-from first.windows__foundation__collections__i_vector_resource import IVector_Resource
-from second.contoso__unrelated import Unrelated as OtherUnrelated
+from first.contoso.i_item import IItem
+from first.contoso.i_unrelated import IUnrelated
+from first.contoso.resource import Resource, ResourceLike
+from first.contoso.unrelated import Unrelated
+from first.contoso.content import Content
+from first.windows.foundation.collections.i_map_object_object import IMap_Object_Object
+from first.windows.foundation.collections.i_vector_object import IVector_Object
+from first.windows.foundation.collections.i_vector_resource import IVector_Resource
+from second.contoso.unrelated import Unrelated as OtherUnrelated
 
 class WrongObject:
     _obj: int = 42
@@ -851,18 +855,18 @@ fn reference_array_results_preserve_null_elements() {
     let fixture = Fixture::new();
     generate_fixture(&fixture, "views");
     let source = fs::read_to_string(
-        common::python_fixture_package(&fixture.0.join("views")).join("contoso__content.py"),
+        common::python_fixture_package(&fixture.0.join("views")).join("contoso/content.py"),
     )
     .unwrap();
     assert!(source.contains("def get_resources(self) -> list[Resource | None]:"));
-    assert!(source.contains("_dynwinrt_wrap_values('contoso__resource', 'Resource'"));
+    assert!(source.contains("_dynwinrt_wrap_values('contoso.resource', 'Resource'"));
     assert!(source.contains("def get_items(self) -> list[IItem | None]:"));
-    assert!(source.contains("_dynwinrt_wrap_values('contoso__i_item', 'IItem'"));
+    assert!(source.contains("_dynwinrt_wrap_values('contoso.i_item', 'IItem'"));
     assert!(source.contains("def get_counts(self) -> list[int]:"));
     let valid = r#"from typing import assert_type
-from views.contoso__content import Content
-from views.contoso__i_item import IItem
-from views.contoso__resource import Resource
+from views.contoso.content import Content
+from views.contoso.i_item import IItem
+from views.contoso.resource import Resource
 
 def consume(content: Content) -> list[str]:
     resources = content.get_resources()
@@ -871,7 +875,7 @@ def consume(content: Content) -> list[str]:
     assert_type(content.get_counts(), list[int])
     return [resource.name for resource in resources if resource is not None]
 "#;
-    let invalid = r#"from views.contoso__content import Content
+    let invalid = r#"from views.contoso.content import Content
 
 def consume(content: Content) -> str:
     return content.get_resources()[0].name
@@ -886,8 +890,8 @@ def consume(content: Content) -> str:
 
     if has_implementation_runtime() {
         let script = r#"from dynwinrt import RoApartment, project_as, projected_lifetime_scope
-from views.contoso__content import Content
-from views.contoso__i_content import IContent
+from views.contoso.content import Content
+from views.contoso.i_content import IContent
 
 class ContentHandlers:
     def get_content(self):
@@ -1244,12 +1248,12 @@ fn resource_dictionary_keys_are_scoped_and_typed_in_stubs_and_inline_sources() {
     let consumer = r#"from enum import Enum, StrEnum
 from typing import assert_type
 from dynwinrt import DynWinRTValue
-from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionary
-from views.windows__ui__xaml__resource_dictionary import ResourceDictionary as UwpResourceDictionary
-from views.windows__ui__xaml__color_palette_resources import ColorPaletteResources
-from views.contoso__derived_resources import DerivedResources
+from views.microsoft.ui.xaml.resource_dictionary import ResourceDictionary
+from views.windows.ui.xaml.resource_dictionary import ResourceDictionary as UwpResourceDictionary
+from views.windows.ui.xaml.color_palette_resources import ColorPaletteResources
+from views.contoso.derived_resources import DerivedResources
 from views.__TYPING_MODULE__ import _DynWinRTObjectReturn  # pyright: ignore[reportPrivateUsage]
-from views.contoso__grandchild_resources import GrandchildResources
+from views.contoso.grandchild_resources import GrandchildResources
 
 class ResourceKey(StrEnum):
     STYLE = "AccentButtonStyle"
@@ -1322,8 +1326,8 @@ def string_enum_keys(resources: ResourceDictionary | UwpResourceDictionary, raw:
 "#;
     let like_consumer = r#"
 from collections.abc import Iterator
-from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionaryLike
-from views.windows__ui__xaml__resource_dictionary import ResourceDictionaryLike as UwpResourceDictionaryLike
+from views.microsoft.ui.xaml.resource_dictionary import ResourceDictionaryLike
+from views.windows.ui.xaml.resource_dictionary import ResourceDictionaryLike as UwpResourceDictionaryLike
 
 class PythonChild(ResourceDictionary):
     pass
@@ -1349,10 +1353,10 @@ def like_keys(resources: ResourceDictionaryLike, concrete: ResourceDictionary) -
     assert_type(iter(concrete), Iterator[_DynWinRTObjectReturn])
 "#;
     let invalid = r#"from dynwinrt import DynWinRTValue
-from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionary
-from views.contoso__resource_dictionary import ResourceDictionary as Unrelated
-from views.contoso__unrelated_resources import UnrelatedResources
-from views.windows__foundation__collections__i_map_object_object import IMap_Object_Object
+from views.microsoft.ui.xaml.resource_dictionary import ResourceDictionary
+from views.contoso.resource_dictionary import ResourceDictionary as Unrelated
+from views.contoso.unrelated_resources import UnrelatedResources
+from views.windows.foundation.collections.i_map_object_object import IMap_Object_Object
 from views.__MAP_VIEW_MODULE__ import IMapView_Object_Object
 
 def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Object_Object,
@@ -1400,7 +1404,7 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
         assert!(output.status.success(), "{}", diagnostics(&output));
         let source = fs::read_to_string(
             common::python_fixture_package(&variant_fixture.0.join("views"))
-                .join("microsoft__ui__xaml__resource_dictionary.py"),
+                .join("microsoft/ui/xaml/resource_dictionary.py"),
         )
         .unwrap();
         assert_eq!(source.matches("def lookup(").count(), 1);
@@ -1408,14 +1412,15 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
             "_dynwinrt_to_winrt_object(str.__str__(key), _dynwinrt_property_type.String)"
         ));
         for module in [
-            "contoso__derived_resources",
-            "contoso__grandchild_resources",
-            "windows__ui__xaml__color_palette_resources",
+            "contoso.derived_resources",
+            "contoso.grandchild_resources",
+            "windows.ui.xaml.color_palette_resources",
         ] {
-            let derived = fs::read_to_string(
-                common::python_fixture_package(&variant_fixture.0.join("views"))
-                    .join(format!("{module}.py")),
-            )
+            let derived = fs::read_to_string(common::python_module_file(
+                &variant_fixture.0.join("views"),
+                &module,
+                "py",
+            ))
             .unwrap();
             assert!(derived.contains("def lookup(self, key: str |"));
             assert!(derived.contains(
@@ -1425,13 +1430,13 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
         }
         let other = fs::read_to_string(
             common::python_fixture_package(&variant_fixture.0.join("views"))
-                .join("contoso__resource_dictionary.py"),
+                .join("contoso/resource_dictionary.py"),
         )
         .unwrap();
         assert!(!other.contains("to_winrt_object"));
         let unrelated_child = fs::read_to_string(
             common::python_fixture_package(&variant_fixture.0.join("views"))
-                .join("contoso__unrelated_resources.py"),
+                .join("contoso/unrelated_resources.py"),
         )
         .unwrap();
         assert!(!unrelated_child.contains("to_winrt_object"));
@@ -1475,8 +1480,8 @@ from dynwinrt import (
     projected_lifetime_scope, to_winrt_object, unbox_object,
 )
 from dynwinrt.values import Char16
-from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionary
-from views.contoso__resource_dictionary import ResourceDictionary as Unrelated
+from views.microsoft.ui.xaml.resource_dictionary import ResourceDictionary
+from views.contoso.resource_dictionary import ResourceDictionary as Unrelated
 from views.windows.foundation.collections import IMap_Object_Object
 
 class ResourceKey(StrEnum):
@@ -1489,7 +1494,7 @@ class DisplayKey(str):
     def __str__(self):
         return "not the stored key"
 
-source = ast.parse((Path("views") / "src" / "views" / "microsoft__ui__xaml__resource_dictionary.py").read_text(encoding="utf-8"))
+source = ast.parse((Path("views") / "src" / "views" / "microsoft/ui/xaml/resource_dictionary.py").read_text(encoding="utf-8"))
 owner = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ResourceDictionary")
 assert sum(isinstance(node, ast.FunctionDef) and node.name == "lookup" for node in owner.body) == 1
 for method in (ResourceDictionary.get, ResourceDictionary.pop):
@@ -1660,7 +1665,7 @@ from dynwinrt import DynWinRTValue
 from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IMap_String_Object, PropertySet
-from sdk.windows__foundation__collections__property_set import (
+from sdk.windows.foundation.collections.property_set import (
     IMap_String_Object as EmbeddedMap, PropertySetLike,
 )
 
@@ -1780,7 +1785,7 @@ def invalid(uri: Uri, properties: PropertySet, mapping: IMap_String_Object) -> N
 import threading
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IMap_String_Object, PropertySet
-from sdk.windows__foundation__collections__property_set import IMap_String_Object as EmbeddedMap
+from sdk.windows.foundation.collections.property_set import IMap_String_Object as EmbeddedMap
 
 class NativeCarrier:
     def __init__(self, obj):
@@ -2041,7 +2046,7 @@ from sdk.windows.foundation import IStringable, Uri
 from sdk.windows.foundation.collections import (
     IMap_Object_Object, IMap_String_Object, IMapView_String_Object, PropertySet, StringMap,
 )
-from sdk.windows__data__json__json_array import IID_IJsonValue, IVector_IJsonValue
+from sdk.windows.data.json.json_array import IID_IJsonValue, IVector_IJsonValue
 
 class Index:
     def __init__(self, value):
@@ -2762,18 +2767,19 @@ fn detach_stream_results_require_none_guards_on_classes_and_interfaces() {
         let stub = python_stub::generate_interface_stub(&context, interface);
         assert!(stub.contains(&format!("def detach_stream(self) -> {result} | None: ...")));
         assert!(stub.contains("def detach_buffer(self) -> IBuffer: ..."));
-        fs::write(package.join(format!("{module}.pyi")), stub).unwrap();
-        fs::write(
-            package.join(format!("{module}.py")),
-            python::generate_interface(&context, interface),
-        )
-        .unwrap();
+        common::write_python_module_file(&package, &module, "pyi", &stub);
+        common::write_python_module_file(
+            &package,
+            &module,
+            "py",
+            &python::generate_interface(&context, interface),
+        );
     }
     for (module, result) in [
         ("data_writer", "IOutputStream"),
         ("data_reader", "IInputStream"),
     ] {
-        let path = package.join(format!("windows__storage__streams__{module}"));
+        let path = package.join(format!("windows/storage/streams/{module}"));
         let stub = fs::read_to_string(path.with_extension("pyi")).unwrap();
         assert!(stub.contains(&format!("def detach_stream(self) -> {result} | None: ...")));
         assert!(stub.contains("def detach_buffer(self) -> IBuffer: ..."));
@@ -2933,39 +2939,36 @@ fn mutable_collection_mutators_accept_none() {
     .unwrap();
     let stringable_module = stringable_context.implementation_module_for_interface(&stringable_map);
     fs::write(
-        common::python_fixture_package(&fixture.0.join("sdk"))
-            .join(format!("{stringable_module}.py")),
+        common::python_module_file(&fixture.0.join("sdk"), &stringable_module, "py"),
         python::generate_interface(&stringable_context, &stringable_map),
     )
     .unwrap();
     fs::write(
-        common::python_fixture_package(&fixture.0.join("sdk"))
-            .join(format!("{stringable_module}.pyi")),
+        common::python_module_file(&fixture.0.join("sdk"), &stringable_module, "pyi"),
         python_stub::generate_interface_stub(&stringable_context, &stringable_map),
     )
     .unwrap();
     let object_map_stub = fs::read_to_string(
         common::python_fixture_package(&fixture.0.join("sdk"))
-            .join("windows__foundation__collections__i_map_object_object.pyi"),
+            .join("windows/foundation/collections/i_map_object_object.pyi"),
     )
     .unwrap();
     assert!(
         object_map_stub.contains("MutableMapping[_DynWinRTObjectReturn, _DynWinRTObjectReturn]")
     );
-    let pair_stub = fs::read_to_string(
-        common::python_fixture_package(&fixture.0.join("sdk")).join(format!(
-            "{}.pyi",
-            common::python_module(TypeIdentity::closed_generic(
-                TypeIdentityKind::Interface,
-                "Windows.Foundation.Collections",
-                "IKeyValuePair`2",
-                [
-                    TypeMeta::Object.type_identity(),
-                    TypeMeta::Object.type_identity()
-                ],
-            ))
+    let pair_stub = fs::read_to_string(common::python_module_file(
+        &fixture.0.join("sdk"),
+        &common::python_module(TypeIdentity::closed_generic(
+            TypeIdentityKind::Interface,
+            "Windows.Foundation.Collections",
+            "IKeyValuePair`2",
+            [
+                TypeMeta::Object.type_identity(),
+                TypeMeta::Object.type_identity(),
+            ],
         )),
-    )
+        "pyi",
+    ))
     .unwrap();
     assert!(pair_stub.contains("def key(self) -> _DynWinRTObjectReturn: ..."));
     assert!(pair_stub.contains("def value(self) -> _DynWinRTObjectReturn: ..."));
@@ -2985,7 +2988,7 @@ from sdk.windows.foundation.collections import (
     IObservableVector_StorageFolder,
 )
 from sdk.windows.storage import StorageFolder
-from sdk.windows__foundation__collections__property_set import IMap_String_Object
+from sdk.windows.foundation.collections.property_set import IMap_String_Object
 from sdk.__STRINGABLE_MODULE__ import (
     IMap_IStringable_IStringable,
 )
@@ -3084,12 +3087,12 @@ def string_keys(values: IMap_String_String) -> None:
         assert!(nested_source.contains("_dynwinrt_vector_view(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_map(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_box_reference("));
-        fs::write(
-            common::python_fixture_package(&fixture.0.join("sdk"))
-                .join(format!("{nested_module}.py")),
-            nested_source,
-        )
-        .unwrap();
+        common::write_python_module_file(
+            &fixture.0.join("sdk"),
+            &nested_module,
+            "py",
+            &nested_source,
+        );
 
         let scalar = interface(
             "IScalarCollection",
@@ -3125,7 +3128,7 @@ from sdk.windows.foundation.collections import (
 from sdk.__STRINGABLE_MODULE__ import (
     IMap_IStringable_IStringable,
 )
-from sdk.windows__data__json__json_object import IID_IJsonValue, IMap_String_IJsonValue
+from sdk.windows.data.json.json_object import IID_IJsonValue, IMap_String_IJsonValue
 from sdk.__NESTED_MODULE__ import _dynwinrt_box_reference
 
 with RoApartment(1), projected_lifetime_scope():
@@ -3285,12 +3288,12 @@ fn native_object_inputs_keep_projection_factories_and_context_lifetimes() {
 from dynwinrt import DynWinRTValue, RoApartment, project_as, projected_lifetime_scope
 from views._runtime import _DynWinRTObject
 from views._runtime import _DynWinRTObjectInput
-from views.contoso__i_item import IItem
-from views.contoso__i_content import IContent
-from views.contoso__resource import Resource
-from views.contoso__derived_resource import DerivedResource
-from views.contoso__content import Content
-from views.windows__foundation__i_closable import IClosable
+from views.contoso.i_item import IItem
+from views.contoso.i_content import IContent
+from views.contoso.resource import Resource
+from views.contoso.derived_resource import DerivedResource
+from views.contoso.content import Content
+from views.windows.foundation.i_closable import IClosable
 
 class ItemHandlers:
     closed = 0
@@ -3504,15 +3507,15 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
     assert!(!pkg.join("_implementation_types.pyi").exists());
     for (module, alias) in [
         (
-            "windows__data__json__json_array.py",
+            "windows/data/json/json_array.py",
             "JsonArrayLike = JsonArray",
         ),
         (
-            "windows__data__json__json_object.py",
+            "windows/data/json/json_object.py",
             "JsonObjectLike = JsonObject",
         ),
         (
-            "windows__data__json__json_value.py",
+            "windows/data/json/json_value.py",
             "JsonValueLike = JsonValue",
         ),
     ] {

@@ -268,19 +268,8 @@ fn python_and_js_collection_projection_and_ireference_keys_e2e() {
 
     // Verify generated Python code uses the separated helpers
     let py_pkg_dir = common::python_package_dir(&py_out);
-    let probe_py = fs::read_to_string(
-        fs::read_dir(&py_pkg_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with("i_collection_projection_probe.py"))
-            })
-            .expect("generated probe module"),
-    )
-    .unwrap();
+    let probe_py =
+        fs::read_to_string(py_pkg_dir.join("tests/i_collection_projection_probe.py")).unwrap();
     assert!(probe_py.contains("_dynwinrt_map_view("), "{probe_py}");
     assert!(probe_py.contains("_dynwinrt_vector_view("), "{probe_py}");
     assert!(probe_py.contains("_dynwinrt_map("), "{probe_py}");

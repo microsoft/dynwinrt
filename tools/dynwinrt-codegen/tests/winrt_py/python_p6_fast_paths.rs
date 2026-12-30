@@ -652,7 +652,10 @@ fn pep562_lazy_namespace_init_skips_siblings_supports_star_import_and_passes_str
             r#"
 from uri_lazy_pkg.windows.foundation import Uri
 assert "uri_lazy_pkg.windows.foundation.www_form_url_decoder" not in sys.modules
-assert "uri_lazy_pkg.windows__foundation__www_form_url_decoder" not in sys.modules
+from uri_lazy_pkg import Uri as RootUri
+from uri_lazy_pkg.windows.foundation.uri import Uri as PerTypeUri
+assert Uri is RootUri is PerTypeUri
+assert Uri.__module__ == "uri_lazy_pkg.windows.foundation.uri"
 
 import uri_lazy_pkg.windows.foundation as wf
 names = dir(wf)
@@ -878,16 +881,16 @@ fn sealed_returns_use_from_native_exact_while_unsealed_and_object_keep_dynamic_p
 
     let py = python::generate_class(&ctx, &consumer, &HashSet::new());
     assert!(
-        py.contains("_dynwinrt_lazy_type('contoso__sealed_item', 'SealedItem')")
+        py.contains("_dynwinrt_lazy_type('contoso.sealed_item', 'SealedItem')")
             && py.contains("(_s_IConsumer[6] or _m_IConsumer(6)).get_obj_or_none(self._obj)")
             && py.contains(
-                "_dynwinrt_resolve_20_contoso__sealed_item_SealedItem()._from_native_exact(_value)"
+                "_dynwinrt_resolve_7_contoso_11_sealed_item_SealedItem()._from_native_exact(_value)"
             )
             && !py.contains("lambda value:"),
         "sealed return must use a lazy exact wrapper and a nullable getter:\n{py}"
     );
     assert!(
-        py.contains("_dynwinrt_project_class((_s_IConsumer[7] or _m_IConsumer(7)).get_obj(self._obj), 'contoso__base_panel', 'BasePanel')"),
+        py.contains("_dynwinrt_project_class((_s_IConsumer[7] or _m_IConsumer(7)).get_obj(self._obj), 'contoso.base_panel', 'BasePanel')"),
         "unsealed return must stay on dynamic runtime-class projection:\n{py}"
     );
     assert!(
@@ -967,13 +970,13 @@ fn incremental_pre_p6_dependent_can_use_dynwinrt_interface_reg_alongside_p6_inte
     fs::create_dir_all(&pkg).unwrap();
     fs::write(pkg.join("__init__.py"), "").unwrap();
     fs::write(pkg.join("_runtime.py"), &runtime_py).unwrap();
-    fs::write(pkg.join("contoso__i_stringable.py"), &iface_py).unwrap();
-    fs::write(pkg.join("contoso__widget.py"), &class_py).unwrap();
+    common::write_python_module_file(&pkg, "contoso.i_stringable", "py", &iface_py);
+    common::write_python_module_file(&pkg, "contoso.widget", "py", &class_py);
     // Simulate a retained pre-P6 dependent module that imports IStringable and
     // reads `IStringable._dynwinrt_interface_reg.method(6).invoke(...)`.
     fs::write(
         pkg.join("contoso__legacy_uri.py"),
-        r#"from .contoso__i_stringable import IID_IStringable, IStringable
+        r#"from .contoso.i_stringable import IID_IStringable, IStringable
 from ._runtime import _dynwinrt_invoke_iid
 
 _IStringable = IStringable._dynwinrt_interface_reg
@@ -1070,8 +1073,8 @@ sys.modules["dynwinrt"] = stub
 sys.modules["dynwinrt.dynwinrt"] = inner
 
 # 1. Importing P6 standalone interface + P6 class performs 0 eager registrations.
-import incpkg.contoso__i_stringable as istring_mod
-import incpkg.contoso__widget as widget_mod
+import incpkg.contoso.i_stringable as istring_mod
+import incpkg.contoso.widget as widget_mod
 assert reg_calls == [], f"import must stay lazy: {{reg_calls}}"
 
 # 2. Pre-P6 dependent reads `IStringable._dynwinrt_interface_reg` and calls `.method(6)`.
@@ -1335,7 +1338,7 @@ fn pep562_init_qualifies_builtins_and_handles_root_first_and_namespace_first_sam
         let pkg_dir = src_dir.join(pkg_name);
 
         // 1. Fresh subprocess — ROOT-FIRST import order:
-        //    Importing `getattr` from root FIRST must not bind the facade module
+        //    Importing `getattr` from root FIRST must not bind the type module
         //    onto `contoso.shadow`, and resolving builtin-named exports must not
         //    break subsequent lazy lookups, dir(), or missing-attribute AttributeError.
         let root_first_script = format!(
@@ -1627,7 +1630,7 @@ fn runtime_class_named_globals_imports_cleanly_and_resolves_lazy_attributes() {
 
     let src_dir = project.join("src");
     let impl_py =
-        fs::read_to_string(src_dir.join("globals_cls_pkg/contoso__shadow__globals.py")).unwrap();
+        fs::read_to_string(src_dir.join("globals_cls_pkg/contoso/shadow/globals.py")).unwrap();
     assert!(
         impl_py.contains("_dynwinrt_make_lazy_getattr(__name__,")
             && !impl_py.contains("_dynwinrt_make_lazy_getattr(globals(),"),
@@ -1661,9 +1664,10 @@ with dw.RoApartment(), dw.projected_lifetime_scope(), IGlobals.implement(Handler
         "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
         r#"
 import builtins as py_builtins
+import importlib
 from globals_cls_pkg import globals as root_g, IExtra as root_extra
 from globals_cls_pkg.contoso.shadow import globals as ns_g, IExtra as ns_extra
-import globals_cls_pkg.contoso__shadow__globals as impl_mod
+impl_mod = importlib.import_module("globals_cls_pkg.contoso.shadow.globals")
 
 assert root_g is ns_g is impl_mod.globals
 assert root_extra is ns_extra
