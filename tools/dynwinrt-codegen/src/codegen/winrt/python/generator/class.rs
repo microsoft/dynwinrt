@@ -15,7 +15,8 @@ use crate::codegen::winrt::python::collections::{
     map_iterable_identity, non_null_json_collection, runtime_mixin, stock_json_class_contract,
 };
 use crate::codegen::winrt::python::member_plan::{
-    ClassMemberPlan, PlannedMember, ScopePlan, class_instance_interfaces, interface_member_plan,
+    ClassMemberPlan, ClassMixins, ISTRINGABLE_IID, PlannedMember, ScopePlan,
+    class_instance_interfaces, interface_member_plan,
 };
 use crate::meta::{ConstructorKind, ParamMeta};
 use crate::types::{TypeIdentity, TypeIdentityKind};
@@ -59,7 +60,14 @@ pub fn generate_class<'a>(
     let context = context.for_class_module(class, &used_structs);
     let context = context.as_ref();
     let plan = ClassMemberPlan::new(class, context);
-    generate_class_with_plan(context, class, shared_iids, &used_structs, &plan)
+    generate_class_with_plan(
+        context,
+        class,
+        shared_iids,
+        &used_structs,
+        &plan,
+        &ClassMixins::default(),
+    )
 }
 
 pub(crate) fn generate_class_with_plan<'a>(
@@ -68,6 +76,7 @@ pub(crate) fn generate_class_with_plan<'a>(
     shared_iids: &HashSet<String>,
     used_structs: &[TypeMeta],
     plan: &ClassMemberPlan<'a>,
+    mixins: &ClassMixins,
 ) -> String {
     let collection_iface = class_interface(class);
     let collection_kind = collection_iface.and_then(interface_kind);
@@ -174,10 +183,8 @@ pub(crate) fn generate_class_with_plan<'a>(
         }
     }
 
-    // Shared required interfaces reuse their standalone module's registration and
-    // slot cache lazily via `_dynwinrt_symbol(...)` on first call so importing a
-    // class module (e.g. `FrameworkElement`) never eagerly imports dozens of
-    // sibling interface modules at startup.
+    // Shared views and registrations stay lazy even when the class installs
+    // descriptors from the same module. No slot is bound on import.
     let mut shared_reused_ifaces: HashSet<TypeIdentity> = HashSet::new();
     let mut lazy_shared_attrs: Vec<(String, String, String)> = Vec::new();
     for req_iface in &class.required_interfaces {
@@ -781,6 +788,9 @@ pub(crate) fn generate_class_with_plan<'a>(
         }
     }
     for member in plan.instance.members(instance_members) {
+        if mixins.delegates(&member) {
+            continue;
+        }
         body.push('\n');
         body.push_str(&match member {
             PlannedMember::Accessor(iface, method) => {
@@ -842,7 +852,6 @@ pub(crate) fn generate_class_with_plan<'a>(
     }
 
     // IStringable → __str__ / __repr__ delegates to the runtime IStringable.
-    const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
     if class.name != "IStringable"
         && let Some(stringable) = class
             .required_interfaces
@@ -953,6 +962,15 @@ pub(crate) fn generate_class_with_plan<'a>(
         return await future
 "#,
         );
+    }
+
+    if !mixins.sources.is_empty() {
+        let install = context.support_symbol_reference(PythonSupportSymbol::InstallInterfaceMixins);
+        body.push_str(&format!("\n{install}({class_name_str},\n"));
+        for (module, names) in &mixins.sources {
+            body.push_str(&format!("    ('{module}', '{}'),\n", names.join(" ")));
+        }
+        body.push_str(")\n");
     }
 
     // Generate inline wrapper classes for required interfaces (non-default)

@@ -6764,7 +6764,12 @@ fn generate_py_files_with_precomputed_structs_view(
         .iter()
         .map(meta::InterfaceMeta::type_identity)
         .collect::<HashSet<_>>();
+    let shared = shared_interfaces
+        .iter()
+        .map(meta::InterfaceMeta::type_identity)
+        .collect::<HashSet<_>>();
     for typ in &mut current {
+        typ.cast_mixin = pyi && shared.contains(&typ.identity);
         if let Some(item) = &mut typ.implementation {
             item.pair_eligible = public_interfaces.contains(&typ.identity) && !item.is_delegate();
         }
@@ -6944,6 +6949,20 @@ fn generate_py_files_with_precomputed_structs_view(
         tasks.push(PyModuleTask::Struct { typ, module });
     }
 
+    let mixin_interfaces = types
+        .iter()
+        .filter(|typ| typ.cast_mixin)
+        .map(|typ| &typ.identity)
+        .collect::<HashSet<_>>();
+    configured.register_interface_mixins(tasks.iter().filter_map(|task| match task {
+        PyModuleTask::Interface { iface, .. }
+            if mixin_interfaces.contains(&iface.type_identity()) =>
+        {
+            Some(*iface)
+        }
+        _ => None,
+    }));
+    let context = &configured;
     let results = parallel_map_indexed(&tasks, |task| {
         let (module, code, stub) = match task {
             PyModuleTask::Class { class, module } => {
@@ -7046,6 +7065,8 @@ struct PythonGeneratedType {
     composable_overrides: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     projectable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cast_mixin: bool,
 }
 
 fn legacy_python_inventory_version() -> u32 {
@@ -7083,14 +7104,18 @@ fn merge_python_generated_types(
             ))
         })
         .collect();
-    previous
+    // Standalone regeneration and public index writes don't see all retained
+    // consumers. Never drop their private descriptors when replacing a record.
+    let mut merged = BTreeMap::<TypeIdentity, PythonGeneratedType>::new();
+    for mut typ in previous
         .into_iter()
         .chain(current)
         .filter(|typ| !python_type_shadowed_by_class(&typ.identity, &class_names))
-        .map(|typ| (typ.identity.clone(), typ))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .collect()
+    {
+        typ.cast_mixin |= merged.get(&typ.identity).is_some_and(|old| old.cast_mixin);
+        merged.insert(typ.identity.clone(), typ);
+    }
+    merged.into_values().collect()
 }
 
 fn python_type_shadowed_by_class(
@@ -8029,6 +8054,7 @@ fn python_generated_types_with_precomputed_structs(
         implementation: None,
         composable_overrides: python::class_has_composable_constructor(class),
         projectable: python::has_native_projector(class),
+        cast_mixin: false,
         identity: TypeIdentity::named(
             TypeIdentityKind::Class,
             class.namespace.clone(),
@@ -8042,6 +8068,7 @@ fn python_generated_types_with_precomputed_structs(
         schema_version: 2,
         composable_overrides: false,
         projectable: false,
+        cast_mixin: false,
         implementation: python_interface_implementation_inventory(&default_context, interface),
     });
     types.extend(interface_types);
@@ -8055,6 +8082,7 @@ fn python_generated_types_with_precomputed_structs(
             schema_version: 2,
             composable_overrides: false,
             projectable: false,
+            cast_mixin: false,
             implementation: None,
         })
     }));
@@ -8064,6 +8092,7 @@ fn python_generated_types_with_precomputed_structs(
         schema_version: 2,
         composable_overrides: false,
         projectable: false,
+        cast_mixin: false,
         implementation: None,
     }));
     types

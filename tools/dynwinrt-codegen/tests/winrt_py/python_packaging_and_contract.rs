@@ -1104,7 +1104,7 @@ fn class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checker
             .arg(&winmd)
             .args([
                 "--class-name",
-                "Windows.Foundation.Uri,Windows.Storage.StorageFolder",
+                "Windows.Foundation.Uri,Windows.Storage.StorageFolder,Windows.Data.Xml.Dom.XmlDocument",
                 "--lang",
                 "py",
                 "--output",
@@ -1115,6 +1115,7 @@ fn class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checker
     );
 
     let consumer_src = "from dynwinrt import WinGUID\n\
+         from reexport_pkg.windows.data.xml.dom import XmlDocument\n\
          from reexport_pkg.windows.foundation.uri import (\n\
              IID_IStringable,\n\
              IStringable,\n\
@@ -1132,7 +1133,9 @@ fn class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checker
          _g2: WinGUID = IID_IUriRuntimeClassWithAbsoluteCanonicalUri\n\
          _g3: WinGUID = IID_IStorageItem\n\
          def check(u: Uri, s: IStringable, c: IUriRuntimeClassWithAbsoluteCanonicalUri, f: StorageFolder, item: IStorageItem) -> tuple[str, str, str]:\n\
-         \x20   return (s.to_string(), c.display_iri, item.name)\n";
+         \x20   return (s.to_string(), c.display_iri, item.name)\n\
+         def node(doc: XmlDocument) -> tuple[str, bool]:\n\
+         \x20   return doc.node_name, doc.has_child_nodes()\n";
     let consumer = fixture.0.join("consumer.py");
     fs::write(&consumer, consumer_src).unwrap();
     let python = common::resolve_python();
@@ -1196,7 +1199,7 @@ fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
             .arg(&winmd)
             .args([
                 "--class-name",
-                "Windows.Foundation.Uri,Windows.Storage.Streams.Buffer,Windows.Foundation.Collections.StringMap",
+                "Windows.Foundation.Uri,Windows.Storage.Streams.Buffer,Windows.Foundation.Collections.StringMap,Windows.Data.Xml.Dom.XmlDocument",
                 "--lang",
                 "py",
                 "--output",
@@ -1205,6 +1208,48 @@ fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
             .output()
             .unwrap(),
     );
+
+    // Regenerating a provider without its consumers must preserve their mixin.
+    let dom = default_pkg.join("src/default_pkg/windows/data/xml/dom");
+    let document = fs::read_to_string(dom.join("xml_document.py")).unwrap();
+    assert!(!document.contains("def node_name("));
+    assert!(document.contains("def create_element("));
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--target",
+                "Windows.Data.Xml.Dom:IXmlNodeSerializer",
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--output",
+            ])
+            .arg(&default_pkg)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        document,
+        fs::read_to_string(dom.join("xml_document.py")).unwrap()
+    );
+    let node = fs::read_to_string(dom.join("i_xml_node.py")).unwrap();
+    let (_, mixin) = node.split_once("class _dynwinrt_cast_mixin:").unwrap();
+    assert!(mixin.contains(".get_string_on_iid(self._obj, IID_IXmlNode)"));
+    assert!(mixin.contains("_dynwinrt_invoke_iid(self._obj, IID_IXmlNode,"));
+    let serializer = fs::read_to_string(dom.join("i_xml_node_serializer.py")).unwrap();
+    let (_, mixin) = serializer
+        .split_once("class _dynwinrt_cast_mixin:")
+        .unwrap();
+    assert!(mixin.contains("def get_xml(self)"));
+    for file in ["__init__.py", "i_xml_node.pyi", "xml_document.pyi"] {
+        assert!(
+            !fs::read_to_string(dom.join(file))
+                .unwrap()
+                .contains("_dynwinrt_cast_mixin")
+        );
+    }
 
     // 2. --no-pyi emits XML docstrings into .py (test with synthetic winmd + sibling .xml).
     let doc_winmd = fixture.0.join("DocTest.winmd");
@@ -1363,7 +1408,23 @@ sys.path.insert(0, sys.argv[1])
 from default_pkg.windows.storage.streams import Buffer, IBuffer
 from default_pkg.windows.foundation import Uri, IStringable
 from default_pkg.windows.foundation.collections import IObservableMap_String_String
+from default_pkg.windows.data.xml.dom import XmlDocument, XmlElement, IXmlNode
+from default_pkg._runtime import _dynwinrt_install_interface_mixins
 from dynwinrt import _projection_v1 as _runtime
+
+assert XmlDocument.node_value is XmlElement.node_value
+assert XmlDocument.node_value.fget and XmlDocument.node_value.fset
+assert XmlDocument.node_name is not IXmlNode.node_name
+assert XmlDocument.has_child_nodes is XmlElement.has_child_nodes
+assert list(inspect.signature(XmlDocument.has_child_nodes).parameters) == ["self"]
+assert "node_name" in dir(XmlDocument) and IXmlNode not in XmlDocument.__mro__
+class CustomDocument(XmlDocument):
+    node_name = "own"
+    def inherited(self):
+        return super().has_child_nodes
+_dynwinrt_install_interface_mixins(CustomDocument, ("windows.data.xml.dom.i_xml_node", "node_name"))
+assert CustomDocument.node_name == "own"
+assert object.__new__(CustomDocument).inherited().__func__ is XmlDocument.has_child_nodes
 
 # Handwritten docstrings preserved at runtime.
 assert "bytes, bytearray, or memoryview" in (inspect.getdoc(Buffer.from_bytes) or "")

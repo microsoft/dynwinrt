@@ -36,12 +36,20 @@ pub fn generate_class_pair(
     let module_context = context.for_class_module(class, &used_structs);
     let module_context = module_context.as_ref();
     let plan = member_plan::ClassMemberPlan::new(class, module_context);
+    // Without stubs, type checkers need the members in the class body even if
+    // the package still contains providers for previously generated classes.
+    let mixins = if pyi {
+        plan.mixins(class, module_context, shared_iids)
+    } else {
+        member_plan::ClassMixins::default()
+    };
     let code = generator::generate_class_with_plan(
         module_context,
         class,
         shared_iids,
         &used_structs,
         &plan,
+        &mixins,
     );
     let stub = pyi.then(|| {
         stubs::generate_class_stub_with_plan(

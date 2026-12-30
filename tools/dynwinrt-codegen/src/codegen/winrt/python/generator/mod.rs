@@ -252,6 +252,7 @@ fn runtime_imports(context: &PythonProjectionContext) -> Vec<String> {
         context.support_symbol_import(PythonSupportSymbol::BindMethod),
         context.support_symbol_import(PythonSupportSymbol::MakeSlotGetter),
         context.support_symbol_import(PythonSupportSymbol::MakeSharedSlotGetter),
+        context.support_symbol_import(PythonSupportSymbol::InstallInterfaceMixins),
         context.support_symbol_import(PythonSupportSymbol::MakeLazyGetattr),
         context.support_symbol_import(PythonSupportSymbol::LazyReg),
         context.support_symbol_import(PythonSupportSymbol::ExactWrap),
@@ -396,6 +397,7 @@ _require({}, {}, ({required_caps}))
             .chain(DYNAMIC_BINDINGS)
             .any(|(local, _)| *local == name)
             && name != "_dynwinrt_make_slot_getter"
+            && name != "_dynwinrt_install_interface_mixins"
         {
             shared.push(match name.as_str() {
                 "_DynWinRTObject"
@@ -425,6 +427,13 @@ from functools import cache as _cache
 
 def _dynwinrt_lazy_type(module: str, name: str) -> Callable[[], _Any]:
     return _cache(lambda: _dynwinrt_symbol(module, name))
+
+def _dynwinrt_install_interface_mixins(cls: type, *sources: tuple[str, str]) -> None:
+    for module, names in sources:
+        descriptors = vars(_dynwinrt_symbol(module, '_dynwinrt_cast_mixin'))
+        for name in names.split():
+            if name not in cls.__dict__:
+                setattr(cls, name, descriptors[name])
 
 class _LegacyMethod:
     def __init__(self, method: _Any, class_name: str | None = None, iid: WinGUID | None = None) -> None:

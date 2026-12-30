@@ -52,6 +52,7 @@ pub(crate) enum PythonSupportSymbol {
     BindMethod,
     MakeSlotGetter,
     MakeSharedSlotGetter,
+    InstallInterfaceMixins,
     MakeLazyGetattr,
     LazyReg,
     ExactWrap,
@@ -99,6 +100,7 @@ impl PythonSupportSymbol {
             Self::BindMethod => "_dynwinrt_bind_method",
             Self::MakeSlotGetter => "_dynwinrt_make_slot_getter",
             Self::MakeSharedSlotGetter => "_dynwinrt_make_shared_slot_getter",
+            Self::InstallInterfaceMixins => "_dynwinrt_install_interface_mixins",
             Self::MakeLazyGetattr => "_dynwinrt_make_lazy_getattr",
             Self::LazyReg => "_dynwinrt_lazy_reg",
             Self::ExactWrap => "_dynwinrt_exact_wrap",
@@ -678,6 +680,7 @@ pub struct PythonProjectionContext {
     raw_object_returns: bool,
     shared: Arc<PythonSharedProjection>,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
+    cast_mixins: Arc<HashMap<TypeIdentity, String>>,
     local_reference_overrides: HashMap<PythonTypeIdentity, String>,
     pub(super) local_class: Option<PythonTypeIdentity>,
     module_symbols: HashMap<(PythonTypeIdentity, PythonSymbol), String>,
@@ -809,6 +812,7 @@ impl PythonProjectionContext {
             delegate_invokes: Arc::default(),
             callable_delegates: Arc::default(),
             unsealed_classes: Arc::default(),
+            cast_mixins: Arc::default(),
             sealed_default_iids: Arc::default(),
         })
     }
@@ -1221,6 +1225,7 @@ impl PythonProjectionContext {
             PythonSupportSymbol::BindMethod,
             PythonSupportSymbol::MakeSlotGetter,
             PythonSupportSymbol::MakeSharedSlotGetter,
+            PythonSupportSymbol::InstallInterfaceMixins,
             PythonSupportSymbol::MakeLazyGetattr,
             PythonSupportSymbol::LazyReg,
             PythonSupportSymbol::ExactWrap,
@@ -1401,6 +1406,21 @@ impl PythonProjectionContext {
 
     pub fn raw_object_returns(&self) -> bool {
         self.raw_object_returns
+    }
+
+    pub fn register_interface_mixins<'a>(
+        &mut self,
+        interfaces: impl Iterator<Item = &'a InterfaceMeta>,
+    ) {
+        self.cast_mixins = Arc::new(
+            interfaces
+                .map(|iface| (iface.type_identity(), iface.iid.clone()))
+                .collect(),
+        );
+    }
+
+    pub(super) fn has_cast_mixin(&self, iface: &InterfaceMeta) -> bool {
+        self.cast_mixins.get(&iface.type_identity()) == Some(&iface.iid)
     }
 
     pub fn register_unsealed_classes(&mut self, classes: &[crate::meta::ClassMeta]) {

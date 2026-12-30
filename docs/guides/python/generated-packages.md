@@ -81,6 +81,7 @@ generated_uri/
 - **Imports:** Namespaces mirror metadata; members use `snake_case`. Codegen resolves transitive dependencies and includes sibling XML docs when available.
 - **Runtime checks:** `pyproject.toml` pins a compatible ABI range. At import, `dynwinrt._require_runtime_contract(...)` rejects ABI or capability mismatches.
 - **Typing:** `.pyi` stubs and `py.typed` are on by default. `--no-pyi` omits both. WinMD `[DeprecatedAttribute]` becomes PEP 702 `@deprecated`.
+- **Shared members:** With stubs enabled, runtime classes can import shared interface modules at class definition time and reuse their methods, properties, and events. These members query the declaring interface; default-interface calls stay direct. This reduces package size without adding Python base classes, but can increase the first import time for classes with many interfaces. With `--no-pyi`, members stay inline for type checkers.
 - **Async:** Typed awaitables expose `IAsyncInfo` properties `id`, `status` and `error_code`.
 - **Values:** Flags use `enum.IntFlag` with `boundary=KEEP`. Structs support `__match_args__` and `__replace__`; `--namespace` accepts struct-only namespaces.
 - **Inputs:** Compatible parameters accept sequences, mappings, `bytes`, `bytearray`, `uuid.UUID`, `datetime.datetime` and `datetime.timedelta`. Reference `T[]` arrays allow `None` elements.

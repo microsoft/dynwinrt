@@ -16,7 +16,7 @@ use crate::codegen::winrt::python::collections::{
     property_set_observable_map_identity, runtime_mixin,
 };
 use crate::codegen::winrt::python::member_plan::{
-    PlannedMember, interface_instance_interfaces, interface_member_plan,
+    PlannedMember, cast_members, interface_instance_interfaces, interface_member_plan,
 };
 use crate::codegen::winrt::python::shared::{
     collect_python_iface_all_methods, collect_python_iface_generic_identities,
@@ -107,6 +107,7 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
 
 /// Generate a Python file for a WinRT interface (non-exclusive).
 pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMeta) -> String {
+    let emit_mixin = context.has_cast_mixin(iface);
     let used_structs = collect_python_iface_used_structs(iface);
     let type_imports = collect_python_iface_type_imports_by_identity(iface);
     let context = context.for_interface_module(iface, &used_structs);
@@ -833,6 +834,27 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         || observable_vector.is_some()
     {
         body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
+    }
+    if emit_mixin {
+        let members = cast_members(iface);
+        if !members.is_empty() {
+            body.push_str("\n\nclass _dynwinrt_cast_mixin:\n");
+            for member in members {
+                for index in member.methods {
+                    let overload = InstanceOverload {
+                        method_accessor: primary_method_accessor.clone(),
+                        obj_expr: "self._obj".into(),
+                        cast_iid_expr: Some(format!("IID_{}", iface.name)),
+                        method: &iface.methods[index],
+                        sibling_methods: Some(&iface.methods),
+                        property_has_getter: true,
+                        input_contract: CollectionInputContract::General,
+                    };
+                    body.push('\n');
+                    body.push_str(&generate_instance_accessor(&overload, context));
+                }
+            }
+        }
     }
     emit_module_lazy_getattr(&mut body, context, &[], &lazy_reg_entries);
 
