@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::common;
+use crate::common::python_files;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -240,16 +241,8 @@ fn runtime(directory: &Path, source: &str) {
 }
 
 fn module(package: &Path, name: &str, source: String, stub: String) {
-    fs::write(
-        common::python_fixture_package(&package).join(format!("{name}.py")),
-        source,
-    )
-    .unwrap();
-    fs::write(
-        common::python_fixture_package(&package).join(format!("{name}.pyi")),
-        stub,
-    )
-    .unwrap();
+    common::write_python_module_file(package, name, "py", &source);
+    common::write_python_module_file(package, name, "pyi", &stub);
 }
 
 fn support(package: &Path, interfaces: &[String]) {
@@ -362,11 +355,12 @@ fn python_class_self_and_base_markers_use_declarations_in_both_layouts() {
             let identity = class_identity(class);
             let name = context.projected_name(&identity);
             let module_name = context.implementation_module(&identity);
+            let prefix = if packaged { ".." } else { "." };
             let source = python::generate_class(&context, class, &Default::default());
             let stub = python_stub::generate_class_stub(&context, class, &Default::default());
             for text in [&source, &stub] {
                 assert!(
-                    !text.contains(&format!("from .{module_name} import ")),
+                    !text.contains(&format!("from {prefix}{module_name} import ")),
                     "{text}"
                 );
                 assert!(text.contains(&format!("class {name}")), "{text}");
@@ -393,7 +387,7 @@ fn python_class_self_and_base_markers_use_declarations_in_both_layouts() {
                 let foreign_module =
                     context.implementation_module(&class_type(foreign, "Widget").type_identity());
                 assert!(
-                    stub.contains(&format!("from .{foreign_module} import Widget as ")),
+                    stub.contains(&format!("from {prefix}{foreign_module} import Widget as ")),
                     "{stub}"
                 );
             }
@@ -404,7 +398,7 @@ fn python_class_self_and_base_markers_use_declarations_in_both_layouts() {
                 assert_ne!(declaration, reference);
                 assert!(
                     stub.contains(&format!(
-                        "from .{} import _{declaration}Identity as _{reference}Identity",
+                        "from {prefix}{} import _{declaration}Identity as _{reference}Identity",
                         context.implementation_module(&identity),
                     )),
                     "{stub}"
@@ -565,6 +559,7 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
         let named_module = context.implementation_module_for_type(&named_type);
         let generic_module = context.implementation_module_for_interface(&generic);
         let derived_module = context.implementation_module(&class_identity(&derived));
+        let prefix = if packaged { ".." } else { "." };
         assert_ne!(named_declaration, "IBucket_String");
         assert_ne!(named_declaration, generic_declaration);
         let source = python::generate_class(&context, &named, &Default::default());
@@ -576,12 +571,12 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
             );
             assert!(
                 text.contains(&format!(
-                    "from .{generic_module} import {generic_declaration}"
+                    "from {prefix}{generic_module} import {generic_declaration}"
                 )),
                 "{text}",
             );
             assert!(
-                !text.contains(&format!("from .{named_module} import ")),
+                !text.contains(&format!("from {prefix}{named_module} import ")),
                 "{text}"
             );
         }
@@ -604,7 +599,7 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
         let derived_stub =
             python_stub::generate_class_stub(&context, &derived, &Default::default());
         assert!(
-            derived_stub.contains(&format!("from .{named_module} import "))
+            derived_stub.contains(&format!("from {prefix}{named_module} import "))
                 && derived_stub.contains(&format!("_{named_declaration}Identity")),
             "{derived_stub}",
         );
@@ -618,11 +613,13 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
         let stub = python_stub::generate_interface_stub(&context, &generic);
         for text in [&source, &stub] {
             assert!(
-                text.contains(&format!("from .{named_module} import {named_declaration}")),
+                text.contains(&format!(
+                    "from {prefix}{named_module} import {named_declaration}"
+                )),
                 "a named peer is not the closed generic's self type:\n{text}",
             );
             assert!(
-                !text.contains(&format!("from .{generic_module} import ")),
+                !text.contains(&format!("from {prefix}{generic_module} import ")),
                 "{text}"
             );
         }
@@ -1292,10 +1289,15 @@ fn write_structs(
 }
 
 fn imported_symbol(source: &str, module: &str, declaration: &str) -> String {
-    let prefix = format!("from .{module} import ");
+    let prefix = format!("{module} import ");
     source
         .lines()
-        .filter_map(|line| line.trim().strip_prefix(&prefix))
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("from .")?
+                .trim_start_matches('.')
+                .strip_prefix(&prefix)
+        })
         .flat_map(|imports| imports.split('#').next().unwrap().split(','))
         .find_map(|import| {
             let words = import.split_whitespace().collect::<Vec<_>>();
@@ -1730,7 +1732,7 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                         "{stub}"
                     );
                     assert!(
-                        !source.contains(&format!("from .{required_module} import ")),
+                        !source.contains(&format!(".{required_module} import ")),
                         "{source}"
                     );
                 }
@@ -2469,10 +2471,8 @@ fn python_normalized_struct_helpers_round_trip_nested_fields_arrays_and_delegate
         }
         write_structs(&package, &context, &structures);
         let owner_module = context.implementation_module_for_interface(&interface);
-        let source = fs::read_to_string(
-            common::python_fixture_package(&package).join(format!("{owner_module}.py")),
-        )
-        .unwrap();
+        let source =
+            fs::read_to_string(common::python_module_file(&package, &owner_module, "py")).unwrap();
         if packaged {
             for declaration in ["_struct_arg_url_value", "_unpack_url_value"] {
                 let alpha = imported_symbol(
@@ -2712,7 +2712,7 @@ fn python_enum_closed_generic_collision_preserves_projection_and_native_identity
             if interface.generic_piid.is_none() {
                 for text in [&source, &stub] {
                     assert!(
-                        text.contains(&format!("from .{enum_module} import {enum_name}")),
+                        text.contains(&format!(".{enum_module} import {enum_name}")),
                         "{text}"
                     );
                 }
@@ -2859,29 +2859,6 @@ fn generate(winmd: &Path, package: &Path, selected: &str) {
     );
 }
 
-fn python_files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                visit(root, &path, files);
-            } else if matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("py" | "pyi")
-            ) {
-                files.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    fs::read(path).unwrap(),
-                );
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    let directory = common::python_fixture_package(directory);
-    visit(&directory, &directory, &mut files);
-    files
-}
-
 #[test]
 fn python_class_companion_aliases_preserve_cli_and_standalone_contracts() {
     let mut batch = MypyBatch::new(true);
@@ -2972,18 +2949,15 @@ fn python_class_companion_aliases_preserve_cli_and_standalone_contracts() {
             let owner_module =
                 context.implementation_module_for_type(&class_type("Audit", "Widget"));
             let peer_module = context.implementation_module_for_type(&class_type("Audit", peer));
-            let owner_source = fs::read_to_string(
-                common::python_fixture_package(&package).join(format!("{owner_module}.py")),
-            )
-            .unwrap();
-            let owner_stub = fs::read_to_string(
-                common::python_fixture_package(&package).join(format!("{owner_module}.pyi")),
-            )
-            .unwrap();
-            let peer_stub = fs::read_to_string(
-                common::python_fixture_package(&package).join(format!("{peer_module}.pyi")),
-            )
-            .unwrap();
+            let owner_source =
+                fs::read_to_string(common::python_module_file(&package, &owner_module, "py"))
+                    .unwrap();
+            let owner_stub =
+                fs::read_to_string(common::python_module_file(&package, &owner_module, "pyi"))
+                    .unwrap();
+            let peer_stub =
+                fs::read_to_string(common::python_module_file(&package, &peer_module, "pyi"))
+                    .unwrap();
             let peer_alias = imported_symbol(&owner_source, &peer_module, peer);
             assert_eq!(peer_alias, imported_symbol(&owner_stub, &peer_module, peer));
             assert_eq!(peer_alias == peer, peer == "WidgetPeer");
@@ -3003,10 +2977,11 @@ fn python_class_companion_aliases_preserve_cli_and_standalone_contracts() {
             );
             assert!(owner_stub.contains("class WidgetLike(_WidgetIdentity, Protocol):"));
             assert!(owner_stub.contains("class Widget("));
+            let audit = if packaged { "audit." } else { "audit__" };
             let imports = format!(
                 "from pyviews.{owner_module} import Widget\n\
                  from pyviews.{peer_module} import {peer} as Peer\n\
-                 from pyviews.audit__i_use import IUse\n",
+                 from pyviews.{audit}i_use import IUse\n",
             );
             let public_imports = if packaged {
                 format!(
@@ -3027,8 +3002,8 @@ fn python_class_companion_aliases_preserve_cli_and_standalone_contracts() {
 {public_imports}
 import typing
 import dynwinrt as dw
-from pyviews.audit__i_widget import IWidget
-from pyviews.audit__i_{peer_file} import I{peer} as IPeer
+from pyviews.{audit}i_widget import IWidget
+from pyviews.{audit}i_{peer_file} import I{peer} as IPeer
 assert Widget.__name__ == "Widget"
 assert Peer.__name__ == "{peer}"
 hints = typing.get_type_hints(Widget.echo, localns={{
@@ -3292,26 +3267,24 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
             }
             let suffix = python::to_snake_case_filename(leaf);
             let mut imports = String::new();
+            let class_module = context.implementation_module(&class_identity(&class));
+            let interface_module = context.implementation_module_for_interface(interface);
             for (owner, label, collision, qualified) in [
                 (
-                    "audit__widget",
+                    &class_module,
                     "Class",
                     leaf == "WidgetLike",
                     "Audit_WidgetLike_struct",
                 ),
                 (
-                    "audit__i_widget",
+                    &interface_module,
                     "Interface",
                     leaf == "_IWidgetIdentity",
                     "Audit_IWidgetIdentity_struct",
                 ),
             ] {
                 let (holder_module, leaf_module, local_leaf) = if packaged {
-                    (
-                        "audit__holder".to_string(),
-                        format!("audit__{suffix}"),
-                        leaf,
-                    )
+                    ("audit.holder".to_string(), format!("audit.{suffix}"), leaf)
                 } else {
                     (
                         owner.to_string(),
@@ -3319,11 +3292,9 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
                         if collision { qualified } else { leaf },
                     )
                 };
-                let source = fs::read_to_string(
-                    common::python_fixture_package(&package).join(format!("{owner}.py")),
-                )
-                .unwrap();
-                if !packaged || owner == "audit__i_widget" {
+                let source =
+                    fs::read_to_string(common::python_module_file(&package, owner, "py")).unwrap();
+                if !packaged || owner == &interface_module {
                     assert!(source.contains(&format!("DynWinRTType.struct_type('Audit.{leaf}'")));
                 } else {
                     assert!(
@@ -3344,17 +3315,18 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
                      from pyviews.{leaf_module} import {local_leaf} as {label}Leaf, pack_{suffix} as {label}LeafPack, unpack_{suffix} as {label}LeafUnpack\n",
                 ));
             }
-            imports.push_str(
-                "from pyviews.audit__widget import Widget\n\
-                 from pyviews.audit__i_widget import IWidget\n",
-            );
+            imports.push_str(&format!(
+                "from pyviews.{class_module} import Widget\n\
+                 from pyviews.{interface_module} import IWidget\n",
+            ));
             runtime(
                 &fixture.0,
                 &format!(
                     r#"
-from pyviews import audit__widget, audit__i_widget
-audit__widget.Holder()
-audit__i_widget.Holder()
+import pyviews.{class_module} as widget_module
+import pyviews.{interface_module} as interface_module
+widget_module.Holder()
+interface_module.Holder()
 {imports}
 import typing
 import dynwinrt as dw
@@ -3497,7 +3469,8 @@ fn object_input_helper_consumers(packaged: bool) {
             };
             let (source, stub) = render(&context);
             assert_eq!((source.clone(), stub.clone()), render(&reordered));
-            let owner_module = format!("audit__{}", python::to_snake_case_filename(owner));
+            let audit = if packaged { "audit." } else { "audit__" };
+            let owner_module = format!("{audit}{}", python::to_snake_case_filename(owner));
             if packaged {
                 generate(&winmd, &package, &format!("Audit.{owner}"));
             } else {
@@ -3507,12 +3480,12 @@ fn object_input_helper_consumers(packaged: bool) {
             }
             let suffix = python::to_snake_case_filename(leaf);
             let local_module = if packaged {
-                "audit__holder"
+                "audit.holder"
             } else {
                 &owner_module
             };
             let leaf_module = if packaged {
-                format!("audit__{suffix}")
+                format!("audit.{suffix}")
             } else {
                 owner_module.clone()
             };
@@ -3520,8 +3493,8 @@ fn object_input_helper_consumers(packaged: bool) {
                 "from pyviews.{owner_module} import {owner} as Owner\n\
                  from pyviews.{local_module} import Holder, pack_holder, unpack_holder\n\
                  from pyviews.{leaf_module} import {leaf} as Leaf, pack_{suffix} as pack_leaf, unpack_{suffix} as unpack_leaf\n\
-                 from pyviews.audit__holder import Holder as IsolatedHolder, pack_holder as isolated_pack, unpack_holder as isolated_unpack\n\
-                 from pyviews.audit__{suffix} import {leaf} as IsolatedLeaf\n",
+                 from pyviews.{audit}holder import Holder as IsolatedHolder, pack_holder as isolated_pack, unpack_holder as isolated_unpack\n\
+                 from pyviews.{audit}{suffix} import {leaf} as IsolatedLeaf\n",
             );
             if packaged {
                 imports.push_str(&format!(
@@ -3530,7 +3503,7 @@ fn object_input_helper_consumers(packaged: bool) {
             }
             let peer_import = if occupied_alias {
                 let peer_module = if packaged {
-                    "audit__dyn_win_rt_object_2"
+                    "audit.dyn_win_rt_object_2"
                 } else {
                     &owner_module
                 };
@@ -3664,7 +3637,7 @@ fn python_symbol_collisions_incremental_package_matches_clean_generation() {
     let clean = fixture.0.join("clean").join("pyviews");
     generate(&winmd, &incremental, "Audit.IAlpha,Enums.IUse");
     let alpha_before =
-        fs::read(common::python_fixture_package(&incremental).join("alpha__url_value.py")).unwrap();
+        fs::read(common::python_fixture_package(&incremental).join("alpha/url_value.py")).unwrap();
     generate(&winmd, &incremental, "Audit.IHelpers,Consumers.IForeign");
     generate(
         &winmd,
@@ -3673,7 +3646,7 @@ fn python_symbol_collisions_incremental_package_matches_clean_generation() {
     );
     assert_eq!(
         alpha_before,
-        fs::read(common::python_fixture_package(&incremental).join("alpha__url_value.py")).unwrap()
+        fs::read(common::python_fixture_package(&incremental).join("alpha/url_value.py")).unwrap()
     );
     let incremental_files = python_files(&incremental);
     let clean_files = python_files(&clean);

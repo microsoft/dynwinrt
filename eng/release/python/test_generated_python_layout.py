@@ -83,6 +83,8 @@ def main():
             for dll in bootstrap:
                 command += ["--winappsdk-bootstrap-path", dll.resolve()]
         run(command)
+        package = project / "src" / "sdk_bindings"
+        assert not list(package.glob("windows__*.py*")), package
 
     def venv(path):
         run([sys.executable, "-m", "venv", path])
@@ -94,7 +96,6 @@ def main():
         imports = (
             "from sdk_bindings.windows.foundation import Uri\n"
             "from sdk_bindings.windows.foundation.uri import Uri as PerTypeUri\n"
-            "from sdk_bindings.windows__foundation__uri import Uri as FlatUri\n"
             "from sdk_bindings import Uri as RootUri\n"
         )
         valid = imports + (
@@ -102,8 +103,8 @@ def main():
             "def consume(uri: Uri) -> str:\n"
             "    assert_type(uri.combine_uri('child'), Uri)\n"
             "    return uri.host\n"
-            "def facades(a: PerTypeUri, b: FlatUri, c: RootUri) -> None:\n"
-            "    consume(a)\n    consume(b)\n    consume(c)\n"
+            "def aliases(a: PerTypeUri, b: RootUri) -> None:\n"
+            "    consume(a)\n    consume(b)\n"
         )
         if added:
             valid += (
@@ -137,14 +138,15 @@ import hashlib, importlib, importlib.metadata, json, pathlib, sys
 from dynwinrt import RoApartment
 from sdk_bindings.windows.foundation import Uri
 from sdk_bindings.windows.foundation.uri import Uri as PerTypeUri
-from sdk_bindings.windows__foundation__uri import Uri as FlatUri
 from sdk_bindings import Uri as RootUri
-assert Uri is PerTypeUri is FlatUri is RootUri
+assert Uri is PerTypeUri is RootUri
+assert Uri.__module__ == "sdk_bindings.windows.foundation.uri"
 with RoApartment():
     assert Uri('https://example.com').host == 'example.com'
 project = pathlib.Path(sys.argv[1])
 package = pathlib.Path(importlib.import_module('sdk_bindings').__file__).parent
 assert (package / 'py.typed').is_file()
+assert not list(package.glob('windows__*.py*'))
 entries = [e for e in importlib.metadata.entry_points(group='dynwinrt.winappsdk')
            if e.value == 'sdk_bindings._winappsdk:get_config']
 manifest = project / '.dynwinrt-winappsdk.json'

@@ -70,7 +70,12 @@ impl Generated {
     }
 
     fn identity_module(&self, identity: TypeIdentity, extension: &str) -> String {
-        self.module(&format!("{}.{extension}", common::python_module(identity)))
+        fs::read_to_string(common::python_module_file(
+            &self.0,
+            &common::python_module(identity),
+            extension,
+        ))
+        .unwrap()
     }
 }
 
@@ -196,9 +201,9 @@ fn stub_outputs_follow_the_nullability_policy() {
     ) else {
         return;
     };
-    let folder = generated.module("windows__storage__storage_folder.pyi");
-    let folder_py = generated.module("windows__storage__storage_folder.py");
-    let folder_view = generated.module("windows__storage__i_storage_folder.pyi");
+    let folder = generated.module("windows/storage/storage_folder.pyi");
+    let folder_py = generated.module("windows/storage/storage_folder.py");
+    let folder_view = generated.module("windows/storage/i_storage_folder.pyi");
     let headers = generated.identity_module(
         TypeIdentity::named(
             TypeIdentityKind::Class,
@@ -207,12 +212,12 @@ fn stub_outputs_follow_the_nullability_policy() {
         ),
         "pyi",
     );
-    let properties = generated.module("windows__foundation__collections__property_set.pyi");
-    let json = generated.module("windows__data__json__json_object.pyi");
-    let accelerometer = generated.module("windows__devices__sensors__accelerometer.pyi");
-    let compass = generated.module("windows__devices__sensors__compass.pyi");
-    let dispatcher = generated.module("windows__system__dispatcher_queue.pyi");
-    let xml = generated.module("windows__data__xml__dom__xml_document.pyi");
+    let properties = generated.module("windows/foundation/collections/property_set.pyi");
+    let json = generated.module("windows/data/json/json_object.pyi");
+    let accelerometer = generated.module("windows/devices/sensors/accelerometer.pyi");
+    let compass = generated.module("windows/devices/sensors/compass.pyi");
+    let dispatcher = generated.module("windows/system/dispatcher_queue.pyi");
+    let xml = generated.module("windows/data/xml/dom/xml_document.pyi");
 
     // Method, async, collection and property outputs are non-null by default.
     assert_contains(
@@ -341,31 +346,31 @@ fn sensor_current_reading_docs_control_nullability_without_family_false_positive
 
     for (module, signature) in [
         (
-            "windows__devices__sensors__accelerometer.pyi",
+            "windows/devices/sensors/accelerometer.pyi",
             "def get_current_reading(self) -> AccelerometerReading | None: ...",
         ),
         (
-            "windows__devices__sensors__compass.pyi",
+            "windows/devices/sensors/compass.pyi",
             "def get_current_reading(self) -> CompassReading | None: ...",
         ),
         (
-            "windows__devices__sensors__custom__custom_sensor.pyi",
+            "windows/devices/sensors/custom/custom_sensor.pyi",
             "def get_current_reading(self) -> CustomSensorReading | None: ...",
         ),
         (
-            "windows__devices__sensors__gyrometer.pyi",
+            "windows/devices/sensors/gyrometer.pyi",
             "def get_current_reading(self) -> GyrometerReading | None: ...",
         ),
         (
-            "windows__devices__sensors__inclinometer.pyi",
+            "windows/devices/sensors/inclinometer.pyi",
             "def get_current_reading(self) -> InclinometerReading | None: ...",
         ),
         (
-            "windows__devices__sensors__light_sensor.pyi",
+            "windows/devices/sensors/light_sensor.pyi",
             "def get_current_reading(self) -> LightSensorReading | None: ...",
         ),
         (
-            "windows__devices__sensors__orientation_sensor.pyi",
+            "windows/devices/sensors/orientation_sensor.pyi",
             "def get_current_reading(self) -> OrientationSensorReading | None: ...",
         ),
     ] {
@@ -376,38 +381,38 @@ fn sensor_current_reading_docs_control_nullability_without_family_false_positive
     // not contain the required-null-check wording and remain non-null.
     for (module, signature) in [
         (
-            "windows__devices__sensors__activity_sensor.pyi",
+            "windows/devices/sensors/activity_sensor.pyi",
             "def get_current_reading_async(self) -> WinRTCoroutine[ActivitySensorReading]: ...",
         ),
         (
-            "windows__devices__sensors__altimeter.pyi",
+            "windows/devices/sensors/altimeter.pyi",
             "def get_current_reading(self) -> AltimeterReading: ...",
         ),
         (
-            "windows__devices__sensors__barometer.pyi",
+            "windows/devices/sensors/barometer.pyi",
             "def get_current_reading(self) -> BarometerReading: ...",
         ),
         (
-            "windows__devices__sensors__hinge_angle_sensor.pyi",
+            "windows/devices/sensors/hinge_angle_sensor.pyi",
             "def get_current_reading_async(self) -> WinRTCoroutine[HingeAngleReading]: ...",
         ),
         (
-            "windows__devices__sensors__human_presence_sensor.pyi",
+            "windows/devices/sensors/human_presence_sensor.pyi",
             "def get_current_reading(self) -> HumanPresenceSensorReading: ...",
         ),
         (
-            "windows__devices__sensors__magnetometer.pyi",
+            "windows/devices/sensors/magnetometer.pyi",
             "def get_current_reading(self) -> MagnetometerReading: ...",
         ),
         (
-            "windows__devices__sensors__proximity_sensor.pyi",
+            "windows/devices/sensors/proximity_sensor.pyi",
             "def get_current_reading(self) -> ProximitySensorReading: ...",
         ),
     ] {
         assert_contains(&generated.module(module), signature);
     }
     assert_contains(
-        &generated.module("windows__devices__sensors__pedometer.pyi"),
+        &generated.module("windows/devices/sensors/pedometer.pyi"),
         "def get_current_readings(self) -> Mapping['PedometerStepKind', PedometerReading | None]: ...",
     );
 }
@@ -435,8 +440,8 @@ fn reference_collection_elements_are_nullable_regardless_of_provenance() {
         ),
         "pyi",
     );
-    let array = generated.module("windows__data__json__json_array.pyi");
-    let object = generated.module("windows__data__json__json_object.pyi");
+    let array = generated.module("windows/data/json/json_array.pyi");
+    let object = generated.module("windows/data/json/json_object.pyi");
     let resources = generated.identity_module(
         TypeIdentity::named(
             TypeIdentityKind::Class,
@@ -445,7 +450,7 @@ fn reference_collection_elements_are_nullable_regardless_of_provenance() {
         ),
         "pyi",
     );
-    let playlist = generated.module("windows__media__playback__media_playback_list.pyi");
+    let playlist = generated.module("windows/media/playback/media_playback_list.pyi");
     let observable = generated.identity_module(
         TypeIdentity::closed_generic(
             TypeIdentityKind::Interface,

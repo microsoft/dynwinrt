@@ -57,7 +57,7 @@ def check_uri_typing(package: str, install: Path, typed: bool) -> None:
         environment["MYPYPATH"] = str(install)
     with tempfile.TemporaryDirectory(prefix="dtype-") as temporary:
         directory = Path(temporary)
-        module = "windows.foundation" if typed else "windows__foundation__uri"
+        module = "windows.foundation" if typed else "windows.foundation.uri"
         imports = f"from {package}.{module} import Uri\n"
         result_type = "Uri" if typed else "Uri | None"
         valid = (
@@ -69,9 +69,9 @@ def check_uri_typing(package: str, install: Path, typed: bool) -> None:
         if typed:
             valid += (
                 f"from {package}.windows.foundation.uri import Uri as PerTypeUri\n"
-                f"from {package}.windows__foundation__uri import Uri as FlatUri\n"
+                f"from {package} import Uri as RootUri\n"
                 "uri: Uri = PerTypeUri('https://example.com')\n"
-                "other: Uri = FlatUri('https://example.com')\n"
+                "other: Uri = RootUri('https://example.com')\n"
             )
         invalid = (
             imports
@@ -165,8 +165,8 @@ def main() -> None:
 
         namespace = importlib.import_module(f"{args.package}.windows.foundation")
         per_type = importlib.import_module(f"{args.package}.windows.foundation.uri")
-        flat = importlib.import_module(f"{args.package}.windows__foundation__uri")
-        assert namespace.Uri is per_type.Uri is flat.Uri
+        assert namespace.Uri is per_type.Uri is importlib.import_module(args.package).Uri
+        assert not list(installed.glob("windows__*.py*"))
         with RoApartment():
             uri = namespace.Uri("https://example.com/compact-paths")
             assert uri.host == "example.com"

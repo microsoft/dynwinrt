@@ -62,7 +62,7 @@ fn class_and_standalone_interface_stubs_use_exact_xml_null_facts() {
     let stub = |name: &str| {
         fs::read_to_string(
             common::python_package_dir(&fixture.xml_generated)
-                .join(format!("windows__data__xml__dom__{name}.pyi")),
+                .join(format!("windows/data/xml/dom/{name}.pyi")),
         )
         .unwrap()
     };
@@ -113,7 +113,7 @@ fn class_and_standalone_interface_stubs_use_exact_xml_null_facts() {
     }
     let runtime = fs::read_to_string(
         common::python_package_dir(&fixture.xml_generated)
-            .join("windows__data__xml__dom__xml_document.py"),
+            .join("windows/data/xml/dom/xml_document.py"),
     )
     .unwrap();
     contains(
@@ -252,16 +252,18 @@ impl Fixture {
                         .unwrap();
                     assert_eq!(interface.iid, declaration.iid);
                     let module = context.implementation_module(&interface.type_identity());
-                    fs::write(
-                        pkg_dir.join(format!("{module}.py")),
-                        python::generate_interface(&context, interface),
-                    )
-                    .unwrap();
-                    fs::write(
-                        pkg_dir.join(format!("{module}.pyi")),
-                        python_stub::generate_interface_stub(&context, interface),
-                    )
-                    .unwrap();
+                    common::write_python_module_file(
+                        &pkg_dir,
+                        &module,
+                        "py",
+                        &python::generate_interface(&context, interface),
+                    );
+                    common::write_python_module_file(
+                        &pkg_dir,
+                        &module,
+                        "pyi",
+                        &python_stub::generate_interface_stub(&context, interface),
+                    );
                 }
                 Some(package)
             })

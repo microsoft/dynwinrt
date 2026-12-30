@@ -283,111 +283,65 @@ pub fn generate_index(
     render_lazy_index(&exports)
 }
 
-/// Generate eager `from .module import ...` lines for a single type's facade builder.
-pub fn generate_facade_index_lines(
+fn namespace_import(module: &str, name: &str) -> String {
+    format!("from .{module} import {name} as {name}\n")
+}
+
+pub fn namespace_interface_imports(
+    context: &PythonProjectionContext,
+    identity: &crate::types::TypeIdentity,
+    helpers: impl IntoIterator<Item = String>,
+) -> String {
+    let module = context.public_module(identity);
+    let name = context.projected_name(identity);
+    let mut imports = if identity.kind() == Some(crate::types::TypeIdentityKind::Delegate) {
+        namespace_import(&module, &format!("IID_{name}"))
+            + &namespace_import(&module, &format!("{name}_PARAM_TYPES"))
+    } else {
+        namespace_import(&module, &name)
+    };
+    for helper in helpers {
+        imports.push_str(&namespace_import(&module, &helper));
+    }
+    imports
+}
+
+/// Namespace exports feed both the lazy runtime index and explicit stub re-exports.
+pub fn generate_namespace_imports(
     context: &PythonProjectionContext,
     classes: &[ClassMeta],
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
-) -> String {
-    let mut out = String::from(HEADER);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut sorted_classes: Vec<_> = classes.iter().collect();
-    sorted_classes.sort_by(|a, b| a.name.cmp(&b.name));
-    for class in sorted_classes {
-        if seen.insert(context.class_name(class)) {
-            let identity = crate::types::TypeIdentity::named(
-                crate::types::TypeIdentityKind::Class,
-                class.namespace.clone(),
-                class.name.clone(),
-            );
-            let module = context.implementation_module(&identity);
-            let name = context.projected_name(&identity);
-            out.push_str(&format!("from .{} import {}  # noqa: F401\n", module, name));
-        }
-    }
-    let mut sorted_ifaces: Vec<_> = interfaces.iter().collect();
-    sorted_ifaces.sort_by(|a, b| a.name.cmp(&b.name));
-    for iface in sorted_ifaces {
-        if !seen.insert(context.projected_name_for_interface(iface)) {
-            continue;
-        }
-        let is_delegate = iface.is_delegate();
-        let identity = iface.type_identity();
-        let module = context.implementation_module(&identity);
-        let name = context.projected_name(&identity);
-        if is_delegate {
-            out.push_str(&format!(
-                "from .{module} import IID_{iname}, {iname}_PARAM_TYPES  # noqa: F401\n",
-                module = module,
-                iname = name
-            ));
-        } else {
-            out.push_str(&format!(
-                "from .{module} import IID_{iname}, {iname}  # noqa: F401\n",
-                module = module,
-                iname = name
-            ));
-        }
-        for helper in super::super::implementation::exports(context, iface) {
-            out.push_str(&format!("from .{module} import {helper}  # noqa: F401\n"));
-        }
-    }
-    let mut sorted_enums: Vec<_> = enums.iter().collect();
-    sorted_enums.sort_by(|a, b| {
-        let name_a = match a {
-            TypeMeta::Enum { name, .. } => name.as_str(),
-            _ => "",
-        };
-        let name_b = match b {
-            TypeMeta::Enum { name, .. } => name.as_str(),
-            _ => "",
-        };
-        name_a.cmp(name_b)
-    });
-    for en in sorted_enums {
-        if let TypeMeta::Enum { .. } = en {
-            if seen.insert(context.projected_name_for_type(en)) {
-                let identity = en.type_identity();
-                let module = context.implementation_module(&identity);
-                let name = context.projected_name(&identity);
-                out.push_str(&format!("from .{} import {}  # noqa: F401\n", module, name));
-            }
-        }
-    }
-    out
-}
-
-pub fn generate_struct_facade_index_lines(
-    context: &PythonProjectionContext,
     structs: &[TypeMeta],
 ) -> String {
-    let mut out = String::from(HEADER);
-    let mut seen = HashSet::new();
-    let mut sorted = structs.iter().collect::<Vec<_>>();
-    sorted.sort_by_key(|typ| match typ {
-        TypeMeta::Struct {
-            namespace, name, ..
-        } => format!("{namespace}.{name}"),
-        _ => String::new(),
-    });
-    for typ in sorted {
-        let TypeMeta::Struct {
-            namespace, name, ..
-        } = typ
-        else {
-            continue;
-        };
-        if !seen.insert((namespace, name)) {
-            continue;
-        }
-        out.push_str(&format!(
-            "from .{} import {}  # noqa: F401\n",
-            context.implementation_module_for_type(typ),
-            py_struct_export_names(typ).join(", ")
+    use crate::types::{TypeIdentity, TypeIdentityKind};
+    let mut imports = String::from(HEADER);
+    for class in classes {
+        let id = TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name);
+        imports.push_str(&namespace_import(
+            &context.public_module(&id),
+            &context.projected_name(&id),
         ));
     }
-    out
+    for iface in interfaces {
+        imports.push_str(&namespace_interface_imports(
+            context,
+            &iface.type_identity(),
+            super::super::implementation::exports(context, iface),
+        ));
+    }
+    for typ in enums.iter().chain(structs) {
+        let id = typ.type_identity();
+        let module = context.public_module(&id);
+        if foundation_type(typ).is_some() {
+            for helper in py_struct_export_names(typ) {
+                imports.push_str(&namespace_import(&module, &helper));
+            }
+        } else {
+            imports.push_str(&namespace_import(&module, &context.projected_name(&id)));
+        }
+    }
+    imports
 }
 
 pub fn generate_public_index(

@@ -300,10 +300,10 @@ fn c13_ipropertyset_projects_mutable_mapping_and_works_at_runtime() {
 
     let pkg_dir = common::python_package_dir(&pkg);
     let ips_py =
-        fs::read_to_string(pkg_dir.join("windows__foundation__collections__i_property_set.py"))
+        fs::read_to_string(pkg_dir.join("windows/foundation/collections/i_property_set.py"))
             .unwrap();
     let ips_pyi =
-        fs::read_to_string(pkg_dir.join("windows__foundation__collections__i_property_set.pyi"))
+        fs::read_to_string(pkg_dir.join("windows/foundation/collections/i_property_set.pyi"))
             .unwrap();
     assert!(ips_py.contains("IObservableMap_String_Object"), "{ips_py}");
     assert!(ips_py.contains("_dynwinrt_map_dispatch"), "{ips_py}");
@@ -353,7 +353,7 @@ from dynwinrt.values import MutableObjectValueView, object_value_view
 from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IPropertySet, PropertySet, ValueSet
-from sdk.windows__foundation__collections__i_property_set import IPropertySetLike
+from sdk.windows.foundation.collections.i_property_set import IPropertySetLike
 from sdk.windows.storage import ApplicationData
 
 def accept_like(props: IPropertySetLike) -> int:
@@ -395,7 +395,7 @@ def check_valid(ps: IPropertySet, concrete: PropertySet, valueset: ValueSet, uri
         Some((
             r#"from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IPropertySet
-from sdk.windows__foundation__collections__i_property_set import IPropertySetLike
+from sdk.windows.foundation.collections.i_property_set import IPropertySetLike
 
 def accept_like(props: IPropertySetLike) -> None:
     pass
@@ -1104,7 +1104,7 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
 
     assert!(
         provider_py.contains(
-            "_dynwinrt_resolve_24_synthetic__i_old_service_IOldService()._from_native(_value)"
+            "_dynwinrt_resolve_9_synthetic_13_i_old_service_IOldService()._from_native(_value)"
         ),
         "{provider_py}"
     );
@@ -1186,22 +1186,22 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
         python_stub::generate_implementation_pair_types(&[]),
     )
     .unwrap();
-    fs::write(pkg.join("synthetic__legacy_widget.py"), &cls_py).unwrap();
-    fs::write(pkg.join("synthetic__legacy_widget.pyi"), &cls_pyi).unwrap();
-    fs::write(pkg.join("synthetic__old_mode.py"), &enum_py).unwrap();
-    fs::write(pkg.join("synthetic__old_mode.pyi"), &enum_pyi).unwrap();
-    fs::write(pkg.join("synthetic__old_flags.py"), &flags_py).unwrap();
-    fs::write(pkg.join("synthetic__old_flags.pyi"), &flags_pyi).unwrap();
-    fs::write(pkg.join("synthetic__i_old_service.py"), &dep_iface_py).unwrap();
-    fs::write(pkg.join("synthetic__i_old_service.pyi"), &dep_iface_pyi).unwrap();
-    fs::write(pkg.join("synthetic__i_live_provider.py"), &provider_py).unwrap();
-    fs::write(pkg.join("synthetic__i_live_provider.pyi"), &provider_pyi).unwrap();
+    for (module, source, stub) in [
+        ("synthetic.legacy_widget", cls_py, cls_pyi),
+        ("synthetic.old_mode", enum_py, enum_pyi),
+        ("synthetic.old_flags", flags_py, flags_pyi),
+        ("synthetic.i_old_service", dep_iface_py, dep_iface_pyi),
+        ("synthetic.i_live_provider", provider_py, provider_pyi),
+    ] {
+        common::write_python_module_file(&pkg, module, "py", &source);
+        common::write_python_module_file(&pkg, module, "pyi", &stub);
+    }
 
     run_mypy_and_pyright(
         &fixture,
         &["dep_pkg"],
-        r#"from dep_pkg.synthetic__legacy_widget import LegacyWidget
-from dep_pkg.synthetic__old_mode import OldMode
+        r#"from dep_pkg.synthetic.legacy_widget import LegacyWidget
+from dep_pkg.synthetic.old_mode import OldMode
 
 def use(w: LegacyWidget) -> tuple[int, OldMode]:
     w.do("new")
@@ -1241,8 +1241,8 @@ def use(w: LegacyWidget) -> tuple[int, OldMode]:
         &fixture,
         r#"import sys
 import warnings
-from dep_pkg.synthetic__old_mode import OldMode
-from dep_pkg.synthetic__legacy_widget import LegacyWidget
+from dep_pkg.synthetic.old_mode import OldMode
+from dep_pkg.synthetic.legacy_widget import LegacyWidget
 
 assert OldMode.__deprecated__ == "Use NewMode."
 assert LegacyWidget.__deprecated__ == "Use ModernWidget instead."
@@ -1256,10 +1256,10 @@ assert any(issubclass(w.category, DeprecationWarning) and "Use NewMode." in str(
 
 # Non-deprecated internal decoding of deprecated enums (scalar, array, unknown-bit IntFlag)
 # and deprecated interfaces (scalar, array) must NOT emit DeprecationWarning even under -W error.
-from dep_pkg.synthetic__old_flags import OldFlags
-from dep_pkg.synthetic__i_old_service import IOldService
-from dep_pkg.synthetic__i_live_provider import ILiveProvider
-import dep_pkg.synthetic__i_live_provider as live_mod
+from dep_pkg.synthetic.old_flags import OldFlags
+from dep_pkg.synthetic.i_old_service import IOldService
+from dep_pkg.synthetic.i_live_provider import ILiveProvider
+import dep_pkg.synthetic.i_live_provider as live_mod
 from dep_pkg._runtime import _dynwinrt_enum, _dynwinrt_wrap_values
 from dynwinrt import DynWinRTArray, DynWinRTValue
 
@@ -1316,8 +1316,8 @@ with warnings.catch_warnings():
     assert isinstance(svc, IOldService)
     svcs = provider.get_services()
     assert len(svcs) == 2 and isinstance(svcs[0], IOldService) and svcs[1] is None
-    assert _dynwinrt_enum("synthetic__old_mode", "OldMode", 1) is OldMode.A
-    assert _dynwinrt_wrap_values("synthetic__i_old_service", "IOldService", [DynWinRTValue.null_value()]) == [None]
+    assert _dynwinrt_enum("synthetic.old_mode", "OldMode", 1) is OldMode.A
+    assert _dynwinrt_wrap_values("synthetic.i_old_service", "IOldService", [DynWinRTValue.null_value()]) == [None]
 
 # Public direct construction of deprecated enum/flags/interface still emits DeprecationWarning.
 with warnings.catch_warnings(record=True) as direct_caught:

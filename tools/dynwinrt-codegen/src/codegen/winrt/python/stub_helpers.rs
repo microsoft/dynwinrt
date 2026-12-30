@@ -47,7 +47,7 @@ pub(super) fn generate_struct_stub_imports_filtered(
             ))
         })
         .collect::<Vec<_>>();
-    super::generator::imports::filter_relative_import_lines(lines, used).concat()
+    super::generator::imports::filter_relative_import_lines(context, lines, used).concat()
 }
 
 pub(super) fn emit_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> String {

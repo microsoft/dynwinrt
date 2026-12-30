@@ -138,10 +138,10 @@ fn stock_json_generation_preserves_receiver_dependent_contract() {
     let Some(generated) = Generated::new() else {
         return;
     };
-    let array = generated.module("windows__data__json__json_array.py");
-    let object = generated.module("windows__data__json__json_object.py");
-    let array_stub = generated.module("windows__data__json__json_array.pyi");
-    let object_stub = generated.module("windows__data__json__json_object.pyi");
+    let array = generated.module("windows/data/json/json_array.py");
+    let object = generated.module("windows/data/json/json_object.py");
+    let array_stub = generated.module("windows/data/json/json_array.pyi");
+    let object_stub = generated.module("windows/data/json/json_object.pyi");
 
     let (stock_array, generic_vector) = array
         .split_once("\nclass IVector_IJsonValue(")
@@ -232,19 +232,19 @@ fn stock_json_no_pyi_runtime_annotations_match_the_native_input_contract() {
     }
     assert!(
         !common::python_package_dir(&generated.root)
-            .join("windows__data__json__json_array.pyi")
+            .join("windows/data/json/json_array.pyi")
             .exists()
     );
     assert!(
         !common::python_package_dir(&generated.root)
-            .join("windows__data__json__json_object.pyi")
+            .join("windows/data/json/json_object.pyi")
             .exists()
     );
     assert_success(generated.python(
         r#"
 from inspect import signature
-from JSON_PACKAGE.windows__data__json__json_array import JsonArray, IVector_IJsonValue
-from JSON_PACKAGE.windows__data__json__json_object import JsonObject, IMap_String_IJsonValue
+from JSON_PACKAGE.windows.data.json.json_array import JsonArray, IVector_IJsonValue
+from JSON_PACKAGE.windows.data.json.json_object import JsonObject, IMap_String_IJsonValue
 
 for owner, name, parameter in (
     (JsonArray, 'append', 'value'),
@@ -279,13 +279,13 @@ fn stock_json_mutators_fail_before_native_mutation_but_custom_generics_keep_null
     let script = r#"
 import operator
 from dynwinrt import DynWinRTArray, DynWinRTType, DynWinRTValue, RoApartment, release_projected
-from JSON_PACKAGE.windows__data__json__json_array import (
+from JSON_PACKAGE.windows.data.json.json_array import (
     JsonArray, IVector_IJsonValue, IID_IJsonValue, IID_IVector_IJsonValue,
 )
-from JSON_PACKAGE.windows__data__json__json_object import (
+from JSON_PACKAGE.windows.data.json.json_object import (
     JsonObject, IMap_String_IJsonValue, IID_IMap_String_IJsonValue,
 )
-from JSON_PACKAGE.windows__data__json__json_value import JsonValue
+from JSON_PACKAGE.windows.data.json.json_value import JsonValue
 
 def rejected_without_mutation(receiver, mutation):
     before = receiver.stringify()
@@ -417,8 +417,8 @@ with RoApartment():
 
 const VALID_CONSUMER: &str = r#"
 from JSON_PACKAGE.windows.data.json import JsonArray, JsonObject, JsonValue
-from JSON_PACKAGE.windows__data__json__json_array import IVector_IJsonValue
-from JSON_PACKAGE.windows__data__json__json_object import IMap_String_IJsonValue
+from JSON_PACKAGE.windows.data.json.json_array import IVector_IJsonValue
+from JSON_PACKAGE.windows.data.json.json_object import IMap_String_IJsonValue
 
 array: JsonArray = JsonArray.parse('[]')
 obj: JsonObject = JsonObject.parse('{}')

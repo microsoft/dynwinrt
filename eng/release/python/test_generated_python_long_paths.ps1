@@ -34,7 +34,7 @@ try {
         --output $source
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $modules = Get-ChildItem -LiteralPath $package -File -Filter *.py
+    $modules = Get-ChildItem -LiteralPath $package -File -Filter *.py -Recurse
     $tooLong = $modules | Where-Object { $_.BaseName.Length -gt 56 }
     if ($tooLong) {
         throw "Generated Python module exceeds 56 UTF-16 code units: $($tooLong[0].Name)"
@@ -62,6 +62,7 @@ try {
     if (-not $shortModule) {
         throw "Long-path fixture did not generate the expected typed event handler"
     }
+    $relativeStem = $shortModule.FullName.Substring($package.Length + 1) -replace '\.py$', ''
 
     $cachedPackages = @(
         (Join-Path $source "build\lib\generated_bindings"),
@@ -75,7 +76,7 @@ try {
         New-Item -ItemType Directory -Force -Path $cachedPackage | Out-Null
         foreach ($extension in @("py", "pyi")) {
             Copy-Item `
-                -LiteralPath (Join-Path $package "$($shortModule.BaseName).$extension") `
+                -LiteralPath (Join-Path $package "$relativeStem.$extension") `
                 -Destination $cachedPackage
         }
     }
@@ -118,7 +119,7 @@ try {
     }
     foreach ($extension in @("py", "pyi")) {
         if (-not (Test-Path -LiteralPath (
-            Join-Path $package "$($shortModule.BaseName).$extension"))) {
+            Join-Path $package "$relativeStem.$extension"))) {
             throw "Unrelated incremental generation removed $($shortModule.BaseName).$extension"
         }
     }

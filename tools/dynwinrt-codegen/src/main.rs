@@ -3259,26 +3259,13 @@ fn generate_for_types_with_structs_session_view(
             &all_classes,
             &struct_interfaces,
             &all_enums,
-            &all_structs,
-        );
-        let mut public_types = python_type_identities_with_structs(
-            &all_classes,
-            &emittable_interfaces,
-            &all_enums,
-            &all_structs,
+            &resolved_python_structs,
         );
         implementations
             .retain(|identity| !python_type_shadowed_by_class(identity, &class_identities_all));
-        public_types
-            .retain(|identity| !python_type_shadowed_by_class(identity, &class_identities_all));
         python_output_paths::warn(
             &PythonOutputLayout::new(final_output_dir, final_output_dir)?.package_root(),
-            &python_output_paths::dry_run_source_files(
-                context,
-                &implementations,
-                &public_types,
-                pyi,
-            ),
+            &python_output_paths::dry_run_source_files(context, &implementations, pyi),
         )?;
     }
     let (delegate_signatures, delegate_sig_refs) =
@@ -3575,7 +3562,12 @@ fn python_generation_context_with_structs_session(
     } else {
         meta::ambiguous_named_type_names(winmd)
     };
-    python::PythonProjectionContext::packaged_with_ambiguities(identities, ambiguous)
+    let context = python::PythonProjectionContext::packaged_with_ambiguities(
+        identities.iter().cloned(),
+        ambiguous,
+    )?;
+    validate_python_public_identities(&context, &identities)?;
+    Ok(context)
 }
 
 #[allow(dead_code)]
@@ -6812,10 +6804,10 @@ fn generate_py_files_with_precomputed_structs_view(
             .iter()
             .filter(|typ| !current_identities.contains(&typ.identity))
             .filter(|typ| {
-                !pkg_view.is_file(format!(
-                    "{}.pyi",
-                    context.implementation_module(&typ.identity)
-                ))
+                !pkg_view.is_file(
+                    python_module_path(&context.implementation_module(&typ.identity))
+                        .with_extension("pyi"),
+                )
             })
             .map(|typ| python::python_identity_display_name(&typ.identity))
             .collect::<Vec<_>>();
@@ -6952,61 +6944,42 @@ fn generate_py_files_with_precomputed_structs_view(
         tasks.push(PyModuleTask::Struct { typ, module });
     }
 
-    let results = parallel_map_indexed(&tasks, |task| match task {
-        PyModuleTask::Class { class, module } => {
-            let (code, stub) = python::generate_class_pair(context, class, shared_iids, pyi);
-            let rel = format!("{module}.py");
-            let stage_path = pkg_view.stage_path(&rel);
-            let mut files = vec![(rel, code)];
-            if let Some(stub) = stub {
-                files.push((format!("{module}.pyi"), stub));
+    let results = parallel_map_indexed(&tasks, |task| {
+        let (module, code, stub) = match task {
+            PyModuleTask::Class { class, module } => {
+                let (code, stub) = python::generate_class_pair(context, class, shared_iids, pyi);
+                (module, Some(code), stub)
             }
-            (files, Some(stage_path))
-        }
-        PyModuleTask::Enum { en, module } => {
-            let mut files = Vec::new();
-            let mut written = None;
-            if let Some(code) = python::generate_enum(context, en) {
-                let rel = format!("{module}.py");
-                written = Some(pkg_view.stage_path(&rel));
-                files.push((rel, code));
-            }
-            if pyi && let Some(stub) = python_stub::generate_enum_stub(context, en) {
-                files.push((format!("{module}.pyi"), stub));
-            }
-            (files, written)
-        }
-        PyModuleTask::Interface { iface, module } => {
-            let code = python::generate_interface(context, iface);
-            let rel = format!("{module}.py");
-            let stage_path = pkg_view.stage_path(&rel);
-            let mut files = vec![(rel, code)];
-            if pyi {
-                let stub = python_stub::generate_interface_stub(context, iface);
-                files.push((format!("{module}.pyi"), stub));
-            }
-            (files, Some(stage_path))
-        }
-        PyModuleTask::Struct { typ, module } => {
-            let mut files = Vec::new();
-            let mut written = None;
-            if let Some(code) = python::generate_struct(context, typ) {
-                let rel = format!("{module}.py");
-                written = Some(pkg_view.stage_path(&rel));
-                files.push((rel, code));
-            }
-            if pyi && let Some(stub) = python_stub::generate_struct_stub(context, typ) {
-                files.push((format!("{module}.pyi"), stub));
-            }
-            (files, written)
-        }
+            PyModuleTask::Enum { en, module } => (
+                module,
+                python::generate_enum(context, en),
+                pyi.then(|| python_stub::generate_enum_stub(context, en))
+                    .flatten(),
+            ),
+            PyModuleTask::Interface { iface, module } => (
+                module,
+                Some(python::generate_interface(context, iface)),
+                pyi.then(|| python_stub::generate_interface_stub(context, iface)),
+            ),
+            PyModuleTask::Struct { typ, module } => (
+                module,
+                python::generate_struct(context, typ),
+                pyi.then(|| python_stub::generate_struct_stub(context, typ))
+                    .flatten(),
+            ),
+        };
+        (python_module_path(module), code, stub)
     });
-    let mut pending_writes: Vec<(String, String)> = Vec::with_capacity(results.len() * 2);
+    let mut pending_writes = Vec::with_capacity(results.len() * 2);
     let mut generated_paths = Vec::with_capacity(results.len());
-    for (files, path) in results {
-        pending_writes.extend(files);
-        if let Some(path) = path {
-            generated_paths.push(path);
+    for (module, code, stub) in results {
+        if let Some(code) = code {
+            let path = module.with_extension("py");
+            generated_paths.push(pkg_view.stage_path(&path));
+            pending_writes.push((path, code));
+        }
+        if let Some(stub) = stub {
+            pending_writes.push((module.with_extension("pyi"), stub));
         }
     }
     pkg_view.write_str_batch(&pending_writes)?;
@@ -7028,6 +7001,10 @@ fn generate_py_files_with_precomputed_structs_view(
     reconcile_python_implementation_root_exports_view(context, &pkg_view, &previous, &types, pyi)?;
     write_python_type_inventory_view(output, &types)?;
     Ok(())
+}
+
+fn python_module_path(module: &str) -> PathBuf {
+    module.split('.').collect()
 }
 
 fn write_python_implementation_pair_types_view(
@@ -7195,7 +7172,22 @@ fn migrate_python_implementation_inventory_with_session_view(
         .filter(|typ| typ.schema_version == 1 && typ.kind == "interface")
         .filter_map(|typ| typ.identity.namespace())
         .collect::<BTreeSet<_>>();
+    // Shared-only interfaces also have a type module. Only namespace index
+    // entries identify public interfaces when upgrading the inventory.
+    let mut public_modules = HashSet::new();
     for namespace in namespaces {
+        let segments = python::python_namespace_segments(namespace);
+        let index = segments.iter().collect::<PathBuf>().join("__init__.py");
+        let source = pkg_view.read_to_string(&index).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                pkg_view.display_path(&index).display()
+            )
+        })?;
+        let prefix = segments.join(".");
+        for (_, module, _) in source.lines().filter_map(parse_python_lazy_export) {
+            public_modules.insert(format!("{prefix}{module}"));
+        }
         let parsed = if let Some(session) = session {
             session.parse_interfaces(namespace)?
         } else {
@@ -7235,10 +7227,7 @@ fn migrate_python_implementation_inventory_with_session_view(
             }
         ) {
             if let Some(interface) = available.get(&typ.identity) {
-                let facade = context
-                    .public_qualified_module(&typ.identity)
-                    .replace('.', "/");
-                let public = pkg_view.is_file(format!("{facade}.py"));
+                let public = public_modules.contains(&context.implementation_module(&typ.identity));
                 upgrades.push((interface.clone(), public));
                 typ.implementation = python_interface_implementation_inventory(&context, interface);
                 if let Some(item) = &mut typ.implementation {
@@ -7298,7 +7287,7 @@ fn reconcile_retained_python_helpers_view(
             continue;
         }
         for extension in if pyi { &["py", "pyi"][..] } else { &["py"][..] } {
-            let rel = format!("{}.{}", item.module, extension);
+            let rel = python_module_path(&item.module).with_extension(extension);
             let mut source = pkg_view.read_to_string(&rel).map_err(|error| {
                 format!(
                     "Failed to read {}: {error}",
@@ -7321,57 +7310,19 @@ fn reconcile_retained_python_helpers_view(
         if !item.pair_eligible && !item.is_delegate() {
             continue;
         }
-        let namespace = typ.identity.namespace().expect("named interface");
-        let segments = python::python_namespace_segments(namespace);
-        let mut directory_rel = PathBuf::new();
-        for segment in &segments {
-            directory_rel.push(segment);
-        }
-        let value_export = if item.is_delegate() {
-            format!("{}_PARAM_TYPES", item.interface_export)
-        } else {
-            item.interface_export.clone()
-        };
-        let implementation_index = format!(
-            "from .{} import IID_{}, {}\n{}",
-            item.module,
-            item.interface_export,
-            value_export,
-            item.helpers
-                .iter()
-                .map(|helper| format!("from .{} import {}\n", item.module, helper.name))
-                .collect::<String>()
-        );
-        let mut runtime_exports = Vec::new();
-        write_python_facade_view(
+        let directory_rel = python_module_path(&item.module)
+            .parent()
+            .unwrap()
+            .to_owned();
+        let exports = python::namespace_interface_imports(
             context,
-            pkg_view,
-            &directory_rel,
-            &segments,
             &typ.identity,
-            &item.interface_export,
-            &implementation_index,
-            "py",
-            &mut runtime_exports,
-        )?;
-        let mut stub_exports = Vec::new();
-        if pyi {
-            write_python_facade_view(
-                context,
-                pkg_view,
-                &directory_rel,
-                &segments,
-                &typ.identity,
-                &item.interface_export,
-                &implementation_index,
-                "pyi",
-                &mut stub_exports,
-            )?;
-        }
+            item.helpers.iter().map(|helper| helper.name.clone()),
+        );
         write_python_lazy_root_index_view(
             pkg_view,
             &directory_rel.join("__init__.py"),
-            &format!("{GENERATED_PYTHON_HEADER}{}", runtime_exports.join("\n")),
+            &exports,
             true,
             &HashSet::new(),
         )?;
@@ -7379,7 +7330,7 @@ fn reconcile_retained_python_helpers_view(
             write_python_index_view(
                 pkg_view,
                 &directory_rel.join("__init__.pyi"),
-                &format!("{GENERATED_PYTHON_HEADER}{}", stub_exports.join("\n")),
+                &exports,
                 true,
                 &HashSet::new(),
             )?;
@@ -7411,16 +7362,9 @@ fn reconcile_python_implementation_root_exports_view(
         if old.is_none() && item.is_none() {
             continue;
         }
-        replaced_modules.extend([
-            format!(".{}", context.implementation_module(&typ.identity)),
-            format!(".{}", context.public_qualified_module(&typ.identity)),
-        ]);
+        replaced_modules.insert(format!(".{}", context.implementation_module(&typ.identity)));
         for record in old.into_iter().chain(item) {
             replaced_modules.insert(format!(".{}", record.module));
-            replaced_modules.insert(format!(
-                ".{}",
-                context.public_qualified_module_for_export(&typ.identity, &record.interface_export)
-            ));
         }
         if let Some(item) = item.filter(|item| {
             (item.pair_eligible || item.is_delegate())
@@ -7440,7 +7384,7 @@ fn reconcile_python_implementation_root_exports_view(
         return Ok(());
     }
     // Visibility is independent of helper spelling. An empty set removes
-    // an owner's old root exports without touching its namespace facade.
+    // an owner's old root exports without touching its namespace index.
     for extension in if pyi { &["py", "pyi"][..] } else { &["py"][..] } {
         let rel = format!("__init__.{extension}");
         let existing = if pkg_view.is_file(&rel) {
@@ -7542,11 +7486,7 @@ fn write_python_package_indexes_with_structs_view(
         .iter()
         .map(|typ| typ.identity.clone())
         .collect();
-    let mut all_types = if append {
-        read_python_type_inventory_view(output)?
-    } else {
-        Vec::new()
-    };
+    let mut all_types = read_python_type_inventory_view(output)?;
     let layout = python_output_layout_view(output)?;
     let pkg_prefix = layout.package_prefix();
     output.ensure_safe_parent(pkg_prefix.join("__init__.py"))?;
@@ -7690,53 +7630,42 @@ fn write_python_package_indexes_with_structs_view(
         }
     }
 
-    // Phase A (sequential): create all namespace directories and placeholder
-    // `__init__.py` / `__init__.pyi` files before parallel writes so parent
-    // and child namespaces can never race on shared ancestor directories.
-    let mut group_entries: Vec<(String, PathBuf, Vec<String>, PythonNamespaceGroup)> =
-        Vec::with_capacity(groups.len());
+    // Include shared-only namespaces so the wheel and PyInstaller can discover
+    // their modules, without exposing private interfaces in either index.
+    let mut directories = BTreeSet::new();
+    for identity in &module_identities {
+        let path = python_module_path(&context.implementation_module(identity));
+        directories.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_owned),
+        );
+    }
+    let mut pending_writes = Vec::new();
     for (namespace, group) in groups {
-        let segments = python::python_namespace_segments(&namespace);
-        if segments.is_empty() {
+        let directory: PathBuf = python::python_namespace_segments(&namespace)
+            .iter()
+            .collect();
+        if directory.as_os_str().is_empty() {
             continue;
         }
-        let mut package_dir_rel = PathBuf::new();
-        for segment in &segments {
-            package_dir_rel.push(segment);
-            pkg_view.create_dir_all(&package_dir_rel)?;
-            let runtime_init = package_dir_rel.join("__init__.py");
-            if !pkg_view.exists(&runtime_init) {
-                pkg_view.write_str(&runtime_init, GENERATED_PYTHON_HEADER)?;
-            }
-            if pyi {
-                let stub_init = package_dir_rel.join("__init__.pyi");
-                if !pkg_view.exists(&stub_init) {
-                    pkg_view.write_str(&stub_init, GENERATED_PYTHON_HEADER)?;
-                }
+        directories.remove(&directory);
+        pending_writes.extend(plan_python_namespace_group_writes_view(
+            &context, &pkg_view, &directory, &group, pyi, append,
+        )?);
+    }
+    for directory in directories {
+        for name in if pyi {
+            &["__init__.py", "__init__.pyi"][..]
+        } else {
+            &["__init__.py"][..]
+        } {
+            let path = directory.join(name);
+            if !pkg_view.exists(&path) {
+                pending_writes.push((path, GENERATED_PYTHON_HEADER.to_string()));
             }
         }
-        group_entries.push((namespace, package_dir_rel, segments, group));
-    }
-
-    // Phase B: plan all facade files and final `__init__` updates across all
-    // namespace groups, then write every independent file in parallel.
-    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
-    let planned_groups = parallel_map_indexed(
-        &group_entries,
-        |(_namespace, package_dir_rel, segments, group)| {
-            plan_python_namespace_group_writes_view(
-                &context,
-                &pkg_view,
-                package_dir_rel,
-                segments,
-                group,
-                pyi,
-                append,
-            )
-        },
-    );
-    for result in planned_groups {
-        pending_writes.extend(result?);
     }
     pkg_view.write_str_batch(&pending_writes)?;
     write_python_type_inventory_view(output, &all_types)?;
@@ -7747,169 +7676,18 @@ fn plan_python_namespace_group_writes_view(
     context: &python::PythonProjectionContext,
     pkg_view: &OutputView<'_>,
     package_dir_rel: &Path,
-    segments: &[String],
     group: &PythonNamespaceGroup,
     pyi: bool,
     append: bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    use dynwinrt_codegen::codegen::python_stub;
-
-    let mut writes: Vec<(PathBuf, String)> = Vec::new();
-    let mut runtime_exports = Vec::new();
-    let mut stub_exports = Vec::new();
-    let mut seen = HashSet::new();
-
-    for class in &group.classes {
-        let identity = TypeIdentity::named(
-            TypeIdentityKind::Class,
-            class.namespace.clone(),
-            class.name.clone(),
-        );
-        if !seen.insert(identity.clone()) {
-            continue;
-        }
-        let type_name = context.projected_name(&identity);
-        let runtime =
-            python::generate_facade_index_lines(context, std::slice::from_ref(class), &[], &[]);
-        writes.push(build_python_facade(
-            context,
-            package_dir_rel,
-            segments,
-            &identity,
-            &type_name,
-            &runtime,
-            "py",
-            &mut runtime_exports,
-        )?);
-        if pyi {
-            let stub =
-                python_stub::generate_index_stub(context, std::slice::from_ref(class), &[], &[]);
-            writes.push(build_python_facade(
-                context,
-                package_dir_rel,
-                segments,
-                &identity,
-                &type_name,
-                &stub,
-                "pyi",
-                &mut stub_exports,
-            )?);
-        }
-    }
-    for interface in &group.interfaces {
-        let identity = interface.type_identity();
-        if !seen.insert(identity.clone()) {
-            continue;
-        }
-        let type_name = context.projected_name(&identity);
-        let runtime =
-            python::generate_facade_index_lines(context, &[], std::slice::from_ref(interface), &[]);
-        writes.push(build_python_facade(
-            context,
-            package_dir_rel,
-            segments,
-            &identity,
-            &type_name,
-            &runtime,
-            "py",
-            &mut runtime_exports,
-        )?);
-        if pyi {
-            let stub = python_stub::generate_index_stub(
-                context,
-                &[],
-                std::slice::from_ref(interface),
-                &[],
-            );
-            writes.push(build_python_facade(
-                context,
-                package_dir_rel,
-                segments,
-                &identity,
-                &type_name,
-                &stub,
-                "pyi",
-                &mut stub_exports,
-            )?);
-        }
-    }
-    for typ in &group.enums {
-        let TypeMeta::Enum { .. } = typ else {
-            continue;
-        };
-        let identity = typ.type_identity();
-        if !seen.insert(identity.clone()) {
-            continue;
-        }
-        let type_name = context.projected_name(&identity);
-        let runtime =
-            python::generate_facade_index_lines(context, &[], &[], std::slice::from_ref(typ));
-        writes.push(build_python_facade(
-            context,
-            package_dir_rel,
-            segments,
-            &identity,
-            &type_name,
-            &runtime,
-            "py",
-            &mut runtime_exports,
-        )?);
-        if pyi {
-            let stub =
-                python_stub::generate_index_stub(context, &[], &[], std::slice::from_ref(typ));
-            writes.push(build_python_facade(
-                context,
-                package_dir_rel,
-                segments,
-                &identity,
-                &type_name,
-                &stub,
-                "pyi",
-                &mut stub_exports,
-            )?);
-        }
-    }
-    for typ in &group.structs {
-        let TypeMeta::Struct { .. } = typ else {
-            continue;
-        };
-        let identity = typ.type_identity();
-        if !seen.insert(identity.clone()) {
-            continue;
-        }
-        let type_name = context.projected_name(&identity);
-        let runtime =
-            python::generate_struct_facade_index_lines(context, std::slice::from_ref(typ));
-        if runtime.lines().any(|line| line.starts_with("from .")) {
-            writes.push(build_python_facade(
-                context,
-                package_dir_rel,
-                segments,
-                &identity,
-                &type_name,
-                &runtime,
-                "py",
-                &mut runtime_exports,
-            )?);
-        }
-        if pyi {
-            let stub = python_stub::generate_struct_index_stub(context, std::slice::from_ref(typ));
-            if stub.lines().any(|line| line.starts_with("from .")) {
-                writes.push(build_python_facade(
-                    context,
-                    package_dir_rel,
-                    segments,
-                    &identity,
-                    &type_name,
-                    &stub,
-                    "pyi",
-                    &mut stub_exports,
-                )?);
-            }
-        }
-    }
-
-    let runtime_index = format!("{}{}", GENERATED_PYTHON_HEADER, runtime_exports.join("\n"));
+    let mut writes = Vec::new();
+    let imports = python::generate_namespace_imports(
+        context,
+        &group.classes,
+        &group.interfaces,
+        &group.enums,
+        &group.structs,
+    );
     let suppressed_root_names = HashSet::new();
     let subpkg_composable = group
         .classes
@@ -7929,14 +7707,13 @@ fn plan_python_namespace_group_writes_view(
     };
     let runtime_content = merge_python_lazy_root_indexes_with_capabilities(
         &existing_runtime,
-        &runtime_index,
+        &imports,
         &suppressed_root_names,
         &HashSet::new(),
         subpkg_composable,
     );
     writes.push((runtime_init_rel, runtime_content));
     if pyi {
-        let stub_index = format!("{}{}", GENERATED_PYTHON_HEADER, stub_exports.join("\n"));
         let stub_init_rel = package_dir_rel.join("__init__.pyi");
         let stub_content = if append && pkg_view.exists(&stub_init_rel) {
             let existing = pkg_view.read_to_string(&stub_init_rel).map_err(|e| {
@@ -7946,138 +7723,13 @@ fn plan_python_namespace_group_writes_view(
                     e
                 )
             })?;
-            merge_python_indexes(&existing, &stub_index, &suppressed_root_names)
+            merge_python_indexes(&existing, &imports, &suppressed_root_names)
         } else {
-            merge_python_indexes(GENERATED_PYTHON_HEADER, &stub_index, &suppressed_root_names)
+            merge_python_indexes(GENERATED_PYTHON_HEADER, &imports, &suppressed_root_names)
         };
         writes.push((stub_init_rel, stub_content));
     }
     Ok(writes)
-}
-
-fn build_python_facade(
-    context: &python::PythonProjectionContext,
-    package_dir: &Path,
-    namespace_segments: &[String],
-    identity: &python::PythonTypeIdentity,
-    type_name: &str,
-    implementation_index: &str,
-    extension: &str,
-    package_exports: &mut Vec<String>,
-) -> Result<(PathBuf, String), String> {
-    let import_line = implementation_index
-        .lines()
-        .find(|line| line.starts_with("from ."))
-        .ok_or_else(|| format!("Generated index for `{type_name}` has no import"))?;
-    let (source, exports) = import_line
-        .strip_prefix("from .")
-        .and_then(|line| line.split_once(" import "))
-        .ok_or_else(|| format!("Generated index import for `{type_name}` is invalid"))?;
-    let mut exports = exports
-        .split('#')
-        .next()
-        .unwrap_or(exports)
-        .trim()
-        .to_string();
-    let mut additional_exports = Vec::new();
-    for line in implementation_index
-        .lines()
-        .filter(|line| line.starts_with("from ."))
-        .skip(1)
-    {
-        let (extra_source, extra) = line
-            .strip_prefix("from .")
-            .and_then(|line| line.split_once(" import "))
-            .ok_or_else(|| format!("Generated helper import for `{type_name}` is invalid"))?;
-        if extra_source != source {
-            return Err(format!(
-                "Generated helper exports for `{type_name}` must use the same implementation module"
-            ));
-        }
-        let extra = extra.split('#').next().unwrap_or(extra).trim();
-        for export in extra.split(',') {
-            additional_exports.push(
-                export
-                    .trim()
-                    .split_once(" as ")
-                    .map_or_else(|| export.trim(), |(_, alias)| alias.trim())
-                    .to_string(),
-            );
-        }
-        exports.push_str(", ");
-        exports.push_str(extra);
-    }
-    let exported_type = exports.split(',').any(|export| {
-        export
-            .trim()
-            .split_once(" as ")
-            .map_or_else(|| export.trim(), |(_, alias)| alias.trim())
-            == type_name
-    });
-    let exports = exports
-        .split(',')
-        .map(|export| {
-            let export = export.trim();
-            if export.contains(" as ") {
-                export.to_string()
-            } else {
-                format!("{export} as {export}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let relative_root = ".".repeat(namespace_segments.len() + 1);
-    let mut facade =
-        format!("{GENERATED_PYTHON_HEADER}from {relative_root}{source} import {exports}\n");
-    if extension == "py" && exported_type {
-        facade.push_str(&format!("\n{type_name}.__module__ = __name__\n"));
-    }
-    let public_module = context.public_module(identity);
-    let facade_path = package_dir.join(format!("{public_module}.{extension}"));
-    if exported_type {
-        let package_export = if extension == "pyi" {
-            format!("from .{public_module} import {type_name} as {type_name}")
-        } else {
-            format!("from .{public_module} import {type_name}")
-        };
-        package_exports.push(package_export);
-    } else if !exports.is_empty() {
-        package_exports.push(format!("from .{public_module} import {exports}"));
-    }
-    for helper in additional_exports {
-        package_exports.push(if extension == "pyi" {
-            format!("from .{public_module} import {helper} as {helper}")
-        } else {
-            format!("from .{public_module} import {helper}")
-        });
-    }
-    Ok((facade_path, facade))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_python_facade_view(
-    context: &python::PythonProjectionContext,
-    pkg_view: &OutputView<'_>,
-    package_dir_rel: &Path,
-    namespace_segments: &[String],
-    identity: &python::PythonTypeIdentity,
-    type_name: &str,
-    implementation_index: &str,
-    extension: &str,
-    package_exports: &mut Vec<String>,
-) -> Result<(), String> {
-    let (rel, facade) = build_python_facade(
-        context,
-        package_dir_rel,
-        namespace_segments,
-        identity,
-        type_name,
-        implementation_index,
-        extension,
-        package_exports,
-    )?;
-    pkg_view.write_str(&rel, &facade)?;
-    Ok(())
 }
 
 fn write_python_index_view(
@@ -8475,7 +8127,7 @@ fn read_python_type_inventory_view(
                             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                 };
                 if typ.kind != "interface"
-                    || !identifier(&item.module)
+                    || !item.module.split('.').all(identifier)
                     || !identifier(&item.interface_export)
                     || !identifier(&item.handler_export)
                     || !item
@@ -9060,7 +8712,7 @@ pub(crate) fn python_output_layout_view(
             let layout = metadata.layout.ok_or_else(|| {
                 python_regeneration_error(&root, "Python output predates the src package layout")
             })?;
-            if layout.version != 1
+            if !matches!(layout.version, 1 | 2)
                 || layout.import_name.is_empty()
                 || normalize_python_package_name(&layout.import_name) != layout.import_name
             {
@@ -9235,7 +8887,16 @@ fn validate_python_generator_version_against(
                     ),
                 ));
             }
-            python_output_layout(output_dir)?;
+            let layout = python_output_layout(output_dir)?;
+            if metadata.layout.is_some_and(|layout| layout.version == 1)
+                && (path_entry_exists(&output_dir.join(PYTHON_TYPE_INVENTORY))
+                    || path_entry_exists(&layout.package_root().join("_runtime.py")))
+            {
+                return Err(python_regeneration_error(
+                    output_dir,
+                    "Python WinRT layout v1 uses obsolete flat implementation modules",
+                ));
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if path_entry_exists(&output_dir.join(PYTHON_GENERATED_INVENTORY))
@@ -9315,7 +8976,12 @@ fn write_python_layout_metadata_with_wheel_view(
     let metadata = PythonGeneratorMetadata {
         generator_version: env!("CARGO_PKG_VERSION").into(),
         layout: Some(PythonPackageLayout {
-            version: 1,
+            // Native-only Python projects have no WinRT module tree to migrate.
+            version: if output.is_file(PYTHON_TYPE_INVENTORY) {
+                2
+            } else {
+                1
+            },
             import_name: layout.import_name.clone(),
         }),
         emitted_wheel,
@@ -12526,8 +12192,8 @@ mod tests {
     }
 
     #[test]
-    fn python_duplicate_short_names_use_namespace_facades() {
-        let output = test_directory("namespace-facades");
+    fn python_duplicate_short_names_use_namespace_modules() {
+        let output = test_directory("namespace-modules");
         let package = python_output_layout(&output).unwrap().package_root();
         fs::create_dir_all(&output).unwrap();
         let classes = vec![
@@ -12550,27 +12216,17 @@ mod tests {
 
         let root = fs::read_to_string(package.join("__init__.py")).unwrap();
         assert!(!root.contains("ResourceManager"));
-        let contoso = fs::read_to_string(
-            package
-                .join("contoso")
-                .join("resources")
-                .join("resource_manager.py"),
-        )
-        .unwrap();
-        assert!(
-            contoso.contains("from ...contoso__resources__resource_manager import ResourceManager")
-        );
-        let fabrikam = fs::read_to_string(
-            package
-                .join("fabrikam")
-                .join("resources")
-                .join("resource_manager.py"),
-        )
-        .unwrap();
-        assert!(
-            fabrikam
-                .contains("from ...fabrikam__resources__resource_manager import ResourceManager")
-        );
+        for namespace in ["contoso", "fabrikam"] {
+            let directory = package.join(namespace).join("resources");
+            let index = fs::read_to_string(directory.join("__init__.pyi")).unwrap();
+            assert!(
+                index.contains("from .resource_manager import ResourceManager as ResourceManager")
+            );
+            assert!(
+                !directory.join("resource_manager.py").exists(),
+                "indexes must not emit forwarding files"
+            );
+        }
 
         fs::remove_dir_all(output).unwrap();
     }
@@ -12624,20 +12280,13 @@ mod tests {
                 .unwrap()
                 .contains("ResourceManager")
         );
-        assert!(
-            package
-                .join("contoso")
-                .join("resources")
-                .join("resource_manager.py")
-                .is_file()
-        );
-        assert!(
-            package
-                .join("fabrikam")
-                .join("resources")
-                .join("resource_manager.py")
-                .is_file()
-        );
+        for namespace in ["contoso", "fabrikam"] {
+            let index =
+                fs::read_to_string(package.join(namespace).join("resources/__init__.py")).unwrap();
+            assert!(
+                index.contains("\"ResourceManager\": (\".resource_manager\", \"ResourceManager\")")
+            );
+        }
 
         fs::remove_dir_all(output).unwrap();
     }
@@ -12855,20 +12504,17 @@ mod tests {
         write_python_package_indexes(&output, &classes, &interfaces, &[], &ambiguity, true, false)
             .unwrap();
 
-        let left = fs::read_to_string(package.join("example__left__i_value.py")).unwrap();
-        let right = fs::read_to_string(package.join("example__right__i_value.py")).unwrap();
+        let left = fs::read_to_string(package.join("example/left/i_value.py")).unwrap();
+        let right = fs::read_to_string(package.join("example/right/i_value.py")).unwrap();
         assert!(
-            left.contains(
-                "_dynwinrt_symbol('example__left__changed_handler', 'IID_ChangedHandler')"
-            )
+            left.contains("_dynwinrt_symbol('example.left.changed_handler', 'IID_ChangedHandler')")
         );
         assert!(
             right.contains(
-                "_dynwinrt_symbol('example__right__changed_handler', 'IID_ChangedHandler')"
+                "_dynwinrt_symbol('example.right.changed_handler', 'IID_ChangedHandler')"
             )
         );
-        let cross =
-            fs::read_to_string(package.join("example__cross__i_cross_namespace.py")).unwrap();
+        let cross = fs::read_to_string(package.join("example/cross/i_cross_namespace.py")).unwrap();
         assert!(
             cross.contains("IValue as Example_Left_IValue_interface"),
             "{cross}"
@@ -12891,7 +12537,7 @@ mod tests {
             cross.contains("44444444-4444-4444-4444-444444444444"),
             "{cross}"
         );
-        let combined = fs::read_to_string(package.join("example__cross__combined.py")).unwrap();
+        let combined = fs::read_to_string(package.join("example/cross/combined.py")).unwrap();
         assert!(
             combined.contains("IID_Example_Left_IValue_interface"),
             "{combined}"
@@ -13075,8 +12721,8 @@ mod tests {
         };
         emit(std::slice::from_ref(&left));
         let first = fs::read_to_string(package.join("_implementation_types.pyi")).unwrap();
-        assert!(first.contains(".example__left__i_value import _ImplementationPair"));
-        assert!(!first.contains("example__right__i_value"));
+        assert!(first.contains(".example.left.i_value import _ImplementationPair"));
+        assert!(!first.contains("example.right.i_value"));
         fs::write(
             package.join("unrelated.pyi"),
             format!(
@@ -13090,8 +12736,8 @@ mod tests {
             !complete.contains("unrelated"),
             "pair membership must come from validated inventory, never stub text"
         );
-        assert!(complete.contains(".example__left__i_value import _ImplementationPair"));
-        assert!(complete.contains(".example__right__i_value import _ImplementationPair"));
+        assert!(complete.contains(".example.left.i_value import _ImplementationPair"));
+        assert!(complete.contains(".example.right.i_value import _ImplementationPair"));
         assert!(!package.join("_implementation_types.py").exists());
         assert!(
             !fs::read_to_string(package.join("__init__.py"))
@@ -13126,8 +12772,8 @@ mod tests {
             .push("Unsupported contract".into());
         emit(std::slice::from_ref(&unsupported));
         let reduced = fs::read_to_string(package.join("_implementation_types.pyi")).unwrap();
-        assert!(!reduced.contains("example__left__i_value"));
-        assert!(reduced.contains("example__right__i_value"));
+        assert!(!reduced.contains("example.left.i_value"));
+        assert!(reduced.contains("example.right.i_value"));
         for extension in ["py", "pyi"] {
             let namespace = package.join("example").join("left");
             for module in ["__init__", "i_value"] {
@@ -13149,7 +12795,7 @@ mod tests {
         );
         remove_all_generated_python_stubs(&output).unwrap();
         assert!(!package.join("_implementation_types.pyi").exists());
-        assert!(package.join("example__left__i_value.py").exists());
+        assert!(package.join("example/left/i_value.py").exists());
         fs::remove_dir_all(output).unwrap();
     }
 
@@ -14086,11 +13732,11 @@ mod tests {
         )
         .unwrap();
 
-        let class_py = fs::read_to_string(package.join("contoso__widget.py")).unwrap();
-        let class_pyi = fs::read_to_string(package.join("contoso__widget.pyi")).unwrap();
-        let struct_py = fs::read_to_string(package.join("windows__foundation__point.py")).unwrap();
-        assert!(class_py.contains("from .windows__foundation__point import Point"));
-        assert!(class_pyi.contains("from .windows__foundation__point import Point"));
+        let class_py = fs::read_to_string(package.join("contoso/widget.py")).unwrap();
+        let class_pyi = fs::read_to_string(package.join("contoso/widget.pyi")).unwrap();
+        let struct_py = fs::read_to_string(package.join("windows/foundation/point.py")).unwrap();
+        assert!(class_py.contains("from ..windows.foundation.point import Point"));
+        assert!(class_pyi.contains("from ..windows.foundation.point import Point"));
         assert!(!class_py.contains("\nclass Point:"));
         assert!(!class_pyi.contains("\nclass Point:"));
         assert!(struct_py.contains("\nclass Point:"));
@@ -14105,15 +13751,14 @@ mod tests {
             false,
         )
         .unwrap();
-        let point_facade = fs::read_to_string(package.join("windows/foundation/point.py")).unwrap();
-        assert!(point_facade.contains("Point.__module__ = __name__"));
-        assert!(point_facade.contains("Point_TYPE"));
-        assert!(point_facade.contains("pack_point"));
-        assert!(point_facade.contains("unpack_point"));
+        assert_eq!(
+            fs::read_to_string(package.join("windows/foundation/point.py")).unwrap(),
+            struct_py
+        );
         let point_stub = fs::read_to_string(package.join("windows/foundation/point.pyi")).unwrap();
-        assert!(point_stub.contains("Point_TYPE as Point_TYPE"));
-        assert!(point_stub.contains("pack_point as pack_point"));
-        assert!(point_stub.contains("unpack_point as unpack_point"));
+        assert!(point_stub.contains("Point_TYPE:"));
+        assert!(point_stub.contains("def pack_point("));
+        assert!(point_stub.contains("def unpack_point("));
         let foundation_index =
             fs::read_to_string(package.join("windows/foundation/__init__.py")).unwrap();
         assert!(foundation_index.contains("if TYPE_CHECKING:"));
@@ -14129,10 +13774,9 @@ mod tests {
         assert!(root_index.contains("\"Point\": (\".windows.foundation.point\", \"Point\")"));
         assert!(root_index.contains("\"Widget\": (\".contoso.widget\", \"Widget\")"));
         assert!(!root_index.contains("windows__foundation__point"));
-        assert!(
-            !fs::read_to_string(package.join("contoso/widget.py"))
-                .unwrap()
-                .contains("Point")
+        assert_eq!(
+            fs::read_to_string(package.join("contoso/widget.py")).unwrap(),
+            class_py
         );
         fs::remove_dir_all(output).unwrap();
     }
@@ -14210,7 +13854,7 @@ mod tests {
 
         assert_eq!(
             context.implementation_module(&existing[0]),
-            "windows__foundation__collections__i_ite_a890e3f1d2aa4c5f"
+            "windows.foundation.collections.i_iterab_a890e3f1d2aa4c5f"
         );
     }
 
@@ -14227,7 +13871,7 @@ mod tests {
         let context = python_generation_context("", &[], &[], &[], &shared, &[]).unwrap();
         assert_eq!(
             context.implementation_module_for_interface(&shared[0]),
-            "windows__foundation__collections__i_ite_a890e3f1d2aa4c5f"
+            "windows.foundation.collections.i_iterab_a890e3f1d2aa4c5f"
         );
 
         write_python_type_inventory(&output, &[]).unwrap();
@@ -14489,7 +14133,7 @@ mod tests {
     }
 
     #[test]
-    fn type_facades_keep_abi_symbols_while_public_indexes_export_types_only() {
+    fn type_modules_keep_abi_symbols_while_public_indexes_export_types_only() {
         let output = test_directory("stub-reexports");
         let package = python_output_layout(&output).unwrap().package_root();
         fs::create_dir_all(&output).unwrap();
@@ -14500,6 +14144,19 @@ mod tests {
             ..Default::default()
         };
 
+        let interfaces = std::slice::from_ref(&interface);
+        let context = python_generation_context("", &[], interfaces, &[], &[], &[]).unwrap();
+        generate_py_files(
+            &context,
+            &output,
+            &[],
+            interfaces,
+            &[],
+            &[],
+            &HashSet::new(),
+            true,
+        )
+        .unwrap();
         write_python_package_indexes(
             &output,
             &[],
@@ -14511,15 +14168,15 @@ mod tests {
         )
         .unwrap();
 
-        let facade = fs::read_to_string(
+        let module = fs::read_to_string(
             package
                 .join("contoso")
                 .join("foundation")
                 .join("i_widget.pyi"),
         )
         .unwrap();
-        assert!(facade.contains("IID_IWidget as IID_IWidget"));
-        assert!(facade.contains("IWidget as IWidget"));
+        assert!(module.contains("IID_IWidget:"));
+        assert!(module.contains("class IWidget("));
         let root_runtime = fs::read_to_string(package.join("__init__.py")).unwrap();
         assert!(root_runtime.contains("if TYPE_CHECKING:"));
         assert!(root_runtime.contains("def __getattr__(name: str) -> object:"));

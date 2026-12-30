@@ -15,7 +15,7 @@ use dynwinrt_codegen::meta::{
     ClassMeta, ImplementationDelegateMeta, InterfaceImplementationMetadata, InterfaceMeta,
     MethodMeta, ParamDirection, ParamMeta,
 };
-use dynwinrt_codegen::types::{FieldMeta, TypeIdentityKind, TypeMeta};
+use dynwinrt_codegen::types::{FieldMeta, TypeIdentity, TypeIdentityKind, TypeMeta};
 use windows_metadata::{
     MethodAttributes, MethodCallAttributes, MethodImplAttributes, ParamAttributes, Signature, Type,
     TypeAttributes, Value, writer,
@@ -439,16 +439,8 @@ fn typecheck_py_package(directory: &Path) {
 }
 
 fn write_python_module(package: &Path, module: &str, source: String, stub: String) {
-    fs::write(
-        common::python_fixture_package(&package).join(format!("{module}.py")),
-        source,
-    )
-    .unwrap();
-    fs::write(
-        common::python_fixture_package(&package).join(format!("{module}.pyi")),
-        stub,
-    )
-    .unwrap();
+    common::write_python_module_file(&package, &module, "py", &source);
+    common::write_python_module_file(&package, &module, "pyi", &stub);
 }
 
 fn write_python_support(package: &Path, implementation_modules: &[String]) {
@@ -622,16 +614,18 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
                 ..Default::default()
             };
             let module = context.implementation_module_for_interface(&metadata);
-            fs::write(
-                common::python_fixture_package(&package).join(format!("{module}.py")),
-                python::generate_interface(&context, &metadata),
-            )
-            .unwrap();
-            fs::write(
-                common::python_fixture_package(&package).join(format!("{module}.pyi")),
-                python_stub::generate_interface_stub(&context, &metadata),
-            )
-            .unwrap();
+            common::write_python_module_file(
+                &package,
+                &module,
+                "py",
+                &python::generate_interface(&context, &metadata),
+            );
+            common::write_python_module_file(
+                &package,
+                &module,
+                "pyi",
+                &python_stub::generate_interface_stub(&context, &metadata),
+            );
         }
         let helpers = python::implementation_helper_records(&context, interface);
         let helper = |key| {
@@ -663,11 +657,7 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
             assert!(source.contains("    owner: IValue | None\n"));
             assert!(source.contains(&format!("    result: list[{namespace}_Payload_struct]\n")));
             assert!(!source.contains(&format!("{namespace}_IValue_interface")));
-            fs::write(
-                common::python_fixture_package(&package).join(format!("{module}.{extension}")),
-                source,
-            )
-            .unwrap();
+            common::write_python_module_file(&package, &module, extension, &source);
         }
         let peer = if namespace == "Alpha" {
             "Beta"
@@ -689,22 +679,24 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
             handlers = helper("handlers"),
             delegate = helper("delegate:0"),
             payload_module = context.implementation_module_for_type(&payload(namespace)),
-            envelope_module = format!("{}__envelope", namespace.to_lowercase()),
+            envelope_module = format!("{}.envelope", namespace.to_lowercase()),
         ));
         modules.push(module);
     }
     for structure in &structs {
         let module = context.implementation_module_for_type(structure);
-        fs::write(
-            common::python_fixture_package(&package).join(format!("{module}.py")),
-            python::generate_struct(&context, structure).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            common::python_fixture_package(&package).join(format!("{module}.pyi")),
-            python_stub::generate_struct_stub(&context, structure).unwrap(),
-        )
-        .unwrap();
+        common::write_python_module_file(
+            &package,
+            &module,
+            "py",
+            &python::generate_struct(&context, structure).unwrap(),
+        );
+        common::write_python_module_file(
+            &package,
+            &module,
+            "pyi",
+            &python_stub::generate_struct_stub(&context, structure).unwrap(),
+        );
     }
     let standalone =
         python::PythonProjectionContext::standalone(identities.into_iter().filter(|identity| {
@@ -712,6 +704,13 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
                 || identity.namespace() == Some("Alpha")
         }))
         .unwrap();
+    let standalone_payload = payload("Alpha");
+    write_python_module(
+        &package,
+        &standalone.implementation_module_for_type(&standalone_payload),
+        python::generate_struct(&standalone, &standalone_payload).unwrap(),
+        python_stub::generate_struct_stub(&standalone, &standalone_payload).unwrap(),
+    );
     let class = ClassMeta {
         namespace: "Alpha".into(),
         name: "Host".into(),
@@ -777,9 +776,10 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
     consumer.push_str(
         "from pyviews.alpha__host import Host, Envelope as InlineEnvelope, Payload as InlinePayload\n\
          from pyviews.alpha__standalone_envelope import Envelope as StandaloneEnvelope\n\
+         from pyviews.alpha__payload import Payload as StandalonePayload\n\
          assert_type(Host.echo_envelope(InlineEnvelope()), InlineEnvelope)\n\
          assert_type(InlineEnvelope().item, InlinePayload)\n\
-         assert_type(StandaloneEnvelope().item, AlphaPayload)\n"
+         assert_type(StandaloneEnvelope().item, StandalonePayload)\n"
     );
     write_python_support(&package, &modules);
     typecheck_py(&fixture.0, &consumer);
@@ -789,8 +789,10 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
     if runtime_available() {
         success(Command::new(python()).args(["-B", "-c", r#"
 import ast, importlib, pathlib, typing
-for path in pathlib.Path('pyviews').glob('*__*.py'):
-    module = importlib.import_module('pyviews.' + path.stem)
+for path in pathlib.Path('pyviews').rglob('*.py'):
+    if path.name.startswith('_'):
+        continue
+    module = importlib.import_module('.'.join(path.with_suffix('').parts))
     for statement in ast.parse(path.read_text(encoding='utf-8')).body:
         if isinstance(statement, ast.If) and ast.unparse(statement.test) == 'TYPE_CHECKING':
             exec(compile(ast.Module(body=statement.body, type_ignores=[]), str(path), 'exec'), vars(module))
@@ -910,14 +912,20 @@ fn python_full_identity_collision_preserves_local_struct_declarations() {
         .unwrap();
         let struct_alias = context.reference_name_for_type(&structure);
         assert_eq!(struct_alias, "IBox_String_Contoso_IBox_String_struct");
+        let class_module = context.implementation_module(&TypeIdentity::named(
+            TypeIdentityKind::Class,
+            "Contoso",
+            "Host",
+        ));
+        let interface_module = context.implementation_module_for_interface(&host);
         for (module, source, stub) in [
             (
-                context.implementation_module_for_interface(&host),
+                interface_module.clone(),
                 python::generate_interface(&context, &host),
                 python_stub::generate_interface_stub(&context, &host),
             ),
             (
-                "contoso__host".into(),
+                class_module.clone(),
                 python::generate_class(&context, &class, &Default::default()),
                 python_stub::generate_class_stub(&context, &class, &Default::default()),
             ),
@@ -926,7 +934,7 @@ fn python_full_identity_collision_preserves_local_struct_declarations() {
                 if packaged {
                     // Unused transitive struct dependencies are pruned from host modules;
                     // the direct Envelope import keeps its module binding clean.
-                    assert!(text.contains("from .contoso__envelope import "));
+                    assert!(text.contains("from ..contoso.envelope import "));
                     assert!(!text.contains("class IBox_String:"));
                 } else {
                     assert!(text.contains("class IBox_String:"));
@@ -978,8 +986,8 @@ fn python_full_identity_collision_preserves_local_struct_declarations() {
             &fixture.0,
             &format!(
                 "from typing import assert_type\n\
-                 from pyviews.contoso__host import Host\n\
-                 from pyviews.contoso__i_host import IHost\n\
+                 from pyviews.{class_module} import Host\n\
+                 from pyviews.{interface_module} import IHost\n\
                  from pyviews.{class_envelope} import Envelope as ClassEnvelope\n\
                  from pyviews.{interface_envelope} import Envelope as InterfaceEnvelope\n\
                  from pyviews.{class_payload} import IBox_String as ClassPayload\n\
@@ -999,8 +1007,8 @@ fn python_full_identity_collision_preserves_local_struct_declarations() {
                         "-B",
                         "-c",
                         r#"
-import importlib, typing
-for name in ('contoso__host', 'contoso__i_host'):
+import importlib, sys, typing
+for name in sys.argv[1:]:
     module = importlib.import_module('pyviews.' + name)
     envelope = module.Envelope()
     assert type(envelope.item).__name__ == 'IBox_String'
@@ -1009,6 +1017,7 @@ for name in ('contoso__host', 'contoso__i_host'):
         assert type(envelope.item) is module.IBox_String
 "#,
                     ])
+                    .args([class_module, interface_module])
                     .current_dir(&fixture.0)
                     .env("PYTHONPATH", common::python_fixture_search_path(&fixture.0))
                     .output()
@@ -1065,12 +1074,13 @@ fn python_full_identity_collision_imports_named_peer_not_generic_self() {
             let source = python::generate_interface(&context, interface);
             let stub = python_stub::generate_interface_stub(&context, interface);
             for text in [&source, &stub] {
-                assert!(!text.contains(&format!("from .{module} import ")));
+                let prefix = if packaged { ".." } else { "." };
+                assert!(!text.contains(&format!("from {prefix}{module} import ")));
                 if interface.generic_piid.is_some() {
                     for peer in &peers {
                         let peer_module = context.implementation_module_for_interface(peer);
                         assert!(
-                            text.contains(&format!("from .{peer_module} import ")),
+                            text.contains(&format!("from {prefix}{peer_module} import ")),
                             "missing named peer import: {text}"
                         );
                     }
@@ -1256,7 +1266,7 @@ fn incremental_helper_aliases_match_clean_generation_and_retain_unrelated_module
         let retained = if lang == "js" {
             incremental.join("control\\IWidget.js")
         } else {
-            common::python_package_dir(&incremental).join("control__i_widget.py")
+            common::python_package_dir(&incremental).join("control/i_widget.py")
         };
         let original = fs::read(&retained).unwrap();
         // New manifests retain helper identity and eligibility without old WinMD.
@@ -1561,8 +1571,7 @@ fn check_root_owner_visibility(first: &str, unrelated: &str, pyi: bool, regenera
         .as_str()
         .unwrap();
     let unchanged_source =
-        fs::read(common::python_fixture_package(&output).join(format!("{unchanged_module}.py")))
-            .unwrap();
+        fs::read(common::python_module_file(&output, &unchanged_module, "py")).unwrap();
     let selected = if regenerate_first {
         "Alpha.IWidget,Beta.IWidget".to_string()
     } else {
@@ -1641,8 +1650,7 @@ with RoApartment(1), views["Alpha"].implement(Alpha(), interfaces=[(views["Beta"
     );
     assert_eq!(
         unchanged_source,
-        fs::read(common::python_fixture_package(&output).join(format!("{unchanged_module}.py")))
-            .unwrap()
+        fs::read(common::python_module_file(&output, &unchanged_module, "py")).unwrap()
     );
     if pyi {
         assert_eq!(
@@ -1724,7 +1732,7 @@ fn typed_append_after_no_pyi_requires_regenerating_missing_declarations() {
     ));
     assert!(
         !common::python_fixture_package(&output)
-            .join("original__i_first.pyi")
+            .join("original/i_first.pyi")
             .exists()
     );
     let before = snapshot(&output);
@@ -1745,7 +1753,7 @@ fn typed_append_after_no_pyi_requires_regenerating_missing_declarations() {
     ));
     assert!(
         common::python_fixture_package(&output)
-            .join("original__i_first.pyi")
+            .join("original/i_first.pyi")
             .is_file()
     );
     assert_eq!(
@@ -1760,7 +1768,7 @@ fn typed_append_after_no_pyi_requires_regenerating_missing_declarations() {
 }
 
 #[test]
-fn legacy_interface_facade_cannot_override_a_current_runtime_class() {
+fn legacy_interface_module_cannot_override_a_current_runtime_class() {
     let fixture = Fixture::new();
     let first = fixture.0.join("first").join("First.winmd");
     names(&first, &[("Contoso", "IValue", "Read", 0x31d44781)]);
@@ -1812,7 +1820,7 @@ fn legacy_interface_facade_cannot_override_a_current_runtime_class() {
         assert!(
             !fs::read_to_string(
                 common::python_fixture_package(&output)
-                    .join(format!("contoso__i_value.{extension}"))
+                    .join(format!("contoso/i_value.{extension}"))
             )
             .unwrap()
             .contains("def implement(")
@@ -1823,8 +1831,51 @@ fn legacy_interface_facade_cannot_override_a_current_runtime_class() {
             common::python_fixture_package(&output).join("_implementation_types.pyi")
         )
         .unwrap()
-        .contains("contoso__i_value")
+        .contains("contoso.i_value")
     );
+}
+
+#[test]
+fn inventory_migration_keeps_unlisted_interface_modules_private() {
+    let fixture = Fixture::new();
+    let initial = fixture.0.join("initial").join("Initial.winmd");
+    let extra = fixture.0.join("extra").join("Extra.winmd");
+    names(&initial, &[("Original", "IFirst", "Read", 0x31d44741)]);
+    names(&extra, &[("Extra", "ISecond", "Other", 0x31d44742)]);
+    let output = fixture.0.join("shared");
+    success(generate(&initial, &output, "py", "Original.IFirst", &[]));
+    let package = common::python_fixture_package(&output);
+    // Model a shared-only interface in a package with v1 inventory records.
+    let mut entry = python_inventory(&output).remove(0);
+    entry.as_object_mut().unwrap().remove("schema_version");
+    entry.as_object_mut().unwrap().remove("implementation");
+    fs::write(output.join(".dynwinrt-generated-types"), entry.to_string()).unwrap();
+    for directory in [&package, &package.join("original")] {
+        for name in ["__init__.py", "__init__.pyi"] {
+            let index = directory.join(name);
+            let source = fs::read_to_string(&index).unwrap();
+            fs::write(index, format!("{}\n", source.lines().next().unwrap())).unwrap();
+        }
+    }
+    success(generate(
+        &extra,
+        &output,
+        "py",
+        "Extra.ISecond",
+        &["--ref", initial.to_str().unwrap()],
+    ));
+    assert!(package.join("original/i_first.py").is_file());
+    for file in [
+        "__init__.py",
+        "original/__init__.py",
+        "_implementation_types.pyi",
+    ] {
+        assert!(
+            !fs::read_to_string(package.join(file))
+                .unwrap()
+                .contains("i_first")
+        );
+    }
 }
 
 #[test]
@@ -1855,7 +1906,7 @@ fn legacy_migration_reuses_records_already_present_without_their_metadata() {
     )
     .unwrap();
     let retained =
-        fs::read(common::python_fixture_package(&output).join("extra__i_second.py")).unwrap();
+        fs::read(common::python_fixture_package(&output).join("extra/i_second.py")).unwrap();
     success(generate(
         &third,
         &output,
@@ -1865,7 +1916,7 @@ fn legacy_migration_reuses_records_already_present_without_their_metadata() {
     ));
     assert_eq!(
         retained,
-        fs::read(common::python_fixture_package(&output).join("extra__i_second.py")).unwrap()
+        fs::read(common::python_fixture_package(&output).join("extra/i_second.py")).unwrap()
     );
     assert!(
         python_inventory(&output)

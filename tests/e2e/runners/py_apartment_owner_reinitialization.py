@@ -37,7 +37,7 @@ def run_case(generated, mode, scenario):
         sys.path.insert(0, os.path.join(os.path.abspath(generated), "src"))
         package = os.path.basename(os.path.abspath(generated))
         metadata = importlib.import_module(
-            f"{package}.windows__foundation__deferral_completed_handler"
+            f"{package}.windows.foundation.deferral_completed_handler"
         )
         iid = metadata.IID_DeferralCompletedHandler
         parameter_types = metadata.DeferralCompletedHandler_PARAM_TYPES

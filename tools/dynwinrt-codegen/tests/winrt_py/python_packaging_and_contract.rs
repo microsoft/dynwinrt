@@ -215,17 +215,16 @@ fn zero_dep_backend_and_emit_wheel_install_offline_standard_editable_and_sdist()
     );
 
     // Verify deduplication & unused-import elimination on CLI output for Uri.
-    let uri_py =
-        fs::read_to_string(project.join("src/uri_pkg/windows__foundation__uri.py")).unwrap();
+    let uri_py = fs::read_to_string(project.join("src/uri_pkg/windows/foundation/uri.py")).unwrap();
     assert!(
         !uri_py.contains(
-            "from .windows__foundation__i_stringable import IID_IStringable, IStringable"
+            "from ...windows.foundation.i_stringable import IID_IStringable, IStringable"
         ),
         "shared required interface should be resolved lazily instead of eagerly imported:\n{uri_py}"
     );
     assert!(
         uri_py.contains(
-            "_dynwinrt_make_shared_slot_getter(_s_IStringable, 'windows__foundation__i_stringable', 'IStringable')"
+            "_dynwinrt_make_shared_slot_getter(_s_IStringable, 'windows.foundation.i_stringable', 'IStringable')"
         ),
         "shared required interface registration should be reused lazily:\n{uri_py}"
     );
@@ -268,7 +267,7 @@ with zipfile.ZipFile(wheel) as zf:
     assert not any(n.startswith(("src/", "_dynwinrt_build")) for n in names), names
     for info in zf.infolist():
         assert info.external_attr == (0o100644 << 16), (info.filename, oct(info.external_attr >> 16))
-    uri_info = zf.getinfo("uri_pkg/windows__foundation__uri.py")
+    uri_info = zf.getinfo("uri_pkg/windows/foundation/uri.py")
     assert uri_info.compress_type == zipfile.ZIP_DEFLATED, uri_info.compress_type
     assert uri_info.compress_size < uri_info.file_size, (uri_info.compress_size, uri_info.file_size)
     metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
@@ -573,7 +572,7 @@ else:
     raise AssertionError("expected RuntimeError for missing capability")
 sys.modules.pop("contract_pkg", None)
 
-# 4. Direct import of _runtime or a flat module against an older dynwinrt
+# 4. Direct import of _runtime or a type module against an older dynwinrt
 # lacking DynWinRTImplementationHandle/dynwinrt.dynwinrt raises the friendly
 # RuntimeError (NOT ImportError) because _check_runtime_contract runs first.
 old_runtime = types.ModuleType("dynwinrt")
@@ -584,7 +583,7 @@ sys.modules.pop("dynwinrt.dynwinrt", None)
 stub_pkg = types.ModuleType("contract_pkg")
 stub_pkg.__path__ = [str(pathlib.Path(src) / "contract_pkg")]
 sys.modules["contract_pkg"] = stub_pkg
-for submodule in ("contract_pkg._runtime", "contract_pkg.windows__foundation__uri"):
+for submodule in ("contract_pkg._runtime", "contract_pkg.windows.foundation.uri"):
     sys.modules.pop("contract_pkg._runtime", None)
     sys.modules.pop(submodule, None)
     try:
@@ -1093,7 +1092,7 @@ print("missing-src-failed-closed")
 }
 
 #[test]
-fn flat_class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checkers() {
+fn class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checkers() {
     let Some(winmd) = common::resolve_windows_winmd() else {
         return;
     };
@@ -1116,14 +1115,14 @@ fn flat_class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_ch
     );
 
     let consumer_src = "from dynwinrt import WinGUID\n\
-         from reexport_pkg.windows__foundation__uri import (\n\
+         from reexport_pkg.windows.foundation.uri import (\n\
              IID_IStringable,\n\
              IStringable,\n\
              IID_IUriRuntimeClassWithAbsoluteCanonicalUri,\n\
              IUriRuntimeClassWithAbsoluteCanonicalUri,\n\
              Uri,\n\
          )\n\
-         from reexport_pkg.windows__storage__storage_folder import (\n\
+         from reexport_pkg.windows.storage.storage_folder import (\n\
              IID_IStorageItem,\n\
              IStorageItem,\n\
              StorageFolder,\n\
@@ -1236,10 +1235,10 @@ fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
             .unwrap(),
     );
     let with_pyi_py =
-        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso__packaging__mode.py"))
+        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso/packaging/mode.py"))
             .unwrap();
     let with_pyi_pyi =
-        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso__packaging__mode.pyi"))
+        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso/packaging/mode.pyi"))
             .unwrap();
     assert!(
         !with_pyi_py.contains("Packaging speed mode."),
@@ -1267,7 +1266,7 @@ fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
             .unwrap(),
     );
     let no_pyi_py =
-        fs::read_to_string(no_pyi_pkg.join("src/no_pyi_pkg/contoso__packaging__mode.py")).unwrap();
+        fs::read_to_string(no_pyi_pkg.join("src/no_pyi_pkg/contoso/packaging/mode.py")).unwrap();
     assert!(no_pyi_py.contains("Packaging speed mode."), "{no_pyi_py}");
     assert!(no_pyi_py.contains("Fast packaging mode."), "{no_pyi_py}");
 

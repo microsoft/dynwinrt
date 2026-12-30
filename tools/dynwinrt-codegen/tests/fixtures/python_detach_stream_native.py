@@ -8,8 +8,8 @@ from streams_generated.windows.storage.streams import (
     IBuffer,
     InMemoryRandomAccessStream,
 )
-from streams_generated.windows__storage__streams__i_data_reader import IDataReader
-from streams_generated.windows__storage__streams__i_data_writer import IDataWriter
+from streams_generated.windows.storage.streams.i_data_reader import IDataReader
+from streams_generated.windows.storage.streams.i_data_writer import IDataWriter
 
 
 with RoApartment(), projected_lifetime_scope():

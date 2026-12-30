@@ -259,7 +259,7 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
     );
     assert!(
         packaged.contains(
-            "_dynwinrt_map_dispatch = (_dynwinrt_symbol('windows__foundation__collections__i_map_string_object', 'IID_IMap_String_Object'), '_obj')"
+            "_dynwinrt_map_dispatch = (_dynwinrt_symbol('windows.foundation.collections.i_map_string_object', 'IID_IMap_String_Object'), '_obj')"
         ),
         "{packaged}"
     );
@@ -538,7 +538,8 @@ impl Output {
     }
 
     fn read(&self, file: &str) -> String {
-        fs::read_to_string(common::python_package_dir(&self.0).join(file))
+        let (module, extension) = file.rsplit_once('.').unwrap();
+        fs::read_to_string(common::python_module_file(&self.0, module, extension))
             .unwrap_or_else(|error| panic!("{file}: {error}"))
     }
 }
@@ -584,7 +585,7 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
         );
         let projection = format!("lambda __p0__, __p1__: ({sender}, {args})");
 
-        let class_py = output.read(&format!("windows__foundation__collections__{class}.py"));
+        let class_py = output.read(&format!("windows/foundation/collections/{class}.py"));
         let interface_py = output.read(&format!("{observable_module}.py"));
         let map_py = output.read(&format!("{map_module}.py"));
         let map_view_py = output.read(&format!("{map_view_module}.py"));
@@ -639,7 +640,7 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
             "{interface_py}"
         );
 
-        let class_pyi = output.read(&format!("windows__foundation__collections__{class}.pyi"));
+        let class_pyi = output.read(&format!("windows/foundation/collections/{class}.pyi"));
         let interface_pyi = output.read(&format!("{observable_module}.pyi"));
         let callable = format!("MapChangedEventHandler_String_{value}Callable");
         for pyi in [&class_pyi, &interface_pyi] {
@@ -687,11 +688,11 @@ fn windows_observable_map_returns_emit_their_mutable_map_base() {
     let observable = output.read(&format!("{observable_module}.py"));
     assert!(
         observable.contains(
-            "class IObservableMap_String_String(_dynwinrt_symbol('windows__foundation__collections__i_map_string_string', 'IMap_String_String')):"
+            "class IObservableMap_String_String(_dynwinrt_symbol('windows.foundation.collections.i_map_string_string', 'IMap_String_String')):"
         ),
         "{observable}"
     );
-    let map = output.read("windows__foundation__collections__i_map_string_string.py");
+    let map = output.read("windows/foundation/collections/i_map_string_string.py");
     assert!(
         map.contains(
             "class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):"

@@ -88,13 +88,14 @@ pub(crate) fn format_from_import_list(module: &str, items: &[String]) -> String 
 /// Filter a list of `from .mod import A, B  # noqa: F401\n` lines against `used`,
 /// merging entries from the same module and dropping unused symbols.
 pub(crate) fn filter_relative_import_lines(
+    context: &super::PythonProjectionContext,
     lines: Vec<String>,
     used: &HashSet<&str>,
 ) -> Vec<String> {
     let mut by_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in lines {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("from ") else {
+        let Some(rest) = trimmed.strip_prefix("from .") else {
             continue;
         };
         let Some((module, after)) = rest.split_once(" import ") else {
@@ -119,6 +120,7 @@ pub(crate) fn filter_relative_import_lines(
         .filter(|(_, items)| !items.is_empty())
         .map(|(module, mut items)| {
             items.sort();
+            let module = context.relative_module(&module);
             format!("from {module} import {}  # noqa: F401\n", items.join(", "))
         })
         .collect()

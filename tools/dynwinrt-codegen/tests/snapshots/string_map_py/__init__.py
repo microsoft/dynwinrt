@@ -29,28 +29,28 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, tuple[str, str]] = {
-    "CollectionChange": (".windows__foundation__collections__collection_change", "CollectionChange"),
-    "IID_IIterable_IKeyValuePair_String_String": (".windows__foundation__collections__i_ite_1a120554fbf452c7", "IID_IIterable_IKeyValuePair_String_String"),
-    "IID_IIterator_IKeyValuePair_String_String": (".windows__foundation__collections__i_ite_e1ad6d1c59d28b67", "IID_IIterator_IKeyValuePair_String_String"),
-    "IID_IKeyValuePair_String_String": (".windows__foundation__collections__i_key_99688ca80004cd38", "IID_IKeyValuePair_String_String"),
-    "IID_IMapChangedEventArgs_String": (".windows__foundation__collections__i_map_b4239bd5e6c4b655", "IID_IMapChangedEventArgs_String"),
-    "IID_IMapView_String_String": (".windows__foundation__collections__i_map_a6da8459bcfe1f81", "IID_IMapView_String_String"),
-    "IID_IMap_String_String": (".windows__foundation__collections__i_map_string_string", "IID_IMap_String_String"),
-    "IID_IObservableMap_String_String": (".windows__foundation__collections__i_obs_5e2fa84895e1229e", "IID_IObservableMap_String_String"),
-    "IID_MapChangedEventHandler_String_String": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "IID_MapChangedEventHandler_String_String"),
-    "IIterable_IKeyValuePair_String_String": (".windows__foundation__collections__i_ite_1a120554fbf452c7", "IIterable_IKeyValuePair_String_String"),
-    "IIterator_IKeyValuePair_String_String": (".windows__foundation__collections__i_ite_e1ad6d1c59d28b67", "IIterator_IKeyValuePair_String_String"),
-    "IKeyValuePair_String_String": (".windows__foundation__collections__i_key_99688ca80004cd38", "IKeyValuePair_String_String"),
-    "IMapChangedEventArgs_String": (".windows__foundation__collections__i_map_b4239bd5e6c4b655", "IMapChangedEventArgs_String"),
-    "IMapView_String_String": (".windows__foundation__collections__i_map_a6da8459bcfe1f81", "IMapView_String_String"),
-    "IMap_String_String": (".windows__foundation__collections__i_map_string_string", "IMap_String_String"),
-    "IObservableMap_String_String": (".windows__foundation__collections__i_obs_5e2fa84895e1229e", "IObservableMap_String_String"),
-    "MapChangedEventHandler_String_StringCallable": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCallable"),
-    "MapChangedEventHandler_String_StringCallback": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCallback"),
-    "MapChangedEventHandler_String_StringCreate": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCreate"),
-    "MapChangedEventHandler_String_StringFromValue": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringFromValue"),
-    "MapChangedEventHandler_String_String_PARAM_TYPES": (".windows__foundation__collections__map_c_2ad6deb245dba2f3", "MapChangedEventHandler_String_String_PARAM_TYPES"),
-    "StringMap": (".windows__foundation__collections__string_map", "StringMap"),
+    "CollectionChange": (".windows.foundation.collections.collection_change", "CollectionChange"),
+    "IID_IIterable_IKeyValuePair_String_String": (".windows.foundation.collections.i_iterab_1a120554fbf452c7", "IID_IIterable_IKeyValuePair_String_String"),
+    "IID_IIterator_IKeyValuePair_String_String": (".windows.foundation.collections.i_iterat_e1ad6d1c59d28b67", "IID_IIterator_IKeyValuePair_String_String"),
+    "IID_IKeyValuePair_String_String": (".windows.foundation.collections.i_key_va_99688ca80004cd38", "IID_IKeyValuePair_String_String"),
+    "IID_IMapChangedEventArgs_String": (".windows.foundation.collections.i_map_ch_b4239bd5e6c4b655", "IID_IMapChangedEventArgs_String"),
+    "IID_IMapView_String_String": (".windows.foundation.collections.i_map_view_string_string", "IID_IMapView_String_String"),
+    "IID_IMap_String_String": (".windows.foundation.collections.i_map_string_string", "IID_IMap_String_String"),
+    "IID_IObservableMap_String_String": (".windows.foundation.collections.i_observ_5e2fa84895e1229e", "IID_IObservableMap_String_String"),
+    "IID_MapChangedEventHandler_String_String": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "IID_MapChangedEventHandler_String_String"),
+    "IIterable_IKeyValuePair_String_String": (".windows.foundation.collections.i_iterab_1a120554fbf452c7", "IIterable_IKeyValuePair_String_String"),
+    "IIterator_IKeyValuePair_String_String": (".windows.foundation.collections.i_iterat_e1ad6d1c59d28b67", "IIterator_IKeyValuePair_String_String"),
+    "IKeyValuePair_String_String": (".windows.foundation.collections.i_key_va_99688ca80004cd38", "IKeyValuePair_String_String"),
+    "IMapChangedEventArgs_String": (".windows.foundation.collections.i_map_ch_b4239bd5e6c4b655", "IMapChangedEventArgs_String"),
+    "IMapView_String_String": (".windows.foundation.collections.i_map_view_string_string", "IMapView_String_String"),
+    "IMap_String_String": (".windows.foundation.collections.i_map_string_string", "IMap_String_String"),
+    "IObservableMap_String_String": (".windows.foundation.collections.i_observ_5e2fa84895e1229e", "IObservableMap_String_String"),
+    "MapChangedEventHandler_String_StringCallable": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCallable"),
+    "MapChangedEventHandler_String_StringCallback": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCallback"),
+    "MapChangedEventHandler_String_StringCreate": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringCreate"),
+    "MapChangedEventHandler_String_StringFromValue": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "MapChangedEventHandler_String_StringFromValue"),
+    "MapChangedEventHandler_String_String_PARAM_TYPES": (".windows.foundation.collections.map_chan_2ad6deb245dba2f3", "MapChangedEventHandler_String_String_PARAM_TYPES"),
+    "StringMap": (".windows.foundation.collections.string_map", "StringMap"),
 }
 
 def __dir__() -> list[str]:
@@ -60,16 +60,16 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from .windows__foundation__collections__collection_change import CollectionChange as CollectionChange
-    from .windows__foundation__collections__i_ite_1a120554fbf452c7 import IID_IIterable_IKeyValuePair_String_String as IID_IIterable_IKeyValuePair_String_String, IIterable_IKeyValuePair_String_String as IIterable_IKeyValuePair_String_String
-    from .windows__foundation__collections__i_ite_e1ad6d1c59d28b67 import IID_IIterator_IKeyValuePair_String_String as IID_IIterator_IKeyValuePair_String_String, IIterator_IKeyValuePair_String_String as IIterator_IKeyValuePair_String_String
-    from .windows__foundation__collections__i_key_99688ca80004cd38 import IID_IKeyValuePair_String_String as IID_IKeyValuePair_String_String, IKeyValuePair_String_String as IKeyValuePair_String_String
-    from .windows__foundation__collections__i_map_a6da8459bcfe1f81 import IID_IMapView_String_String as IID_IMapView_String_String, IMapView_String_String as IMapView_String_String
-    from .windows__foundation__collections__i_map_b4239bd5e6c4b655 import IID_IMapChangedEventArgs_String as IID_IMapChangedEventArgs_String, IMapChangedEventArgs_String as IMapChangedEventArgs_String
-    from .windows__foundation__collections__i_map_string_string import IID_IMap_String_String as IID_IMap_String_String, IMap_String_String as IMap_String_String
-    from .windows__foundation__collections__i_obs_5e2fa84895e1229e import IID_IObservableMap_String_String as IID_IObservableMap_String_String, IObservableMap_String_String as IObservableMap_String_String
-    from .windows__foundation__collections__map_c_2ad6deb245dba2f3 import IID_MapChangedEventHandler_String_String as IID_MapChangedEventHandler_String_String, MapChangedEventHandler_String_StringCallable as MapChangedEventHandler_String_StringCallable, MapChangedEventHandler_String_StringCallback as MapChangedEventHandler_String_StringCallback, MapChangedEventHandler_String_StringCreate as MapChangedEventHandler_String_StringCreate, MapChangedEventHandler_String_StringFromValue as MapChangedEventHandler_String_StringFromValue, MapChangedEventHandler_String_String_PARAM_TYPES as MapChangedEventHandler_String_String_PARAM_TYPES
-    from .windows__foundation__collections__string_map import StringMap as StringMap
+    from .windows.foundation.collections.collection_change import CollectionChange as CollectionChange
+    from .windows.foundation.collections.i_iterab_1a120554fbf452c7 import IID_IIterable_IKeyValuePair_String_String as IID_IIterable_IKeyValuePair_String_String, IIterable_IKeyValuePair_String_String as IIterable_IKeyValuePair_String_String
+    from .windows.foundation.collections.i_iterat_e1ad6d1c59d28b67 import IID_IIterator_IKeyValuePair_String_String as IID_IIterator_IKeyValuePair_String_String, IIterator_IKeyValuePair_String_String as IIterator_IKeyValuePair_String_String
+    from .windows.foundation.collections.i_key_va_99688ca80004cd38 import IID_IKeyValuePair_String_String as IID_IKeyValuePair_String_String, IKeyValuePair_String_String as IKeyValuePair_String_String
+    from .windows.foundation.collections.i_map_ch_b4239bd5e6c4b655 import IID_IMapChangedEventArgs_String as IID_IMapChangedEventArgs_String, IMapChangedEventArgs_String as IMapChangedEventArgs_String
+    from .windows.foundation.collections.i_map_string_string import IID_IMap_String_String as IID_IMap_String_String, IMap_String_String as IMap_String_String
+    from .windows.foundation.collections.i_map_view_string_string import IID_IMapView_String_String as IID_IMapView_String_String, IMapView_String_String as IMapView_String_String
+    from .windows.foundation.collections.i_observ_5e2fa84895e1229e import IID_IObservableMap_String_String as IID_IObservableMap_String_String, IObservableMap_String_String as IObservableMap_String_String
+    from .windows.foundation.collections.map_chan_2ad6deb245dba2f3 import IID_MapChangedEventHandler_String_String as IID_MapChangedEventHandler_String_String, MapChangedEventHandler_String_StringCallable as MapChangedEventHandler_String_StringCallable, MapChangedEventHandler_String_StringCallback as MapChangedEventHandler_String_StringCallback, MapChangedEventHandler_String_StringCreate as MapChangedEventHandler_String_StringCreate, MapChangedEventHandler_String_StringFromValue as MapChangedEventHandler_String_StringFromValue, MapChangedEventHandler_String_String_PARAM_TYPES as MapChangedEventHandler_String_String_PARAM_TYPES
+    from .windows.foundation.collections.string_map import StringMap as StringMap
 else:
     def __getattr__(name: str) -> object:
         try:
@@ -78,6 +78,14 @@ else:
             raise _builtins.AttributeError(
                 f"module {__name__!r} has no attribute {name!r}"
             ) from None
+        parent_name = module_name.rpartition(".")[0]
+        if parent_name.strip("."):
+            parent_mod = _import_module(parent_name, __name__)
+            if symbol_name in _builtins.getattr(parent_mod, "__all__", ()):
+                candidate = _builtins.getattr(parent_mod, symbol_name)
+                if not _builtins.isinstance(candidate, _builtins.type(parent_mod)):
+                    _builtins.globals()[name] = candidate
+                    return candidate
         value = _builtins.getattr(_import_module(module_name, __name__), symbol_name)
         _builtins.globals()[name] = value
         return value

@@ -43,7 +43,7 @@ pub(super) fn generate_struct_imports_filtered(
             ))
         })
         .collect::<Vec<_>>();
-    filter_relative_import_lines(lines, used).concat()
+    filter_relative_import_lines(context, lines, used).concat()
 }
 
 pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Option<String> {
@@ -102,7 +102,7 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
                 ))
             }),
     );
-    let type_checking_imports = filter_relative_import_lines(type_checking_imports, &used);
+    let type_checking_imports = filter_relative_import_lines(context, type_checking_imports, &used);
     let mut runtime_used = used.clone();
     if !type_checking_imports.is_empty() {
         runtime_used.insert("TYPE_CHECKING");

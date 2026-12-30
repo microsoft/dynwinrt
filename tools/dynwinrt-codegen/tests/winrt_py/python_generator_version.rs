@@ -157,7 +157,7 @@ fn new_and_non_generated_output_stamp_the_current_producer() {
         assert_eq!(stamp["generator_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             stamp["layout"],
-            serde_json::json!({"version": 1, "import_name": "bindings"})
+            serde_json::json!({"version": 2, "import_name": "bindings"})
         );
         let inventory =
             fs::read_to_string(fixture.output.join(".dynwinrt-generated-files")).unwrap();
@@ -171,6 +171,33 @@ fn new_and_non_generated_output_stamp_the_current_producer() {
         let before = files(&fixture.output);
         fixture.generate();
         assert_eq!(files(&fixture.output), before);
+    }
+}
+
+#[test]
+fn same_producer_dual_module_layout_requires_clean_regeneration() {
+    let fixture = Fixture::new();
+    fixture.generate();
+    let stamp = fixture.output.join(STAMP);
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+    metadata["layout"]["version"] = 1.into();
+    fs::write(stamp, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    fs::write(
+        fixture
+            .output
+            .join("src/bindings/windows__version_guard__options.py"),
+        "# legacy",
+    )
+    .unwrap();
+    for flag in [None, Some("--dry-run"), Some("--no-pyi")] {
+        let mut command = fixture.command();
+        command.args(flag);
+        assert!(
+            fixture
+                .refused_unchanged(&mut command)
+                .contains("WinRT layout v1")
+        );
     }
 }
 

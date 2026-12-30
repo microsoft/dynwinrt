@@ -1167,7 +1167,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             ));
         }
     }
-    let type_checking_imports = filter_relative_import_lines(type_checking_imports, &used);
+    let type_checking_imports = filter_relative_import_lines(context, type_checking_imports, &used);
     let mut runtime_used = used.clone();
     if !type_checking_imports.is_empty() {
         runtime_used.insert("TYPE_CHECKING");
@@ -2134,7 +2134,7 @@ mod tests {
             "isinstance(_bound[0], int) and not isinstance(_bound[0], bool) and not isinstance(_bound[0], __import__('enum').Enum)"
         ));
         assert!(
-            forward.contains("isinstance(_bound[0], _dynwinrt_symbol('contoso__mode', 'Mode'))")
+            forward.contains("isinstance(_bound[0], _dynwinrt_symbol('contoso.mode', 'Mode'))")
         );
         let forward_script = forward.replace("if cls is Widget:", "if cls is WidgetForward:");
         let reverse_script = reverse.replace("if cls is Widget:", "if cls is WidgetReverse:");
