@@ -634,12 +634,12 @@ fn raw_async_interface_arguments_dispatch_to_their_native_slot() {
     );
     let source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__async_input_probe.py"),
+            .join("tests/overload_compatibility/async_input_probe.py"),
     )
     .unwrap();
     assert!(
         common::python_fixture_package(&package)
-            .join("windows__foundation__i_async_info.py")
+            .join("windows/foundation/i_async_info.py")
             .is_file(),
         "known-interface guards require their projected interface dependency"
     );
@@ -664,8 +664,8 @@ fn raw_async_interface_arguments_dispatch_to_their_native_slot() {
 import importlib
 from pathlib import Path
 import dynwinrt as dw
-from pyviews.tests__overload_compatibility__async_input_probe import AsyncInputProbe
-from pyviews.tests__overload_compatibility__i_async_input_probe import IAsyncInputProbe
+from pyviews.tests.overload_compatibility.async_input_probe import AsyncInputProbe
+from pyviews.tests.overload_compatibility.i_async_input_probe import IAsyncInputProbe
 
 runtime = importlib.import_module("pyviews._runtime")
 info_iid = dw.WinGUID.parse("00000036-0000-0000-c000-000000000046")
@@ -867,14 +867,22 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
                 )
                 .unwrap();
             }
-            fs::write(
-                common::python_fixture_package(&package).join(format!(
-                    "{}.py",
-                    context.implementation_module(&interface.type_identity())
-                )),
-                python::generate_interface(&context, &interface),
-            )
-            .unwrap();
+            for dependency in meta::parse_interfaces(winmd_path, NAMESPACE).unwrap() {
+                common::write_python_module_file(
+                    &package,
+                    &context.implementation_module_for_interface(&dependency),
+                    "py",
+                    &python::generate_interface(&context, &dependency),
+                );
+            }
+            for dependency in meta::parse_enums(winmd_path, NAMESPACE) {
+                common::write_python_module_file(
+                    &package,
+                    &context.implementation_module_for_type(&dependency),
+                    "py",
+                    &python::generate_enum(&context, &dependency).unwrap(),
+                );
+            }
         }
 
         let module = |name: &str, kind| {
@@ -898,9 +906,11 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
                 "_dynwinrt_can_cast",
             ),
         ] {
-            let source = fs::read_to_string(
-                common::python_fixture_package(&package).join(format!("{}.py", module(name, kind))),
-            )
+            let source = fs::read_to_string(common::python_module_file(
+                &package,
+                &module(name, kind),
+                "py",
+            ))
             .unwrap();
             assert!(
                 source.contains(&format!("\nclass {name}(")),
@@ -912,12 +922,12 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
                 "{flavor}: {source}"
             );
         }
-        let interface_source =
-            fs::read_to_string(common::python_fixture_package(&package).join(format!(
-                "{}.py",
-                module(&interface.name, TypeIdentityKind::Interface)
-            )))
-            .unwrap();
+        let interface_source = fs::read_to_string(common::python_module_file(
+            &package,
+            &module(&interface.name, TypeIdentityKind::Interface),
+            "py",
+        ))
+        .unwrap();
         assert!(
             interface_source.contains("_dynwinrt_legacy_int_guard as _dynwinrt_legacy_int_guard_2")
                 && interface_source.contains("_dynwinrt_legacy_int_guard_2(")
@@ -925,10 +935,11 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
             "{flavor}: {interface_source}"
         );
         let iid_name = "IID_ARG_Tests_OverloadCompatibility_IAliasCanonical";
-        let iid_source = fs::read_to_string(
-            common::python_fixture_package(&package)
-                .join(format!("{}.py", module(iid_name, TypeIdentityKind::Class))),
-        )
+        let iid_source = fs::read_to_string(common::python_module_file(
+            &package,
+            &module(iid_name, TypeIdentityKind::Class),
+            "py",
+        ))
         .unwrap();
         assert!(
             iid_source.contains(&format!("\nclass {iid_name}(")),
@@ -939,12 +950,12 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
                 && iid_source.contains(&format!("_dynwinrt_can_cast(_bound[0], {iid_name}_2)")),
             "{flavor}: {iid_source}"
         );
-        let registration_source =
-            fs::read_to_string(common::python_fixture_package(&package).join(format!(
-                "{}.py",
-                module(class_names[4], TypeIdentityKind::Class)
-            )))
-            .unwrap();
+        let registration_source = fs::read_to_string(common::python_module_file(
+            &package,
+            &module(class_names[4], TypeIdentityKind::Class),
+            "py",
+        ))
+        .unwrap();
         assert!(
             registration_source.contains(&format!(
                 "{iid_name} = WinGUID.parse('51931917-6281-4900-b782-040302010910')"
@@ -963,11 +974,7 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
         let probe = r#"
 import importlib
 import dynwinrt as dw
-from pyviews.tests__overload_compatibility__i_enum_legacy import IEnumLegacy
-from pyviews.tests__overload_compatibility__i_string_canonical import IStringCanonical
-from pyviews.tests__overload_compatibility__i_qi_legacy import IQiLegacy
-from pyviews.tests__overload_compatibility__i_qi_canonical import IQiCanonical
-from pyviews.tests__overload_compatibility__i_alias_canonical import IAliasCanonical
+from pyviews.tests.overload_compatibility import IEnumLegacy, IStringCanonical, IQiLegacy, IQiCanonical, IAliasCanonical
 from pyviews.{REGISTERED_IID_MODULE} import ARG_Tests_OverloadCompatibility_IAliasCanonical as IRegistration
 
 legacy_module = importlib.import_module("pyviews.{LEGACY_MODULE}")
@@ -1149,7 +1156,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     );
     let alias_source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__alias_probe.py"),
+            .join("tests/overload_compatibility/alias_probe.py"),
     )
     .unwrap();
     let alias_class = alias_source
@@ -1163,8 +1170,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
         "{alias_source}"
     );
     let enum_source = fs::read_to_string(
-        common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__enum_probe.py"),
+        common::python_fixture_package(&package).join("tests/overload_compatibility/enum_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1176,8 +1182,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
         "{enum_source}"
     );
     let pair_source = fs::read_to_string(
-        common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__pair_probe.py"),
+        common::python_fixture_package(&package).join("tests/overload_compatibility/pair_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1186,8 +1191,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
         "{pair_source}"
     );
     let bool_source = fs::read_to_string(
-        common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__bool_probe.py"),
+        common::python_fixture_package(&package).join("tests/overload_compatibility/bool_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1201,7 +1205,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     for name in ["bool_pair_probe", "bool_arity_probe"] {
         let source = fs::read_to_string(
             common::python_fixture_package(&package)
-                .join(format!("tests__overload_compatibility__{name}.py")),
+                .join(format!("tests/overload_compatibility/{name}.py")),
         )
         .unwrap();
         assert!(
@@ -1212,7 +1216,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     }
     let numeric_domain_source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__numeric_domain_probe.py"),
+            .join("tests/overload_compatibility/numeric_domain_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1225,7 +1229,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     );
     let qi_source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__qi_dispatch_probe.py"),
+            .join("tests/overload_compatibility/qi_dispatch_probe.py"),
     )
     .unwrap();
     assert_eq!(
@@ -1237,7 +1241,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     );
     let index_string_source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__index_string_probe.py"),
+            .join("tests/overload_compatibility/index_string_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1250,7 +1254,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
     );
     let enum_comparison_source = fs::read_to_string(
         common::python_fixture_package(&package)
-            .join("tests__overload_compatibility__enum_comparison_probe.py"),
+            .join("tests/overload_compatibility/enum_comparison_probe.py"),
     )
     .unwrap();
     assert!(
@@ -1280,38 +1284,38 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
 import json
 import importlib
 import dynwinrt as dw
-from pyviews.tests__overload_compatibility__alias_probe import AliasProbe
-from pyviews.tests__overload_compatibility__bool_arity_probe import BoolArityProbe
-from pyviews.tests__overload_compatibility__bool_pair_probe import BoolPairProbe
-from pyviews.tests__overload_compatibility__bool_probe import BoolProbe
-from pyviews.tests__overload_compatibility__enum_probe import EnumProbe
-from pyviews.tests__overload_compatibility__enum_comparison_probe import EnumComparisonProbe
-from pyviews.tests__overload_compatibility__index_string_probe import IndexStringProbe
-from pyviews.tests__overload_compatibility__numeric_domain_probe import NumericDomainProbe
-from pyviews.tests__overload_compatibility__pair_probe import PairProbe
-from pyviews.tests__overload_compatibility__qi_dispatch_probe import QiDispatchProbe
-from pyviews.tests__overload_compatibility__i_alias_canonical import IAliasCanonical
-from pyviews.tests__overload_compatibility__i_alias_legacy_int import IAliasLegacyInt
-from pyviews.tests__overload_compatibility__i_alias_legacy_string import IAliasLegacyString
-from pyviews.tests__overload_compatibility__i_bool_arity_canonical import IBoolArityCanonical
-from pyviews.tests__overload_compatibility__i_bool_canonical import IBoolCanonical
-from pyviews.tests__overload_compatibility__i_bool_pair_canonical import IBoolPairCanonical
-from pyviews.tests__overload_compatibility__i_enum_legacy import IEnumLegacy
-from pyviews.tests__overload_compatibility__i_enum_pair_legacy import IEnumPairLegacy
-from pyviews.tests__overload_compatibility__i_byte_legacy import IByteLegacy
-from pyviews.tests__overload_compatibility__i_int_bool_arity_legacy import IIntBoolArityLegacy
-from pyviews.tests__overload_compatibility__i_int_bool_legacy import IIntBoolLegacy
-from pyviews.tests__overload_compatibility__i_int_bool_pair_legacy import IIntBoolPairLegacy
-from pyviews.tests__overload_compatibility__i_int_pair_legacy import IIntPairLegacy
-from pyviews.tests__overload_compatibility__i_index_legacy import IIndexLegacy
-from pyviews.tests__overload_compatibility__i_index_string_canonical import IIndexStringCanonical
-from pyviews.tests__overload_compatibility__i_qi_canonical import IQiCanonical
-from pyviews.tests__overload_compatibility__i_qi_legacy import IQiLegacy
-from pyviews.tests__overload_compatibility__i_mode_canonical import IModeCanonical
-from pyviews.tests__overload_compatibility__i_string_canonical import IStringCanonical
-from pyviews.tests__overload_compatibility__i_string_pair_canonical import IStringPairCanonical
-from pyviews.tests__overload_compatibility__i_bool_wide_canonical import IBoolWideCanonical
-from pyviews.tests__overload_compatibility__mode import Mode
+from pyviews.tests.overload_compatibility.alias_probe import AliasProbe
+from pyviews.tests.overload_compatibility.bool_arity_probe import BoolArityProbe
+from pyviews.tests.overload_compatibility.bool_pair_probe import BoolPairProbe
+from pyviews.tests.overload_compatibility.bool_probe import BoolProbe
+from pyviews.tests.overload_compatibility.enum_probe import EnumProbe
+from pyviews.tests.overload_compatibility.enum_comparison_probe import EnumComparisonProbe
+from pyviews.tests.overload_compatibility.index_string_probe import IndexStringProbe
+from pyviews.tests.overload_compatibility.numeric_domain_probe import NumericDomainProbe
+from pyviews.tests.overload_compatibility.pair_probe import PairProbe
+from pyviews.tests.overload_compatibility.qi_dispatch_probe import QiDispatchProbe
+from pyviews.tests.overload_compatibility.i_alias_canonical import IAliasCanonical
+from pyviews.tests.overload_compatibility.i_alias_legacy_int import IAliasLegacyInt
+from pyviews.tests.overload_compatibility.i_alias_legacy_string import IAliasLegacyString
+from pyviews.tests.overload_compatibility.i_bool_arity_canonical import IBoolArityCanonical
+from pyviews.tests.overload_compatibility.i_bool_canonical import IBoolCanonical
+from pyviews.tests.overload_compatibility.i_bool_pair_canonical import IBoolPairCanonical
+from pyviews.tests.overload_compatibility.i_enum_legacy import IEnumLegacy
+from pyviews.tests.overload_compatibility.i_enum_pair_legacy import IEnumPairLegacy
+from pyviews.tests.overload_compatibility.i_byte_legacy import IByteLegacy
+from pyviews.tests.overload_compatibility.i_int_bool_arity_legacy import IIntBoolArityLegacy
+from pyviews.tests.overload_compatibility.i_int_bool_legacy import IIntBoolLegacy
+from pyviews.tests.overload_compatibility.i_int_bool_pair_legacy import IIntBoolPairLegacy
+from pyviews.tests.overload_compatibility.i_int_pair_legacy import IIntPairLegacy
+from pyviews.tests.overload_compatibility.i_index_legacy import IIndexLegacy
+from pyviews.tests.overload_compatibility.i_index_string_canonical import IIndexStringCanonical
+from pyviews.tests.overload_compatibility.i_qi_canonical import IQiCanonical
+from pyviews.tests.overload_compatibility.i_qi_legacy import IQiLegacy
+from pyviews.tests.overload_compatibility.i_mode_canonical import IModeCanonical
+from pyviews.tests.overload_compatibility.i_string_canonical import IStringCanonical
+from pyviews.tests.overload_compatibility.i_string_pair_canonical import IStringPairCanonical
+from pyviews.tests.overload_compatibility.i_bool_wide_canonical import IBoolWideCanonical
+from pyviews.tests.overload_compatibility.mode import Mode
 
 calls = []
 conversion_events = []

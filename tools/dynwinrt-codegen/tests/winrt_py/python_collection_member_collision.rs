@@ -95,23 +95,23 @@ fn assert_source_diagnostics(output: Output, no_pyi: bool, invalid_consumer: boo
     }
     let expected = [
         (
-            "audit__helper_members__native_vector.pyi",
+            "audit/helper_members/native_vector.pyi",
             "Return type \"int\" of \"extend\"",
         ),
         (
-            "audit__helper_members__native_vector.pyi",
+            "audit/helper_members/native_vector.pyi",
             "Argument 1 of \"extend\"",
         ),
         (
-            "audit__helper_members__native_property_map.pyi",
+            "audit/helper_members/native_property_map.pyi",
             "Signature of \"update\"",
         ),
         (
-            "audit__helper_members__native_map.pyi",
+            "audit/helper_members/native_map.pyi",
             "Signature of \"update\"",
         ),
         (
-            "audit__helper_members__native_map.pyi",
+            "audit/helper_members/native_map.pyi",
             "Signature of \"setdefault\"",
         ),
     ];
@@ -121,7 +121,9 @@ fn assert_source_diagnostics(output: Output, no_pyi: bool, invalid_consumer: boo
             errors
                 .iter()
                 .filter(|line| {
-                    line.contains(file) && line.contains(message) && line.ends_with("[override]")
+                    line.replace('\\', "/").contains(file)
+                        && line.contains(message)
+                        && line.ends_with("[override]")
                 })
                 .count(),
             1,
@@ -341,10 +343,10 @@ fn generate(fixture: &Fixture, metadata: &Path, windows_winmd: &Path, no_pyi: bo
 const CONSUMER: &str = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
 from views._typing import _DynWinRTObjectReturn
-from views.audit__helper_members__native_map import NativeMap, NativeMapLike, IMap_String_Object as EmbeddedMap
-from views.audit__helper_members__native_vector import NativeVector, NativeVectorLike
-from views.audit__helper_members__native_property_map import NativePropertyMap, NativePropertyMapLike
-from views.windows__foundation__collections__i_map_string_object import IMap_String_Object
+from views.audit.helper_members.native_map import NativeMap, NativeMapLike, IMap_String_Object as EmbeddedMap
+from views.audit.helper_members.native_vector import NativeVector, NativeVectorLike
+from views.audit.helper_members.native_property_map import NativePropertyMap, NativePropertyMapLike
+from views.windows.foundation.collections.i_map_string_object import IMap_String_Object
 
 def native(mapping: NativeMap, vector: NativeVector, property_map: NativePropertyMap,
            mapping_like: NativeMapLike, vector_like: NativeVectorLike,
@@ -372,10 +374,10 @@ def helpers(mapping: IMap_String_Object, embedded: EmbeddedMap, raw: DynWinRTVal
 const INLINE_CONSUMER: &str = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
 from views._runtime import _DynWinRTObjectReturn
-from views.audit__helper_members__native_map import NativeMap, IMap_String_Object as EmbeddedMap
-from views.audit__helper_members__native_vector import NativeVector
-from views.audit__helper_members__native_property_map import NativePropertyMap
-from views.windows__foundation__collections__i_map_string_object import IMap_String_Object
+from views.audit.helper_members.native_map import NativeMap, IMap_String_Object as EmbeddedMap
+from views.audit.helper_members.native_vector import NativeVector
+from views.audit.helper_members.native_property_map import NativePropertyMap
+from views.windows.foundation.collections.i_map_string_object import IMap_String_Object
 
 def native(mapping: NativeMap, vector: NativeVector, property_map: NativePropertyMap) -> None:
     assert_type(mapping.update(23), int)
@@ -394,9 +396,9 @@ def helpers(mapping: IMap_String_Object, embedded: EmbeddedMap, raw: DynWinRTVal
 "#;
 
 const INVALID_CONSUMER: &str = r#"from dynwinrt import DynWinRTValue
-from views.audit__helper_members__native_map import NativeMap
-from views.audit__helper_members__native_vector import NativeVector
-from views.audit__helper_members__native_property_map import NativePropertyMap
+from views.audit.helper_members.native_map import NativeMap
+from views.audit.helper_members.native_vector import NativeVector
+from views.audit.helper_members.native_property_map import NativePropertyMap
 
 def invalid(mapping: NativeMap, vector: NativeVector,
             property_map: NativePropertyMap, raw: DynWinRTValue) -> None:
@@ -416,7 +418,7 @@ from dynwinrt import (
 )
 from views.audit.helper_members import NativeMap, NativeVector, NativePropertyMap
 from views.windows.foundation.collections import IMap_String_Object, IVector_Object
-from views.audit__helper_members__native_map import IMap_String_Object as EmbeddedMap
+from views.audit.helper_members.native_map import IMap_String_Object as EmbeddedMap
 
 T = DynWinRTType
 def plan(name, iid, methods):

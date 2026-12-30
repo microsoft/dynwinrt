@@ -55,7 +55,7 @@ impl Output {
 
     fn read(&self, module: &str, extension: &str) -> String {
         let file = format!("{module}.{extension}");
-        fs::read_to_string(common::python_package_dir(&self.0).join(&file))
+        fs::read_to_string(common::python_module_file(&self.0, module, extension))
             .unwrap_or_else(|error| panic!("{file}: {error}"))
     }
 }
@@ -228,7 +228,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
         &generated,
     );
     let stub =
-        fs::read_to_string(common::python_package_dir(&generated).join("audit__i_emitter.pyi"))
+        fs::read_to_string(common::python_package_dir(&generated).join("audit/i_emitter.pyi"))
             .unwrap();
     let signature = stub
         .lines()
@@ -241,11 +241,11 @@ fn nested_delegate_callback_argument_preserves_native_null() {
          OuterHandlerCallable | 'DynWinRTValue | DynWinRtDelegate') -> None: ..."
     );
     assert!(
-        !stub.contains("from .audit__inner_handler import IID_InnerHandler, InnerHandler"),
+        !stub.contains("from ..audit.inner_handler import IID_InnerHandler, InnerHandler"),
         "{stub}"
     );
     let runtime =
-        fs::read_to_string(common::python_package_dir(&generated).join("audit__i_emitter.py"))
+        fs::read_to_string(common::python_package_dir(&generated).join("audit/i_emitter.py"))
             .unwrap();
     let null_projection =
         "lambda __p0__: ((lambda value: None if value.is_null() else value)(__p0__),)";
@@ -255,7 +255,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
         let baseline = fixture.0.join("main");
         generate_nested_delegate_views(Path::new(&main_codegen), &metadata, &baseline);
         let main_stub =
-            fs::read_to_string(common::python_package_dir(&baseline).join("audit__i_emitter.pyi"))
+            fs::read_to_string(common::python_package_dir(&baseline).join("audit/i_emitter.pyi"))
                 .unwrap();
         let main_signature = main_stub
             .lines()
@@ -264,7 +264,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
             .expect("main IEmitter.set_handler signature");
         assert_eq!(signature, main_signature);
         let main_runtime =
-            fs::read_to_string(common::python_package_dir(&baseline).join("audit__i_emitter.py"))
+            fs::read_to_string(common::python_package_dir(&baseline).join("audit/i_emitter.py"))
                 .unwrap();
         assert!(main_runtime.contains(null_projection), "{main_runtime}");
         eprintln!("#191 main and #190 IEmitter stubs: {signature}");
@@ -520,15 +520,14 @@ fn runtime_delegate_annotations_resolve_and_stubs_remain_precise() {
         return;
     };
     let property_runtime = common::python_package_dir(&output.0)
-        .join("windows__foundation__collections__property_set.py");
+        .join("windows/foundation/collections/property_set.py");
     let bespoke_module = common::python_module(TypeIdentity::named(
         TypeIdentityKind::Class,
         "Windows.ApplicationModel.Background",
         "BackgroundTaskRegistration",
     ));
-    let bespoke_runtime =
-        common::python_package_dir(&output.0).join(format!("{bespoke_module}.py"));
-    let property_stub = output.read("windows__foundation__collections__property_set", "pyi");
+    let bespoke_runtime = common::python_module_file(&output.0, &bespoke_module, "py");
+    let property_stub = output.read("windows.foundation.collections.property_set", "pyi");
     let bespoke_stub = output.read(&bespoke_module, "pyi");
     assert!(
         property_stub.contains(
@@ -648,7 +647,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         return;
     };
 
-    let gamepad = output.read("windows__gaming__input__gamepad", "py");
+    let gamepad = output.read("windows.gaming.input.gamepad", "py");
     assert!(
         gamepad.contains(
             "def add_gamepad_added(value: Callable[..., object] | DynWinRTValue | DynWinRtDelegate)"
@@ -659,12 +658,12 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         gamepad.contains(&format!(
             "'EventHandler_Gamepad_PARAM_TYPES'), lambda __p0__, __p1__: (\
              _dynwinrt_project_object(__p0__), {}))",
-            exact_class_wrapper("windows__gaming__input__gamepad", "Gamepad", "__p1__")
+            exact_class_wrapper("windows.gaming.input.gamepad", "Gamepad", "__p1__")
         )),
         "{gamepad}"
     );
 
-    let thread_pool = output.read("windows__system__threading__thread_pool", "py");
+    let thread_pool = output.read("windows.system.threading.thread_pool", "py");
     let runtime_callback = "Callable[..., object] | DynWinRTValue | DynWinRtDelegate";
     assert!(
         thread_pool.contains(
@@ -697,7 +696,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         !thread_pool.contains("'WorkItemHandler_PARAM_TYPES'), lambda "),
         "{thread_pool}"
     );
-    let thread_pool_stub = output.read("windows__system__threading__thread_pool", "pyi");
+    let thread_pool_stub = output.read("windows.system.threading.thread_pool", "pyi");
     let work_item_callback = "Callable[[DynWinRTValue], object] | WorkItemHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
     for signature in [
         format!("def run_async(handler: {work_item_callback}) -> WinRTCoroutine[None]: ..."),
@@ -715,7 +714,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
 
     let timer_callback = "Callable[..., object] | DynWinRTValue | DynWinRtDelegate";
     let timer_stub_callback = "Callable[['ThreadPoolTimer'], object] | TimerElapsedHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
-    let timer = output.read("windows__system__threading__thread_pool_timer", "py");
+    let timer = output.read("windows.system.threading.thread_pool_timer", "py");
     assert!(
         timer.contains(&format!(
             "def _create_timer_7(handler: {timer_callback}, delay: timedelta)"
@@ -729,14 +728,14 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         timer.contains(&format!(
             "'TimerElapsedHandler_PARAM_TYPES'), lambda __p0__: ({},)",
             exact_class_wrapper(
-                "windows__system__threading__thread_pool_timer",
+                "windows.system.threading.thread_pool_timer",
                 "ThreadPoolTimer",
                 "__p0__"
             )
         )),
         "{timer}"
     );
-    let timer_stub = output.read("windows__system__threading__thread_pool_timer", "pyi");
+    let timer_stub = output.read("windows.system.threading.thread_pool_timer", "pyi");
     assert!(
         timer_stub.contains(&format!(
             "def create_timer(handler: {timer_stub_callback}, delay: timedelta)"
@@ -746,22 +745,22 @@ fn static_events_callback_parameters_and_setters_project_callables() {
 
     let command_callback = "Callable[..., object] | DynWinRTValue | DynWinRtDelegate";
     let command_stub_callback = "Callable[['IUICommand'], object] | UICommandInvokedHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
-    let command = output.read("windows__ui__popups__ui_command", "py");
+    let command = output.read("windows.ui.popups.ui_command", "py");
     assert!(
         command.contains(&format!("def invoked(self, value: {command_callback}):"))
             && command.contains("def invoked(self) -> UICommandInvokedHandlerCallable | None:")
-            && command.contains("_dynwinrt_delegate_from_native('windows__ui__popups__ui_command_invoked_handler', 'UICommandInvokedHandlerFromValue',"),
+            && command.contains("_dynwinrt_delegate_from_native('windows.ui.popups.ui_command_invoked_handler', 'UICommandInvokedHandlerFromValue',"),
         "{command}"
     );
     assert!(
         command.contains(
             "'UICommandInvokedHandler_PARAM_TYPES'), lambda __p0__: (\
              (lambda value: None if value.is_null() else \
-             _dynwinrt_symbol('windows__ui__popups__iui_command', 'IUICommand')._from_native(value))(__p0__),)"
+             _dynwinrt_symbol('windows.ui.popups.iui_command', 'IUICommand')._from_native(value))(__p0__),)"
         ),
         "{command}"
     );
-    let command_stub = output.read("windows__ui__popups__ui_command", "pyi");
+    let command_stub = output.read("windows.ui.popups.ui_command", "pyi");
     assert!(
         command_stub.contains("def invoked(self) -> UICommandInvokedHandlerCallable | None")
             && command_stub.contains(&format!(
@@ -771,7 +770,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     );
 
     let work_item_stub = output.read(
-        "windows__system__threading__core__preallocated_work_item",
+        "windows.system.threading.core.preallocated_work_item",
         "pyi",
     );
     assert!(

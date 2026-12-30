@@ -144,14 +144,16 @@ fn generated_implementation_results_reject_released_references() {
             "_runtime.pyi".to_string(),
             python_stub::generate_runtime_support_stub(),
         ),
-        (format!("{source_module}.py"), generated),
-        (
-            format!("{holder_module}.py"),
-            python::generate_struct(&context, &holder).unwrap(),
-        ),
     ] {
         fs::write(package.join(name), source).unwrap();
     }
+    crate::common::write_python_module_file(&package, &source_module, "py", &generated);
+    crate::common::write_python_module_file(
+        &package,
+        &holder_module,
+        "py",
+        &python::generate_struct(&context, &holder).unwrap(),
+    );
     fs::write(
         fixture.0.join("probe.py"),
         format!(

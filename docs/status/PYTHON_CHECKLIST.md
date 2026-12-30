@@ -54,7 +54,7 @@ of a dynamic projection.
 - [x] Derive closed generic interface Protocol markers from that full semantic
       identity, not local projection aliases, so independently generated packages
       agree only on the same closure even when methods do not use its arguments.
-- [x] Keep same-short-name types available through their namespace facades,
+- [x] Keep same-short-name types available through their namespace modules,
       omit ambiguous root exports, and use deterministic qualified aliases in
       consumer modules instead of selecting a short-name ABI implicitly.
 - [x] Pass an immutable Python projection context through generation and

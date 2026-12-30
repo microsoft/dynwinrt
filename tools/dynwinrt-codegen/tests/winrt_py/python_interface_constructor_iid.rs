@@ -94,7 +94,7 @@ fn generated_interface_constructor_validates_before_retaining_or_caching() {
     let Some(generated) = Generated::new() else {
         return;
     };
-    let buffer = generated.module("windows__storage__streams__i_buffer.py");
+    let buffer = generated.module("windows/storage/streams/i_buffer.py");
     assert!(
         buffer.contains("class IBuffer(_DynWinRTBufferBase, _ImplementableInterfaceBase):")
             && buffer.contains("_dynwinrt_interface_iid = IID_IBuffer"),

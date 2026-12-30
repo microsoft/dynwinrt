@@ -241,11 +241,11 @@ pub(super) fn format_py_interface_reexport(
     name: &str,
 ) -> String {
     let identity = TypeIdentity::named(TypeIdentityKind::Interface, namespace, name);
-    let module = context.implementation_module(&identity);
+    let module = context.relative_module(&context.implementation_module(&identity));
     let declared_name = context.projected_name(&identity);
     let reference_name = context.reference_name(&identity);
     format!(
-        "from .{module} import IID_{declared_name} as IID_{reference_name}, {declared_name} as {reference_name}  # noqa: F401\n"
+        "from {module} import IID_{declared_name} as IID_{reference_name}, {declared_name} as {reference_name}  # noqa: F401\n"
     )
 }
 
@@ -253,7 +253,6 @@ pub(super) fn format_py_interface_reexport(
 struct PythonProjection {
     implementation_module: String,
     projected_name: String,
-    public_module: String,
     reference_name: String,
 }
 
@@ -611,27 +610,26 @@ fn projected_names(
     result
 }
 
-fn qualified_module_name(
+fn implementation_module_name(
     identity: &PythonTypeIdentity,
-    namespace: &str,
     projected_name: &str,
+    packaged: bool,
 ) -> String {
-    let namespace = python_namespace_segments(namespace).join("__");
-    let candidate = if namespace.is_empty() {
-        to_snake_case(projected_name)
-    } else {
-        format!("{namespace}__{}", to_snake_case(projected_name))
-    };
-    shorten_module_component_with_hash_input(
-        &candidate,
-        &identity.canonical_key(),
-        PYTHON_MODULE_PATH_BUDGET,
-    )
-}
+    let mut segments = python_namespace_segments(identity.namespace().unwrap_or_default());
+    if packaged {
+        segments.push(public_module_name(identity, projected_name));
+        return segments.join(".");
+    }
 
-fn unqualified_module_name(identity: &PythonTypeIdentity, projected_name: &str) -> String {
+    // Standalone renderers have no package hierarchy. Keep their existing
+    // sibling module names, including unqualified closed generics and delegates.
+    if !matches!(identity, TypeIdentity::Named { kind, .. } if *kind != TypeIdentityKind::Delegate)
+    {
+        segments.clear();
+    }
+    segments.push(to_snake_case(projected_name));
     shorten_module_component_with_hash_input(
-        &to_snake_case(projected_name),
+        &segments.join("__"),
         &identity.canonical_key(),
         PYTHON_MODULE_PATH_BUDGET,
     )
@@ -675,6 +673,7 @@ struct PythonSharedProjection {
 #[derive(Clone, Debug, Default)]
 pub struct PythonProjectionContext {
     packaged: bool,
+    module_depth: usize,
     emit_runtime_xml_docs: bool,
     raw_object_returns: bool,
     shared: Arc<PythonSharedProjection>,
@@ -715,7 +714,6 @@ impl PythonProjectionContext {
         let mut aliases = HashMap::new();
         let mut compatibility_counts = HashMap::new();
         let mut module_owners = HashMap::<String, PythonTypeIdentity>::new();
-        let mut public_module_owners = HashMap::<String, PythonTypeIdentity>::new();
 
         for identity in &identities {
             *compatibility_counts
@@ -730,14 +728,13 @@ impl PythonProjectionContext {
         }
 
         for identity in identities {
-            let namespace = identity.namespace().ok_or_else(|| {
+            identity.namespace().ok_or_else(|| {
                 format!(
                     "Python generated type identity must be named: {}",
                     python_identity_display_name(&identity)
                 )
             })?;
             let projected_name = projected_names[&identity].clone();
-            let public_module = public_module_name(&identity, &projected_name);
             let compatibility_name = legacy_projected_name(&identity);
             let reference_name = if projected_name_counts
                 .get(&projected_name)
@@ -751,21 +748,8 @@ impl PythonProjectionContext {
             } else {
                 projected_name.clone()
             };
-            let implementation_module = if packaged
-                || matches!(
-                    identity,
-                    TypeIdentity::Named {
-                        kind: TypeIdentityKind::Class
-                            | TypeIdentityKind::Enum
-                            | TypeIdentityKind::Interface
-                            | TypeIdentityKind::Struct,
-                        ..
-                    }
-                ) {
-                qualified_module_name(&identity, namespace, &projected_name)
-            } else {
-                unqualified_module_name(&identity, &projected_name)
-            };
+            let implementation_module =
+                implementation_module_name(&identity, &projected_name, packaged);
 
             if let Some(existing) =
                 module_owners.insert(implementation_module.clone(), identity.clone())
@@ -778,29 +762,11 @@ impl PythonProjectionContext {
                     python_identity_display_name(&identity)
                 ));
             }
-            let public_key = format!(
-                "{}/{}",
-                python_namespace_segments(namespace).join("/"),
-                public_module
-            );
-            if let Some(existing) =
-                public_module_owners.insert(public_key.clone(), identity.clone())
-                && existing != identity
-            {
-                return Err(format!(
-                    "Python public module collision: `{}` and `{}` both normalize to \
-                     `{public_key}.py`",
-                    python_identity_display_name(&existing),
-                    python_identity_display_name(&identity)
-                ));
-            }
-
             projections.insert(
                 identity,
                 PythonProjection {
                     implementation_module,
                     projected_name,
-                    public_module,
                     reference_name,
                 },
             );
@@ -823,6 +789,7 @@ impl PythonProjectionContext {
 
         Ok(Self {
             packaged,
+            module_depth: 0,
             emit_runtime_xml_docs: false,
             raw_object_returns: false,
             shared: Arc::new(PythonSharedProjection {
@@ -1003,6 +970,10 @@ impl PythonProjectionContext {
         )
     }
 
+    pub(super) fn for_enum_module(&self, typ: &TypeMeta) -> Cow<'_, Self> {
+        self.with_local_types(Some(typ.type_identity()), &[], [], [])
+    }
+
     pub(super) fn for_struct_module(&self, typ: &TypeMeta, structs: &[TypeMeta]) -> Cow<'_, Self> {
         use crate::codegen::winrt::shared::imports::{
             collect_struct_field_type_imports, collect_used_generic_identities_from_type,
@@ -1052,6 +1023,9 @@ impl PythonProjectionContext {
                 _ => None,
             }));
         let mut context = Cow::Borrowed(self);
+        if let Some(owner) = &owner {
+            context.to_mut().module_depth = self.implementation_module(owner).matches('.').count();
+        }
         for (identity, declaration_name) in declarations {
             let identity = self.normalize_identity(&identity);
             if self.reference_name(&identity) != declaration_name
@@ -1789,6 +1763,12 @@ impl PythonProjectionContext {
         self.reference_name(&self.identity_for_type(typ))
     }
 
+    // Runtime lookups are bound to the generated root by _runtime.py. Static
+    // imports, in contrast, start at the containing module's package.
+    pub(super) fn relative_module(&self, module: &str) -> String {
+        format!("{}{module}", ".".repeat(self.module_depth + 1))
+    }
+
     pub fn implementation_module(&self, identity: &PythonTypeIdentity) -> String {
         let identity = self.normalize_identity(identity);
         self.shared
@@ -1796,27 +1776,11 @@ impl PythonProjectionContext {
             .get(&identity)
             .map(|projection| projection.implementation_module.clone())
             .unwrap_or_else(|| {
-                let projected_name = legacy_projected_name(&identity);
-                if self.packaged
-                    || matches!(
-                        identity,
-                        TypeIdentity::Named {
-                            kind: TypeIdentityKind::Class
-                                | TypeIdentityKind::Enum
-                                | TypeIdentityKind::Interface
-                                | TypeIdentityKind::Struct,
-                            ..
-                        }
-                    )
-                {
-                    qualified_module_name(
-                        &identity,
-                        identity.namespace().unwrap_or_default(),
-                        &projected_name,
-                    )
-                } else {
-                    unqualified_module_name(&identity, &projected_name)
-                }
+                implementation_module_name(
+                    &identity,
+                    &legacy_projected_name(&identity),
+                    self.packaged,
+                )
             })
     }
 
@@ -1838,16 +1802,10 @@ impl PythonProjectionContext {
     }
 
     pub fn public_qualified_module(&self, identity: &PythonTypeIdentity) -> String {
-        let identity = self.normalize_identity(identity);
-        let mut segments = python_namespace_segments(identity.namespace().unwrap_or_default());
-        let module = self
-            .shared
-            .projections
-            .get(&identity)
-            .map(|projection| projection.public_module.clone())
-            .unwrap_or_else(|| public_module_name(&identity, &legacy_projected_name(&identity)));
-        segments.push(module);
-        segments.join(".")
+        if self.packaged {
+            return self.implementation_module(identity);
+        }
+        self.public_qualified_module_for_export(identity, &self.projected_name(identity))
     }
 
     pub fn public_module(&self, identity: &PythonTypeIdentity) -> String {
@@ -2483,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn public_qualified_module_uses_namespace_facades() {
+    fn public_qualified_module_uses_namespace_segments() {
         assert_eq!(
             python_public_qualified_module_name("Microsoft.UI.Xaml.Controls", "Button"),
             "microsoft.ui.xaml.controls.button"
@@ -2516,14 +2474,11 @@ mod tests {
                 .count()
                 <= PYTHON_MODULE_PATH_BUDGET
         );
-        assert_eq!(
-            context.public_module(&identity).rsplit('_').next(),
-            implementation.rsplit('_').next(),
-        );
+        assert_eq!(context.public_qualified_module(&identity), implementation);
     }
 
     #[test]
-    fn background_event_delegate_facade_uses_the_qualified_module_budget() {
+    fn background_event_delegate_uses_the_qualified_module_budget() {
         let identity = TypeIdentity::closed_generic(
             TypeIdentityKind::Delegate,
             "Windows.Foundation",
@@ -2616,7 +2571,7 @@ mod tests {
         let context = PythonProjectionContext::packaged([short.clone(), long.clone()]).unwrap();
         assert_eq!(
             context.implementation_module(&short),
-            "windows__foundation__uri"
+            "windows.foundation.uri"
         );
         assert_eq!(
             context.public_qualified_module(&short),
@@ -2659,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_generics_keep_short_module_names_without_a_facade_budget() {
+    fn standalone_generics_keep_short_module_names_without_a_namespace_budget() {
         let identity = TypeIdentity::closed_generic(
             TypeIdentityKind::Interface,
             "Windows.Foundation.Collections",
@@ -2680,7 +2635,7 @@ mod tests {
     }
 
     #[test]
-    fn facade_shortening_keeps_a_valid_name_when_namespace_uses_the_budget() {
+    fn module_shortening_keeps_a_valid_name_when_namespace_uses_the_budget() {
         let identity = TypeIdentity::named(
             TypeIdentityKind::Interface,
             "VeryLongNamespace".repeat(12),
@@ -2724,7 +2679,7 @@ mod tests {
 
         assert!(err.contains("Example.UInt32"), "{err}");
         assert!(err.contains("Example.Uint32"), "{err}");
-        assert!(err.contains("example__uint32.py"), "{err}");
+        assert!(err.contains("example.uint32.py"), "{err}");
     }
 
     #[test]
@@ -2741,12 +2696,12 @@ mod tests {
                 "Windows.System",
                 "DispatcherQueue",
             )),
-            "windows__system__dispatcher_queue"
+            "windows.system.dispatcher_queue"
         );
     }
 
     #[test]
-    fn same_short_named_types_keep_namespace_facade_names_and_distinct_modules() {
+    fn same_short_named_types_keep_namespace_names_and_distinct_modules() {
         let left = TypeIdentity::named(TypeIdentityKind::Interface, "Example.Left", "IValue");
         let right = TypeIdentity::named(TypeIdentityKind::Interface, "Example.Right", "IValue");
         let context = PythonProjectionContext::packaged([left.clone(), right.clone()]).unwrap();
@@ -2883,7 +2838,7 @@ mod tests {
         assert_eq!(context.projected_name(&reference), "IReference_UInt32");
         assert_eq!(
             context.implementation_module(&reference),
-            "windows__foundation__i_reference_uint32"
+            "windows.foundation.i_reference_uint32"
         );
     }
 

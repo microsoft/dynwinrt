@@ -172,7 +172,7 @@ fn module_file(output: &Path, name: &str, language: &str, extension: &str) -> Pa
     } else {
         let module = dynwinrt_codegen::codegen::python::to_snake_case_filename(name);
         common::python_package_dir(output)
-            .join(format!("windows__system__threading__{module}.{extension}"))
+            .join(format!("windows/system/threading/{module}.{extension}"))
     }
 }
 
@@ -681,7 +681,7 @@ fn standalone_namespace_delegates_are_emitted_without_referencing_classes() {
                 .join("standalone-delegate")
                 .join("Handler.js")
         } else {
-            common::python_package_dir(&output).join("tests__standalone_delegate__handler.py")
+            common::python_package_dir(&output).join("tests/standalone_delegate/handler.py")
         };
         let source = fs::read_to_string(module).unwrap();
         assert!(source.contains("IID_Handler = "), "{source}");
@@ -2487,7 +2487,7 @@ fn python_boxed_array_elements_keep_their_notification_and_result_contracts() {
         output
             .join("src")
             .join("generated")
-            .join("tests__callbacks__boxed_notice.py"),
+            .join("tests/callbacks/boxed_notice.py"),
     )
     .unwrap();
     assert!(
@@ -2776,7 +2776,7 @@ fn explicitly_selected_delegate_callables_pass_strict_mypy_and_pyright() {
              from typing import assert_type\n\
              from dynwinrt import DynWinRTValue, WinRTCoroutine\n\
              from delegate_fixture_extra import marker\n\
-             from generated.windows__system__threading__thread_pool import ThreadPool\n\
+             from generated.windows.system.threading.thread_pool import ThreadPool\n\
              def handler(operation: DynWinRTValue) -> None:\n    operation.release()\n\
              assert_type(marker, str)\n\
              assert_type(ThreadPool.run_async(handler), WinRTCoroutine[None])\n";

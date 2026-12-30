@@ -307,6 +307,7 @@ impl Receipt {
         files.retain(|name| view.is_file(name));
         let py = self.python_package.is_some();
         let mut namespaces = BTreeMap::<String, BTreeMap<&str, String>>::new();
+        let mut python_exports = BTreeMap::<String, Vec<String>>::new();
         if py {
             // Python projections import additional helpers depending on the selected types.
             for path in files
@@ -314,6 +315,18 @@ impl Receipt {
                 .filter(|p| p.ends_with(".py") || p.ends_with(".pyi"))
             {
                 let source = view.read_to_string(path).map_err(|e| e.to_string())?;
+                // Namespace indexes record public symbols, unlike the imports
+                // inside a type implementation, which are its dependencies.
+                if let Some(directory) = path.strip_suffix("/__init__.py") {
+                    for (_, module, symbol) in source.lines().filter_map(parse_python_lazy_export) {
+                        if let Some(stem) = module.strip_prefix('.').filter(|s| !s.contains('.')) {
+                            python_exports
+                                .entry(format!("{directory}/{stem}.py"))
+                                .or_default()
+                                .push(symbol);
+                        }
+                    }
+                }
                 for line in source.lines() {
                     let line = line.trim_start();
                     if let Some(module) = line
@@ -335,12 +348,9 @@ impl Receipt {
                     if !files.contains(&path) {
                         continue;
                     }
-                    let facade = view.read_to_string(&path).map_err(|e| e.to_string())?;
-                    let symbols = facade
-                        .lines()
-                        .filter_map(parse_python_import_line)
-                        .flat_map(|(_, symbols)| symbols.into_iter().map(|(_, name)| name))
-                        .collect::<Vec<_>>();
+                    let Some(symbols) = python_exports.get(&path) else {
+                        continue;
+                    };
                     if !symbols.contains(&export.symbol) {
                         let Some(first) = symbols
                             .iter()

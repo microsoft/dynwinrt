@@ -370,7 +370,7 @@ fn upgrade1_required_interfaces_and_sub_interface_acceptance() {
                     r#"from collections.abc import MutableMapping
 from sdk.windows.foundation import IClosable
 from sdk.windows.foundation.collections import PropertySet
-from sdk.windows__foundation__collections__i_property_set import IPropertySetLike
+from sdk.windows.foundation.collections.i_property_set import IPropertySetLike
 from sdk.{obs_map_mod} import IObservableMap_String_ObjectLike
 from sdk.windows.graphics.imaging import BitmapDecoder
 from sdk.windows.media.speech_synthesis import SpeechSynthesisStream
@@ -622,7 +622,7 @@ fn upgrade2_dynamic_runtime_class_auto_projection_and_raw_opt_out() {
     // Verify raw_sdk stub keeps DynWinRTValue | None for Object returns
     let raw_ps_stub = fs::read_to_string(
         common::python_fixture_package(&raw_pkg)
-            .join("windows__foundation__collections__property_set.pyi"),
+            .join("windows/foundation/collections/property_set.pyi"),
     )
     .unwrap();
     assert!(
@@ -862,10 +862,10 @@ with RoApartment(1), projected_lifetime_scope():
         let id = class_identity(class);
         let module = context.implementation_module(&id);
         let src = python::generate_class(&context, class, &empty_delegates);
-        fs::write(synth_pkg.join(format!("{module}.py")), &src).unwrap();
+        common::write_python_module_file(&synth_pkg, &module, "py", &src);
     }
 
-    let host_src = fs::read_to_string(synth_pkg.join("contoso__host.py")).unwrap();
+    let host_src = fs::read_to_string(synth_pkg.join("contoso/host.py")).unwrap();
     // Unsealed base-class returns use _dynwinrt_project_class / _dynwinrt_wrap_unsealed_values
     assert!(
         host_src.contains("_dynwinrt_project_class("),
@@ -888,7 +888,7 @@ with RoApartment(1), projected_lifetime_scope():
         "sealed return must skip _dynwinrt_project_class:\n{get_sealed_fn}"
     );
 
-    let child_src = fs::read_to_string(synth_pkg.join("contoso__stack_child.py")).unwrap();
+    let child_src = fs::read_to_string(synth_pkg.join("contoso/stack_child.py")).unwrap();
     assert!(
         child_src.contains("_dynwinrt_ancestors = ('Contoso.PanelBase',)"),
         "{child_src}"
@@ -909,11 +909,11 @@ with RoApartment(1), projected_lifetime_scope():
         &synth,
         r#"import sys
 from synth._runtime import _dynwinrt_project_class
-from synth import contoso__host as host_module
+from synth.contoso import host as host_module
 from types import SimpleNamespace
-from synth.contoso__panel_base import PanelBase
-from synth.contoso__stack_child import StackChild
-from synth.contoso__other_class import OtherClass
+from synth.contoso.panel_base import PanelBase
+from synth.contoso.stack_child import StackChild
+from synth.contoso.other_class import OtherClass
 
 class FakeNative:
     def __init__(self, class_name, fail_qi=False):
@@ -956,20 +956,20 @@ assert raw1.released is True
 
 # 2. Unrelated class NOT in ancestry -> falls back safely to PanelBase!
 raw2 = FakeNative("Contoso.OtherClass")
-res2 = _dynwinrt_project_class(raw2, "contoso__panel_base", "PanelBase")
+res2 = _dynwinrt_project_class(raw2, "contoso.panel_base", "PanelBase")
 assert type(res2) is PanelBase
 assert raw2.released is True
 
 # 3. Unknown ungenerated runtime class -> falls back safely to PanelBase!
 raw3 = FakeNative("Contoso.NotGenerated")
-res3 = _dynwinrt_project_class(raw3, "contoso__panel_base", "PanelBase")
+res3 = _dynwinrt_project_class(raw3, "contoso.panel_base", "PanelBase")
 assert type(res3) is PanelBase
 assert raw3.released is True
 
 # 4. Subclass QI failure -> falls back cleanly to PanelBase!
 StackChild._from_native = make_from_native(StackChild, should_fail=True)
 raw4 = FakeNative("Contoso.StackChild")
-res4 = _dynwinrt_project_class(raw4, "contoso__panel_base", "PanelBase")
+res4 = _dynwinrt_project_class(raw4, "contoso.panel_base", "PanelBase")
 assert type(res4) is PanelBase
 assert raw4.released is True
 "#,

@@ -52,8 +52,13 @@ generated_uri/
     _runtime.py
     _typing.pyi
     windows/
-    windows__foundation__uri.py
-    windows__foundation__uri.pyi
+      __init__.py
+      __init__.pyi
+      foundation/
+        __init__.py
+        __init__.pyi
+        uri.py
+        uri.pyi
 ```
 
 [Classic COM](../windows/classic-com-usage.md#4-generate-safe-bindings-with-codegen) and [Flat Win32](../windows/flat-win32-usage.md#discover-and-generate) use `com/` and `win32/` directly under the project root.
@@ -176,7 +181,7 @@ python -c "from generated_uri.windows.foundation import Uri; print(Uri)"
 <details>
 <summary>Filename limits and direct imports</summary>
 
-- **Names:** Implementation stems get 56 UTF-16 units; public stems share that budget with namespace directories. The 60-unit `.pyi` budget leaves room for optimized bytecode and atomic-write suffixes.
+- **Names:** The module stem and namespace directories share a budget of 56 UTF-16 units. The 60-unit `.pyi` budget leaves room for optimized bytecode and atomic-write suffixes.
 - **Example:** A 130-unit `site-packages` prefix and 16-unit package name fit the legacy limit even with a maximum-width 64-bit temporary identifier.
 - **Imports:** Only over-budget stems get a readable prefix and stable type-identity hash. Update direct imports of shortened modules; no long-name aliases are emitted. Public types, namespace exports and short imports stay unchanged.
 
@@ -214,11 +219,20 @@ with the matching runtime and stubs.
 - **Editable installs:** Same-path regeneration is atomic. Reinstall after moving or renaming the project, changing package or dependency versions, or changing entry points.
 - **Renames:** The next generation moves only recorded package files, checks for conflicts, updates manifests and preserves the type inventory. The old import name gets no alias.
 
-### Breaking layout upgrade from preview.23 and earlier
+### Upgrading generated WinRT packages
+
+Layout v2 puts each implementation and stub directly in its namespace. Regenerate
+the entire selection in a clean output directory; codegen rejects existing v1
+WinRT projects rather than leaving stale modules behind. Replace any imports of
+internal flat modules such as `generated_uri.windows__foundation__uri` with
+`generated_uri.windows.foundation.uri`. The root and namespace imports of `Uri`
+remain lazy and resolve to the same class as the per-type import.
+
+For projects from preview.23 and earlier:
 
 - **Regenerate, don't move files.** Old WinRT projects mapped the package to `"."` instead of `src/<import_name>`. Codegen rejects that layout even with a matching version.
 - **Prefer installation.** For source-only use, put `<output>/src` on `sys.path` or `PYTHONPATH`, not the output or its parent. This does not enable Bootstrap discovery.
-- **Unchanged:** Installed root, namespace and flat-module imports, install commands, runtime version pins and native ABI.
+- **Unchanged:** Installed root and namespace imports, install commands, runtime version pins and native ABI.
 
 ### Closed-generic stub migration
 

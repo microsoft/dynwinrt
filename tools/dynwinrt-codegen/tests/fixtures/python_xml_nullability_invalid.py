@@ -9,8 +9,8 @@ from xml_generated import (
     XmlElement,
     XmlText,
 )
-from xml_generated.windows__data__xml__dom__i_xml_document import IXmlDocument
-from xml_generated.windows__data__xml__dom__i_xml_element import IXmlElement
+from xml_generated.windows.data.xml.dom.i_xml_document import IXmlDocument
+from xml_generated.windows.data.xml.dom.i_xml_element import IXmlElement
 
 
 def unsafe_reads(

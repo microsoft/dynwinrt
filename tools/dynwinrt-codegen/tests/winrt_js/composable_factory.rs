@@ -934,28 +934,32 @@ fn protected_composable_python_subclass_and_super_pass_strict_mypy_and_pyright()
     )
     .unwrap();
     let size_mod = context.implementation_module_for_type(&size_struct);
-    std::fs::write(
-        pkg.join(format!("{size_mod}.py")),
-        python::generate_struct(&context, &size_struct).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        pkg.join(format!("{size_mod}.pyi")),
-        python_stub::generate_struct_stub(&context, &size_struct).unwrap(),
-    )
-    .unwrap();
+    common::write_python_module_file(
+        &pkg,
+        &size_mod,
+        "py",
+        &python::generate_struct(&context, &size_struct).unwrap(),
+    );
+    common::write_python_module_file(
+        &pkg,
+        &size_mod,
+        "pyi",
+        &python_stub::generate_struct_stub(&context, &size_struct).unwrap(),
+    );
     let panel_mod =
         context.implementation_module_for_named(TypeIdentityKind::Class, "Contoso", "Panel");
-    std::fs::write(
-        pkg.join(format!("{panel_mod}.py")),
-        python::generate_class(&context, &panel, &HashSet::new()),
-    )
-    .unwrap();
-    std::fs::write(
-        pkg.join(format!("{panel_mod}.pyi")),
-        python_stub::generate_class_stub(&context, &panel, &HashSet::new()),
-    )
-    .unwrap();
+    common::write_python_module_file(
+        &pkg,
+        &panel_mod,
+        "py",
+        &python::generate_class(&context, &panel, &HashSet::new()),
+    );
+    common::write_python_module_file(
+        &pkg,
+        &panel_mod,
+        "pyi",
+        &python_stub::generate_class_stub(&context, &panel, &HashSet::new()),
+    );
     std::fs::write(
         pkg.join("__init__.py"),
         python::generate_index(&context, std::slice::from_ref(&panel), &[], &[]),
@@ -1539,31 +1543,34 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
     )
     .unwrap();
     let size_mod = context.implementation_module_for_type(&size_struct);
-    std::fs::write(
-        pkg.join(format!("{size_mod}.py")),
-        python::generate_struct(&context, &size_struct).unwrap(),
-    )
-    .unwrap();
+    common::write_python_module_file(
+        &pkg,
+        &size_mod,
+        "py",
+        &python::generate_struct(&context, &size_struct).unwrap(),
+    );
     let overrides_mod = context.implementation_module_for_named(
         TypeIdentityKind::Interface,
         "Tests",
         "IPanelOverrides",
     );
-    std::fs::write(
-        pkg.join(format!("{overrides_mod}.py")),
-        python::generate_interface(&context, &overrides_iface),
-    )
-    .unwrap();
+    common::write_python_module_file(
+        &pkg,
+        &overrides_mod,
+        "py",
+        &python::generate_interface(&context, &overrides_iface),
+    );
     let panel_mod = context.implementation_module_for_named(
         TypeIdentityKind::Class,
         "Tests",
         "ComposablePanel",
     );
-    std::fs::write(
-        pkg.join(format!("{panel_mod}.py")),
-        python::generate_class(&context, &class, &HashSet::new()),
-    )
-    .unwrap();
+    common::write_python_module_file(
+        &pkg,
+        &panel_mod,
+        "py",
+        &python::generate_class(&context, &class, &HashSet::new()),
+    );
     std::fs::write(
         pkg.join("__init__.py"),
         python::generate_index(
@@ -2057,7 +2064,7 @@ fn overridable_super_registration_preserves_interleaved_winmd_param_order_and_re
         "Tests",
         "InterleavedWidget",
     );
-    std::fs::write(pkg.join(format!("{widget_mod}.py")), &py).unwrap();
+    common::write_python_module_file(&pkg, &widget_mod, "py", &py);
     std::fs::write(
         pkg.join("__init__.py"),
         python::generate_index(&context, std::slice::from_ref(&class), &[], &[]),

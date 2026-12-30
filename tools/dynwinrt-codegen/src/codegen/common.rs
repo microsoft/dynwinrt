@@ -741,11 +741,11 @@ mod tests {
         let context = PythonProjectionContext::packaged([rt.type_identity()]).unwrap();
         assert_eq!(
             py_convert_return("r", Some(&rt), false, &context),
-            "(lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__uri', 'Uri')._from_native(value))(r)"
+            "(lambda value: None if value.is_null() else _dynwinrt_symbol('windows.foundation.uri', 'Uri')._from_native(value))(r)"
         );
         assert_eq!(
             py_convert_array_return("r", &rt, &context),
-            "_dynwinrt_wrap_values('windows__foundation__uri', 'Uri', r.to_values())"
+            "_dynwinrt_wrap_values('windows.foundation.uri', 'Uri', r.to_values())"
         );
     }
 
@@ -768,7 +768,7 @@ mod tests {
         let context = PythonProjectionContext::packaged([en.type_identity()]).unwrap();
         assert_eq!(
             py_convert_return("r", Some(&en), false, &context),
-            "_dynwinrt_enum('windows__globalization__day_of_week', 'DayOfWeek', r.to_number())"
+            "_dynwinrt_enum('windows.globalization.day_of_week', 'DayOfWeek', r.to_number())"
         );
     }
 

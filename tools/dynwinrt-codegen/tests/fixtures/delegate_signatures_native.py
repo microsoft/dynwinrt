@@ -107,7 +107,7 @@ with RoApartment(), projected_lifetime_scope():
 
         # Exception cleanup in _dynwinrt_delegate_from_value and _dynwinrt_delegate_from_native
         # when DynWinRTDelegateMethod.create raises.
-        vh_mod = importlib.import_module(f"{generated.name}.tests__callbacks__value_handler")
+        vh_mod = importlib.import_module(f"{generated.name}.tests.callbacks.value_handler")
         runtime_mod = importlib.import_module(f"{generated.name}._runtime")
         saved_method = vh_mod._ValueHandler_method[0]
         vh_mod._ValueHandler_method[0] = None
@@ -152,7 +152,7 @@ with RoApartment(), projected_lifetime_scope():
             spy_owned = SpyValue(stored)
             try:
                 runtime_mod._dynwinrt_delegate_from_native(
-                    "tests__callbacks__value_handler", "ValueHandlerFromValue", spy_owned
+                    "tests.callbacks.value_handler", "ValueHandlerFromValue", spy_owned
                 )
             except RuntimeError as error:
                 assert "boom" in str(error)
@@ -210,7 +210,7 @@ with RoApartment(), projected_lifetime_scope():
         e3 = FailingElem(False)
         try:
             runtime_mod._dynwinrt_wrap_delegates(
-                "tests__callbacks__value_handler", "ValueHandlerFromValue", [e0, e1, e2, e3]
+                "tests.callbacks.value_handler", "ValueHandlerFromValue", [e0, e1, e2, e3]
             )
         except RuntimeError as error:
             assert "element 1 failed" in str(error), str(error)
@@ -224,7 +224,7 @@ with RoApartment(), projected_lifetime_scope():
         t1 = FailingElem(False, release_boom=True)
         t2 = FailingElem(False)
         trailing_results = runtime_mod._dynwinrt_wrap_delegates(
-            "tests__callbacks__value_handler", "ValueHandlerFromValue", [t0, t1, t2], 1
+            "tests.callbacks.value_handler", "ValueHandlerFromValue", [t0, t1, t2], 1
         )
         assert len(trailing_results) == 1 and callable(trailing_results[0])
         assert t0.released and t1.released and t2.released

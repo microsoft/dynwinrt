@@ -1171,6 +1171,7 @@ fn implementation_cli_emits_background_instance_public_views() {
                 "Windows.ApplicationModel.Background",
                 "IBackgroundTaskInstance",
             ))
+            .replace('.', "/")
         };
         let declarations = if language == "js" { "d.ts" } else { "pyi" };
         artifacts.push((
@@ -1237,44 +1238,41 @@ fn implementation_public_python_views_type_check_without_internal_constructors()
     );
     let package = common::python_package_dir(&package);
     let foundation = package.join("windows").join("foundation");
-    let delegate_facade = std::fs::read_dir(&foundation)
+    let delegate_module = std::fs::read_dir(&foundation)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
             path.extension().is_some_and(|extension| extension == "pyi")
+                && path
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("typed_event_handler")
                 && std::fs::read_to_string(path)
                     .unwrap()
                     .contains("TypedEventHandler_BackgroundTaskRegistrationGroup")
         })
-        .expect("transitive BackgroundTaskRegistrationGroup delegate facade");
-    let public_name = delegate_facade
+        .expect("transitive BackgroundTaskRegistrationGroup delegate module");
+    let public_name = delegate_module
         .file_stem()
         .unwrap()
         .to_string_lossy()
         .to_string();
-    let relative = delegate_facade
+    let relative = delegate_module
         .strip_prefix(&package)
         .unwrap()
         .with_extension("");
     assert!(
         relative.to_string_lossy().encode_utf16().count() <= 56,
-        "public namespace path exceeded the flat-module budget: {}",
+        "public namespace path exceeded the module budget: {}",
         relative.display()
     );
-    let facade = std::fs::read_to_string(&delegate_facade).unwrap();
-    let implementation = facade
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("from ...")
-                .and_then(|line| line.split_once(" import "))
-                .map(|(module, _)| module)
-        })
-        .expect("facade import of its canonical implementation");
-    assert_eq!(
-        implementation.rsplit('_').next(),
-        public_name.rsplit('_').next()
+    assert!(delegate_module.with_extension("py").is_file());
+    assert!(
+        std::fs::read_to_string(&delegate_module)
+            .unwrap()
+            .contains("IID_TypedEventHandler_")
     );
-    assert!(package.join(format!("{implementation}.pyi")).is_file());
     assert!(
         std::fs::read_to_string(foundation.join("__init__.pyi"))
             .unwrap()
@@ -1331,11 +1329,12 @@ fn implementation_public_python_views_type_check_without_internal_constructors()
         let mut modules = Vec::new();
         for interface in &interfaces {
             let module = context.implementation_module_for_interface(interface);
-            std::fs::write(
-                directory.join(format!("{module}.pyi")),
-                python_stub::generate_interface_stub(&context, interface),
-            )
-            .unwrap();
+            common::write_python_module_file(
+                &directory,
+                &module,
+                "pyi",
+                &python_stub::generate_interface_stub(&context, interface),
+            );
             modules.push(module);
         }
         for (module, content) in [
@@ -1361,9 +1360,9 @@ from views import IStringable, IClosable, IBackgroundTask, IBackgroundTaskInstan
 from dynwinrt import DynWinRTImplementationHandle, release_projected
 from typing import assert_type
 from views import IMemoryBufferReferenceImplementationDelegate0
-from pairs.root__i_task import ITask as LocalTask
-from pairs.left__i_value import IValue as Left
-from pairs.right__i_value import IValue as Right
+from pairs.root.i_task import ITask as LocalTask
+from pairs.left.i_value import IValue as Left
+from pairs.right.i_value import IValue as Right
 from foreign import IGreeting, IShutdown
 
 class Strings:
@@ -1483,9 +1482,9 @@ from consumer import Task, Strings, Closing
 from views import IBackgroundTask, IStringable, IClosable
 from views import IMemoryBufferReferenceImplementationDelegate0
 from consumer import LocalHandler
-from pairs.root__i_task import ITask as LocalTask
-from pairs.left__i_value import IValue as Left
-from pairs.right__i_value import IValue as Right
+from pairs.root.i_task import ITask as LocalTask
+from pairs.left.i_value import IValue as Left
+from pairs.right.i_value import IValue as Right
 from foreign import IGreeting
 
 class WrongReturn:

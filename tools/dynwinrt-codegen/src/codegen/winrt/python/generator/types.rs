@@ -49,7 +49,8 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
     }
     if enum_dep.is_some() {
         out.push_str(&format!(
-            "from ._runtime import {}\n",
+            "from {} import {}\n",
+            context.for_enum_module(en).relative_module("_runtime"),
             context.support_symbol_import(PythonSupportSymbol::Deprecated)
         ));
     }
@@ -944,7 +945,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             ));
         }
     }
-    let type_checking_imports = filter_relative_import_lines(type_checking_imports, &used);
+    let type_checking_imports = filter_relative_import_lines(context, type_checking_imports, &used);
 
     let mut runtime_used = used.clone();
     if !type_checking_imports.is_empty() {
@@ -1109,7 +1110,7 @@ fn generate_delegate(context: &PythonProjectionContext, iface: &InterfaceMeta) -
                 )
             }),
     );
-    let imports = filter_relative_import_lines(imports, &used);
+    let imports = filter_relative_import_lines(context, imports, &used);
     let mut runtime_used = used.clone();
     if !imports.is_empty() {
         runtime_used.insert("TYPE_CHECKING");

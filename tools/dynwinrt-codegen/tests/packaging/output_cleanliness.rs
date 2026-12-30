@@ -355,11 +355,15 @@ fn python_emits_stubs_by_default_and_supports_opt_out() {
     let default_namespace = default_package.join("windows").join("foundation");
     assert!(default_namespace.join("uri.py").exists());
     assert!(default_namespace.join("uri.pyi").exists());
-    assert!(default_package.join("windows__foundation__uri.py").exists());
     assert!(
-        default_package
-            .join("windows__foundation__uri.pyi")
-            .exists()
+        fs::read_to_string(default_namespace.join("uri.py"))
+            .unwrap()
+            .contains("class Uri(")
+    );
+    assert!(
+        fs::read_to_string(default_namespace.join("uri.pyi"))
+            .unwrap()
+            .contains("class Uri(")
     );
     assert!(default_package.join("__init__.pyi").exists());
     assert!(default_package.join("py.typed").exists());
@@ -385,12 +389,15 @@ fn python_emits_stubs_by_default_and_supports_opt_out() {
     let opt_out_namespace = opt_out_package.join("windows").join("foundation");
     assert!(opt_out_namespace.join("uri.py").exists());
     assert!(!opt_out_namespace.join("uri.pyi").exists());
-    assert!(opt_out_package.join("windows__foundation__uri.py").exists());
-    assert!(
-        !opt_out_package
-            .join("windows__foundation__uri.pyi")
-            .exists()
-    );
+    for package in [default_package, opt_out_package.clone()] {
+        assert!(!fs::read_dir(package).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("windows__")
+        }));
+    }
     assert!(!opt_out_package.join("__init__.pyi").exists());
     assert!(!opt_out_package.join("py.typed").exists());
 

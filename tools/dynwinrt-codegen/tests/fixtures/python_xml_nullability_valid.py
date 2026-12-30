@@ -17,8 +17,8 @@ from xml_generated import (
     WwwFormUrlDecoder,
 )
 from xml_generated.windows.data.xml.dom import XmlDocument
-from xml_generated.windows__data__xml__dom__i_xml_document import IXmlDocument
-from xml_generated.windows__data__xml__dom__i_xml_element import IXmlElement
+from xml_generated.windows.data.xml.dom.i_xml_document import IXmlDocument
+from xml_generated.windows.data.xml.dom.i_xml_element import IXmlElement
 
 
 def guarded_reads(

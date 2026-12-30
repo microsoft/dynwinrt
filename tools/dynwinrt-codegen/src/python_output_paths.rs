@@ -12,7 +12,6 @@ const LEGACY_MAX_PATH: usize = 260; // Includes the terminating NUL.
 pub(crate) fn dry_run_source_files(
     context: &PythonProjectionContext,
     implementations: &[PythonTypeIdentity],
-    public_types: &[PythonTypeIdentity],
     pyi: bool,
 ) -> Vec<PathBuf> {
     fn add_module(files: &mut BTreeSet<PathBuf>, module: &Path, pyi: bool) {
@@ -34,22 +33,9 @@ pub(crate) fn dry_run_source_files(
             && identity.definition_name() == Some("HResult"))
     };
     for identity in implementations.iter().filter(is_emitted) {
-        add_module(
-            &mut files,
-            Path::new(&context.implementation_module(identity)),
-            pyi,
-        );
-    }
-    for identity in public_types.iter().filter(is_emitted) {
-        if identity.namespace().is_none_or(str::is_empty) {
-            continue;
-        }
-        let facade = context
-            .public_qualified_module(identity)
-            .split('.')
-            .collect::<PathBuf>();
-        add_module(&mut files, &facade, pyi);
-        let mut parent = facade.parent();
+        let module = super::python_module_path(&context.implementation_module(identity));
+        add_module(&mut files, &module, pyi);
+        let mut parent = module.parent();
         while let Some(directory) = parent.filter(|path| !path.as_os_str().is_empty()) {
             add_module(&mut files, &directory.join("__init__"), pyi);
             parent = directory.parent();
@@ -184,16 +170,16 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_paths_include_facades_indexes_and_only_requested_stubs() {
+    fn dry_run_paths_include_canonical_modules_indexes_and_only_requested_stubs() {
         let identity = TypeIdentity::named(TypeIdentityKind::Class, "Windows.Foundation", "Uri");
         let context = PythonProjectionContext::packaged([identity.clone()]).unwrap();
         let identities = [identity];
-        let runtime = dry_run_source_files(&context, &identities, &identities, false);
-        assert!(runtime.contains(&PathBuf::from("windows__foundation__uri.py")));
+        let runtime = dry_run_source_files(&context, &identities, false);
+        assert!(!runtime.contains(&PathBuf::from("windows__foundation__uri.py")));
         assert!(runtime.contains(&Path::new("windows").join("foundation").join("uri.py")));
         assert!(runtime.contains(&Path::new("windows").join("foundation").join("__init__.py")));
         assert!(runtime.iter().all(|path| path.extension().unwrap() == "py"));
-        let typed = dry_run_source_files(&context, &identities, &identities, true);
+        let typed = dry_run_source_files(&context, &identities, true);
         assert!(typed.contains(&PathBuf::from("_implementation_types.pyi")));
         for path in runtime {
             assert!(typed.contains(&path));
@@ -242,7 +228,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn public_facades_can_be_longer_than_implementation_modules() {
+    fn deep_namespaces_still_warn_after_module_shortening() {
         let namespace = format!(
             "Contoso.{}.{}.{}",
             "a".repeat(90),
@@ -251,15 +237,8 @@ mod tests {
         );
         let identity = TypeIdentity::named(TypeIdentityKind::Class, namespace, "Widget");
         let context = PythonProjectionContext::packaged([identity.clone()]).unwrap();
-        let implementation =
-            PathBuf::from(format!("{}.pyi", context.implementation_module(&identity)));
-        assert!(
-            warning(Path::new(r"C:\g"), &[implementation])
-                .unwrap()
-                .is_none()
-        );
         let identities = [identity];
-        let files = dry_run_source_files(&context, &identities, &identities, true);
+        let files = dry_run_source_files(&context, &identities, true);
         let message = warning(Path::new(r"C:\g"), &files).unwrap().unwrap();
         assert!(message.contains(r"C:\g\contoso\"));
         assert!(message.contains(".pyi'"));
