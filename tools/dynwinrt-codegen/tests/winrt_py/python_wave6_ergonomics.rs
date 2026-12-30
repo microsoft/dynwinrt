@@ -449,23 +449,26 @@ async def verify(
     _ = accept_storage_item(file)
     _ = accept_obs_map_like(props)
     _ = accept_prop_set_like(props)
-    _ = button
+    button.width = button.width + 1.0
+    button.once_loaded(lambda sender, args: None)
 "#
                 ),
                 Some((
                     r#"from sdk.windows.foundation import Uri
 from sdk.windows.graphics.imaging import BitmapDecoder
 from sdk.windows.storage.streams import IInputStream, IRandomAccessStream
+from sdk.windows.ui.xaml.controls import Button
 
 def accept_ras(stream: IRandomAccessStream) -> None:
     pass
 
-async def reject(uri: Uri, input_only: IInputStream) -> None:
+async def reject(uri: Uri, input_only: IInputStream, button: Button) -> None:
     await BitmapDecoder.create_async(uri)
     accept_ras(input_only)
     accept_ras(uri)
+    button.width = "wide"
 "#,
-                    3,
+                    4,
                 )),
                 false,
             );
@@ -491,6 +494,20 @@ from sdk.windows.storage.streams import (
     IRandomAccessStreamWithContentType,
     InMemoryRandomAccessStream,
 )
+import sdk
+from sdk.windows.ui.xaml import FrameworkElement
+from sdk.windows.ui.xaml.controls import Button
+
+assert Button.width.fget and Button.width.fset
+assert Button.width is not FrameworkElement.width
+assert Button.measure_override.__module__ == Button.__module__
+if Path(sdk.__file__).with_name("py.typed").exists():
+    from sdk.windows.ui.xaml.i_framework_element import _dynwinrt_cast_mixin
+    assert Button.width is _dynwinrt_cast_mixin.width
+    assert Button.on_loaded is _dynwinrt_cast_mixin.on_loaded
+    assert Button.once_loaded is _dynwinrt_cast_mixin.once_loaded
+else:
+    assert Button.on_loaded.__module__ == Button.__module__
 
 async def main() -> None:
     with RoApartment(1), projected_lifetime_scope():

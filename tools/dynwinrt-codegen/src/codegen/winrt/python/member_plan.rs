@@ -532,6 +532,187 @@ pub(crate) fn is_accessor(method: &MethodMeta) -> bool {
         || method.is_event_remove
 }
 
+/// One indivisible descriptor (or event family) in a declaring interface's
+/// QI-dispatching view. Indices address only that interface's own methods.
+#[derive(Debug)]
+pub(super) struct CastMember {
+    pub names: Vec<String>,
+    pub methods: Vec<usize>,
+}
+
+pub(super) fn cast_members(iface: &InterfaceMeta) -> Vec<CastMember> {
+    if iface.iid.is_empty()
+        || iface.generic_piid.is_some()
+        || iface.is_delegate()
+        || is_closable(iface)
+        || iface.iid.eq_ignore_ascii_case(ISTRINGABLE_IID)
+        || projected_interface_kind(iface).is_some()
+    {
+        return Vec::new();
+    }
+    let mut members = Vec::new();
+    let mut claimed = HashSet::new();
+    let mut collisions = HashSet::new();
+    for (index, method) in iface.methods.iter().enumerate() {
+        if method.is_property_setter || method.is_event_remove {
+            continue;
+        }
+        let mut methods = vec![index];
+        let names =
+            if method.is_property_getter {
+                let Some(suffix) = method.name.strip_prefix("get_") else {
+                    continue;
+                };
+                if !get_in_params(method).is_empty() {
+                    continue;
+                }
+                if let Some(setter) = iface.methods.iter().position(|m| {
+                    m.is_property_setter && m.name.strip_prefix("put_") == Some(suffix)
+                }) {
+                    methods.push(setter);
+                }
+                vec![to_snake_case(suffix)]
+            } else if method.is_event_add {
+                let Some(suffix) = method.name.strip_prefix("add_") else {
+                    continue;
+                };
+                let Some(remove) = iface.methods.iter().position(|m| {
+                    m.is_event_remove && m.name.strip_prefix("remove_") == Some(suffix)
+                }) else {
+                    continue;
+                };
+                methods.push(remove);
+                event_names(&to_snake_case(suffix)).into()
+            } else {
+                vec![abi_name(method)]
+            };
+        for name in &names {
+            if !claimed.insert(name.clone()) {
+                collisions.insert(name.clone());
+            }
+        }
+        members.push(CastMember { names, methods });
+    }
+    members.retain(|member| member.names.iter().all(|name| !collisions.contains(name)));
+    members
+}
+
+pub(super) const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
+
+#[derive(Default)]
+pub(crate) struct ClassMixins {
+    pub sources: Vec<(String, Vec<String>)>,
+    delegated: HashSet<*const MethodMeta>,
+}
+
+impl ClassMixins {
+    pub fn delegates(&self, member: &PlannedMember<'_, '_>) -> bool {
+        let method = match member {
+            PlannedMember::Accessor(_, method) => *method,
+            PlannedMember::Group(group) => group.candidates[0].method,
+        };
+        self.delegated.contains(&std::ptr::from_ref(method))
+    }
+}
+
+impl ClassMemberPlan<'_> {
+    pub(super) fn mixins(
+        &self,
+        class: &ClassMeta,
+        context: &PythonProjectionContext,
+        shared_iids: &HashSet<String>,
+    ) -> ClassMixins {
+        let mut result = ClassMixins::default();
+        if !class
+            .required_interfaces
+            .iter()
+            .any(|iface| context.has_cast_mixin(iface))
+            || super::collections::CollectionInputContract::for_class(class)
+                != super::collections::CollectionInputContract::General
+        {
+            return result;
+        }
+
+        // Count all owners before omitting anything. A getter and its setter
+        // must account for the entire property, likewise all four event names.
+        let mut reserved = class_helper_names(class, context);
+        reserved.extend(self.statics.defined_names.iter().cloned());
+        reserved.extend(
+            class
+                .overridable_interfaces
+                .iter()
+                .flat_map(|iface| &iface.methods)
+                .map(super::implementation::overridable_method_name),
+        );
+        for alias in &self.instance.aliases {
+            reserved.insert(alias.name.clone());
+            reserved.insert(alias.target.clone());
+        }
+        let mut owners = HashMap::<String, usize>::new();
+        for group in &self.instance.groups {
+            match group.candidates.as_slice() {
+                [c] if c.define
+                    && c.attribute == group.name
+                    && group.name == abi_name(c.method) =>
+                {
+                    *owners.entry(group.name.clone()).or_default() += 1;
+                }
+                _ => {
+                    reserved.insert(group.name.clone());
+                    reserved.extend(group.candidates.iter().map(|c| c.attribute.clone()));
+                }
+            }
+        }
+        let mut keys = HashSet::new();
+        for method in class_instance_interfaces(class).flat_map(|i| &i.methods) {
+            insert_accessor_names(method, false, &mut keys);
+            for name in keys.drain() {
+                *owners.entry(name).or_default() += 1;
+            }
+        }
+        for iface in &class.required_interfaces {
+            if !context.has_cast_mixin(iface)
+                || !shared_iids.contains(&iface.iid)
+                || class
+                    .default_interface
+                    .iter()
+                    .chain(&class.overridable_interfaces)
+                    .any(|other| other.iid == iface.iid)
+            {
+                continue;
+            }
+            let mut names = Vec::new();
+            for member in cast_members(iface) {
+                if member.names.iter().any(|name| {
+                    reserved.contains(name) || owners.get(name) != Some(&member.methods.len())
+                }) || member.methods.iter().any(|&index| {
+                    super::type_helpers::py_method_outputs(&iface.methods[index])
+                        .iter()
+                        .any(|(_, typ)| {
+                            matches!(typ, TypeMeta::RuntimeClass { namespace, name, .. }
+                            if namespace == &class.namespace && name == &class.name)
+                        })
+                }) {
+                    continue;
+                }
+                names.extend(member.names);
+                result.delegated.extend(
+                    member
+                        .methods
+                        .iter()
+                        .map(|&index| std::ptr::from_ref(&iface.methods[index])),
+                );
+            }
+            if !names.is_empty() {
+                result
+                    .sources
+                    .push((context.implementation_module_for_interface(iface), names));
+            }
+        }
+        result
+    }
+}
+
 /// Snake-case ABI name of a method: its public name before CLR-name grouping.
 fn abi_name(method: &MethodMeta) -> String {
     to_snake_case(&method.name)
@@ -592,6 +773,10 @@ pub(crate) fn private_overload_names<'a>(
         .collect()
 }
 
+fn event_names(event: &str) -> [String; 4] {
+    ["on", "off", "subscribe", "once"].map(|prefix| format!("{prefix}_{event}"))
+}
+
 fn insert_accessor_names(method: &MethodMeta, is_static: bool, names: &mut HashSet<String>) {
     if is_static {
         if method.is_property_getter && get_in_params(method).is_empty() {
@@ -616,15 +801,13 @@ fn insert_accessor_names(method: &MethodMeta, is_static: bool, names: &mut HashS
                 .or_else(|| method.name.strip_prefix("remove_"))
                 .unwrap_or(&method.name),
         );
-        for prefix in ["on", "off", "subscribe", "once"] {
-            names.insert(format!("{prefix}_{event}"));
-        }
+        names.extend(event_names(&event));
     }
 }
 
 /// Non-method names in a runtime class namespace: accessors and generated members.
 fn class_reserved_names(class: &ClassMeta, context: &PythonProjectionContext) -> HashSet<String> {
-    let mut names = HashSet::from(["as_interface".to_string()]);
+    let mut names = class_helper_names(class, context);
     for method in class_instance_interfaces(class).flat_map(|interface| interface.methods.iter()) {
         insert_accessor_names(method, false, &mut names);
     }
@@ -636,6 +819,11 @@ fn class_reserved_names(class: &ClassMeta, context: &PythonProjectionContext) ->
     {
         insert_accessor_names(method, true, &mut names);
     }
+    names
+}
+
+fn class_helper_names(class: &ClassMeta, context: &PythonProjectionContext) -> HashSet<String> {
+    let mut names = HashSet::from(["as_interface".to_string()]);
     let factory_names = class
         .factory_interfaces
         .iter()
@@ -1405,6 +1593,109 @@ mod tests {
             methods,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mixins_only_delegate_complete_unambiguous_instance_members_in_required_order() {
+        let getter = |name: &str, slot| MethodMeta {
+            is_property_getter: true,
+            return_type: Some(TypeMeta::I32),
+            ..overload(name, name, slot, &[])
+        };
+        let setter = |name: &str, slot| MethodMeta {
+            is_property_setter: true,
+            ..method(name, slot, TypeMeta::I32)
+        };
+        let mut primary = interface(
+            "IDefault",
+            vec![getter("get_Own", 6), getter("get_Split", 7)],
+        );
+        primary.iid = "primary".into();
+        let mut first = interface(
+            "IZ",
+            vec![
+                setter("put_Split", 6),
+                getter("get_Paired", 7),
+                setter("put_Paired", 8),
+                method("Read", 9, TypeMeta::I32),
+                MethodMeta {
+                    is_event_add: true,
+                    ..method("add_Changed", 10, TypeMeta::Object)
+                },
+                MethodMeta {
+                    is_event_remove: true,
+                    ..method("remove_Changed", 11, TypeMeta::I64)
+                },
+                getter("get_Shadowed", 12),
+                MethodMeta {
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Contoso".into(),
+                        name: "Widget".into(),
+                        default_interface: None,
+                    }),
+                    ..overload("Clone", "Clone", 13, &[])
+                },
+            ],
+        );
+        first.iid = "first".into();
+        let mut second = interface(
+            "IA",
+            vec![
+                method("Read", 6, TypeMeta::String),
+                getter("get_Shadowed", 7),
+                method("Write", 8, TypeMeta::String),
+            ],
+        );
+        second.iid = "second".into();
+        let mut overrides = interface("IWidgetOverrides", vec![method("Render", 6, TypeMeta::I32)]);
+        overrides.iid = "overridable".into();
+        let mut closable = interface("IClosable", vec![overload("Close", "Close", 6, &[])]);
+        closable.iid = ICLOSABLE_IID.into();
+        let mut stringable = interface(
+            "IStringable",
+            vec![overload("ToString", "ToString", 6, &[])],
+        );
+        stringable.iid = ISTRINGABLE_IID.into();
+        let class = ClassMeta {
+            name: "Widget".into(),
+            namespace: "Contoso".into(),
+            default_interface: Some(primary),
+            required_interfaces: vec![
+                first,
+                second,
+                overrides.clone(),
+                closable,
+                stringable,
+                collection_interface(true),
+            ],
+            overridable_interfaces: vec![overrides],
+            ..Default::default()
+        };
+        let mut context = PythonProjectionContext::packaged(
+            class.all_interfaces().map(InterfaceMeta::type_identity),
+        )
+        .unwrap();
+        context.register_interface_mixins(class.all_interfaces());
+        let shared = class.all_interfaces().map(|i| i.iid.clone()).collect();
+        let plan = ClassMemberPlan::new(&class, &context);
+        let mixins = plan.mixins(&class, &context, &shared);
+        assert_eq!(mixins.sources.len(), 2);
+        assert_eq!(
+            mixins.sources[0].0,
+            context.implementation_module_for_interface(&class.required_interfaces[0])
+        );
+        assert_eq!(
+            mixins.sources[0].1,
+            [
+                "paired",
+                "on_changed",
+                "off_changed",
+                "subscribe_changed",
+                "once_changed"
+            ]
+        );
+        assert_eq!(mixins.sources[1].1, ["write"]);
+        assert_eq!(mixins.delegated.len(), 5);
     }
 
     /// Owned view of a scope plan for assertions.

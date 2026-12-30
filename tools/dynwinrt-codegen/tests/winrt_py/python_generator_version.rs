@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,7 +77,21 @@ impl Fixture {
     }
 
     fn generate(&self) {
-        let output = self.command().output().unwrap();
+        Self::succeed(&mut self.command());
+    }
+
+    fn sdk_command(&self, winmd: &Path, target: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        command
+            .args(["generate", "--lang", "py", "--winmd"])
+            .arg(winmd)
+            .args(["--target", target, "--output"])
+            .arg(&self.output);
+        command
+    }
+
+    fn succeed(command: &mut Command) {
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -111,6 +126,101 @@ impl Fixture {
         }
         error.into_owned()
     }
+}
+
+#[test]
+fn mixin_provider_cannot_be_replaced_by_a_class_shell() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    Fixture::succeed(&mut fixture.sdk_command(&winmd, "Windows.UI.Xaml.Controls:Button"));
+    let package = fixture.output.join("src/bindings");
+    let runtime = fs::read_to_string(package.join("_runtime.py")).unwrap();
+    assert!(runtime.contains("def _dynwinrt_install_interface_mixins"));
+    assert!(runtime.len() <= 6144, "{} bytes", runtime.len());
+    let error = fixture
+        .refused_unchanged(&mut fixture.sdk_command(&winmd, "Windows.UI.Xaml:IFrameworkElement"));
+    assert!(
+        error.contains("mixin provider") && error.contains("IFrameworkElement"),
+        "{error}"
+    );
+    Fixture::succeed(
+        Command::new(common::resolve_python())
+            .current_dir(fixture.output.join("src"))
+            .args([
+                "-B",
+                "-c",
+                r#"
+from importlib.util import find_spec
+if find_spec("dynwinrt") is not None:
+    from bindings.windows.ui.xaml.controls.button import Button
+    assert isinstance(Button.actual_width, property)
+"#,
+            ]),
+    );
+}
+
+#[test]
+fn mixin_projection_mode_cannot_change_under_retained_stubs() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    Fixture::succeed(
+        fixture
+            .sdk_command(&winmd, "Windows.UI.Xaml.Controls:Button,CheckBox")
+            .args(["--target", "Windows.Foundation:Uri", "--raw-object-returns"]),
+    );
+    let controls = fixture.output.join("src/bindings/windows/ui/xaml/controls");
+    let stub = fs::read_to_string(controls.join("check_box.pyi")).unwrap();
+    assert!(stub.contains("def content(self) -> DynWinRTValue | None:"));
+    let error = fixture
+        .refused_unchanged(&mut fixture.sdk_command(&winmd, "Windows.UI.Xaml.Controls:Button"));
+    assert!(error.contains("--raw-object-returns"), "{error}");
+    Fixture::succeed(
+        fixture
+            .sdk_command(&winmd, "Windows.UI.Xaml.Controls:Button")
+            .arg("--raw-object-returns"),
+    );
+    let provider = fs::read_to_string(controls.join("i_content_control.py")).unwrap();
+    assert!(
+        provider
+            .split_once("class _dynwinrt_cast_mixin:")
+            .unwrap()
+            .1
+            .contains("def content(self) -> DynWinRTValue | None:")
+    );
+}
+
+#[test]
+fn mixin_consumers_require_stubs_until_regenerated_inline() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let document = || {
+        let mut command = fixture.sdk_command(&winmd, "Windows.Data.Xml.Dom:XmlDocument");
+        command.args(["--target", "Windows.Foundation:Uri"]);
+        command
+    };
+    let append = || {
+        let mut command = fixture.sdk_command(&winmd, "Windows.Data.Xml.Dom:IXmlNodeSerializer");
+        command.args(["--no-pyi", "--emit-wheel"]);
+        command
+    };
+    Fixture::succeed(&mut document());
+    let error = fixture.refused_unchanged(&mut append());
+    assert!(error.contains("--no-pyi"), "{error}");
+    Fixture::succeed(document().arg("--no-pyi"));
+    Fixture::succeed(&mut append());
+    let package = fixture.output.join("src/bindings");
+    let runtime = fs::read_to_string(package.join("_runtime.py")).unwrap();
+    assert!(!runtime.contains("_dynwinrt_install_interface_mixins"));
+    let source = package.join("windows/data/xml/dom/xml_document.py");
+    assert!(!source.with_extension("pyi").exists());
+    let source = fs::read_to_string(source).unwrap();
+    assert!(source.contains("def get_xml(") && source.contains("def node_name("));
 }
 
 impl Drop for Fixture {

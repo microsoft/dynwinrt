@@ -322,9 +322,17 @@ fn stub_outputs_follow_the_nullability_policy() {
         &folder_py,
         "def get_folder_from_path_async(path: str) -> WinRTCoroutine[StorageFolder | None]:",
     );
+    let properties = generated.module("windows/storage/i_storage_item_properties.py");
+    let (_, mixin) = properties
+        .split_once("class _dynwinrt_cast_mixin:")
+        .unwrap();
     assert_contains(
-        &folder_py,
+        mixin,
         "def properties(self) -> StorageItemContentProperties | None:",
+    );
+    assert_contains(
+        mixin,
+        ".get_obj_on_iid(self._obj, IID_IStorageItemProperties)",
     );
 }
 
