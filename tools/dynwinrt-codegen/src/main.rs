@@ -2643,12 +2643,8 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            if lang == "py" && !dry_run {
-                if is_namespace_mode {
-                    clean_python_generated_output_view(&output_view)?;
-                } else if !pyi {
-                    remove_all_generated_python_stubs_view(&output_view)?;
-                }
+            if lang == "py" && !dry_run && is_namespace_mode {
+                clean_python_generated_output_view(&output_view)?;
             }
 
             let has_winrt_roots = !classes.is_empty()
@@ -3282,16 +3278,28 @@ fn generate_for_types_with_structs_session_view(
 
     if !dry_run {
         if lang == "py" {
+            let previous = read_python_type_inventory_view(output)?;
+            validate_python_mixin_append(
+                final_output_dir,
+                &previous,
+                &class_identities_all,
+                &emittable_interfaces,
+                &shared_interfaces,
+                pyi,
+                raw_object_returns,
+            )?;
             let upgrades = if pyi {
                 migrate_python_implementation_inventory_with_session_view(
                     session,
                     winmd,
                     output,
+                    previous,
                     &all_classes,
                     &emittable_interfaces,
                     &shared_interfaces,
                 )?
             } else {
+                remove_all_generated_python_stubs_view(output)?;
                 Vec::new()
             };
             let mut python_interfaces = emittable_interfaces.clone();
@@ -6764,6 +6772,11 @@ fn generate_py_files_with_precomputed_structs_view(
         .iter()
         .map(meta::InterfaceMeta::type_identity)
         .collect::<HashSet<_>>();
+    let shared = shared_interfaces
+        .iter()
+        .filter(|iface| pyi && python::has_cast_members(iface))
+        .map(meta::InterfaceMeta::type_identity)
+        .collect::<HashSet<_>>();
     for typ in &mut current {
         if let Some(item) = &mut typ.implementation {
             item.pair_eligible = public_interfaces.contains(&typ.identity) && !item.is_delegate();
@@ -6799,6 +6812,12 @@ fn generate_py_files_with_precomputed_structs_view(
         .iter()
         .map(|typ| typ.identity.clone())
         .collect::<HashSet<_>>();
+    for typ in &mut types {
+        if typ.kind == "interface" && current_identities.contains(&typ.identity) {
+            typ.cast_mixin = pyi && (typ.cast_mixin || shared.contains(&typ.identity));
+            typ.raw_object_returns = typ.cast_mixin.then_some(raw_object_returns);
+        }
+    }
     if pyi {
         let missing = types
             .iter()
@@ -6831,8 +6850,11 @@ fn generate_py_files_with_precomputed_structs_view(
     let requires_composable_overrides = types.iter().any(|typ| typ.composable_overrides);
     pkg_view.write_str(
         "_runtime.py",
-        &python::generate_runtime_support_module_with_composable_overrides(
+        &python::generate_package_runtime_support_module(
             requires_composable_overrides,
+            pyi && types
+                .iter()
+                .any(|typ| typ.cast_mixin || typ.uses_cast_mixins),
         ),
     )?;
     let mut runtime_class_entries: Vec<(String, String, String)> = types
@@ -6872,6 +6894,7 @@ fn generate_py_files_with_precomputed_structs_view(
     enum PyModuleTask<'a> {
         Class {
             class: &'a meta::ClassMeta,
+            identity: TypeIdentity,
             module: String,
         },
         Enum {
@@ -6910,7 +6933,11 @@ fn generate_py_files_with_precomputed_structs_view(
         if !generated_modules.insert(module.clone()) {
             continue;
         }
-        tasks.push(PyModuleTask::Class { class, module });
+        tasks.push(PyModuleTask::Class {
+            class,
+            identity,
+            module,
+        });
     }
     for en in all_enums {
         if let TypeMeta::Enum { .. } = en {
@@ -6944,10 +6971,31 @@ fn generate_py_files_with_precomputed_structs_view(
         tasks.push(PyModuleTask::Struct { typ, module });
     }
 
+    let mixin_interfaces = types
+        .iter()
+        .filter(|typ| typ.cast_mixin)
+        .map(|typ| &typ.identity)
+        .collect::<HashSet<_>>();
+    configured.register_interface_mixins(tasks.iter().filter_map(|task| match task {
+        PyModuleTask::Interface { iface, .. }
+            if mixin_interfaces.contains(&iface.type_identity()) =>
+        {
+            Some(*iface)
+        }
+        _ => None,
+    }));
+    let context = &configured;
     let results = parallel_map_indexed(&tasks, |task| {
+        let mut consumer = None;
         let (module, code, stub) = match task {
-            PyModuleTask::Class { class, module } => {
-                let (code, stub) = python::generate_class_pair(context, class, shared_iids, pyi);
+            PyModuleTask::Class {
+                class,
+                identity,
+                module,
+            } => {
+                let (code, stub, uses_mixins) =
+                    python::generate_class_pair_with_mixins(context, class, shared_iids, pyi);
+                consumer = uses_mixins.then(|| identity.clone());
                 (module, Some(code), stub)
             }
             PyModuleTask::Enum { en, module } => (
@@ -6968,11 +7016,13 @@ fn generate_py_files_with_precomputed_structs_view(
                     .flatten(),
             ),
         };
-        (python_module_path(module), code, stub)
+        (python_module_path(module), code, stub, consumer)
     });
+    let mut consumers = HashSet::new();
     let mut pending_writes = Vec::with_capacity(results.len() * 2);
     let mut generated_paths = Vec::with_capacity(results.len());
-    for (module, code, stub) in results {
+    for (module, code, stub, consumer) in results {
+        consumers.extend(consumer);
         if let Some(code) = code {
             let path = module.with_extension("py");
             generated_paths.push(pkg_view.stage_path(&path));
@@ -6980,6 +7030,12 @@ fn generate_py_files_with_precomputed_structs_view(
         }
         if let Some(stub) = stub {
             pending_writes.push((module.with_extension("pyi"), stub));
+        }
+    }
+    for typ in &mut types {
+        if typ.kind == "class" && current_identities.contains(&typ.identity) {
+            typ.uses_cast_mixins = consumers.contains(&typ.identity);
+            typ.raw_object_returns = typ.uses_cast_mixins.then_some(raw_object_returns);
         }
     }
     pkg_view.write_str_batch(&pending_writes)?;
@@ -7046,6 +7102,12 @@ struct PythonGeneratedType {
     composable_overrides: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     projectable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cast_mixin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    uses_cast_mixins: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_object_returns: Option<bool>,
 }
 
 fn legacy_python_inventory_version() -> u32 {
@@ -7083,14 +7145,71 @@ fn merge_python_generated_types(
             ))
         })
         .collect();
-    previous
+    // Index-only writes can't infer the mixin contract. Only rendering the
+    // corresponding module can replace it.
+    let mut merged = BTreeMap::<TypeIdentity, PythonGeneratedType>::new();
+    for mut typ in previous
         .into_iter()
         .chain(current)
         .filter(|typ| !python_type_shadowed_by_class(&typ.identity, &class_names))
-        .map(|typ| (typ.identity.clone(), typ))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .collect()
+    {
+        if let Some(old) = merged.get(&typ.identity) {
+            typ.cast_mixin |= old.cast_mixin;
+            typ.uses_cast_mixins |= old.uses_cast_mixins;
+            typ.raw_object_returns = typ.raw_object_returns.or(old.raw_object_returns);
+        }
+        merged.insert(typ.identity.clone(), typ);
+    }
+    merged.into_values().collect()
+}
+
+fn validate_python_mixin_append(
+    output_dir: &Path,
+    previous: &[PythonGeneratedType],
+    classes: &HashSet<(String, String)>,
+    interfaces: &[meta::InterfaceMeta],
+    shared: &[meta::InterfaceMeta],
+    pyi: bool,
+    raw_object_returns: bool,
+) -> Result<(), String> {
+    if previous.is_empty() {
+        return Ok(());
+    }
+    let regenerated = interfaces
+        .iter()
+        .chain(shared)
+        .map(meta::InterfaceMeta::type_identity)
+        .collect::<HashSet<_>>();
+    for typ in previous {
+        let conflict = if typ.cast_mixin && python_type_shadowed_by_class(&typ.identity, classes) {
+            "Cannot replace a shared interface mixin provider with a class"
+        } else if typ.cast_mixin && typ.raw_object_returns.is_none() {
+            "Missing projection mode for shared interface mixin provider"
+        } else if typ.cast_mixin
+            && regenerated.contains(&typ.identity)
+            && typ.raw_object_returns != Some(raw_object_returns)
+        {
+            "Cannot change --raw-object-returns for shared interface mixin provider"
+        } else if !pyi
+            && typ.uses_cast_mixins
+            && let TypeIdentity::Named {
+                namespace, name, ..
+            } = &typ.identity
+            && !classes.contains(&(namespace.clone(), name.clone()))
+        {
+            "Cannot use --no-pyi while retaining a class with shared interface members"
+        } else {
+            continue;
+        };
+        return Err(python_regeneration_error(
+            output_dir,
+            &format!(
+                "{conflict}: {}",
+                python::python_identity_display_name(&typ.identity)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn python_type_shadowed_by_class(
@@ -7131,11 +7250,11 @@ fn migrate_python_implementation_inventory_with_session_view(
     session: Option<&meta::MetadataSession>,
     winmd: &str,
     output: &OutputView<'_>,
+    mut types: Vec<PythonGeneratedType>,
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     supplemental: &[meta::InterfaceMeta],
 ) -> Result<Vec<(meta::InterfaceMeta, bool)>, String> {
-    let mut types = read_python_type_inventory_view(output)?;
     let layout = python_output_layout_view(output)?;
     let pkg_view = output.scoped(layout.package_prefix());
     let class_names = classes
@@ -8029,6 +8148,9 @@ fn python_generated_types_with_precomputed_structs(
         implementation: None,
         composable_overrides: python::class_has_composable_constructor(class),
         projectable: python::has_native_projector(class),
+        cast_mixin: false,
+        uses_cast_mixins: false,
+        raw_object_returns: None,
         identity: TypeIdentity::named(
             TypeIdentityKind::Class,
             class.namespace.clone(),
@@ -8042,6 +8164,9 @@ fn python_generated_types_with_precomputed_structs(
         schema_version: 2,
         composable_overrides: false,
         projectable: false,
+        cast_mixin: false,
+        uses_cast_mixins: false,
+        raw_object_returns: None,
         implementation: python_interface_implementation_inventory(&default_context, interface),
     });
     types.extend(interface_types);
@@ -8055,6 +8180,9 @@ fn python_generated_types_with_precomputed_structs(
             schema_version: 2,
             composable_overrides: false,
             projectable: false,
+            cast_mixin: false,
+            uses_cast_mixins: false,
+            raw_object_returns: None,
             implementation: None,
         })
     }));
@@ -8064,6 +8192,9 @@ fn python_generated_types_with_precomputed_structs(
         schema_version: 2,
         composable_overrides: false,
         projectable: false,
+        cast_mixin: false,
+        uses_cast_mixins: false,
+        raw_object_returns: None,
         implementation: None,
     }));
     types
