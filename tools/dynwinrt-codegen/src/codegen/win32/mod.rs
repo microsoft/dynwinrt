@@ -161,6 +161,13 @@ pub fn generate_namespace_py(
                     .iter()
                     .map(|f| (f.py_name.clone(), f.metadata_name.clone())),
             )
+            .chain(
+                projection
+                    .projected
+                    .enumerations
+                    .iter()
+                    .map(|f| (f.name.clone(), f.kind.entry_point().to_owned())),
+            )
             .collect(),
         py: output.py,
         pyi: output.pyi,
@@ -218,6 +225,13 @@ pub fn generate_namespace(
                     .async_functions
                     .iter()
                     .map(|f| (f.js_name.clone(), f.metadata_name.clone())),
+            )
+            .chain(
+                projection
+                    .projected
+                    .enumerations
+                    .iter()
+                    .map(|f| (f.name.clone(), f.kind.entry_point().to_owned())),
             )
             .collect(),
         js: output.js,

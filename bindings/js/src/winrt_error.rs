@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::ptr;
+use std::{borrow::Cow, ptr};
 
 use dynwinrt::error_catalog::{
   self as catalog, ErrorClassification, ErrorLanguage::JavaScript, ErrorSurface,
@@ -10,20 +10,6 @@ use napi::{
   bindgen_prelude::{JsObjectValue, Object, ToNapiValue},
   sys, Env, Property, PropertyAttributes,
 };
-
-fn with_hint(code: i32, mut message: String) -> String {
-  let Some(hint) = catalog::desktop_hint(code, JavaScript) else {
-    return message;
-  };
-  if !message.contains(hint) {
-    message.truncate(message.trim_end().len());
-    if !message.is_empty() {
-      message.push(' ');
-    }
-    message.push_str(hint);
-  }
-  message
-}
 
 pub(crate) const CODE_GENERIC_FAILURE: &str = "GenericFailure";
 pub(crate) const CODE_WINRT_CANCELED: &str = "ERR_WINRT_CANCELED";
@@ -67,7 +53,7 @@ impl WinRtErrorPayload {
 
   pub(crate) fn from_hresult(hresult: i32, message: impl Into<String>) -> Self {
     Self {
-      message: with_hint(hresult, message.into()),
+      message: message.into(),
       hresult: Some(hresult),
       code: Some(CODE_GENERIC_FAILURE),
       surface: ErrorSurface::WinRt,
@@ -100,7 +86,24 @@ impl WinRtErrorPayload {
 
   pub(crate) fn com(mut self) -> Self {
     self.surface = ErrorSurface::Com;
+    self.classification = self.classification.for_surface(self.surface);
     self
+  }
+
+  // A shared payload can be marked as COM after construction.
+  pub(crate) fn message(&self) -> Cow<'_, str> {
+    if let Some(hint) = self
+      .hresult
+      .filter(|_| matches!(self.surface, ErrorSurface::WinRt | ErrorSurface::Com))
+      .and_then(|hr| self.classification.desktop_hint(hr))
+      .filter(|hint| !self.message.contains(hint))
+    {
+      return match self.message.trim_end() {
+        "" => Cow::Borrowed(hint),
+        text => Cow::Owned(format!("{text} {hint}")),
+      };
+    }
+    Cow::Borrowed(&self.message)
   }
 
   pub(crate) fn win32(error: &dynwinrt::Error, message: String) -> Self {
@@ -131,13 +134,8 @@ impl WinRtErrorPayload {
   pub(crate) fn from_dynwinrt(error: dynwinrt::Error) -> Self {
     let classification = catalog::classify_dynwinrt_error(&error, JavaScript);
     let hresult = error_hresult(&error);
-    let message = error.message();
     Self {
-      message: if let Some(hr) = hresult {
-        with_hint(hr, message)
-      } else {
-        message
-      },
+      message: error.message(),
       hresult,
       code: Some(match error {
         dynwinrt::Error::Canceled | dynwinrt::Error::MemoryBufferInUse { .. } => {
@@ -265,7 +263,7 @@ pub fn inspect_error<'env>(
       ErrorSurface::WinRt
     };
   }
-  let mut fields = diagnostic_fields(&env, classification, surface, "code")?;
+  let mut fields = diagnostic_fields(&env, classification.for_surface(surface), surface, "code")?;
   add_numbers(
     &env,
     &mut fields,
@@ -300,17 +298,25 @@ mod tests {
       let queued = WinRtErrorPayload::from_windows_async(error.clone());
       assert_eq!(sync.hresult, Some(hr));
       assert_eq!(queued.hresult, Some(hr));
-      assert!(sync.message.starts_with(&error.message()));
-      assert!(sync.message.contains(action));
-      assert_eq!(queued.message, sync.message);
-      assert_eq!(with_hint(hr, sync.message.clone()), sync.message);
+      assert!(sync.message().starts_with(&error.message()));
+      assert!(sync.message().contains(action));
+      assert_eq!(queued.message(), sync.message());
+      assert_eq!(
+        WinRtErrorPayload::from_hresult(hr, sync.message()).message(),
+        sync.message()
+      );
     }
-    assert_eq!(with_hint(-1, "original".into()), "original");
-    let hr = RPC_E_CHANGED_MODE.0;
-    let hint = with_hint(hr, String::new());
-    assert_eq!(with_hint(hr, " \r\n".into()), hint);
     assert_eq!(
-      with_hint(hr, "original \r\n".into()),
+      WinRtErrorPayload::from_hresult(-1, "original").message(),
+      "original"
+    );
+    let hr = RPC_E_CHANGED_MODE.0;
+    let hint = WinRtErrorPayload::from_hresult(hr, "")
+      .message()
+      .into_owned();
+    assert_eq!(WinRtErrorPayload::from_hresult(hr, " \r\n").message(), hint);
+    assert_eq!(
+      WinRtErrorPayload::from_hresult(hr, "original \r\n").message(),
       format!("original {hint}")
     );
   }
@@ -332,11 +338,12 @@ pub(crate) fn create_error_value(
     })?;
   }
   let mut msg_val = ptr::null_mut();
+  let message = payload.message();
   napi::check_status!(unsafe {
     sys::napi_create_string_utf8(
       env,
-      payload.message.as_ptr().cast(),
-      payload.message.len() as isize,
+      message.as_ptr().cast(),
+      message.len() as isize,
       &mut msg_val,
     )
   })?;
@@ -367,7 +374,7 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
       if status == sys::Status::napi_ok {
         napi::Error::new(napi::Status::PendingException, String::new())
       } else {
-        napi::Error::from_reason(payload.message)
+        napi::Error::from_reason(payload.message().into_owned())
       }
     }
     Err(_) => {
@@ -377,7 +384,7 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
       {
         return napi::Error::new(napi::Status::PendingException, String::new());
       }
-      napi::Error::from_reason(payload.message)
+      napi::Error::from_reason(payload.message().into_owned())
     }
   }
 }

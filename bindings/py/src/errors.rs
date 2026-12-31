@@ -53,7 +53,12 @@ pub(crate) fn annotate(
 
 pub(crate) fn os_error(surface: ErrorSurface, message: impl Into<String>, hr: i32) -> PyErr {
     let err = PyOSError::new_err((0, message.into(), Option::<String>::None, hr));
-    annotate(err, surface, classify_hresult(hr, LANG), Some(hr))
+    annotate(
+        err,
+        surface,
+        classify_hresult(hr, LANG).for_surface(surface),
+        Some(hr),
+    )
 }
 
 #[pyfunction]
@@ -147,7 +152,7 @@ pub(crate) fn _inspect_error(exc: &Bound<'_, PyBaseException>) -> ErrorFields {
         hr.map(format_hresult_hex),
         win32,
         stage,
-        class.remediation,
+        class.for_surface(surface).remediation,
         class.retryable,
     )
 }
@@ -225,13 +230,21 @@ fn windows_error(
         Some(context) => format!("{context}: {}", error.message()),
         None => error.message(),
     };
-    let message = with_hint(error.code(), description);
+    let hr = error.code().0;
+    let hint = classify_hresult(hr, LANG)
+        .for_surface(surface)
+        .desktop_hint(hr);
+    let message = append_hint(description, hint);
     // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
     os_error(surface, message, error.code().0)
 }
 
 pub(crate) fn with_hint(code: HRESULT, description: String) -> String {
-    match hresult_hint(code) {
+    append_hint(description, hresult_hint(code))
+}
+
+fn append_hint(description: String, hint: Option<&str>) -> String {
+    match hint {
         Some(hint) if !description.contains(hint) => match description.trim_end() {
             "" => hint.to_owned(),
             text => format!("{text} {hint}"),

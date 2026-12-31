@@ -529,11 +529,24 @@ def test_error_info_roundtrip_and_rich_oserror_propagation():
                 info = dynwinrt.inspect_error(exc_info.value)
                 assert info.surface == "com" and info.code == "ERR_CLASS_NOT_REGISTERED"
                 assert info.hresult == REGDB_E_CLASSNOTREG and info.hresult_hex == "0x80040154"
-                assert "init_winappsdk" in info.remediation
+                assert info.remediation == exc_info.value.dynwinrt_remediation
+                assert r"HKCR\CLSID" in info.remediation
+                assert all(arch in info.remediation for arch in ("x64", "ARM64", "x86"))
+                assert "Windows App SDK" not in info.remediation
+                assert "init_winappsdk" not in str(exc_info.value)
                 assert "DynWinRT.TestSource" in str(exc_info.value)
                 assert "Rich COM error description" in str(exc_info.value)
 
     _run_in_thread(worker)
+
+
+def test_unregistered_winrt_class_keeps_component_guidance():
+    with pytest.raises(OSError) as exc_info:
+        dynwinrt.DynWinRTValue.activation_factory("DynWinRT.Tests.NonExistentClass")
+    info = dynwinrt.inspect_error(exc_info.value)
+    assert info.surface == "winrt" and info.hresult == REGDB_E_CLASSNOTREG
+    assert "init_winappsdk" in info.remediation
+    assert "add_component_dll_directory" in str(exc_info.value)
 
 
 # ======================================================================

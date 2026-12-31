@@ -3277,6 +3277,8 @@ test('synchronous WinRT failures attach signed 32-bit .hresult and preserve .cod
   t.is(missing.hresultHex, '0x80040154')
   t.is(missing.retryable, false)
   t.regex(missing.remediation!, /addComponentDllDirectory/)
+  t.is(winrtRuntime.inspectError(missing).remediation, missing.remediation)
+  t.regex(missing.message, /Windows App SDK/)
   t.is(winrtRuntime.inspectError(missing).code, 'ERR_CLASS_NOT_REGISTERED')
   t.regex(missing.message, /ActivationFactory 'DynWinRT\.Tests\.NonExistentClass'/)
 

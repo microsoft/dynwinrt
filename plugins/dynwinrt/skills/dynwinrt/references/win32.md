@@ -10,7 +10,9 @@ generated bindings, not substitutes for missing contracts.
 
 Generated `Apis` modules also export enums and constants. Prefer names such as
 `WIN32_ERROR`, `FILE_FLAGS_AND_ATTRIBUTES` and `WM_HOTKEY` over magic numbers
-when available. For `WM_HOTKEY`, generate `Windows.Win32.UI.WindowsAndMessaging:Apis`.
+when available. `Windows.Win32.UI.WindowsAndMessaging:Apis` exports `WM_HOTKEY`
+even though `search` doesn't list individual constants. For functions, `inspect`
+reports `safe-complete`; the `generate --json` receipt uses `safe_complete`.
 
 For `--target Windows.Win32.System.Threading:Apis`, `GetCurrentProcess` and
 `GetCurrentThread` return pseudo-handles. Never close them. For
@@ -49,7 +51,9 @@ Win32 argument as a WinRT value.
 - Check the declared success convention. For registry open, verify `.status`
   against `WIN32_ERROR.ERROR_SUCCESS` and check `.key`. For `createFileW` /
   `create_file_w`, check `.result` and consult `.lastError` / `.last_error`
-  on failure. Not all failures throw.
+  on failure. For a missing file in an existing directory, `createFileW` with
+  `OPEN_EXISTING` returns `result: null`, `lastError: 2`. In contrast,
+  `loadIconFromFile` throws `ERR_WINDOWS_HRESULT` (`0x80070002`, `win32Error: 2`).
 - Scope owners immediately with JS `using` or `try/finally` and `.close()`,
   or Python `with`. Close dependents first. Never adopt `.value` as a second
   owner or close a borrowed handle. A screen DC needs its paired release.

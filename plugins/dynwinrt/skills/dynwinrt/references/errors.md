@@ -29,6 +29,18 @@ def report(exc: BaseException) -> bool:
 doesn't prove the source. `hresult` is signed; numeric details, stage and
 remediation may be absent. Check nonthrowing result records separately.
 
+For a missing file in an existing directory, `loadIconFromFile` throws
+`ERR_WINDOWS_HRESULT` (`0x80070002`, `win32Error: 2`), while `createFileW`
+with `OPEN_EXISTING` returns `result: null` and `lastError: 2`.
+
+## Check teardown
+
+Compare `getRuntimeDiagnostics()` / `get_runtime_diagnostics()` before and
+after cleanup. `com.references` returning to zero confirms no tracked owned COM
+references remain. After release, JS `values` may still count temporary wrapper
+shells until V8 collects them. WinRT has no `references` counter; compare resource-specific
+counts such as `winrt.delegates` against their baseline.
+
 ## Retry policy
 
 - **Busy:** retry only if replay is safe. Bound attempts and elapsed time,
@@ -52,7 +64,7 @@ map to `ERR_UNKNOWN`; don't invent additional scope categories.
 | `ERR_COM_CHANGED_MODE` | No | Use a separate thread for a different apartment model. |
 | `ERR_COM_WRONG_THREAD` | No | Dispatch to the object's owner. |
 | `ERR_APPMODEL_NO_PACKAGE` | No | Provide package identity or use supported desktop interop. |
-| `ERR_CLASS_NOT_REGISTERED` | No | Check registration, architecture and SDK bootstrap. |
+| `ERR_CLASS_NOT_REGISTERED` | No | COM: check the CLSID, registration and process bitness. WinRT: check package registration or Windows App SDK bootstrap. |
 | `ERR_NO_INTERFACE` | No | Check the actual object and OS version. |
 | `ERR_ACCESS_DENIED` | No | Check permissions and declared capabilities. |
 | `ERR_INVALID_WINDOW_HANDLE` | No | Reacquire a live HWND and verify its owner. |

@@ -1936,6 +1936,7 @@ pub fn render_unsafe_package_files(
     let mut files = vec![
         ("unsafe/index.js".into(), format!("'use strict';\n{cjs}")),
         ("unsafe/index.mjs".into(), esm),
+        ("unsafe/index.d.mts".into(), dts.clone()),
         ("unsafe/index.d.ts".into(), dts),
         (
             "unsafe/package.json".into(),

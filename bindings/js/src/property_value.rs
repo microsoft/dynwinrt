@@ -246,7 +246,7 @@ fn throw_unsupported_property_type(env: Env, property_type: PropertyType) -> nap
       return napi::Error::new(napi::Status::PendingException, String::new());
     }
   }
-  napi::Error::from_reason(payload.message)
+  napi::Error::from_reason(payload.message().into_owned())
 }
 
 fn parse_unbox_options(options: Option<Unknown<'_>>) -> napi::Result<bool> {
