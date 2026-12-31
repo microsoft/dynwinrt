@@ -85,7 +85,7 @@ import {
   createSYSTEMTIME,
   getSystemTime,
   getTickCount64,
-} from "../../e2e_generated/win32/win32/windows/win32/system/system-information/Apis.js";
+} from "../../e2e_generated/win32/win32/windows/win32/system/system-information/index.mjs";
 
 async function withTimeout(promise, timeoutMs, message, onTimeout = () => {}) {
   let timer;

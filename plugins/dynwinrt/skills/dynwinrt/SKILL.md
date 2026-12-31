@@ -62,7 +62,17 @@ support both; use `--lang py` consistently for Python (default: `js`).
    python -m pip install .\generated_uri
    ```
 
-   Batch with repeated `--target` or a v1 `--spec`; `--ref` is resolution-only.
+   Batch with repeated `--target` or `--spec targets.json`. For example,
+   pass `--winmd .\Windows.Win32.winmd` with this v1 spec (`--ref` is resolution-only):
+
+   ```json
+   {
+     "version": 1,
+     "classes": ["Windows.Win32.UI.WindowsAndMessaging.Apis", "Windows.Win32.Graphics.Gdi.Apis"],
+     "output": "generated"
+   }
+   ```
+
    On success, check `warnings`, `entrypoints` and `exports[].status` in the
    `generate --json` receipt, including for WinRT. `unsafe_companion_only` is
    not a safe export. Run JS receipt examples from the output directory.
@@ -70,7 +80,10 @@ support both; use `--lang py` consistently for Python (default: `js`).
 4. **Call** the generated API. Check `.d.ts` or `.pyi` for names and overloads.
    Run on the target Windows version. Compare `getRuntimeDiagnostics()` /
    `get_runtime_diagnostics()` from the runtime root before acquisition and
-   after teardown. Snapshots neither force GC nor drain pending work.
+   after teardown. `com.references` back at zero means no tracked owned COM
+   references remain. After release, JS `values` can still count temporary
+   wrappers awaiting V8 GC, not just native references.
+   Check WinRT resources separately; snapshots neither force GC nor drain work.
 
 ## Everyday calls
 
