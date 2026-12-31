@@ -689,6 +689,35 @@ const fs = require('node:fs');
 }
 
 #[test]
+fn win32_py_wide_return_typechecks_with_and_without_stubs() {
+    let Some(winmd) = metadata() else { return };
+    for no_pyi in [true, false] {
+        let scratch = Scratch::new();
+        let output = scratch.output();
+        let mut args = vec![
+            "--target",
+            "Windows.Win32.System.SystemInformation:Apis",
+            "--lang",
+            "py",
+        ];
+        if no_pyi {
+            args.push("--no-pyi");
+        }
+        success(generate(&winmd, &output, &args));
+        let module = "win32/windows/win32/system/system_information/apis.py";
+        assert!(output.join(module).is_file());
+        assert_eq!(output.join(module).with_extension("pyi").exists(), !no_pyi);
+        fs::write(
+            output.join("typecheck_win32_api.py"),
+            "from win32.windows.win32.system.system_information import get_tick_count64\n\
+             ticks: int = get_tick_count64()\n",
+        )
+        .unwrap();
+        super::win32_generated_modules_py::typecheck_python_package(&scratch.0, &output, module);
+    }
+}
+
+#[test]
 fn win32_py_namespace_and_class_modes_incremental_no_pyi_and_dry_run() {
     let Some(winmd) = metadata() else { return };
     let dry = Scratch::new();
