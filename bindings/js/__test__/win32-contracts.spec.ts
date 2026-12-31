@@ -2703,6 +2703,76 @@ test.serial('Win32 IOCP submission errors release reservations and leave resourc
   }
 })
 
+test('Win32 primitive calls preserve wide results, signed inputs and borrowed handle bits', (t) => {
+  const kernel = (entryPoint: string, returnType: string, parameters: string[] = []) =>
+    DynWin32Function.bind({
+      dll: 'kernel32.dll',
+      entryPoint,
+      returnType,
+      parameters: parameters.map((type) => ({ type, direction: 'in' })),
+    })
+  const ticks = kernel('GetTickCount64', 'u64')
+  const before = DynWin32.toBigint(ticks.invoke([]).returnValue!)
+  const now = ticks.invokeScalar([])
+  t.true(typeof now === 'bigint' && now >= before)
+  const bits = process.arch === 'ia32' ? 32 : 64
+  t.is(kernel('GetCurrentProcess', 'handle').invokeScalar([]), BigInt.asUintN(bits, -1n))
+  t.is(kernel('GetCurrentThread', 'handle').invokeScalar([]), BigInt.asUintN(bits, -2n))
+  const abs = DynWin32Function.bind({
+    dll: 'ucrtbase.dll',
+    entryPoint: '_abs64',
+    callingConvention: 'cdecl',
+    parameters: [{ type: 'i64', direction: 'in' }],
+    returnType: 'i64',
+  })
+  t.is(abs.invokeScalar([-0x7fffffffffffffffn]), 0x7fffffffffffffffn)
+  t.throws(() => abs.invokeScalar([1n << 63n]), { message: /signed 64-bit/ })
+  t.throws(() => abs.invokeScalar([42]))
+  const swap = DynWin32Function.bind({
+    dll: 'ucrtbase.dll',
+    entryPoint: '_byteswap_uint64',
+    callingConvention: 'cdecl',
+    parameters: [{ type: 'u64', direction: 'in' }],
+    returnType: 'u64',
+  })
+  t.is(swap.invokeScalar([0xffffffffffffffffn]), 0xffffffffffffffffn)
+  t.throws(() => swap.invokeScalar([-1n]), { message: /unsigned 64-bit/ })
+  const feature = kernel('IsProcessorFeaturePresent', 'bool32', ['u32'])
+  t.is(feature.invokeScalar([10]), feature.invokeBool32([DynWin32.u32(10)]))
+  for (const invalid of [-1, 0x100000000, 0.5, NaN, Infinity, true, 10n]) {
+    t.throws(() => feature.invokeScalar([invalid]))
+  }
+  const metrics = DynWin32Function.bind({
+    dll: 'user32.dll',
+    entryPoint: 'GetSystemMetricsForDpi',
+    parameters: [{ type: 'i32', direction: 'in' }, { type: 'u32', direction: 'in' }],
+    returnType: 'i32',
+  })
+  t.is(metrics.invokeScalar([2, 96]), metrics.invokeI32([DynWin32.i32(2), DynWin32.u32(96)]))
+  t.throws(() => metrics.invokeScalar([0x80000000, 96]), { message: /exact integer range/ })
+  t.throws(() => metrics.invokeScalar([2, -1]), { message: /exact integer range/ })
+  t.throws(() => metrics.invokeScalar([2]))
+  t.throws(() => ticks.invokeScalar([0]))
+  t.throws(() => kernel('GetProcessId', 'u32', ['handle']).invokeScalar([0n]), { message: /scalar input/ })
+  const menu = DynWin32Function.bind({
+    dll: 'user32.dll',
+    entryPoint: 'CreatePopupMenu',
+    parameters: [],
+    returnType: 'handle',
+    returnCleanup: 'destroyMenu',
+    successRule: 'nonNull',
+  })
+  t.throws(() => menu.invokeScalar([]), { message: /guarantees direct scalar return delivery/ })
+  t.throws(() => DynWin32Function.prototype.invokeScalar.call(DynWin32.i32(1), []), { message: /native DynWin32Function/ })
+  const typecheck = () => {
+    const result: number | bigint | boolean | void = metrics.invokeScalar([2, 96])
+    // @ts-expect-error raw scalar calls do not accept boxed values
+    feature.invokeScalar([DynWin32.u32(10)])
+    return result
+  }
+  t.is(typeof typecheck, 'function')
+})
+
 test('Win32 direct scalar fast paths bypass call-result allocation while enforcing contracts and leases', (t) => {
   const getPid = DynWin32Function.bind({
     dll: 'kernel32.dll',
@@ -2733,6 +2803,9 @@ test('Win32 direct scalar fast paths bypass call-result allocation while enforci
   t.is(mulDiv.invokeI32([DynWin32.i32(6), DynWin32.i32(7), DynWin32.i32(3)]), 14)
   t.is(isWindow.invokeBool32([DynWin32.handle(0n, true)]), false)
   t.is(setLastError.invokeVoid([DynWin32.u32(0)]), undefined)
+  t.is(setLastError.invokeScalar([0]), undefined)
+  // @ts-expect-error no third argument, even for a three-input plan
+  t.throws(() => mulDiv.invokeScalar([1, 2, 3]), { message: /at most two/ })
 
   // Resource consumption and lease safety remain enforced on direct scalar invokes.
   const key = openKey()
@@ -2833,6 +2906,7 @@ test('Win32 direct scalar fast paths bypass call-result allocation while enforci
     successRule: 'zero',
   })
   t.throws(() => withOutput.invokeI32([]), { message: /zero-output/ })
+  t.throws(() => withOutput.invokeScalar([]), { message: /zero-output/ })
 
   const withLastError = DynWin32Function.bind({
     dll: 'kernel32.dll',
@@ -2843,6 +2917,7 @@ test('Win32 direct scalar fast paths bypass call-result allocation while enforci
     captureLastError: true,
   })
   t.throws(() => withLastError.invokeBool32([DynWin32.handle(0n, true)]), { message: /captureLastError/ })
+  t.throws(() => withLastError.invokeScalar([0n]), { message: /captureLastError/ })
 
   // Carrier branding and user-thrown argument errors are preserved.
   t.throws(() => DynWin32Function.prototype.invokeU32.call(DynWin32.i32(1), []), {

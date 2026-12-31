@@ -34,11 +34,17 @@ try {
   execFileSync(command, [
     ...prefixArgs,
     "generate", "--winmd", winmd, "--output", output, "--class-name",
-    "Windows.Win32.System.Threading.Apis,Windows.Win32.System.SystemInformation.Apis",
+    "Windows.Win32.System.Threading.Apis,Windows.Win32.System.SystemInformation.Apis," +
+    "Windows.Win32.UI.WindowsAndMessaging.Apis,Windows.Win32.UI.Input.KeyboardAndMouse.Apis," +
+    "Windows.Win32.Foundation.Apis",
   ], { stdio: "pipe" });
   const require = createRequire(join(output, "package.json"));
-  const { getCurrentProcessId } = require("./win32/windows/win32/system/threading");
+  const { getCurrentProcessId, getCurrentThreadId, getCurrentProcess, getCurrentThread, isProcessorFeaturePresent } =
+    require("./win32/windows/win32/system/threading");
   const { getTickCount64 } = require("./win32/windows/win32/system/system-information");
+  const { getLastError } = require("./win32/windows/win32/foundation");
+  const { getSystemMetrics } = require("./win32/windows/win32/ui/windows-and-messaging");
+  const { mapVirtualKeyW } = require("./win32/windows/win32/ui/input/keyboard-and-mouse");
   const plan = DynWin32Function.bind({
     dll: "kernel32.dll",
     entryPoint: "GetCurrentProcessId",
@@ -49,7 +55,15 @@ try {
   measure("getCurrentProcessId", getCurrentProcessId, isPid);
   measure("invoke", () => DynWin32.toNumber(plan.invoke([]).returnValue), isPid);
   measure("invokeU32", () => plan.invokeU32([]), isPid);
-  measure("getTickCount64", getTickCount64, value => value > 0n);
+  measure("getTickCount64", getTickCount64, value => typeof value === "bigint" && value > 0n);
+  measure("getCurrentThreadId", getCurrentThreadId, value => Number.isInteger(value) && value > 0);
+  measure("getLastError", getLastError, value => Number.isInteger(value.status));
+  const bits = process.arch === "ia32" ? 32 : 64;
+  measure("getCurrentProcess", getCurrentProcess, value => value === BigInt.asUintN(bits, -1n));
+  measure("getCurrentThread", getCurrentThread, value => value === BigInt.asUintN(bits, -2n));
+  measure("isProcessorFeaturePresent", () => isProcessorFeaturePresent(10), value => typeof value === "boolean");
+  measure("getSystemMetrics", () => getSystemMetrics(0), Number.isInteger);
+  measure("mapVirtualKeyW", () => mapVirtualKeyW(0x41, 0), Number.isInteger);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

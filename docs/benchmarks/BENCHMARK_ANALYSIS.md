@@ -222,6 +222,7 @@ cargo bench -p dynwinrt --bench core_micro
 node benchmarks\js\bench_generated.mjs --module-format cjs --rounds 5 --startup-runs 5
 node benchmarks\js\bench_generated.mjs --module-format esm --rounds 5 --startup-runs 5
 node benchmarks\js\bench_win32.mjs
+python benchmarks\py\bench_win32.py
 python benchmarks\py\bench_generated.py --rounds 5 --startup-runs 5
 python benchmarks\py\bench_com.py
 python benchmarks\py\bench_vs_pywinrt.py dynwinrt --rounds 5

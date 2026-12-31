@@ -16,6 +16,9 @@ fn python_direct_scalar_fast_paths_and_safe_fallbacks() {
     let mut u32_fn = synthetic_function("GetCurrentProcessId");
     u32_fn.return_type = scalar(RawScalar::U32);
 
+    let mut ticks = synthetic_function("GetTickCount64");
+    ticks.return_type = scalar(RawScalar::U64);
+
     let mut bool_fn = synthetic_function("IsActive");
     bool_fn.return_type = scalar(RawScalar::Bool32);
 
@@ -30,13 +33,19 @@ fn python_direct_scalar_fast_paths_and_safe_fallbacks() {
     last_err_fn.return_type = scalar(RawScalar::Bool32);
     last_err_fn.supports_last_error = true;
 
-    let (out, omitted) = generate_apis_files(&apis(vec![u32_fn, bool_fn, void_fn, last_err_fn]));
+    let (out, omitted) =
+        generate_apis_files(&apis(vec![u32_fn, ticks, bool_fn, void_fn, last_err_fn]));
     assert!(omitted.is_empty(), "{omitted:?}");
     assert!(
         out.py
             .contains("_bind_GetCurrentProcessId_plan().invoke_u32([])")
     );
     assert!(out.py.contains("_bind_IsActive_plan().invoke_bool32([])"));
+    assert!(
+        out.py
+            .contains("_invoke_wide_int(_bind_GetTickCount64_plan(), [])")
+    );
+    assert!(out.pyi.contains("def get_tick_count64() -> int: ..."));
     assert!(out.py.contains("_bind_FlushState_plan().invoke_void([])"));
     assert!(
         out.py

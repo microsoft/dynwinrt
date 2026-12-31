@@ -257,6 +257,16 @@ Keep backing memory alive. A buffer address is not a handle value, and raw
 bits don't transfer ownership. `DynWin32Function.bind` is also exposed by the
 ABI layer; importing it from the unsafe subpath doesn't relax its checks.
 
+Generated wrappers select direct calls automatically when every outcome
+delivers the result and no outputs, captured `LastError` or cleanup are needed.
+JavaScript's `plan.invokeScalar(args)` accepts up to two non-nullable scalar
+inputs (`number` for `i32`/`u32`, `bigint` for `i64`/`u64`, `boolean` for
+`bool32`). Python's `plan.invoke_wide_int(args)` takes the usual
+`DynWin32Value` arguments. Both return 64-bit integers and borrowed handle
+bits without a result carrier (`bigint` in JS, `int` in Python). Neither
+method adopts handles. Use `invoke` for owned results or to inspect status,
+outputs and captured errors.
+
 Use callbacks only for **synchronous calls on the creating thread**, with
 **0–8** supported scalar, handle or pointer arguments. Return immediately,
 not a Promise or coroutine. Foreign-thread calls use a fallback, not host

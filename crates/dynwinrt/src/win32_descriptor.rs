@@ -14,9 +14,9 @@ use libffi::middle::Type as FfiType;
 
 use super::{
     AggregateResultField, CallContract, CallPlan, CallPlanSpec, CallingConvention, Cleanup,
-    Delivery, Direction, MAX_NATIVE_AGGREGATE_SIZE, NativeAggregateBuffer, NativeAggregateLayout,
-    NativeAggregatePointerLayout, OwnedResource, Parameter, ResultOwnership, ResultPolicy,
-    ResultTarget, SuccessRule, Type, Value, invalid_argument, out_of_memory,
+    Direction, MAX_NATIVE_AGGREGATE_SIZE, NativeAggregateBuffer, NativeAggregateLayout,
+    NativeAggregatePointerLayout, OwnedResource, Parameter, SuccessRule, Type, Value,
+    invalid_argument, out_of_memory,
 };
 use crate::result::Result;
 
@@ -1121,9 +1121,8 @@ pub fn parse_function_spec(spec: FunctionSpec) -> Result<ParsedFunctionSpec> {
     })
 }
 
-/// Returns `true` when a function's direct scalar return (`u32`, `i32`,
-/// `bool32`, or `void`) is guaranteed to be delivered unconditionally by its
-/// call contract, admitting zero-allocation scalar fast-path invocation.
+/// Whether the contract unconditionally delivers a direct scalar, borrowed
+/// handle or void return without an ownership or cleanup obligation.
 pub fn direct_scalar_return_delivery_guaranteed(
     return_type: Option<Type>,
     has_return_aggregate: bool,
@@ -1136,32 +1135,12 @@ pub fn direct_scalar_return_delivery_guaranteed(
     let Some(typ) = return_type else {
         return Ok(true);
     };
-    if !matches!(typ, Type::U32 | Type::I32 | Type::Bool32) {
-        return Ok(false);
-    }
-    let Some(descriptor) = call_contract_descriptor else {
-        return Ok(true);
-    };
-    let contract =
-        CallContract::decode(descriptor).map_err(|error| invalid_argument(&error.to_string()))?;
-    if contract.version == 1 {
-        // Legacy v1 contracts only carry parameter output rules; scalar returns
-        // upgrade to Delivered(Value) on both success and failure.
-        return Ok(true);
-    }
-    Ok(contract
-        .result(ResultTarget::Return {})
-        .is_some_and(|result| {
-            result.policies().all(|policy| {
-                matches!(
-                    policy,
-                    ResultPolicy::Defined {
-                        ownership: ResultOwnership::Value {},
-                        delivery: Delivery::Deliver,
-                    }
-                )
-            })
-        }))
+    let contract = call_contract_descriptor
+        .map(CallContract::decode)
+        .transpose()
+        .map_err(|error| invalid_argument(&error.to_string()))?
+        .unwrap_or_default();
+    Ok(contract.guarantees_scalar_return(super::contract::native_type(typ)))
 }
 
 // ---------------------------------------------------------------------------

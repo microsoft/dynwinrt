@@ -7,7 +7,7 @@ use super::{
 use crate::js_numbers::{js_i64, js_u64};
 use dynwinrt::win32::{descriptor::ParsedFunctionSpec, Direction, Type, Value};
 use napi::{
-  bindgen_prelude::{Either, FromNapiValue, Unknown},
+  bindgen_prelude::{BigInt, Either, FromNapiValue, Unknown},
   Env, JsValue, ValueType,
 };
 
@@ -75,6 +75,79 @@ pub(super) fn invoke(
       })
       .collect(),
   )
+}
+
+pub(super) fn invoke_scalar<'env>(
+  env: Env,
+  function: &DynWin32Function,
+  count: f64,
+  first: Unknown<'env>,
+  second: Unknown<'env>,
+) -> napi::Result<Unknown<'env>> {
+  function.validate_direct_scalar_plan(
+    "invokeScalar",
+    &[
+      None,
+      Some(Type::I32),
+      Some(Type::U32),
+      Some(Type::Bool32),
+      Some(Type::I64),
+      Some(Type::U64),
+      Some(Type::Handle),
+    ],
+    "scalar, borrowed handle or void",
+  )?;
+  if count != function.inputs.len() as f64 {
+    return Err(napi::Error::from_reason(
+      "invokeScalar argument count does not match the Win32 plan",
+    ));
+  }
+  let read = |index, slot: &Option<Slot>, item: Unknown| {
+    let Some(slot) = slot else {
+      return Err(napi::Error::from_reason(
+        "invokeScalar expected a scalar input slot",
+      ));
+    };
+    let kind = item.get_type()?;
+    // Unlike generic invoke(), generated i64/u64 inputs require lossless BigInts.
+    if slot.nullable
+      || !matches!(
+        (slot.typ, kind),
+        (Type::I32 | Type::U32, ValueType::Number)
+          | (Type::I64 | Type::U64, ValueType::BigInt)
+          | (Type::Bool32, ValueType::Boolean)
+      )
+    {
+      return Err(napi::Error::from_reason(format!(
+        "invokeScalar argument {index}: expected a non-nullable scalar input matching {:?}",
+        slot.typ
+      )));
+    }
+    Ok(plain(slot, item, kind)?.value)
+  };
+  // Keep the short argument list on the stack; no JS carriers or native Vec.
+  let result = match function.inputs.as_slice() {
+    [] => function.dispatch_plan(env, &[]),
+    [a] => function.dispatch_plan(env, &[read(0, a, first)?]),
+    [a, b] => function.dispatch_plan(env, &[read(0, a, first)?, read(1, b, second)?]),
+    _ => {
+      return Err(napi::Error::from_reason(
+        "invokeScalar accepts at most two scalar inputs",
+      ))
+    }
+  }?;
+  match result.return_value {
+    None => super::to_unknown(env, ()),
+    Some(Value::I32(v)) => super::to_unknown(env, v),
+    Some(Value::U32(v)) => super::to_unknown(env, v),
+    Some(Value::Bool(v)) => super::to_unknown(env, v),
+    Some(Value::I64(v)) => super::to_unknown(env, BigInt::from(v)),
+    Some(Value::U64(v)) => super::to_unknown(env, BigInt::from(v)),
+    Some(Value::Handle(v)) => super::to_unknown(env, BigInt::from(v as u64)),
+    other => Err(napi::Error::from_reason(format!(
+      "invokeScalar received an unexpected result: {other:?}"
+    ))),
+  }
 }
 
 fn plain(slot: &Slot, item: Unknown, kind: ValueType) -> napi::Result<DynWin32Value> {

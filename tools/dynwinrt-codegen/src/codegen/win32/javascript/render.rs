@@ -1001,6 +1001,12 @@ fn render_function_js(
         .join(", ");
     let body_start = output.len();
     let plan = format!("{bind_name}()");
+    if super::project::can_invoke_scalar(function) {
+        output.push_str(&format!(
+            "  if (typeof {plan}.invokeScalar === 'function') return {plan}.invokeScalar([{}])\n",
+            surface_parameters.join(", ")
+        ));
+    }
     let return_layout_symbol = function
         .runtime
         .return_aggregate

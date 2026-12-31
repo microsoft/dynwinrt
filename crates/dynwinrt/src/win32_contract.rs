@@ -238,7 +238,7 @@ pub(super) fn validate_com_factory(
     Ok(refiid)
 }
 
-fn native_type(typ: Type) -> protocol::NativeType {
+pub(super) fn native_type(typ: Type) -> protocol::NativeType {
     match typ {
         Type::Bool32 => protocol::NativeType::Bool32,
         Type::I8 => protocol::NativeType::I8,

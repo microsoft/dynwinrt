@@ -296,6 +296,17 @@ pub fn win32_invoke(
 }
 
 #[napi]
+pub fn win32_invoke_scalar<'env>(
+  env: Env,
+  value: &DynWin32Function,
+  count: f64,
+  first: Unknown<'env>,
+  second: Unknown<'env>,
+) -> napi::Result<Unknown<'env>> {
+  super::input::invoke_scalar(env, value, count, first, second)
+}
+
+#[napi]
 pub fn win32_invoke_u32(
   env: Env,
   value: &DynWin32Function,

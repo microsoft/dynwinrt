@@ -590,6 +590,23 @@ pub(in crate::codegen::win32) fn lower_function(
     })
 }
 
+pub(crate) fn simple_scalar_inputs(runtime: &RuntimePlan) -> bool {
+    runtime.parameters.len() <= 2
+        && runtime.parameters.iter().all(|p| {
+            p.direction == Direction::In
+                && !p.nullable
+                && !p.consumes_resource
+                && p.resource_cleanup == Cleanup::None
+                && p.cleanup == Cleanup::None
+                && p.aggregate.is_none()
+                && p.pointee_aggregate.is_none()
+                && matches!(
+                    p.abi,
+                    AbiType::I32 | AbiType::U32 | AbiType::I64 | AbiType::U64 | AbiType::Bool32
+                )
+        })
+}
+
 pub(crate) fn direct_scalar_return_delivery_guaranteed(runtime: &RuntimePlan) -> bool {
     if runtime.return_aggregate.is_some() || runtime.return_cleanup != Cleanup::None {
         return false;
@@ -597,24 +614,7 @@ pub(crate) fn direct_scalar_return_delivery_guaranteed(runtime: &RuntimePlan) ->
     let Some(return_abi) = runtime.return_abi else {
         return true;
     };
-    if !matches!(return_abi, AbiType::U32 | AbiType::I32 | AbiType::Bool32) {
-        return false;
-    }
-    if runtime.call_contract.version == 1 {
-        return true;
-    }
     runtime
         .call_contract
-        .result(ResultTarget::Return {})
-        .is_some_and(|result| {
-            result.policies().all(|policy| {
-                matches!(
-                    policy,
-                    ResultPolicy::Defined {
-                        ownership: ResultOwnership::Value {},
-                        delivery: Delivery::Deliver,
-                    }
-                )
-            })
-        })
+        .guarantees_scalar_return(return_abi.native_type())
 }
