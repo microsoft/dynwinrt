@@ -1547,6 +1547,33 @@ fn w6_1_sdk_end_to_end_iproperty_value_events_and_live_windows_execution() {
         String::from_utf8_lossy(&status.stderr)
     );
 
+    let pv = fs::read_to_string(dir.join("windows/foundation/PropertyValue.js")).unwrap();
+    for name in [
+        "createInt32",
+        "createString",
+        "createPointArray",
+        "createInspectable",
+        "createInspectableArray",
+    ] {
+        let body = pv
+            .split_once(&format!("static {name}("))
+            .unwrap()
+            .1
+            .split_once("\n    }")
+            .unwrap()
+            .0;
+        if name.starts_with("createInspectable") {
+            assert!(body.contains("projectOwnedObject"), "{name}: {body}");
+        } else {
+            assert!(
+                !body.contains("projectOwnedObject")
+                    && body.contains("isNull() ? null :")
+                    && body.contains("trackProjectedValue"),
+                "{name}: {body}"
+            );
+        }
+    }
+
     // Verify IPropertyValue gets .unbox(), IMemoryBufferReference gets 2 overloads on onClosed
     let ipv_dts = fs::read_to_string(dir.join("windows/foundation/IPropertyValue.d.ts")).unwrap();
     assert!(
@@ -1728,6 +1755,12 @@ try {
 
     const pvInt = PropertyValue.createInt32(42);
     assert.equal(pvInt.unbox(), 42);
+    assert.ok(PropertyValue.createInspectable(uri) instanceof Uri);
+    const nested = createProjectedLifetimeScope();
+    const text = PropertyValue.createString('scoped');
+    assert.equal(unboxObject(text), 'scoped');
+    nested.dispose();
+    assert.ok(text.isNull());
     const pvIface = IPropertyValue.from(pvInt);
     assert.equal(pvIface.unbox(), 42);
     assert.equal(pvIface.unbox({ preserveType: true }).propertyType, PropertyType.Int32);
