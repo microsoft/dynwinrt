@@ -778,7 +778,8 @@ if ("win32" -in $Lang) {
     if (-not (Test-Path -LiteralPath $tsc)) { Write-Error "Flat Win32 typecheck requires the JS development dependencies."; exit 1 }
     & $tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext `
         --types node --typeRoots (Join-Path $root "bindings\js\node_modules\@types") `
-        (Join-Path $PSScriptRoot "typecheck\win32_contracts.ts")
+        (Join-Path $PSScriptRoot "typecheck\win32_contracts.ts") `
+        (Join-Path $PSScriptRoot "typecheck\win32_esm.mts")
     if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 declarations failed typecheck"; exit 1 }
     $win32Runners = @("registry.mjs", "returns.mjs", "com-factories.mjs", "subsystems.mjs", "contracts.mjs", "owned-fields.mjs", "snapshot-io.mjs", "tray-icon.mjs", "enumeration.mjs", "screenshot-png.mjs", "dpapi.mjs")
     $win32Passed = 0

@@ -24,7 +24,7 @@ use pyo3::exceptions::{PyBufferError, PyIndexError, PyRuntimeError, PyTypeError,
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
-use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_NOINTERFACE, E_POINTER};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
 use windows::core::{IUnknown, Interface as _};
 
 use crate::com_automation::{
@@ -76,9 +76,7 @@ use crate::com_value::{
     drain_foreign_com_drops, enqueue_foreign_com_drop_with_slots, enqueue_foreign_payload,
     has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
 };
-use crate::errors::{
-    map_com_dynwinrt_error as map_dynwinrt_error, map_com_hresult, os_error, with_hint,
-};
+use crate::errors::{map_com_dynwinrt_error as map_dynwinrt_error, map_com_hresult, os_error};
 use dynwinrt::error_catalog::{ErrorLanguage, ErrorSurface, classify_code};
 
 /// Map a `windows::core::Error` raised by a Classic COM operation to a Python
@@ -148,8 +146,6 @@ impl DetachedComError {
             } else {
                 format!("{base} ({detail})")
             }
-        } else if hr == CO_E_NOTINITIALIZED {
-            with_hint(hr, base)
         } else {
             base
         };

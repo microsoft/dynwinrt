@@ -458,8 +458,13 @@ fn write_indexes(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), Str
             }
             dts.push_str(&format!("export * from './{module}';\n"));
         }
-        for (file, content) in [("index.js", js), ("index.mjs", mjs), ("index.d.ts", dts)] {
-            write_javascript(output, &relative.join(file), &content)?;
+        for (file, content) in [
+            ("index.js", &js),
+            ("index.mjs", &mjs),
+            ("index.d.ts", &dts),
+            ("index.d.mts", &dts),
+        ] {
+            write_javascript(output, &relative.join(file), content)?;
         }
         let alias = namespace.replace('.', "_");
         root_js.push_str(&format!(
@@ -473,11 +478,12 @@ fn write_indexes(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), Str
         ));
     }
     for (file, content) in [
-        ("index.js", root_js),
-        ("index.mjs", root_mjs),
-        ("index.d.ts", root_dts),
+        ("index.js", &root_js),
+        ("index.mjs", &root_mjs),
+        ("index.d.ts", &root_dts),
+        ("index.d.mts", &root_mjs),
     ] {
-        write_javascript(output, &Path::new("win32").join(file), &content)?;
+        write_javascript(output, &Path::new("win32").join(file), content)?;
     }
     Ok(())
 }

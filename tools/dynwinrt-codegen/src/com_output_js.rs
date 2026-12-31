@@ -293,10 +293,11 @@ fn remove_empty_com_parents_view(
     Ok(())
 }
 
-pub(crate) const GENERATED_UNSAFE_PACKAGE_FILES: [&str; 7] = [
+pub(crate) const GENERATED_UNSAFE_PACKAGE_FILES: [&str; 8] = [
     "unsafe/index.js",
     "unsafe/index.mjs",
     "unsafe/index.d.ts",
+    "unsafe/index.d.mts",
     "unsafe/package.json",
     "unsafe/support.json",
     "unsafe/runtime.js",
@@ -409,7 +410,16 @@ pub(crate) fn write_com_js_barrel_view(com_view: &OutputView<'_>) -> Result<(), 
     }
     let cjs_index = typescript::esm_index_to_cjs_static_getter(&index);
     let esm_index = typescript::esm_index_to_esm(&index);
-    for path in ["index.js", "index.mjs", "index.d.ts", "package.json"] {
+    if modules.is_empty() {
+        index.push_str("export {};\n");
+    }
+    for path in [
+        "index.js",
+        "index.mjs",
+        "index.d.ts",
+        "index.d.mts",
+        "package.json",
+    ] {
         com_view.ensure_safe_destination(path)?;
     }
     com_view
@@ -418,9 +428,11 @@ pub(crate) fn write_com_js_barrel_view(com_view: &OutputView<'_>) -> Result<(), 
     com_view
         .write_str("index.mjs", &esm_index)
         .map_err(|error| format!("Failed to write COM index.mjs: {error}"))?;
-    com_view
-        .write_str("index.d.ts", &index)
-        .map_err(|error| format!("Failed to write COM index.d.ts: {error}"))?;
+    for path in ["index.d.ts", "index.d.mts"] {
+        com_view
+            .write_str(path, &index)
+            .map_err(|error| format!("Failed to write COM {path}: {error}"))?;
+    }
 
     let package = "{\n  \"type\": \"commonjs\",\n  \"sideEffects\": false\n}\n";
     com_view

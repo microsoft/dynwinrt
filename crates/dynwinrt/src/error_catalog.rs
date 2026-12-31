@@ -37,6 +37,25 @@ pub struct ErrorClassification {
     pub retryable: bool,
 }
 
+impl ErrorClassification {
+    pub fn for_surface(mut self, surface: ErrorSurface) -> Self {
+        if surface == ErrorSurface::Com && self.code == "ERR_CLASS_NOT_REGISTERED" {
+            self.remediation = Some(
+                r"Check the CLSID spelling and COM server registration under HKCR\CLSID. For an in-process server, match the process architecture (x64, ARM64 or x86).",
+            );
+        }
+        self
+    }
+
+    /// Only these five HRESULTs historically appended guidance to the message.
+    pub fn desktop_hint(self, hresult: i32) -> Option<&'static str> {
+        match hresult as u32 {
+            0x800401F0 | 0x80010106 | 0x8001010E | 0x80073D54 | 0x80040154 => self.remediation,
+            _ => None,
+        }
+    }
+}
+
 const fn fallback(code: &'static str) -> ErrorClassification {
     ErrorClassification {
         code,
@@ -159,14 +178,8 @@ pub fn classify_win32_error(code: u32, lang: ErrorLanguage) -> ErrorClassificati
         .unwrap_or(fallback("ERR_WIN32_LAST_ERROR"))
 }
 
-/// Only these five HRESULTs historically appended guidance to the message.
 pub fn desktop_hint(hresult: i32, lang: ErrorLanguage) -> Option<&'static str> {
-    match hresult as u32 {
-        0x800401F0 | 0x80010106 | 0x8001010E | 0x80073D54 | 0x80040154 => {
-            classify_hresult(hresult, lang).remediation
-        }
-        _ => None,
-    }
+    classify_hresult(hresult, lang).desktop_hint(hresult)
 }
 
 pub fn classify_code(code: &str, lang: ErrorLanguage) -> ErrorClassification {

@@ -529,11 +529,50 @@ def test_error_info_roundtrip_and_rich_oserror_propagation():
                 info = dynwinrt.inspect_error(exc_info.value)
                 assert info.surface == "com" and info.code == "ERR_CLASS_NOT_REGISTERED"
                 assert info.hresult == REGDB_E_CLASSNOTREG and info.hresult_hex == "0x80040154"
-                assert "init_winappsdk" in info.remediation
+                assert info.remediation == exc_info.value.dynwinrt_remediation
+                assert r"HKCR\CLSID" in info.remediation
+                assert all(arch in info.remediation for arch in ("x64", "ARM64", "x86"))
+                assert "Windows App SDK" not in info.remediation
+                assert "init_winappsdk" not in str(exc_info.value)
+                assert str(exc_info.value).count(info.remediation) == 1
                 assert "DynWinRT.TestSource" in str(exc_info.value)
                 assert "Rich COM error description" in str(exc_info.value)
 
     _run_in_thread(worker)
+
+
+def test_unregistered_class_hint_on_detached_com_calls():
+    def worker() -> None:
+        iface = DynComInterface.register_iunknown(
+            "IRegistrationFailure", "72cf502d-863a-4449-adb5-718ece0a9b99"
+        ).add_method_at(3, "Fail", DynComMethodSig())
+        with (
+            ComApartment(COINIT_MULTITHREADED),
+            com_abi.create_sink_handle(iface, lambda slot: REGDB_E_CLASSNOTREG) as sink,
+            sink.to_value() as receiver,
+        ):
+            method = iface.method(3)
+            for call in (method.invoke, method.invoke_all, method.invoke_void_hr):
+                with pytest.raises(OSError) as exc_info:
+                    call(receiver)
+                info = dynwinrt.inspect_error(exc_info.value)
+                assert info.surface == "com" and info.hresult == REGDB_E_CLASSNOTREG
+                assert info.remediation and r"HKCR\CLSID" in info.remediation
+                assert all(arch in info.remediation for arch in ("x64", "ARM64", "x86"))
+                assert str(exc_info.value).count(info.remediation) == 1
+                assert "Windows App SDK" not in str(exc_info.value)
+
+    _run_in_thread(worker)
+
+
+def test_unregistered_winrt_class_keeps_component_guidance():
+    with pytest.raises(OSError) as exc_info:
+        dynwinrt.DynWinRTValue.activation_factory("DynWinRT.Tests.NonExistentClass")
+    info = dynwinrt.inspect_error(exc_info.value)
+    assert info.surface == "winrt" and info.hresult == REGDB_E_CLASSNOTREG
+    assert "init_winappsdk" in info.remediation
+    assert str(exc_info.value).count(info.remediation) == 1
+    assert "add_component_dll_directory" in str(exc_info.value)
 
 
 # ======================================================================

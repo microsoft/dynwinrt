@@ -344,6 +344,21 @@ fn repeated_namespaces_do_not_advertise_transitive_exports() {
     }));
 }
 
+fn check_com_facades(dir: &Path, consumer: &str) {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    fs::write(dir.join("consumer.mts"), consumer).unwrap();
+    let mut options = support::StrictTscOptions {
+        module: "NodeNext",
+        module_resolution: "NodeNext",
+        include: vec!["consumer.mts", "globals.d.ts"],
+        ..Default::default()
+    };
+    support::configure_node_types(&mut options, dir, &support::repo_root().join("bindings/js"));
+    support::run_strict_tsc_with_options(&tsc, dir, &options);
+}
+
 #[test]
 fn mixed_namespaces_resolve_each_surface_and_safety_level() {
     let Some(winmd) = support::resolve_win32_winmd() else {
@@ -368,6 +383,7 @@ fn mixed_namespaces_resolve_each_surface_and_safety_level() {
                 .output()
                 .unwrap(),
         );
+        assert!(receipt.get("generatedFiles").is_none());
         let namespaces = &receipt["entrypoints"]["namespaces"];
         assert_eq!(namespaces[xml].as_object().unwrap().len(), 2);
         assert_eq!(namespaces[shell].as_object().unwrap().len(), 2);
@@ -466,6 +482,18 @@ for entry, leaf, symbol in json.loads(sys.argv[1]):
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if lang == "js" {
+            check_com_facades(
+                &dir,
+                r#"import { ITaskbarList } from './com/index.mjs';
+import { IXmlReaderUnsafe } from './com/unsafe/index.mjs';
+import type { PointerOwnershipMode } from './com/unsafe/index.mjs';
+void [ITaskbarList, IXmlReaderUnsafe];
+// @ts-expect-error Unsafe companions are not exposed by the safe facade.
+import { IXmlReaderUnsafe as unsafe } from './com/index.mjs';
+"#,
+            );
+        }
     }
 }
 
@@ -622,14 +650,73 @@ fn native_receipts_use_real_safe_unsafe_and_flat_exports() {
         let dir = tmp.path().join(format!("native_{lang}"));
         let targets = "Windows.Win32.UI.Shell.ITaskbarList,\
             Windows.Win32.Data.Xml.XmlLite.IXmlReader,\
+            Windows.Win32.UI.WindowsAndMessaging.Apis,\
+            Windows.Win32.Graphics.Gdi.Apis,\
             Windows.Win32.System.SystemInformation.Apis";
         let out = generate(&winmd, &dir)
-            .args(["--lang", lang, "--json", "--class-name", targets])
+            .args([
+                "--lang",
+                lang,
+                "--json",
+                "--json-verbose",
+                "--class-name",
+                targets,
+            ])
             .output()
             .unwrap();
         let value = json(&out);
-        assert!(value.get("generatedFiles").is_none());
+        check_files(&value, &dir);
+        if lang == "js" {
+            for file in value["generatedFiles"].as_array().unwrap() {
+                if let Some(stem) = file.as_str().unwrap().strip_suffix("index.mjs") {
+                    assert!(dir.join(format!("{stem}index.d.mts")).is_file(), "{file}");
+                }
+            }
+        }
         let exports = value["exports"].as_array().unwrap();
+        let ui = "Windows.Win32.UI.WindowsAndMessaging";
+        let gdi = "Windows.Win32.Graphics.Gdi";
+        for (ns, name, js, py) in [
+            (ui, "EnumWindows", "enumWindows", "enum_windows"),
+            (
+                ui,
+                "EnumChildWindows",
+                "enumChildWindows",
+                "enum_child_windows",
+            ),
+            (
+                ui,
+                "EnumThreadWindows",
+                "enumThreadWindows",
+                "enum_thread_windows",
+            ),
+            (
+                gdi,
+                "EnumDisplayMonitors",
+                "enumDisplayMonitors",
+                "enum_display_monitors",
+            ),
+        ] {
+            let full_name = format!("{ns}.{name}");
+            let export = exports
+                .iter()
+                .find(|e| e["fullName"] == full_name)
+                .unwrap_or_else(|| panic!("Missing {lang} export {full_name}"));
+            assert_eq!(export["apiSurface"], "win32");
+            assert_eq!(export["status"], "safe_complete");
+            assert_eq!(export["symbol"], if lang == "py" { py } else { js });
+            let entry = value["entrypoints"]["namespaces"][ns]["win32"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                export["module"],
+                if lang == "py" {
+                    format!("{entry}.apis")
+                } else {
+                    entry.replace("/index.js", "/Apis.js")
+                }
+            );
+        }
         for (surface, symbol, status) in [
             ("com", "ITaskbarList", "safe_complete"),
             ("com", "IXmlReaderUnsafe", "unsafe_companion_only"),
@@ -693,6 +780,18 @@ fn unsafe_only_uses_its_own_entrypoint_and_report_only_stays_an_error() {
         );
         let export = &value["exports"][0];
         assert_eq!(export["symbol"], "IXmlReaderUnsafe");
+        if lang == "js" {
+            check_com_facades(
+                &dir,
+                r#"import * as esm from './com/index.mjs';
+import * as cjs from './com/index.js';
+// @ts-expect-error The safe facade exports no unsafe interfaces.
+esm.IXmlReaderUnsafe;
+// @ts-expect-error The CommonJS facade is empty too.
+cjs.IXmlReaderUnsafe;
+"#,
+            );
+        }
         let subpath = if lang == "py" {
             "com.unsafe"
         } else {
