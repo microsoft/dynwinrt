@@ -3,22 +3,17 @@
 
 use dynwinrt::error_catalog::{
     ErrorClassification, ErrorLanguage, ErrorSurface, classify_code, classify_dynwinrt_error,
-    classify_hresult, classify_win32_error, desktop_hint, extract_win32_error, format_hresult_hex,
+    classify_hresult, classify_win32_error, extract_win32_error, format_hresult_hex,
     hresult_from_win32,
 };
 use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
 use pyo3::exceptions::{PyBaseException, PyBufferError, PyIndexError, PyOSError, PyRuntimeError};
 use pyo3::prelude::*;
-use windows::core::HRESULT;
 
 #[cfg(test)]
 pub(crate) static UNRAISABLE_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const LANG: ErrorLanguage = ErrorLanguage::Python;
-
-fn hresult_hint(code: HRESULT) -> Option<&'static str> {
-    desktop_hint(code.0, LANG)
-}
 
 fn set_diagnostics(
     exc: &Bound<'_, PyBaseException>,
@@ -52,13 +47,16 @@ pub(crate) fn annotate(
 }
 
 pub(crate) fn os_error(surface: ErrorSurface, message: impl Into<String>, hr: i32) -> PyErr {
-    let err = PyOSError::new_err((0, message.into(), Option::<String>::None, hr));
-    annotate(
-        err,
-        surface,
-        classify_hresult(hr, LANG).for_surface(surface),
-        Some(hr),
-    )
+    let class = classify_hresult(hr, LANG).for_surface(surface);
+    let message = match surface {
+        ErrorSurface::Com | ErrorSurface::WinRt => {
+            append_hint(message.into(), class.desktop_hint(hr))
+        }
+        _ => message.into(),
+    };
+    // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
+    let err = PyOSError::new_err((0, message, Option::<String>::None, hr));
+    annotate(err, surface, class, Some(hr))
 }
 
 #[pyfunction]
@@ -230,17 +228,7 @@ fn windows_error(
         Some(context) => format!("{context}: {}", error.message()),
         None => error.message(),
     };
-    let hr = error.code().0;
-    let hint = classify_hresult(hr, LANG)
-        .for_surface(surface)
-        .desktop_hint(hr);
-    let message = append_hint(description, hint);
-    // Match PyWinRT's OSError shape and preserve the signed HRESULT in winerror.
-    os_error(surface, message, error.code().0)
-}
-
-pub(crate) fn with_hint(code: HRESULT, description: String) -> String {
-    append_hint(description, hresult_hint(code))
+    os_error(surface, description, error.code().0)
 }
 
 fn append_hint(description: String, hint: Option<&str>) -> String {
@@ -288,7 +276,9 @@ fn map_error(error: dynwinrt::Error, context: Option<&str>, surface: ErrorSurfac
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynwinrt::error_catalog::desktop_hint;
     use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER};
+    use windows::core::HRESULT;
 
     fn os_error_fields(py: Python<'_>, error: PyErr) -> (i32, i32, String) {
         let value = error.value(py);
@@ -328,10 +318,10 @@ mod tests {
     fn hinted_hresults_keep_their_os_error_and_append_guidance() {
         Python::initialize();
         Python::attach(|py| {
-            let hint = hresult_hint(CO_E_NOTINITIALIZED).expect("CO_E_NOTINITIALIZED hint");
-            assert_eq!(with_hint(CO_E_NOTINITIALIZED, " \r\n".into()), hint);
+            let hint = desktop_hint(CO_E_NOTINITIALIZED.0, LANG).expect("CO_E_NOTINITIALIZED hint");
+            assert_eq!(append_hint(" \r\n".into(), Some(hint)), hint);
             assert_eq!(
-                with_hint(CO_E_NOTINITIALIZED, "original \r\n".into()),
+                append_hint("original \r\n".into(), Some(hint)),
                 format!("original {hint}")
             );
             let not_initialized = windows::core::Error::from_hresult(CO_E_NOTINITIALIZED);
@@ -352,7 +342,7 @@ mod tests {
             assert!(message.starts_with("activation failed: "), "{message}");
             assert!(message.ends_with(hint), "{message}");
 
-            assert_eq!(hresult_hint(E_POINTER), None);
+            assert_eq!(desktop_hint(E_POINTER.0, LANG), None);
             let (winerror, _, message) = os_error_fields(
                 py,
                 map_dynwinrt_error(dynwinrt::Error::WindowsError(E_POINTER.into())),

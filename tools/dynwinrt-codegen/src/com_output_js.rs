@@ -410,6 +410,9 @@ pub(crate) fn write_com_js_barrel_view(com_view: &OutputView<'_>) -> Result<(), 
     }
     let cjs_index = typescript::esm_index_to_cjs_static_getter(&index);
     let esm_index = typescript::esm_index_to_esm(&index);
+    if modules.is_empty() {
+        index.push_str("export {};\n");
+    }
     for path in [
         "index.js",
         "index.mjs",

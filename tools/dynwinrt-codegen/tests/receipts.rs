@@ -344,6 +344,21 @@ fn repeated_namespaces_do_not_advertise_transitive_exports() {
     }));
 }
 
+fn check_com_facades(dir: &Path, consumer: &str) {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    fs::write(dir.join("consumer.mts"), consumer).unwrap();
+    let mut options = support::StrictTscOptions {
+        module: "NodeNext",
+        module_resolution: "NodeNext",
+        include: vec!["consumer.mts", "globals.d.ts"],
+        ..Default::default()
+    };
+    support::configure_node_types(&mut options, dir, &support::repo_root().join("bindings/js"));
+    support::run_strict_tsc_with_options(&tsc, dir, &options);
+}
+
 #[test]
 fn mixed_namespaces_resolve_each_surface_and_safety_level() {
     let Some(winmd) = support::resolve_win32_winmd() else {
@@ -467,11 +482,9 @@ for entry, leaf, symbol in json.loads(sys.argv[1]):
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        if lang == "js"
-            && let Some(tsc) = support::resolve_tsc()
-        {
-            fs::write(
-                dir.join("consumer.mts"),
+        if lang == "js" {
+            check_com_facades(
+                &dir,
                 r#"import { ITaskbarList } from './com/index.mjs';
 import { IXmlReaderUnsafe } from './com/unsafe/index.mjs';
 import type { PointerOwnershipMode } from './com/unsafe/index.mjs';
@@ -479,20 +492,7 @@ void [ITaskbarList, IXmlReaderUnsafe];
 // @ts-expect-error Unsafe companions are not exposed by the safe facade.
 import { IXmlReaderUnsafe as unsafe } from './com/index.mjs';
 "#,
-            )
-            .unwrap();
-            let mut options = support::StrictTscOptions {
-                module: "NodeNext",
-                module_resolution: "NodeNext",
-                include: vec!["consumer.mts", "globals.d.ts"],
-                ..Default::default()
-            };
-            support::configure_node_types(
-                &mut options,
-                &dir,
-                &support::repo_root().join("bindings/js"),
             );
-            support::run_strict_tsc_with_options(&tsc, &dir, &options);
         }
     }
 }
@@ -780,6 +780,18 @@ fn unsafe_only_uses_its_own_entrypoint_and_report_only_stays_an_error() {
         );
         let export = &value["exports"][0];
         assert_eq!(export["symbol"], "IXmlReaderUnsafe");
+        if lang == "js" {
+            check_com_facades(
+                &dir,
+                r#"import * as esm from './com/index.mjs';
+import * as cjs from './com/index.js';
+// @ts-expect-error The safe facade exports no unsafe interfaces.
+esm.IXmlReaderUnsafe;
+// @ts-expect-error The CommonJS facade is empty too.
+cjs.IXmlReaderUnsafe;
+"#,
+            );
+        }
         let subpath = if lang == "py" {
             "com.unsafe"
         } else {
