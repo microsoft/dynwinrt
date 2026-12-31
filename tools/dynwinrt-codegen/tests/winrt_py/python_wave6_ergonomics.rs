@@ -596,6 +596,32 @@ fn upgrade2_dynamic_runtime_class_auto_projection_and_raw_opt_out() {
     );
     assert!(pkg_dir.join("_runtime_classes.pyi").is_file());
 
+    let pv = fs::read_to_string(pkg_dir.join("windows/foundation/property_value.py")).unwrap();
+    for name in [
+        "create_int32",
+        "create_string",
+        "create_point_array",
+        "create_inspectable",
+        "create_inspectable_array",
+    ] {
+        let body = pv
+            .split_once(&format!("def {name}("))
+            .unwrap()
+            .1
+            .split_once("\n\n")
+            .unwrap()
+            .0;
+        if name.starts_with("create_inspectable") {
+            assert!(body.contains("_dynwinrt_project_object"), "{name}: {body}");
+        } else {
+            assert!(
+                !body.contains("_dynwinrt_project_object")
+                    && body.contains("return None if _value.is_null() else _value"),
+                "{name}: {body}"
+            );
+        }
+    }
+
     // Opt-out generation (--raw-object-returns) emits deprecation warning on stderr
     let raw_out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
@@ -681,6 +707,11 @@ with RoApartment(1), projected_lifetime_scope():
     assert got_u32.unbox() == 9
     assert isinstance(got_u32.unbox(preserve_type=True), UInt32)
     assert ps["empty"] is None
+    assert isinstance(PropertyValue.create_inspectable(uri), AutoUri)
+    with projected_lifetime_scope():
+        text = PropertyValue.create_string("scoped")
+        assert isinstance(text, DynWinRTValue) and text.unbox() == "scoped"
+    assert text.is_released()
 
     # Uncached fresh Uri returned from Windows (separate scope) auto-projects & consumes temp handle
     with projected_lifetime_scope():

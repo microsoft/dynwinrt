@@ -9,6 +9,7 @@ use crate::codegen::winrt::javascript::nullability::{
     OutputPosition, OutputSite, apply_nullability, output_admits_null,
 };
 use crate::codegen::winrt::javascript::signature::{lifetime_marker, ref_marker};
+use crate::codegen::winrt::shared::returns_property_value_box;
 
 fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
     let mut result_index = 0;
@@ -1174,6 +1175,11 @@ pub(super) fn project_static_method(
         sync_return_expr = if return_type_meta.is_some() {
             Some(if fused_direct {
                 invoke_expr.clone()
+            } else if returns_property_value_box(iface, method) {
+                format!(
+                    "((v) => v == null || v.isNull() ? null : {}(v, 'Object'))({invoke_expr})",
+                    lifetime_marker("trackProjectedValue")
+                )
             } else {
                 convert_projected_return(
                     context,
