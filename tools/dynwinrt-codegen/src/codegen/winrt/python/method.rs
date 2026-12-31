@@ -7,6 +7,7 @@ use crate::types::TypeMeta;
 use crate::codegen::winrt::shared::imports::{
     fill_array_output_index, fill_array_uses_retval_count, get_in_params,
 };
+use crate::codegen::winrt::shared::returns_property_value_box;
 
 use super::collections::{CollectionInputContract, non_null_json_input};
 use super::delegates::{
@@ -1057,7 +1058,15 @@ fn generate_static_method_invoke_named(
         );
         let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
         emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
-            emit_method_result_with_indent(out, indent, &call, method, context);
+            if !call.direct_return && returns_property_value_box(iface, method) {
+                // The native invocation already registers the returned value with the scope.
+                out.push_str(&format!(
+                    "{indent}_value = {}\n{indent}return None if _value.is_null() else _value\n",
+                    call.expr
+                ));
+            } else {
+                emit_method_result_with_indent(out, indent, &call, method, context);
+            }
         });
     }
     out
