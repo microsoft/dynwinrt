@@ -803,6 +803,41 @@ def test_get_current_process_id_invoke_and_fast_path():
         fn.invoke_void()
 
 
+def test_direct_wide_int_keeps_signedness_and_borrowed_handle_bits():
+    def kernel(name, typ, **options):
+        return win32_abi.bind({
+            "dll": "kernel32.dll", "entry_point": name, "parameters": [],
+            "return_type": typ, **options,
+        })
+
+    ticks = kernel("GetTickCount64", "u64").invoke_wide_int()
+    assert type(ticks) is int and ticks > 0
+    for name, expected in [("GetCurrentProcess", -1), ("GetCurrentThread", -2)]:
+        handle = kernel(name, "handle").invoke_wide_int([])
+        assert type(handle) is int and handle == ctypes.c_size_t(expected).value
+    for name, typ, arg, expected in [
+        ("_abs64", "i64", -(2**63 - 1), 2**63 - 1),
+        ("_byteswap_uint64", "u64", 2**64 - 1, 2**64 - 1),
+    ]:
+        plan = win32_abi.bind({
+            "dll": "ucrtbase.dll", "entry_point": name, "calling_convention": "cdecl",
+            "parameters": [{"type": typ, "direction": "in"}], "return_type": typ,
+        })
+        assert plan.invoke_wide_int([getattr(DynWin32, typ)(arg)]) == expected
+        with pytest.raises(TypeError, match="DynWin32Value"):
+            plan.invoke_wide_int([arg])
+    with pytest.raises(ValueError, match="capture_last_error"):
+        kernel("GetTickCount64", "u64", capture_last_error=True).invoke_wide_int()
+    with pytest.raises(ValueError, match="return type"):
+        kernel("GetCurrentProcessId", "u32").invoke_wide_int()
+    menu = win32_abi.bind({
+        "dll": "user32.dll", "entry_point": "CreatePopupMenu", "parameters": [],
+        "return_type": "handle", "return_cleanup": "destroyMenu", "success_rule": "nonNull",
+    })
+    with pytest.raises(ValueError, match="guarantees direct scalar return delivery"):
+        menu.invoke_wide_int()
+
+
 def test_get_system_directory_w_with_pinned_bytearray_and_memoryview():
     fn = win32_abi.bind(
         {
@@ -2376,6 +2411,7 @@ async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Re
             {"dll": "kernel32.dll", "entry_point": "GetCurrentProcessId"}
         )
         pid: int = fn.invoke_u32()
+        _ticks: int = win32_abi.bind({"dll": "kernel32.dll", "entry_point": "GetTickCount64", "return_type": "u64"}).invoke_wide_int([])
         res: win32_abi.DynWin32CallResult = fn.invoke([])
         val: win32.DynWin32Value | None = res.return_value
         _managed: DynComValue | None = win32.DynWin32.to_com_object(res.outputs[0])
@@ -2458,6 +2494,8 @@ async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # type: ignore[arg-type]
 win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
+def invalid_wide(fn: win32_abi.DynWin32Function) -> None:
+    fn.invoke_wide_int([1])  # type: ignore[list-item]
 win32.create_callback  # type: ignore[attr-defined]
 import dynwinrt.win32.unsafe as unsafe_callbacks
 unsafe_callbacks.create_callback([], "struct", lambda: 0)  # type: ignore[arg-type]
@@ -2502,6 +2540,8 @@ async def invalid_popup() -> None:
     await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # pyright: ignore[reportArgumentType]
 win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+def invalid_wide(fn: win32_abi.DynWin32Function) -> None:
+    fn.invoke_wide_int([1])  # pyright: ignore[reportArgumentType]
 win32.create_callback  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 import dynwinrt.win32.unsafe as unsafe_callbacks
 unsafe_callbacks.create_callback([], "struct", lambda: 0)  # pyright: ignore[reportArgumentType]

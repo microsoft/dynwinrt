@@ -245,6 +245,7 @@ test('package facades exactly partition native exports', (t) => {
     'win32FunctionEntryPoint',
     'win32Invoke',
     'win32InvokeU32',
+    'win32InvokeScalar',
     'win32InvokeI32',
     'win32InvokeBool32',
     'win32InvokeVoid',

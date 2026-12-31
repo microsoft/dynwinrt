@@ -1080,6 +1080,7 @@ fn reserved_input_bindings(
         "_subsystem",
         "subsystem",
         "_to_enum",
+        "_invoke_wide_int",
         "_scalar_pointer",
         "_u32_flags",
         "_u32_flags_int",

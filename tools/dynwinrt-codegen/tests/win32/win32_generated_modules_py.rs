@@ -266,12 +266,17 @@ create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
     )
     .unwrap();
 
-    let stubs_dir = scratch.0.join("runtime_stubs");
+    typecheck_python_package(&scratch.0, &pkg_out, "win32");
+    check_live_inputs(&python, &pkg_out);
+}
+
+pub(super) fn typecheck_python_package(scratch: &Path, pkg_out: &Path, target: &str) {
+    let stubs_dir = scratch.join("runtime_stubs");
     stage_python_runtime_stubs(&stubs_dir);
-    let mypy_path = std::env::join_paths([&pkg_out, &stubs_dir]).unwrap();
+    let mypy_path = std::env::join_paths([pkg_out, &stubs_dir]).unwrap();
 
     if let Some(mypy_python) = common::resolve_mypy() {
-        let cache = scratch.0.join("mypy_cache");
+        let cache = scratch.join("mypy_cache");
         let mypy = Command::new(&mypy_python)
             .args([
                 "-m",
@@ -283,8 +288,8 @@ create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
                 "--cache-dir",
             ])
             .arg(&cache)
-            .arg(pkg_out.join("win32"))
-            .arg(&check_file)
+            .arg(pkg_out.join(target))
+            .arg(pkg_out.join("typecheck_win32_api.py"))
             .env("MYPYPATH", &mypy_path)
             .output()
             .expect("run mypy --strict");
@@ -306,7 +311,7 @@ create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
             ],
             "reportUnnecessaryTypeIgnoreComment": "error",
             "include": [
-                "win32",
+                target,
                 "typecheck_win32_api.py",
             ],
         });
@@ -327,16 +332,18 @@ create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
             String::from_utf8_lossy(&pyright_out.stderr)
         );
     }
+}
 
+fn check_live_inputs(python: &Path, pkg_out: &Path) {
     // When a compiled `dynwinrt.win32` wheel is installed in `python`, run live
     // single-threaded TOCTOU buffer-shrink attacks and SupportsIndex flag tests
     // against real generated bindings to verify ValueError before native dispatch.
-    let runtime_available = Command::new(&python)
+    let runtime_available = Command::new(python)
         .args(["-c", "import dynwinrt.win32"])
         .output()
         .is_ok_and(|o| o.status.success());
     if runtime_available {
-        let live_toctou = Command::new(&python)
+        let live_toctou = Command::new(python)
             .args([
                 "-c",
                 r#"
@@ -414,7 +421,7 @@ except ValueError:
 print("live-toctou-and-flags-ok")
 "#,
             ])
-            .arg(&pkg_out)
+            .arg(pkg_out)
             .output()
             .expect("run live Win32 TOCTOU & SupportsIndex regression");
         assert!(

@@ -160,6 +160,28 @@ impl CallContract {
         self.results.iter().find(|result| result.target == target)
     }
 
+    /// For non-aggregate returns without cleanup, all outcomes must deliver
+    /// the same plain value or borrowed handle, including conditional overrides.
+    pub fn guarantees_scalar_return(&self, typ: NativeType) -> bool {
+        let ownership = match typ {
+            NativeType::I32
+            | NativeType::U32
+            | NativeType::Bool32
+            | NativeType::I64
+            | NativeType::U64 => ResultOwnership::Value {},
+            NativeType::Handle => ResultOwnership::Borrowed {},
+            _ => return false,
+        };
+        // Legacy descriptors only specify output parameters. Their direct
+        // returns use the signature defaults on both success and failure.
+        self.version == LEGACY_VERSION
+            || self.result(ResultTarget::Return {}).is_some_and(|result| {
+                result
+                    .policies()
+                    .all(|policy| *policy == ResultPolicy::delivered(ownership))
+            })
+    }
+
     pub fn changes_resource(&self, parameter: usize) -> bool {
         self.resource_effects.iter().any(|effect| matches!(
             effect, ResourceEffect::AddFileCompletionModes { handle_parameter, .. } if *handle_parameter == parameter
