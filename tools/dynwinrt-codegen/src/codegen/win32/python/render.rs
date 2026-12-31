@@ -265,6 +265,11 @@ pub(crate) fn direct_scalar_invoke_method(function: &PyFunction) -> Option<&'sta
         Some(AbiType::U32) => "invoke_u32",
         Some(AbiType::I32) => "invoke_i32",
         Some(AbiType::Bool32) => "invoke_bool32",
+        Some(AbiType::I64 | AbiType::U64 | AbiType::Handle)
+            if super::super::shared::lower::simple_scalar_inputs(&function.runtime) =>
+        {
+            "invoke_wide_int"
+        }
         _ => return None,
     };
     match &function.return_shape {
@@ -278,7 +283,9 @@ pub(crate) fn direct_scalar_invoke_method(function: &PyFunction) -> Option<&'sta
                 return None;
             }
             match (direct_method, conversion) {
-                ("invoke_u32" | "invoke_i32", PyConversion::ToInt) => Some(direct_method),
+                ("invoke_u32" | "invoke_i32" | "invoke_wide_int", PyConversion::ToInt) => {
+                    Some(direct_method)
+                }
                 ("invoke_bool32", PyConversion::ToBool) => Some("invoke_bool32"),
                 _ => None,
             }
@@ -301,7 +308,9 @@ pub(crate) fn direct_scalar_invoke_method(function: &PyFunction) -> Option<&'sta
                     return None;
                 }
                 match (direct_method, conversion) {
-                    ("invoke_u32" | "invoke_i32", PyConversion::ToInt) => Some(direct_method),
+                    ("invoke_u32" | "invoke_i32" | "invoke_wide_int", PyConversion::ToInt) => {
+                        Some(direct_method)
+                    }
                     ("invoke_bool32", PyConversion::ToBool) => Some("invoke_bool32"),
                     _ => None,
                 }
@@ -423,6 +432,21 @@ pub(crate) fn render_py(apis: &PyProjectedApis) -> String {
     }
 
     // Internal helpers (only emitted when needed)
+    if apis
+        .functions
+        .iter()
+        .any(|f| direct_scalar_invoke_method(f) == Some("invoke_wide_int"))
+    {
+        body.push_str(
+            "if hasattr(_DynWin32Function, 'invoke_wide_int'):\n\
+             \x20   _invoke_wide_int = _DynWin32Function.invoke_wide_int\n\
+             else:\n\
+             \x20   def _invoke_wide_int(plan: _DynWin32Function, args: list[_DynWin32Value], /) -> int:\n\
+             \x20       value = plan.invoke(args).return_value\n\
+             \x20       assert value is not None\n\
+             \x20       return _DynWin32.to_int(value)\n\n\n",
+        );
+    }
     if needs_pod {
         body.push_str(
             "def _unwrap_native_struct(value: object) -> _DynWin32NativeStruct[_dw_Any]:\n\
@@ -1508,7 +1532,11 @@ fn render_function_py(
         .map(String::as_str);
 
     if let Some(direct_method) = direct_scalar_invoke_method(function) {
-        let direct_call = format!("{plan_expr}.{direct_method}([{arguments}])");
+        let direct_call = if direct_method == "invoke_wide_int" {
+            format!("_invoke_wide_int({plan_expr}, [{arguments}])")
+        } else {
+            format!("{plan_expr}.{direct_method}([{arguments}])")
+        };
         match &function.return_shape {
             PyReturnShape::Void => {
                 out.push_str(&format!("    {direct_call}\n    return None\n\n\n"));

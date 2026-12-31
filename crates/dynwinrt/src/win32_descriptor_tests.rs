@@ -565,6 +565,37 @@ fn function_spec_parser_lowers_aggregates_pointees_and_scalar_delivery_flag() {
 }
 
 #[test]
+fn direct_handle_requires_borrowed_delivery_for_every_outcome() {
+    let borrowed =
+        json!({"kind": "defined", "ownership": {"kind": "borrowed"}, "delivery": "deliver"});
+    let mut contract = json!({
+        "version": 3,
+        "results": [{
+            "target": {"kind": "return"},
+            "onSuccess": borrowed,
+            "onFailure": borrowed,
+        }]
+    });
+    let allowed = |typ, cleanup, contract: &serde_json::Value| {
+        direct_scalar_return_delivery_guaranteed(
+            Some(typ),
+            false,
+            cleanup,
+            Some(&contract.to_string()),
+        )
+        .unwrap()
+    };
+    assert!(allowed(Type::Handle, Cleanup::None, &contract));
+    assert!(!allowed(Type::Pointer, Cleanup::None, &contract));
+    assert!(!allowed(Type::FunctionPointer, Cleanup::None, &contract));
+    assert!(!allowed(Type::Handle, Cleanup::CloseHandle, &contract));
+    contract["results"][0]["overrides"] = json!([{
+        "when": {"succeeded": false}, "policy": {"kind": "undefined"},
+    }]);
+    assert!(!allowed(Type::Handle, Cleanup::None, &contract));
+}
+
+#[test]
 fn descriptor_parser_recognizes_all_expanded_cleanup_kinds() {
     for (name, expected) in [
         ("closeSocket", Cleanup::CloseSocket),

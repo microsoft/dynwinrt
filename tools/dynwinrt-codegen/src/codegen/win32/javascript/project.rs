@@ -298,6 +298,69 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
     }
 }
 
+/// Only pass through inputs whose projection is exactly the native scalar.
+/// Flags, hidden parameters and handle inputs still need their regular adapters.
+pub(super) fn can_invoke_scalar(function: &ProjectedFunction) -> bool {
+    use super::ir::AbiType;
+    let runtime = &function.runtime;
+    if function.subsystem.is_some()
+        || runtime.capture_last_error
+        || !lower::direct_scalar_return_delivery_guaranteed(runtime)
+        || !lower::simple_scalar_inputs(runtime)
+        || function.inputs.len() != function.parameters.len()
+        || function.inputs.len() != runtime.parameters.len()
+    {
+        return false;
+    }
+    let conversion = match &function.return_shape {
+        ReturnShape::Direct {
+            conversion,
+            may_be_unavailable: false,
+            ..
+        } => Some(*conversion),
+        ReturnShape::Void => None,
+        _ => return false,
+    };
+    // Keep the existing typed zero-argument calls.
+    if function.inputs.is_empty() && conversion != Some(Conversion::BigInt) {
+        return false;
+    }
+    if !matches!(
+        (conversion, runtime.return_abi),
+        (
+            Some(Conversion::BigInt),
+            Some(AbiType::I64 | AbiType::U64 | AbiType::Handle)
+        ) | (Some(Conversion::Number), Some(AbiType::I32 | AbiType::U32))
+            | (Some(Conversion::Boolean), Some(AbiType::Bool32))
+            | (None, None)
+    ) {
+        return false;
+    }
+    function
+        .inputs
+        .iter()
+        .zip(&runtime.parameters)
+        .enumerate()
+        .all(|(index, (input, param))| {
+            let InputExpression::Surface {
+                parameter_index,
+                conversion,
+            } = input
+            else {
+                return false;
+            };
+            *parameter_index == index
+                && matches!(
+                    (conversion, param.abi),
+                    (Conversion::I32, AbiType::I32)
+                        | (Conversion::U32, AbiType::U32)
+                        | (Conversion::I64, AbiType::I64)
+                        | (Conversion::U64, AbiType::U64)
+                        | (Conversion::Boolean, AbiType::Bool32)
+                )
+        })
+}
+
 fn disambiguate_native_layouts(
     raw: &RawApis,
     candidates: Vec<(FunctionContract, ProjectedFunction)>,

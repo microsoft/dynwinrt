@@ -1592,6 +1592,82 @@ for (const entry of descriptors) {
     }
 
     #[test]
+    fn primitive_scalar_wrappers_use_plan_capabilities_without_retrying_errors() {
+        use super::test_support::{apis, parameter};
+        let mut tick = synthetic_function("GetTickCount64");
+        tick.return_type = scalar(RawScalar::U64);
+        let mut pair = synthetic_function("Pair");
+        pair.parameters = vec![
+            parameter("left", scalar(RawScalar::I32), RawDirection::In),
+            parameter("right", scalar(RawScalar::U32), RawDirection::In),
+        ];
+        pair.return_type = scalar(RawScalar::I32);
+        let mut captured = synthetic_function("Captured");
+        captured.return_type = scalar(RawScalar::U64);
+        captured.supports_last_error = true;
+        let (output, omitted) = generate_apis_files(
+            &apis(vec![tick, pair, captured]),
+            "@microsoft/dynwinrt/win32",
+        );
+        assert!(omitted.is_empty(), "{omitted:?}");
+        test_support::run_js(
+            &output,
+            r#"
+const assert = require('node:assert/strict')
+const runtime = {
+  DynWin32: { toBigint: BigInt },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke() {
+          assert.equal(spec.entryPoint, 'Captured')
+          return { returnValue: 3n, outputs: [], lastError: 7 }
+        },
+        invokeScalar(args) {
+          if (spec.entryPoint === 'GetTickCount64') return 1n << 63n
+          assert.equal(spec.entryPoint, 'Pair')
+          if (args[0] === 9) throw new Error('no retry')
+          assert.deepEqual([...args], [-1, 4294967295])
+          return -2
+        },
+        invokeU32() {}, invokeI32() { assert.fail() }, invokeBool32() {}, invokeVoid() {},
+      }
+    },
+  },
+}
+"#,
+            r#"
+assert.equal(projected.getTickCount64(), 1n << 63n)
+assert.equal(projected.pair(-1, 4294967295), -2)
+assert.throws(() => projected.pair(9, 0), /no retry/)
+assert.equal(projected.captured().lastError, 7)
+"#,
+        );
+        test_support::run_js(
+            &output,
+            r#"
+const assert = require('node:assert/strict')
+const runtime = {
+  DynWin32: { toBigint: v => v.bits, i32: i => ({ i }), u32: u => ({ u }) },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke() { return { returnValue: { bits: 1n << 63n }, outputs: [] } },
+        invokeI32(args) { assert.deepEqual([...args], [{ i: -1 }, { u: 4294967295 }]); return -2 },
+        invokeU32() {}, invokeBool32() {}, invokeVoid() {},
+      }
+    },
+  },
+}
+"#,
+            r#"
+assert.equal(projected.getTickCount64(), 1n << 63n)
+assert.equal(projected.pair(-1, 4294967295), -2)
+"#,
+        );
+    }
+
+    #[test]
     fn direct_scalar_rendering_uses_fast_invokes_only_for_guaranteed_zero_out_plans() {
         let mut u32_fn = synthetic_function("GetCurrentProcessId");
         u32_fn.return_type = scalar(RawScalar::U32);

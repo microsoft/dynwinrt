@@ -1366,7 +1366,7 @@ impl DynWin32Function {
   }
 
   pub fn invoke_u32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<u32> {
-    self.validate_direct_scalar_plan("invokeU32", Some(dynwinrt::win32::Type::U32), "u32")?;
+    self.validate_direct_scalar_plan("invokeU32", &[Some(dynwinrt::win32::Type::U32)], "u32")?;
     let result = self.invoke_core(env, args)?;
     match result.return_value {
       Some(dynwinrt::win32::Value::U32(value)) => Ok(value),
@@ -1379,7 +1379,7 @@ impl DynWin32Function {
   }
 
   pub fn invoke_i32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<i32> {
-    self.validate_direct_scalar_plan("invokeI32", Some(dynwinrt::win32::Type::I32), "i32")?;
+    self.validate_direct_scalar_plan("invokeI32", &[Some(dynwinrt::win32::Type::I32)], "i32")?;
     let result = self.invoke_core(env, args)?;
     match result.return_value {
       Some(dynwinrt::win32::Value::I32(value)) => Ok(value),
@@ -1394,7 +1394,7 @@ impl DynWin32Function {
   pub fn invoke_bool32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<bool> {
     self.validate_direct_scalar_plan(
       "invokeBool32",
-      Some(dynwinrt::win32::Type::Bool32),
+      &[Some(dynwinrt::win32::Type::Bool32)],
       "bool32",
     )?;
     let result = self.invoke_core(env, args)?;
@@ -1409,7 +1409,7 @@ impl DynWin32Function {
   }
 
   pub fn invoke_void(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<()> {
-    self.validate_direct_scalar_plan("invokeVoid", None, "void")?;
+    self.validate_direct_scalar_plan("invokeVoid", &[None], "void")?;
     let result = self.invoke_core(env, args)?;
     match result.return_value {
       None => Ok(()),
@@ -1438,7 +1438,7 @@ impl DynWin32Function {
   fn validate_direct_scalar_plan(
     &self,
     method: &str,
-    expected_return: Option<dynwinrt::win32::Type>,
+    expected_returns: &[Option<dynwinrt::win32::Type>],
     expected_label: &str,
   ) -> napi::Result<()> {
     if self.plan.output_count() != 0 {
@@ -1456,7 +1456,7 @@ impl DynWin32Function {
         self.plan.entry_point(),
       )));
     }
-    if self.has_return_aggregate || self.return_type != expected_return {
+    if self.has_return_aggregate || !expected_returns.contains(&self.return_type) {
       return Err(napi::Error::from_reason(format!(
         "DynWin32Function {}!{}: {method} requires a {expected_label} return type",
         self.plan.dll(),

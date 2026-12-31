@@ -3504,7 +3504,7 @@ impl DynWin32Function {
     fn validate_direct_scalar_plan(
         &self,
         method: &str,
-        expected_return: Option<dynwinrt::win32::Type>,
+        expected_returns: &[Option<dynwinrt::win32::Type>],
         expected_label: &str,
     ) -> PyResult<()> {
         if self.plan.output_count() != 0 {
@@ -3520,7 +3520,7 @@ impl DynWin32Function {
                 self.context_prefix(),
             )));
         }
-        if self.has_return_aggregate || self.return_type != expected_return {
+        if self.has_return_aggregate || !expected_returns.contains(&self.return_type) {
             return Err(PyValueError::new_err(format!(
                 "{}{method} requires a {expected_label} return type",
                 self.context_prefix(),
@@ -4001,7 +4001,7 @@ impl DynWin32Function {
 
     #[pyo3(signature = (args = None))]
     fn invoke_u32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<u32> {
-        self.validate_direct_scalar_plan("invoke_u32", Some(dynwinrt::win32::Type::U32), "u32")?;
+        self.validate_direct_scalar_plan("invoke_u32", &[Some(dynwinrt::win32::Type::U32)], "u32")?;
         let result = self.invoke_core(py, args, None)?;
         match result.return_value {
             Some(dynwinrt::win32::Value::U32(v)) => Ok(v),
@@ -4014,7 +4014,7 @@ impl DynWin32Function {
 
     #[pyo3(signature = (args = None))]
     fn invoke_i32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<i32> {
-        self.validate_direct_scalar_plan("invoke_i32", Some(dynwinrt::win32::Type::I32), "i32")?;
+        self.validate_direct_scalar_plan("invoke_i32", &[Some(dynwinrt::win32::Type::I32)], "i32")?;
         let result = self.invoke_core(py, args, None)?;
         match result.return_value {
             Some(dynwinrt::win32::Value::I32(v)) => Ok(v),
@@ -4026,10 +4026,33 @@ impl DynWin32Function {
     }
 
     #[pyo3(signature = (args = None))]
+    fn invoke_wide_int(
+        &self,
+        py: Python<'_>,
+        args: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        use dynwinrt::win32::{Type, Value};
+        self.validate_direct_scalar_plan(
+            "invoke_wide_int",
+            &[Some(Type::I64), Some(Type::U64), Some(Type::Handle)],
+            "i64, u64 or borrowed handle",
+        )?;
+        match self.invoke_core(py, args, None)?.return_value {
+            Some(Value::I64(v)) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+            Some(Value::U64(v)) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+            Some(Value::Handle(v)) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+            other => Err(PyRuntimeError::new_err(format!(
+                "{}invoke_wide_int expected an integer or borrowed handle, got {other:?}",
+                self.context_prefix()
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (args = None))]
     fn invoke_bool32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
         self.validate_direct_scalar_plan(
             "invoke_bool32",
-            Some(dynwinrt::win32::Type::Bool32),
+            &[Some(dynwinrt::win32::Type::Bool32)],
             "bool32",
         )?;
         let result = self.invoke_core(py, args, None)?;
@@ -4044,7 +4067,7 @@ impl DynWin32Function {
 
     #[pyo3(signature = (args = None))]
     fn invoke_void(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        self.validate_direct_scalar_plan("invoke_void", None, "void")?;
+        self.validate_direct_scalar_plan("invoke_void", &[None], "void")?;
         let result = self.invoke_core(py, args, None)?;
         match result.return_value {
             None => Ok(()),

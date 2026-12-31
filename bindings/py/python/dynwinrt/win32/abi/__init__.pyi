@@ -156,6 +156,10 @@ class DynWin32Function:
         self,
         args: Sequence[DynWin32Value] | None = ...,
     ) -> int: ...
+    def invoke_wide_int(
+        self,
+        args: Sequence[DynWin32Value] | None = ...,
+    ) -> int: ...
     def invoke_bool32(
         self,
         args: Sequence[DynWin32Value] | None = ...,
