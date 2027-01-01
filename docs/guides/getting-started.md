@@ -67,7 +67,7 @@ console.log(page.path);
 
 ### Python
 
-Use CPython 3.11–3.15. The PyPI generator defaults to Python. Install the
+Use standard CPython 3.11+ or free-threaded 3.14t or 3.15t. The PyPI generator defaults to Python. Install the
 generated **project**, not its `src` folder. Keep the environment active
 for the rest of the guide.
 

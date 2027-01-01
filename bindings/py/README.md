@@ -10,7 +10,7 @@ collections, context managers and `asyncio`.
 
 ## Requirements and installation
 
-Use Windows 10 or 11 on x64 or ARM64 with CPython 3.11 through 3.15.
+Use Windows 10 or 11 on x64 or ARM64 with CPython 3.11 or newer.
 For the example, install the Windows SDK so the generator can find
 `Windows.winmd`. You don't need the Windows App SDK or a Rust toolchain.
 
@@ -132,7 +132,9 @@ describes the current source, which may be newer than your installed version.
 
 ## Platform support
 
-Windows x64 and ARM64 wheels include free-threaded CPython 3.14t and 3.15t.
+Each Windows architecture has one `cp311-abi3` wheel for standard CPython
+(tested on 3.11 through 3.15). Free-threaded CPython 3.14t and 3.15t use
+separate, version-specific wheels. Pip selects the matching wheel automatically.
 Individual APIs may need a newer Windows version, package identity, hardware
 or additional components. WinUI hosting, Classic COM and flat Win32 support
 are experimental.

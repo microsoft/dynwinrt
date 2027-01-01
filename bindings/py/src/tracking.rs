@@ -41,7 +41,12 @@ static OBJECT_NEW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 pub(crate) fn init_tracking_handles(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     ACTIVE_SCOPE_CVAR.get_or_try_init(py, || {
-        Ok::<Py<PyAny>, PyErr>(module.getattr("_active_projected_lifetime_scope")?.unbind())
+        let scope = module.getattr("_active_projected_lifetime_scope")?;
+        // PyContextVar_Get isn't in the Limited API. Cache the bound getter,
+        // not its result: scopes are local to the current execution context.
+        #[cfg(Py_LIMITED_API)]
+        let scope = scope.getattr("get")?;
+        Ok::<Py<PyAny>, PyErr>(scope.unbind())
     })?;
     OBJECT_NEW.get_or_try_init(py, || {
         let builtins = py.import("builtins")?;
@@ -119,7 +124,7 @@ fn upgrade_weakref<'py>(
     }
     #[cfg(not(Py_3_13))]
     {
-        // Safety: On CPython 3.11–3.12 the GIL is held while attached to `py`.
+        // Safety: these builds (including cp311-abi3) hold the GIL while attached.
         let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
         if borrowed.is_null() {
             return Err(PyErr::fetch(py));
@@ -165,19 +170,21 @@ fn get_active_scope<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>>
     let Some(cvar) = ACTIVE_SCOPE_CVAR.get(py) else {
         return Ok(None);
     };
-    let mut raw: *mut ffi::PyObject = ptr::null_mut();
-    // Safety: `cvar` is a `contextvars.ContextVar` initialized in `init_tracking_handles`.
-    let rc = unsafe { ffi::PyContextVar_Get(cvar.as_ptr(), ptr::null_mut(), &mut raw) };
-    if rc < 0 {
-        return Err(PyErr::fetch(py));
-    }
-    if raw.is_null() || raw == unsafe { ffi::Py_None() } {
-        if !raw.is_null() {
-            unsafe { ffi::Py_DECREF(raw) };
+    #[cfg(Py_LIMITED_API)]
+    let scope = cvar.bind(py).call0()?;
+    #[cfg(not(Py_LIMITED_API))]
+    let scope = {
+        let mut raw = ptr::null_mut();
+        // Safety: `cvar` is a `contextvars.ContextVar` initialized in `init_tracking_handles`.
+        if unsafe { ffi::PyContextVar_Get(cvar.as_ptr(), ptr::null_mut(), &mut raw) } < 0 {
+            return Err(PyErr::fetch(py));
         }
-        return Ok(None);
-    }
-    Ok(Some(unsafe { Bound::from_owned_ptr(py, raw) }))
+        let Some(scope) = (unsafe { Bound::from_owned_ptr_or_opt(py, raw) }) else {
+            return Ok(None);
+        };
+        scope
+    };
+    Ok((!scope.is_none()).then_some(scope))
 }
 
 // ======================================================================

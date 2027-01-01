@@ -1934,7 +1934,7 @@ with zipfile.ZipFile(wheel) as zf:
     assert top_level == "com_only_pkg\n", repr(top_level)
     metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
     assert "Name: com-only-pkg\n" in metadata, metadata
-    assert "Requires-Python: >=3.11,<3.16\n" in metadata, metadata
+    assert "Requires-Python: >=3.11\n" in metadata, metadata
     assert "Requires-Dist: dynwinrt>=" in metadata, metadata
     record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
     rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))

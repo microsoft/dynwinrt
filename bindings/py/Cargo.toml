@@ -11,6 +11,7 @@ name = "dynwinrt"
 crate-type = ["cdylib"]
 
 [features]
+abi3 = ["pyo3/abi3-py311"]
 test-hooks = [
     "dynwinrt/test-hooks",
     "dep:tokio",

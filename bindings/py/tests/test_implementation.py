@@ -1424,9 +1424,12 @@ def test_interpreter_shutdown_closes_retained_native_callbacks(during_callback):
     assert not result.stderr
 
 
-def test_subinterpreters_are_rejected_without_native_callback_publication():
+@pytest.mark.parametrize("first_import", ["main", "subinterpreter"])
+def test_subinterpreters_are_rejected_without_native_callback_publication(first_import):
     script = r'''
-        import dynwinrt
+        import sys
+        if sys.argv[1] == "main":
+            import dynwinrt
         try:
             import _interpreters as interpreters
         except ImportError:
@@ -1442,10 +1445,13 @@ def test_subinterpreters_are_rejected_without_native_callback_publication():
             assert "subinterpreter" in message.lower(), message
         finally:
             interpreters.destroy(interpreter)
+        # A rejected first import must not poison process-wide module state.
+        import dynwinrt
+        assert dynwinrt.DynWinRTValue.from_hstring("ok").to_string() == "ok"
         print("subinterpreter import rejected")
     '''
     result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(script)],
+        [sys.executable, "-c", textwrap.dedent(script), first_import],
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr

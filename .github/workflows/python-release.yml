@@ -91,13 +91,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
-          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
-          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
-          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
+        include: &runtime-builds
+          - { python: '3.11', python_tag: cp311, abi_tag: abi3 }
           - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
-          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
           - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,7 +105,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-py-release-x64
-          save-if: ${{ matrix.python == '3.12' }}
+          save-if: ${{ matrix.abi_tag == 'abi3' }}
       - name: Build and inspect runtime wheel
         shell: pwsh
         env:
@@ -123,7 +119,7 @@ jobs:
           python eng\release\python\verify_python_release.py source --release-version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item artifacts\runtime -Recurse -Force -ErrorAction SilentlyContinue
-          python -m maturin build --release --locked `
+          python -m maturin build --release --locked ${{ matrix.abi_tag == 'abi3' && '--features abi3' || '' }} `
             --manifest-path bindings\py\Cargo.toml `
             --interpreter python `
             --out artifacts\runtime
@@ -150,14 +146,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
-          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
-          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
-          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
-          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
-          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
-          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
+        include: *runtime-builds
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -168,7 +157,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-py-release-arm64
-          save-if: ${{ matrix.python == '3.12' }}
+          save-if: ${{ matrix.abi_tag == 'abi3' }}
       - name: Build and inspect native ARM64 runtime wheel
         shell: pwsh
         env:
@@ -182,7 +171,7 @@ jobs:
           python eng\release\python\verify_python_release.py source --release-version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item artifacts\runtime -Recurse -Force -ErrorAction SilentlyContinue
-          python -m maturin build --release --locked `
+          python -m maturin build --release --locked ${{ matrix.abi_tag == 'abi3' && '--features abi3' || '' }} `
             --manifest-path bindings\py\Cargo.toml `
             --interpreter python `
             --out artifacts\runtime
@@ -350,14 +339,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
-          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
-          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
-          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
-          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
-          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
-          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
+        include: &runtime-consumers
+          - { python: '3.11', abi_tag: abi3 }
+          - { python: '3.12', abi_tag: abi3 }
+          - { python: '3.13', abi_tag: abi3 }
+          - { python: '3.14', abi_tag: abi3 }
+          - { python: '3.14t', abi_tag: cp314t }
+          - { python: '3.15', abi_tag: abi3 }
+          - { python: '3.15t', abi_tag: cp315t }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -392,14 +381,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
-          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
-          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
-          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
-          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
-          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
-          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
+        include: *runtime-consumers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -498,12 +480,12 @@ jobs:
           }
 
           $wheels = @(Get-ChildItem -Path 'dist' -Filter '*.whl' -File -Recurse | Sort-Object Name)
-          if ($wheels.Count -ne 16) {
-            throw "Expected 16 tested Python wheels in dist, found $($wheels.Count)"
+          if ($wheels.Count -ne 8) {
+            throw "Expected 8 tested Python wheels in dist, found $($wheels.Count)"
           }
           $expectedWheelNames = @($wheels | ForEach-Object { $_.Name } | Sort-Object -Unique)
-          if ($expectedWheelNames.Count -ne 16) {
-            throw "Expected 16 unique Python wheel filenames, found $($expectedWheelNames.Count)"
+          if ($expectedWheelNames.Count -ne 8) {
+            throw "Expected 8 unique Python wheel filenames, found $($expectedWheelNames.Count)"
           }
           $localWheels = @{}
           foreach ($wheel in $wheels) {
@@ -552,7 +534,7 @@ jobs:
               }
             }
             $missingNames = @($expectedWheelNames | Where-Object { -not $seen.ContainsKey($_) })
-            if ($RequireComplete -and ($wheelAssets.Count -ne 16 -or $missingNames.Count -gt 0)) {
+            if ($RequireComplete -and ($wheelAssets.Count -ne 8 -or $missingNames.Count -gt 0)) {
               throw "GitHub release '$($env:TAG)' wheel asset mismatch (count=$($wheelAssets.Count), missing=$($missingNames -join ','))"
             }
             return $missingNames
@@ -588,7 +570,7 @@ jobs:
                 if ([bool]$existing.isPrerelease -ne $isPrerelease) {
                   throw "Published GitHub release '$($env:TAG)' has isPrerelease=$($existing.isPrerelease), expected $isPrerelease"
                 }
-                Write-Host "Published GitHub release $($env:TAG) already contains all 16 verified Python wheels; no changes needed"
+                Write-Host "Published GitHub release $($env:TAG) already contains all 8 verified Python wheels; no changes needed"
                 exit 0
               }
               Write-Host "Published GitHub release $($env:TAG) is missing $($missingNames.Count) wheel(s); uploading missing assets without --clobber"
@@ -640,4 +622,4 @@ jobs:
 
           & gh release edit $env:TAG --repo $env:GH_REPO --draft=false "--prerelease=$prereleaseValue"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Published GitHub release $($env:TAG) with all 16 verified Python wheels"
+          Write-Host "Published GitHub release $($env:TAG) with all 8 verified Python wheels"

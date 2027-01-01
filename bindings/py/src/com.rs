@@ -5668,7 +5668,7 @@ sub._reentrant_hook = None
                 &iface.inner,
                 Arc::new(move |_iid, s, args, _contract| {
                     #[cfg(not(Py_GIL_DISABLED))]
-                    if unsafe { ffi::PyGILState_Check() } != 0 {
+                    if crate::runtime::python_gil_held() {
                         gil_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     let _ = &gil_flag;
@@ -6594,7 +6594,7 @@ class UninitIndex:
             let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
             if rem == 0 {
                 #[cfg(not(Py_GIL_DISABLED))]
-                let held = unsafe { ffi::PyGILState_Check() };
+                let held = i32::from(crate::runtime::python_gil_held());
                 #[cfg(Py_GIL_DISABLED)]
                 let held = 0;
                 obj.stats
@@ -6626,7 +6626,7 @@ class UninitIndex:
         ) -> windows::core::HRESULT {
             let obj = unsafe { &*this.cast::<GilCheckingErrorInfo>() };
             #[cfg(not(Py_GIL_DISABLED))]
-            let held = unsafe { ffi::PyGILState_Check() };
+            let held = i32::from(crate::runtime::python_gil_held());
             #[cfg(Py_GIL_DISABLED)]
             let held = 0;
             obj.stats
@@ -6647,7 +6647,7 @@ class UninitIndex:
         ) -> windows::core::HRESULT {
             let obj = unsafe { &*this.cast::<GilCheckingErrorInfo>() };
             #[cfg(not(Py_GIL_DISABLED))]
-            let held = unsafe { ffi::PyGILState_Check() };
+            let held = i32::from(crate::runtime::python_gil_held());
             #[cfg(Py_GIL_DISABLED)]
             let held = 0;
             obj.stats

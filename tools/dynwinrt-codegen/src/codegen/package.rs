@@ -17,7 +17,7 @@ pub struct BindingsPackageManifestInput<'a> {
     pub winrt_subpath_names: &'a BTreeSet<String>,
 }
 
-pub const PYTHON_REQUIRES_PYTHON: &str = ">=3.11,<3.16";
+pub const PYTHON_REQUIRES_PYTHON: &str = ">=3.11";
 pub const PYTHON_RUNTIME_ABI_VERSION: u32 = 1;
 pub const PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE: u32 = PYTHON_RUNTIME_ABI_VERSION + 1;
 pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
@@ -784,7 +784,7 @@ def _load_config() -> _Config:
         "name": name,
         "dist": _normalize_dist(name),
         "version": version,
-        "requires_python": str(project.get("requires-python", ">=3.11,<3.16")),
+        "requires_python": str(project.get("requires-python", ">=3.11")),
         "dependencies": [str(dep) for dep in project.get("dependencies", ())],
         "entry_points": entry_points,
         "import_name": import_name,
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(out.contains("build-backend = \"_dynwinrt_build\""));
         assert!(out.contains("backend-path = [\".\"]"));
         assert!(out.contains("name = \"contoso-winrt\""));
-        assert!(out.contains("requires-python = \">=3.11,<3.16\""));
+        assert!(out.contains("requires-python = \">=3.11\""));
         assert!(out.contains("dependencies = [\"dynwinrt>=0.4.5,<0.5.0\"]"));
         assert!(out.contains("[project.entry-points.pyinstaller40]"));
         assert!(out.contains("hook-dirs = \"contoso_winrt._pyinstaller:get_hook_dirs\""));

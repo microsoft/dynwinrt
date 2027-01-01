@@ -277,7 +277,7 @@ pub(crate) fn parse_handle(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usi
 
 pub(crate) fn parse_f64_strict(value: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
     if unsafe { ffi::PyFloat_CheckExact(value.as_ptr()) } != 0 {
-        return Ok(unsafe { ffi::PyFloat_AS_DOUBLE(value.as_ptr()) });
+        return Ok(unsafe { ffi::PyFloat_AsDouble(value.as_ptr()) });
     }
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(

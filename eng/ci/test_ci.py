@@ -21,6 +21,7 @@ import zipfile
 import yaml
 
 from classify_changes import classify, documentation_diff
+from eng.release.python.verify_python_release import release_wheels
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -882,13 +883,43 @@ class WorkflowTests(unittest.TestCase):
                 if step.get("uses", "").startswith("Swatinem/rust-cache@")
             ]
             self.assertEqual(cache_step["with"]["shared-key"], f"rust-py-release-{arch}")
-            self.assertEqual(cache_step["with"]["save-if"], "${{ matrix.python == '3.12' }}")
+            self.assertEqual(cache_step["with"]["save-if"], "${{ matrix.abi_tag == 'abi3' }}")
         codegen_cache, = [
             step for step in workflow["jobs"]["codegen-x64"]["steps"]
             if step.get("uses", "").startswith("Swatinem/rust-cache@")
         ]
         self.assertEqual(codegen_cache["with"]["shared-key"], "rust-release-x64-codegen")
         self.assertEqual(codegen_cache["with"]["save-if"], "${{ github.event_name != 'pull_request' }}")
+
+    def test_python_release_builds_one_stable_wheel_per_arch_and_tests_every_minor(self):
+        jobs = yaml.safe_load(
+            (ROOT / ".github/workflows/python-release.yml").read_text(encoding="utf-8")
+        )["jobs"]
+        expected = set()
+        for arch, platform in (("x64", "win_amd64"), ("arm64", "win_arm64")):
+            build = jobs[f"runtime-{arch}"]
+            consume = jobs[f"consume-runtime-{arch}"]
+            builds = build["strategy"]["matrix"]["include"]
+            consumers = consume["strategy"]["matrix"]["include"]
+            self.assertCountEqual(
+                [(row["python"], row["python_tag"], row["abi_tag"]) for row in builds],
+                [("3.11", "cp311", "abi3"), ("3.14t", "cp314", "cp314t"), ("3.15t", "cp315", "cp315t")],
+            )
+            self.assertCountEqual(
+                [(row["python"], row["abi_tag"]) for row in consumers],
+                [(f"3.{minor}", "abi3") for minor in range(11, 16)]
+                + [("3.14t", "cp314t"), ("3.15t", "cp315t")],
+            )
+            artifact = "python-runtime-${{ matrix.abi_tag }}-" + arch
+            for job, action in ((build, "upload"), (consume, "download")):
+                self.assertIn(artifact, [
+                    step["with"]["name"] for step in job["steps"]
+                    if step.get("uses", "").startswith(f"actions/{action}-artifact@")
+                ])
+            for row in builds:
+                expected.add(f"dynwinrt-0.1.0rc1-{row['python_tag']}-{row['abi_tag']}-{platform}.whl")
+            expected.add(f"dynwinrt_codegen-0.1.0rc1-py3-none-{platform}.whl")
+        self.assertCountEqual([wheel[0] for wheel in release_wheels("0.1.0-preview.1")], expected)
 
     def test_python_codegen_wheel_check_uses_normalized_pep440_version(self):
         workflow = yaml.safe_load(
@@ -1295,6 +1326,7 @@ class ReleasePipelineTests(unittest.TestCase):
             "and(succeeded(), ne(variables['WheelsReady'], 'true'))",
         )
         check_script = check_step["inputs"]["script"]
+        self.assertIn("$wheels.Count -eq 8", check_script)
         self.assertIn("verify_python_release.py release-set", check_script)
         self.assertIn("##vso[task.setvariable variable=WheelsReady]true", check_script)
         self.assertIn("Start-Sleep -Seconds 240", check_script)
@@ -1911,21 +1943,11 @@ class ReleasePipelineTests(unittest.TestCase):
             notes.parent.mkdir(parents=True)
             notes.write_text("## Release notes\n", encoding="utf-8")
             local_asset_records = []
-            for idx in range(14):
-                p = repo / "dist" / "runtime" / f"dynwinrt-0.1.0-cp{311 + (idx % 5)}-abi{idx}-win_amd64.whl"
+            for name, package, *_ in release_wheels("0.1.0"):
+                kind = "runtime" if package == "dynwinrt" else "codegen"
+                p = repo / "dist" / kind / name
                 p.parent.mkdir(parents=True, exist_ok=True)
-                payload = f"runtime-wheel-{idx}".encode("utf-8")
-                p.write_bytes(payload)
-                local_asset_records.append({
-                    "name": p.name,
-                    "state": "uploaded",
-                    "size": len(payload),
-                    "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
-                })
-            for arch in ("win_amd64", "win_arm64"):
-                p = repo / "dist" / "codegen" / f"dynwinrt_codegen-0.1.0-py3-none-{arch}.whl"
-                p.parent.mkdir(parents=True, exist_ok=True)
-                payload = f"codegen-wheel-{arch}".encode("utf-8")
+                payload = name.encode("utf-8")
                 p.write_bytes(payload)
                 local_asset_records.append({
                     "name": p.name,
@@ -1985,7 +2007,7 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertIn("--prerelease", create_args)
             self.assertFalse(state["release"]["isDraft"])
             self.assertTrue(state["release"]["isPrerelease"])
-            self.assertEqual(len(state["release"]["assets"]), 16)
+            self.assertEqual(len(state["release"]["assets"]), 8)
 
             # 2. Fresh stable release omits --prerelease on create and passes --prerelease=false on edit
             res, state = run_publish("0.1.0", {"release": None, "calls": []})
@@ -2006,7 +2028,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 "targetCommitish": sha,
                 "isDraft": True,
                 "isPrerelease": True,
-                "assets": [corrupt_draft_wheel, *copy.deepcopy(local_asset_records[1:8])],
+                "assets": [corrupt_draft_wheel, *copy.deepcopy(local_asset_records[1:4])],
             }
             res, state = run_publish("0.1.0-preview.26", {"release": partial_draft, "calls": []})
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -2020,10 +2042,10 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertIn(local_asset_records[0]["name"], state.get("deleted_assets", []))
             self.assertFalse(state["release"]["isDraft"])
             repaired_by_name = {a["name"]: a for a in state["release"]["assets"]}
-            self.assertEqual(len(repaired_by_name), 16)
+            self.assertEqual(len(repaired_by_name), 8)
             self.assertEqual(repaired_by_name[local_asset_records[0]["name"]]["digest"], local_asset_records[0]["digest"])
 
-            # 4. Strict no-op on already-published release containing all 16 matching wheels + .tgz
+            # 4. Strict no-op on already-published release containing all matching wheels + .tgz
             complete_published = {
                 "tagName": "v0.1.0-preview.26",
                 "targetCommitish": sha,
@@ -2038,7 +2060,7 @@ class ReleasePipelineTests(unittest.TestCase):
             asset_names = {a["name"] for a in state["release"]["assets"]}
             self.assertIn("microsoft-dynwinrt-0.1.0-preview.26.tgz", asset_names)
             self.assertIn("microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", asset_names)
-            self.assertEqual(len(asset_names), 18)
+            self.assertEqual(len(asset_names), 10)
 
             # 5. Published release missing 1 or 2 wheels uploads ONLY missing wheels without --clobber and skips edit
             for missing_count in (1, 2):
@@ -2064,7 +2086,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 expected_missing = sorted(a["name"] for a in local_asset_records[-missing_count:])
                 self.assertEqual(uploaded_basenames, expected_missing)
                 self.assertEqual(state.get("deleted_assets", []), [])
-                self.assertEqual(len(state["release"]["assets"]), 18)
+                self.assertEqual(len(state["release"]["assets"]), 10)
 
             # 6. Fail-closed rejection on already-published release with mismatched wheel digest (zero mutation)
             mismatched_digest = copy.deepcopy(local_asset_records)

@@ -3201,7 +3201,7 @@ mod tests {
 
             unsafe extern "system" fn get_status(this: *mut c_void, status: *mut i32) -> HRESULT {
                 let me = unsafe { &*this.cast::<Self>() };
-                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                let gil = i32::from(crate::runtime::python_gil_held());
                 me.observed_gil
                     .lock()
                     .unwrap()
@@ -3224,7 +3224,7 @@ mod tests {
 
             unsafe extern "system" fn cancel(this: *mut c_void) -> HRESULT {
                 let me = unsafe { &*this.cast::<Self>() };
-                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                let gil = i32::from(crate::runtime::python_gil_held());
                 me.observed_gil
                     .lock()
                     .unwrap()

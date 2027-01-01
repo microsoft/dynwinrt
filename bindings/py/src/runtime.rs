@@ -167,6 +167,16 @@ pub(crate) fn python_callback_available() -> bool {
         && !python_is_finalizing()
 }
 
+pub(crate) fn is_main_interpreter(py: Python<'_>) -> PyResult<bool> {
+    // PyGILState attaches callbacks to CPython's main interpreter (ID 0).
+    // PyInterpreterState_Main is not part of the Limited API.
+    let id = unsafe { pyo3::ffi::PyInterpreterState_GetID(pyo3::ffi::PyInterpreterState_Get()) };
+    if id < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(id == 0)
+}
+
 pub(crate) fn ensure_python_callbacks_open() -> PyResult<()> {
     if !python_callback_available() {
         return Err(PyRuntimeError::new_err(
@@ -1195,9 +1205,30 @@ pub(crate) fn ensure_native_owner_thread(
     Ok(())
 }
 
+pub(crate) fn python_gil_held() -> bool {
+    #[cfg(not(Py_LIMITED_API))]
+    unsafe {
+        pyo3::ffi::PyGILState_Check() != 0
+    }
+    #[cfg(Py_LIMITED_API)]
+    unsafe {
+        use pyo3::ffi;
+        // A registered thread state can still be detached. Only the *prior*
+        // state returned by Ensure establishes whether the caller held the GIL.
+        // Never create a thread state on a native worker or during teardown.
+        if interpreter_shutting_down() || ffi::PyGILState_GetThisThreadState().is_null() {
+            return false;
+        }
+        let prior = ffi::PyGILState_Ensure();
+        ffi::PyGILState_Release(prior);
+        prior == ffi::PyGILState_STATE::PyGILState_LOCKED
+    }
+}
+
 pub(crate) fn python_gil_usable() -> bool {
     !python_is_finalizing()
-        && unsafe { pyo3::ffi::Py_IsInitialized() != 0 && pyo3::ffi::PyGILState_Check() != 0 }
+        && unsafe { pyo3::ffi::Py_IsInitialized() != 0 }
+        && python_gil_held()
         && Python::try_attach(|_| ()).is_some()
 }
 
@@ -10404,7 +10435,7 @@ fn validate_python_delegate(
     require_sync: bool,
 ) -> PyResult<()> {
     ensure_python_callbacks_open()?;
-    if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+    if !is_main_interpreter(py)? {
         return Err(PyRuntimeError::new_err(
             "WinRT delegates do not support Python subinterpreters",
         ));
@@ -11563,7 +11594,7 @@ pub(crate) mod tests {
 
         unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let object = unsafe { &*this.cast::<Self>() };
-            if object.counts.agile && unsafe { pyo3::ffi::PyGILState_Check() != 0 } {
+            if object.counts.agile && python_gil_held() {
                 object
                     .counts
                     .releases_with_gil
@@ -12219,7 +12250,7 @@ pub(crate) mod tests {
                     assert!(args.is_empty());
                     // Observe the native boundary before a Python handler's
                     // Python::attach would reacquire the GIL and mask its state.
-                    let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                    let gil = i32::from(python_gil_held());
                     callback_observed
                         .lock()
                         .unwrap()
@@ -12316,7 +12347,7 @@ pub(crate) mod tests {
                 result: *mut *mut c_void,
             ) -> windows::core::HRESULT {
                 let probe = unsafe { &*this.cast::<Self>() };
-                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                let gil = i32::from(python_gil_held());
                 probe
                     .observed
                     .lock()
@@ -12356,7 +12387,7 @@ pub(crate) mod tests {
                 output: *mut i32,
             ) -> windows::core::HRESULT {
                 let probe = unsafe { &*this.cast::<Self>() };
-                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                let gil = i32::from(python_gil_held());
                 probe.observed.lock().unwrap().push((
                     "delegate_invoke",
                     gil,
@@ -12438,7 +12469,7 @@ pub(crate) mod tests {
             let owner = WinRtImplementation::new(
                 plan,
                 Arc::new(move |_, slot, args| {
-                    let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                    let gil = i32::from(python_gil_held());
                     callback_observed
                         .lock()
                         .unwrap()
@@ -13145,7 +13176,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap();
             } else {
-                assert_eq!(unsafe { pyo3::ffi::PyGILState_Check() }, 0);
+                assert!(!python_gil_held());
                 drop(owned);
             }
             assert_eq!(counts.releases.load(Ordering::SeqCst), 0);
@@ -13159,7 +13190,7 @@ pub(crate) mod tests {
     fn no_gil_apartment_finalizer_retains_initialization_for_owner_thread_cleanup() {
         Python::initialize();
         std::thread::spawn(|| {
-            assert_eq!(unsafe { pyo3::ffi::PyGILState_Check() }, 0);
+            assert!(!python_gil_held());
             let mut apartment = RoApartment::new(Some(1)).unwrap();
             apartment.initialize().unwrap();
             assert_eq!(managed_apartment_depth(), 1);
@@ -15627,7 +15658,7 @@ state = {
             }
 
             fn record_if_gil(this: *mut c_void) {
-                if unsafe { pyo3::ffi::PyGILState_Check() != 0 } {
+                if python_gil_held() {
                     unsafe { &*this.cast::<Self>() }
                         .on_gil_calls
                         .fetch_add(1, Ordering::SeqCst);

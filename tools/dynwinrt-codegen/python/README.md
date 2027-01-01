@@ -21,7 +21,7 @@ The PyPI CLI targets Python only. It defaults to Python for `generate`,
 `search` and `inspect`, so `--lang py` is optional. For JavaScript and
 TypeScript, use [@microsoft/dynwinrt-codegen on npm](https://www.npmjs.com/package/@microsoft/dynwinrt-codegen).
 
-Use CPython 3.11–3.15 on Windows x64 or ARM64. Install the Windows SDK so
+Use CPython 3.11+ on Windows x64 or ARM64. Install the Windows SDK so
 the generator can find `Windows.winmd`. Run these commands in PowerShell
 with your virtual environment active:
 
@@ -135,8 +135,8 @@ and [runtime initialization](https://github.com/microsoft/dynwinrt/blob/main/doc
 
 - The standalone generator has Windows x64 and ARM64 wheels for Python 3.8+.
   You don't need Cargo or Rust.
-- Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.15
-  (including free-threaded 3.14t and 3.15t) on Windows x64 or ARM64.
+- Generated bindings and the `dynwinrt` runtime require standard CPython
+  3.11+ or free-threaded 3.14t or 3.15t on Windows x64 or ARM64.
 - Some APIs require their Windows component, package identity, or framework
   bootstrap to be present at runtime.
 

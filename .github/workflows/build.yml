@@ -628,6 +628,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --locked -p dynwinrt-py --features abi3,test-hooks
           python -m pip install "maturin>=1.11,<2" --quiet
           python -m maturin build --quiet --interpreter python --target x86_64-pc-windows-msvc `
             --out ..\..\artifacts\python-x64\payload

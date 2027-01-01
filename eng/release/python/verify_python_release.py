@@ -16,10 +16,9 @@ from packaging.version import Version
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RUNTIME_REQUIRES = ">=3.11,<3.16"
+RUNTIME_REQUIRES = ">=3.11"
 CODEGEN_REQUIRES = ">=3.8"
-RUNTIME_MINORS = tuple(f"3.{minor}" for minor in range(11, 16))
-FREE_THREADED_MINORS = ("3.14", "3.15")
+RUNTIME_TAGS = (("cp311", "abi3"), ("cp314", "cp314t"), ("cp315", "cp315t"))
 PLATFORM_TAGS = ("win_amd64", "win_arm64")
 README_SPECS = {
     "dynwinrt": {"file": "README.md", "content-type": "text/markdown"},
@@ -94,6 +93,9 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
 
     pyo3 = runtime_manifest["dependencies"]["pyo3"]
     assert Version(str(pyo3)) >= Version("0.30.1")
+    features = runtime_manifest["features"]
+    assert features["abi3"] == ["pyo3/abi3-py311"]
+    assert "abi3" not in features.get("default", [])
 
     raw_version = runtime_cargo["version"]
     version = Version(raw_version)
@@ -109,10 +111,10 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
             f"Tag {tag!r} does not exactly match Cargo version {raw_version!r}"
         )
 
-    free_threaded = ",".join(f"{minor}t" for minor in FREE_THREADED_MINORS)
+    runtime_tags = ",".join(f"{python}-{abi}" for python, abi in RUNTIME_TAGS)
     print(
         f"source metadata OK: version={version}, "
-        f"runtime CPython={','.join(RUNTIME_MINORS)},{free_threaded}, "
+        f"runtime CPython={runtime_tags}, "
         f"runtime requires-python={RUNTIME_REQUIRES}, "
         f"codegen requires-python={CODEGEN_REQUIRES}"
     )
@@ -135,6 +137,9 @@ def verify_wheel(args: argparse.Namespace) -> None:
     assert actual_tags == {expected_tag}, f"Expected {expected_tag}, got {actual_tags}"
 
     with zipfile.ZipFile(wheel) as archive:
+        wheel_info, = [n for n in archive.namelist() if n.endswith(".dist-info/WHEEL")]
+        wheel_tags = email.message_from_bytes(archive.read(wheel_info)).get_all("Tag")
+        assert wheel_tags == [expected_tag], f"Expected WHEEL tag {expected_tag}, got {wheel_tags}"
         metadata = read_metadata(archive)
         assert canonicalize_name(metadata["Name"]) == canonicalize_name(args.package)
         assert Version(metadata["Version"]) == Version(args.version)
@@ -204,20 +209,7 @@ def release_wheels(version: str) -> list[tuple[str, str, str, str, str]]:
     normalized_version = str(Version(version))
     wheels = []
     for platform_tag in PLATFORM_TAGS:
-        for minor in RUNTIME_MINORS:
-            python_tag = f"cp{minor.replace('.', '')}"
-            wheels.append(
-                (
-                    f"dynwinrt-{normalized_version}-{python_tag}-{python_tag}-{platform_tag}.whl",
-                    "dynwinrt",
-                    python_tag,
-                    python_tag,
-                    platform_tag,
-                )
-            )
-        for minor in FREE_THREADED_MINORS:
-            python_tag = f"cp{minor.replace('.', '')}"
-            abi_tag = f"{python_tag}t"
+        for python_tag, abi_tag in RUNTIME_TAGS:
             wheels.append(
                 (
                     f"dynwinrt-{normalized_version}-{python_tag}-{abi_tag}-{platform_tag}.whl",

@@ -2931,7 +2931,6 @@ pub(crate) fn borrow_com_pointer(
 mod tests {
     use std::sync::atomic::{AtomicI32, AtomicU32};
 
-    use pyo3::ffi;
     use pyo3::types::PyList;
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED as WIN_STA, CoInitializeEx, CoUninitialize, STGMEDIUM,
@@ -2967,7 +2966,7 @@ mod tests {
         result: *mut *mut c_void,
     ) -> HRESULT {
         let obj = unsafe { &*this.cast::<GilCheckingComObject>() };
-        if unsafe { ffi::PyGILState_Check() } != 0 {
+        if crate::runtime::python_gil_held() {
             obj.on_gil_qis.fetch_add(1, Ordering::Relaxed);
         }
         let iid = unsafe { *iid };
@@ -2985,7 +2984,7 @@ mod tests {
 
     unsafe extern "system" fn gil_check_addref(this: *mut c_void) -> u32 {
         let obj = unsafe { &*this.cast::<GilCheckingComObject>() };
-        if unsafe { ffi::PyGILState_Check() } != 0 {
+        if crate::runtime::python_gil_held() {
             obj.on_gil_addrefs.fetch_add(1, Ordering::Relaxed);
         }
         obj.addrefs.fetch_add(1, Ordering::AcqRel) + 2
@@ -2993,7 +2992,7 @@ mod tests {
 
     unsafe extern "system" fn gil_check_release(this: *mut c_void) -> u32 {
         let obj = unsafe { &*this.cast::<GilCheckingComObject>() };
-        if unsafe { ffi::PyGILState_Check() } != 0 {
+        if crate::runtime::python_gil_held() {
             obj.on_gil_releases.fetch_add(1, Ordering::Relaxed);
         }
         if thread::current().id() != obj.expected_thread {
