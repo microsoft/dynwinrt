@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_REQUIRES = ">=3.11"
 CODEGEN_REQUIRES = ">=3.8"
 RUNTIME_TAGS = (("cp311", "abi3"), ("cp314", "cp314t"), ("cp315", "cp315t"))
-PLATFORM_TAGS = ("win_amd64", "win_arm64")
+PE_MACHINES = {"win_amd64": 0x8664, "win_arm64": 0xAA64}
 README_SPECS = {
     "dynwinrt": {"file": "README.md", "content-type": "text/markdown"},
     "dynwinrt-codegen": {
@@ -127,12 +127,15 @@ def read_metadata(archive: zipfile.ZipFile) -> email.message.Message:
     return email.message_from_bytes(archive.read(names[0]))
 
 
-def pe_imports(image: bytes) -> set[str]:
-    """Read the ordinary import descriptors of a Windows x64 or ARM64 extension."""
+def pe_imports(image: bytes, platform_tag: str) -> set[str]:
+    """Check the target machine and read the extension's ordinary import descriptors."""
     assert image.startswith(b"MZ"), "Missing DOS signature"
     pe, = struct.unpack_from("<I", image, 0x3C)
     assert image[pe:pe + 4] == b"PE\0\0", "Missing PE signature"
-    sections, optional_size = struct.unpack_from("<H12xH", image, pe + 6)
+    machine, sections, optional_size = struct.unpack_from("<HH12xH", image, pe + 4)
+    assert machine == PE_MACHINES[platform_tag], (
+        f"Unexpected PE machine {machine:#06x} for {platform_tag}"
+    )
     optional = pe + 24
     assert optional_size >= 128 and struct.unpack_from("<H", image, optional)[0] == 0x20B, (
         "Expected PE32+ optional header"
@@ -167,10 +170,10 @@ def pe_imports(image: bytes) -> set[str]:
     raise ValueError("Unterminated PE import directory")
 
 
-def verify_abi3_extension(archive: zipfile.ZipFile) -> None:
+def verify_abi3_extension(archive: zipfile.ZipFile, platform_tag: str) -> None:
     extensions = [name for name in archive.namelist() if name.lower().endswith(".pyd")]
     assert extensions == ["dynwinrt/dynwinrt.pyd"], f"Unexpected abi3 extension: {extensions}"
-    imports = pe_imports(archive.read(extensions[0]))
+    imports = pe_imports(archive.read(extensions[0]), platform_tag)
     python_dlls = {name for name in imports if re.fullmatch(r"python3\d*t?(?:_d)?\.dll", name)}
     assert python_dlls == {"python3.dll"}, f"Unexpected abi3 Python imports: {sorted(python_dlls)}"
 
@@ -214,7 +217,7 @@ def verify_wheel(args: argparse.Namespace) -> None:
         names = archive.namelist()
         if args.package == "dynwinrt":
             if args.abi_tag == "abi3":
-                verify_abi3_extension(archive)
+                verify_abi3_extension(archive, args.platform_tag)
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
             assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
             assert "dynwinrt/_pyinstaller/__init__.py" in names, (
@@ -259,7 +262,7 @@ def verify_wheel(args: argparse.Namespace) -> None:
 def release_wheels(version: str) -> list[tuple[str, str, str, str, str]]:
     normalized_version = str(Version(version))
     wheels = []
-    for platform_tag in PLATFORM_TAGS:
+    for platform_tag in PE_MACHINES:
         for python_tag, abi_tag in RUNTIME_TAGS:
             wheels.append(
                 (

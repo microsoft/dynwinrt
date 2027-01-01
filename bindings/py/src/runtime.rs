@@ -147,7 +147,13 @@ pub(crate) fn python_is_finalizing() -> bool {
     {
         unsafe { pyo3::ffi::Py_IsFinalizing() != 0 }
     }
-    #[cfg(not(Py_3_13))]
+    #[cfg(all(Py_LIMITED_API, not(Py_3_13)))]
+    {
+        crate::abi3::API
+            .is_finalizing
+            .is_some_and(|check| unsafe { check() != 0 })
+    }
+    #[cfg(not(any(Py_LIMITED_API, Py_3_13)))]
     {
         false
     }
@@ -1212,11 +1218,11 @@ pub(crate) fn python_gil_held() -> bool {
     }
     #[cfg(Py_LIMITED_API)]
     {
-        // Never acquire the GIL to probe it: its owner may be waiting for this drop.
-        !interpreter_shutting_down()
-            && crate::abi3::API
-                .gil_check
-                .is_some_and(|check| unsafe { check() != 0 })
+        // The atexit drain still holds the GIL after closing the callback gate.
+        // Never acquire it to probe ownership: its owner may be waiting for this drop.
+        crate::abi3::API
+            .gil_check
+            .is_some_and(|check| unsafe { check() != 0 })
     }
 }
 
@@ -13719,7 +13725,7 @@ pub(crate) mod tests {
     #[test]
     fn real_interpreter_shutdown_quarantines_native_owner_and_apartment() {
         if std::env::var("DYNWINRT_FINALIZE_CHILD").as_deref() != Ok("1") {
-            for mode in ["explicit", "skipped", "explicit-last-alias"] {
+            for mode in ["explicit", "skipped", "explicit-last-alias", "atexit"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -13861,7 +13867,17 @@ pub(crate) mod tests {
             .unwrap();
         drop(delegate_slot_guard);
         if mode != "skipped" {
-            close_native_callback_gate().unwrap();
+            if mode == "atexit" {
+                Python::attach(|py| {
+                    let counts = cache_factory_probe("Tests.AtexitFactory");
+                    _dynwinrt_close_callback_gate(py);
+                    assert_eq!(cached_activation_factories(), 0);
+                    assert_eq!(counts.releases.load(Ordering::SeqCst), 1);
+                    assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
+                });
+            } else {
+                close_native_callback_gate().unwrap();
+            }
             assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 1);
             assert_eq!(
                 unsafe { invoke_delegate(&active_delegate) },
@@ -15393,29 +15409,33 @@ state = {
         });
     }
 
+    fn cache_factory_probe(name: &str) -> Arc<QueryCounts> {
+        let (probe, counts) = QueryProbe::new();
+        APARTMENT_FACTORY_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.owner = Some(NativeOwner::current());
+            cache.insert_bounded(
+                name.into(),
+                CachedFactoryEntry {
+                    iid: QueryProbe::SUPPORTED,
+                    factory: Arc::new(dynwinrt::ComObject::new(probe)),
+                    is_agile: false,
+                    identity_raw: None,
+                },
+            );
+        });
+        counts
+    }
+
     #[test]
     fn detached_factory_pin_survives_reentrant_drain_without_com_refcount_churn() {
         Python::initialize();
         thread::spawn(|| {
             Python::attach(|py| {
-                let (probe, counts) = QueryProbe::new();
-                let iid = QueryProbe::SUPPORTED;
                 let name = "Tests.ReentrantFactory";
-                APARTMENT_FACTORY_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
-                    cache.owner = Some(NativeOwner::current());
-                    cache.insert_bounded(
-                        name.into(),
-                        CachedFactoryEntry {
-                            iid,
-                            factory: Arc::new(dynwinrt::ComObject::new(probe)),
-                            is_agile: false,
-                            identity_raw: None,
-                        },
-                    );
-                });
+                let counts = cache_factory_probe(name);
                 detach_native(py, (), |_| {
-                    let pin = cached_factory(name, iid).unwrap();
+                    let pin = cached_factory(name, QueryProbe::SUPPORTED).unwrap();
                     assert_eq!(Arc::strong_count(&pin.factory), 2);
                     let (owner, entries) =
                         APARTMENT_FACTORY_CACHE.with(|cell| cell.borrow_mut().take_all());
