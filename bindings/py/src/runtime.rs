@@ -1211,17 +1211,12 @@ pub(crate) fn python_gil_held() -> bool {
         pyo3::ffi::PyGILState_Check() != 0
     }
     #[cfg(Py_LIMITED_API)]
-    unsafe {
-        use pyo3::ffi;
-        // A registered thread state can still be detached. Only the *prior*
-        // state returned by Ensure establishes whether the caller held the GIL.
-        // Never create a thread state on a native worker or during teardown.
-        if interpreter_shutting_down() || ffi::PyGILState_GetThisThreadState().is_null() {
-            return false;
-        }
-        let prior = ffi::PyGILState_Ensure();
-        ffi::PyGILState_Release(prior);
-        prior == ffi::PyGILState_STATE::PyGILState_LOCKED
+    {
+        // Never acquire the GIL to probe it: its owner may be waiting for this drop.
+        !interpreter_shutting_down()
+            && crate::abi3::API
+                .gil_check
+                .is_some_and(|check| unsafe { check() != 0 })
     }
 }
 
@@ -13153,6 +13148,32 @@ pub(crate) mod tests {
                     .unwrap()
                     .is_instance_of::<pyo3::exceptions::PyRuntimeError>()
             );
+        });
+    }
+
+    #[cfg(not(Py_GIL_DISABLED))]
+    #[test]
+    fn detached_gil_probes_do_not_wait_for_the_gil_holder() {
+        use std::sync::mpsc;
+
+        Python::initialize();
+        Python::attach(|py| {
+            assert!(python_gil_held());
+            py.detach(|| {
+                let (ready, held) = mpsc::channel();
+                let (done, observed) = mpsc::channel();
+                let holder = thread::spawn(move || {
+                    Python::attach(|_| {
+                        ready.send(()).unwrap();
+                        // Bound the wait so a blocking probe fails instead of hanging the suite.
+                        observed.recv_timeout(Duration::from_secs(5))
+                    })
+                });
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                let probes = (python_gil_held(), python_gil_usable());
+                let _ = done.send(probes);
+                assert_eq!(holder.join().unwrap(), Ok((false, false)));
+            });
         });
     }
 

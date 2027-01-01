@@ -5,6 +5,7 @@ import base64
 import copy
 from fnmatch import fnmatchcase
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ import zipfile
 import yaml
 
 from classify_changes import classify, documentation_diff
-from eng.release.python.verify_python_release import release_wheels
+from eng.release.python.verify_python_release import release_wheels, verify_abi3_extension
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -920,6 +921,33 @@ class WorkflowTests(unittest.TestCase):
                 expected.add(f"dynwinrt-0.1.0rc1-{row['python_tag']}-{row['abi_tag']}-{platform}.whl")
             expected.add(f"dynwinrt_codegen-0.1.0rc1-py3-none-{platform}.whl")
         self.assertCountEqual([wheel[0] for wheel in release_wheels("0.1.0-preview.1")], expected)
+
+    def test_abi3_extension_requires_unversioned_filename_and_python_import(self):
+        def verify(*dlls, name="dynwinrt/dynwinrt.pyd"):
+            image = bytearray(1024)
+            image[:2] = b"MZ"
+            struct.pack_into("<I", image, 0x3C, 64)
+            struct.pack_into("<4sHH12xH", image, 64, b"PE\0\0", 0x8664, 1, 240)
+            struct.pack_into("<H", image, 88, 0x20B)
+            struct.pack_into("<I8xII", image, 88 + 108, 16, 0x1000, 20 * (len(dlls) + 1))
+            struct.pack_into("<III", image, 88 + 240 + 12, 0x1000, 512, 512)
+            for i, dll in enumerate(dlls):
+                offset = 128 + i * 32
+                struct.pack_into("<I", image, 512 + i * 20 + 12, 0x1000 + offset)
+                struct.pack_into("<32s", image, 512 + offset, dll)
+            with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+                archive.writestr(name, image)
+                verify_abi3_extension(archive)
+
+        verify(b"KERNEL32.dll", b"Python3.DLL")
+        with self.assertRaisesRegex(AssertionError, "abi3 extension"):
+            verify(b"python3.dll", name="dynwinrt/dynwinrt.cp313-win_amd64.pyd")
+        for imports in [
+            (b"kernel32.dll",), (b"python313.dll",),
+            (b"python3.dll", b"Python313.dll"), (b"python3.dll", b"Python314t.dll"),
+        ]:
+            with self.subTest(imports=imports), self.assertRaisesRegex(AssertionError, "abi3 Python imports"):
+                verify(*imports)
 
     def test_python_codegen_wheel_check_uses_normalized_pep440_version(self):
         workflow = yaml.safe_load(

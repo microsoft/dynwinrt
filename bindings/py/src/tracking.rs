@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
-#[cfg(not(Py_3_13))]
-use pyo3::exceptions::PyAttributeError;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
@@ -108,33 +106,22 @@ fn upgrade_weakref<'py>(
     py: Python<'py>,
     weakref: &Py<PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    #[cfg(Py_3_13)]
-    {
-        let mut out: *mut ffi::PyObject = ptr::null_mut();
-        // Safety: `PyWeakref_GetRef` returns a new strong reference atomically
-        // (safe under free-threaded 3.14t/3.15t).
-        let rc = unsafe { ffi::PyWeakref_GetRef(weakref.as_ptr(), &mut out) };
-        if rc < 0 {
-            return Err(PyErr::fetch(py));
+    let mut out = ptr::null_mut();
+    // Both paths return a new strong reference, or NULL for a dead weakref.
+    let rc = unsafe {
+        #[cfg(all(Py_LIMITED_API, not(Py_3_13)))]
+        if let Some(get_ref) = crate::abi3::API.weakref_get_ref {
+            get_ref(weakref.as_ptr(), &mut out)
+        } else {
+            ffi::compat::PyWeakref_GetRef(weakref.as_ptr(), &mut out)
         }
-        if rc == 0 || out.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, out) }))
+        #[cfg(any(not(Py_LIMITED_API), Py_3_13))]
+        ffi::compat::PyWeakref_GetRef(weakref.as_ptr(), &mut out)
+    };
+    if rc < 0 {
+        return Err(PyErr::fetch(py));
     }
-    #[cfg(not(Py_3_13))]
-    {
-        // Safety: these builds (including cp311-abi3) hold the GIL while attached.
-        let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
-        if borrowed.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        if borrowed == unsafe { ffi::Py_None() } {
-            return Ok(None);
-        }
-        unsafe { ffi::Py_INCREF(borrowed) };
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, borrowed) }))
-    }
+    Ok(unsafe { Bound::from_owned_ptr_or_opt(py, out) })
 }
 
 #[inline]
@@ -143,26 +130,22 @@ fn get_optional_attr<'py>(
     obj: &Bound<'py, PyAny>,
     name: &Bound<'py, PyString>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    #[cfg(Py_3_13)]
-    {
-        let mut out: *mut ffi::PyObject = ptr::null_mut();
-        let rc = unsafe { ffi::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out) };
-        if rc < 0 {
-            return Err(PyErr::fetch(py));
+    let mut out = ptr::null_mut();
+    // Avoid constructing AttributeError for each absent wrapper slot on 3.13+.
+    let rc = unsafe {
+        #[cfg(all(Py_LIMITED_API, not(Py_3_13)))]
+        if let Some(get_attr) = crate::abi3::API.get_optional_attr {
+            get_attr(obj.as_ptr(), name.as_ptr(), &mut out)
+        } else {
+            ffi::compat::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out)
         }
-        if rc == 0 || out.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, out) }))
+        #[cfg(any(not(Py_LIMITED_API), Py_3_13))]
+        ffi::compat::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out)
+    };
+    if rc < 0 {
+        return Err(PyErr::fetch(py));
     }
-    #[cfg(not(Py_3_13))]
-    {
-        match obj.getattr(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if err.is_instance_of::<PyAttributeError>(py) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
+    Ok(unsafe { Bound::from_owned_ptr_or_opt(py, out) })
 }
 
 #[inline]

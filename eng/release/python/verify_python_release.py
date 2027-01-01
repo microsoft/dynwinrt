@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import email
 import re
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -126,6 +127,54 @@ def read_metadata(archive: zipfile.ZipFile) -> email.message.Message:
     return email.message_from_bytes(archive.read(names[0]))
 
 
+def pe_imports(image: bytes) -> set[str]:
+    """Read the ordinary import descriptors of a Windows x64 or ARM64 extension."""
+    assert image.startswith(b"MZ"), "Missing DOS signature"
+    pe, = struct.unpack_from("<I", image, 0x3C)
+    assert image[pe:pe + 4] == b"PE\0\0", "Missing PE signature"
+    sections, optional_size = struct.unpack_from("<H12xH", image, pe + 6)
+    optional = pe + 24
+    assert optional_size >= 128 and struct.unpack_from("<H", image, optional)[0] == 0x20B, (
+        "Expected PE32+ optional header"
+    )
+    directories, = struct.unpack_from("<I", image, optional + 108)
+    assert 2 <= directories <= (optional_size - 112) // 8, "Invalid PE data directories"
+    imports, size = struct.unpack_from("<II", image, optional + 120)
+    table = optional + optional_size
+    ranges = [
+        struct.unpack_from("<III", image, table + 40 * index + 12)
+        for index in range(sections)
+    ]
+
+    def locate(rva: int, length: int) -> tuple[int, int]:
+        for start, raw_size, offset in ranges:
+            if start <= rva and rva + length <= start + raw_size:
+                assert offset + raw_size <= len(image), "Truncated PE section"
+                return offset + rva - start, offset + raw_size
+        raise ValueError(f"Unmapped PE import RVA: {rva:#x}")
+
+    descriptor = struct.Struct("<5I")
+    first, _ = locate(imports, size)
+    names = set()
+    for index in range(size // descriptor.size):
+        fields = descriptor.unpack_from(image, first + index * descriptor.size)
+        if not any(fields):
+            return names
+        name, end = locate(fields[3], 1)
+        nul = image.find(b"\0", name, end)
+        assert nul > name, "Invalid PE import name"
+        names.add(image[name:nul].decode("ascii").lower())
+    raise ValueError("Unterminated PE import directory")
+
+
+def verify_abi3_extension(archive: zipfile.ZipFile) -> None:
+    extensions = [name for name in archive.namelist() if name.lower().endswith(".pyd")]
+    assert extensions == ["dynwinrt/dynwinrt.pyd"], f"Unexpected abi3 extension: {extensions}"
+    imports = pe_imports(archive.read(extensions[0]))
+    python_dlls = {name for name in imports if re.fullmatch(r"python3\d*t?(?:_d)?\.dll", name)}
+    assert python_dlls == {"python3.dll"}, f"Unexpected abi3 Python imports: {sorted(python_dlls)}"
+
+
 def verify_wheel(args: argparse.Namespace) -> None:
     wheel = Path(args.wheel).resolve()
     distribution, parsed_version, build, tags = parse_wheel_filename(wheel.name)
@@ -164,6 +213,8 @@ def verify_wheel(args: argparse.Namespace) -> None:
         )
         names = archive.namelist()
         if args.package == "dynwinrt":
+            if args.abi_tag == "abi3":
+                verify_abi3_extension(archive)
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
             assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
             assert "dynwinrt/_pyinstaller/__init__.py" in names, (
@@ -293,6 +344,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (AssertionError, KeyError, ValueError) as error:
+    except (AssertionError, KeyError, ValueError, struct.error) as error:
         print(f"release validation failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

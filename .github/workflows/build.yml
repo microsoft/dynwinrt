@@ -628,7 +628,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo check --locked -p dynwinrt-py --features abi3,test-hooks
+          cargo test --locked -p dynwinrt-py --features abi3,test-hooks --lib `
+            detached_gil_probes_do_not_wait_for_the_gil_holder
           python -m pip install "maturin>=1.11,<2" --quiet
           python -m maturin build --quiet --interpreter python --target x86_64-pc-windows-msvc `
             --out ..\..\artifacts\python-x64\payload

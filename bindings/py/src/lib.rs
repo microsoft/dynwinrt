@@ -5,6 +5,8 @@
 
 use pyo3::prelude::*;
 
+#[cfg(Py_LIMITED_API)]
+mod abi3;
 mod array_buffer;
 mod async_runtime;
 mod com;

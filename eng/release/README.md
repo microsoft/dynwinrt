@@ -57,7 +57,9 @@ fully authenticated handoff from GitHub Actions to Azure Pipelines:
    builds one `cp311-abi3` runtime with `--features abi3`, two free-threaded
    runtimes (`cp314t`, `cp315t`) without that feature, and one standalone
    codegen wheel. Standard CPython 3.11 through 3.15 each consume the same
-   stable ABI wheel for their architecture. The workflow verifies the set in
+   stable ABI wheel for their architecture. The verifier checks that each
+   `abi3` wheel contains `dynwinrt/dynwinrt.pyd` and imports `python3.dll`
+   rather than a version-specific Python DLL. The workflow verifies the set in
    `assemble-release`, and publishes the GitHub Release with `GITHUB_TOKEN`
    without waiting for Azure Pipelines. Initial publication is atomic with
    respect to downstream REST tag lookups: it creates a `--draft` release with

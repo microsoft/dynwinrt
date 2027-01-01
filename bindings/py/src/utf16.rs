@@ -237,13 +237,16 @@ pub(crate) fn py_str_to_hstring(s: &Bound<'_, PyString>) -> PyResult<HSTRING> {
     let overflow = || PyOverflowError::new_err("UTF-16 string length exceeds WinRT HSTRING limit");
     let count = u32::try_from(len).map_err(|_| overflow())?;
     let mut wide = Vec::new();
-    wide.try_reserve_exact((count as usize).checked_mul(2).ok_or_else(overflow)?)
-        .map_err(|_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer"))?;
+    let alloc_error = |_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer");
+    wide.try_reserve(count as usize).map_err(alloc_error)?;
     for i in 0..len {
         let cp = unsafe { ffi::PyUnicode_ReadChar(s.as_ptr(), i) };
         if cp <= 0xffff {
             wide.push(cp as u16);
         } else if let Some(ch) = char::from_u32(cp) {
+            // Keep one unit reserved for each remaining code point, plus the extra surrogate.
+            wide.try_reserve((len - i) as usize + 1)
+                .map_err(alloc_error)?;
             wide.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
         } else {
             return Err(PyErr::fetch(s.py()));
