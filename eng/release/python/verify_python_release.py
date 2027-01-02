@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import email
 import re
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -16,11 +17,10 @@ from packaging.version import Version
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RUNTIME_REQUIRES = ">=3.11,<3.16"
+RUNTIME_REQUIRES = ">=3.11"
 CODEGEN_REQUIRES = ">=3.8"
-RUNTIME_MINORS = tuple(f"3.{minor}" for minor in range(11, 16))
-FREE_THREADED_MINORS = ("3.14", "3.15")
-PLATFORM_TAGS = ("win_amd64", "win_arm64")
+RUNTIME_TAGS = (("cp311", "abi3"), ("cp314", "cp314t"), ("cp315", "cp315t"))
+PE_MACHINES = {"win_amd64": 0x8664, "win_arm64": 0xAA64}
 README_SPECS = {
     "dynwinrt": {"file": "README.md", "content-type": "text/markdown"},
     "dynwinrt-codegen": {
@@ -94,6 +94,9 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
 
     pyo3 = runtime_manifest["dependencies"]["pyo3"]
     assert Version(str(pyo3)) >= Version("0.30.1")
+    features = runtime_manifest["features"]
+    assert features["abi3"] == ["pyo3/abi3-py311"]
+    assert "abi3" not in features.get("default", [])
 
     raw_version = runtime_cargo["version"]
     version = Version(raw_version)
@@ -109,10 +112,10 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
             f"Tag {tag!r} does not exactly match Cargo version {raw_version!r}"
         )
 
-    free_threaded = ",".join(f"{minor}t" for minor in FREE_THREADED_MINORS)
+    runtime_tags = ",".join(f"{python}-{abi}" for python, abi in RUNTIME_TAGS)
     print(
         f"source metadata OK: version={version}, "
-        f"runtime CPython={','.join(RUNTIME_MINORS)},{free_threaded}, "
+        f"runtime CPython={runtime_tags}, "
         f"runtime requires-python={RUNTIME_REQUIRES}, "
         f"codegen requires-python={CODEGEN_REQUIRES}"
     )
@@ -122,6 +125,57 @@ def read_metadata(archive: zipfile.ZipFile) -> email.message.Message:
     names = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
     assert len(names) == 1, f"Expected one METADATA file, found {names}"
     return email.message_from_bytes(archive.read(names[0]))
+
+
+def pe_imports(image: bytes, platform_tag: str) -> set[str]:
+    """Check the target machine and read the extension's ordinary import descriptors."""
+    assert image.startswith(b"MZ"), "Missing DOS signature"
+    pe, = struct.unpack_from("<I", image, 0x3C)
+    assert image[pe:pe + 4] == b"PE\0\0", "Missing PE signature"
+    machine, sections, optional_size = struct.unpack_from("<HH12xH", image, pe + 4)
+    assert machine == PE_MACHINES[platform_tag], (
+        f"Unexpected PE machine {machine:#06x} for {platform_tag}"
+    )
+    optional = pe + 24
+    assert optional_size >= 128 and struct.unpack_from("<H", image, optional)[0] == 0x20B, (
+        "Expected PE32+ optional header"
+    )
+    directories, = struct.unpack_from("<I", image, optional + 108)
+    assert 2 <= directories <= (optional_size - 112) // 8, "Invalid PE data directories"
+    imports, size = struct.unpack_from("<II", image, optional + 120)
+    table = optional + optional_size
+    ranges = [
+        struct.unpack_from("<III", image, table + 40 * index + 12)
+        for index in range(sections)
+    ]
+
+    def locate(rva: int, length: int) -> tuple[int, int]:
+        for start, raw_size, offset in ranges:
+            if start <= rva and rva + length <= start + raw_size:
+                assert offset + raw_size <= len(image), "Truncated PE section"
+                return offset + rva - start, offset + raw_size
+        raise ValueError(f"Unmapped PE import RVA: {rva:#x}")
+
+    descriptor = struct.Struct("<5I")
+    first, _ = locate(imports, size)
+    names = set()
+    for index in range(size // descriptor.size):
+        fields = descriptor.unpack_from(image, first + index * descriptor.size)
+        if not any(fields):
+            return names
+        name, end = locate(fields[3], 1)
+        nul = image.find(b"\0", name, end)
+        assert nul > name, "Invalid PE import name"
+        names.add(image[name:nul].decode("ascii").lower())
+    raise ValueError("Unterminated PE import directory")
+
+
+def verify_abi3_extension(archive: zipfile.ZipFile, platform_tag: str) -> None:
+    extensions = [name for name in archive.namelist() if name.lower().endswith(".pyd")]
+    assert extensions == ["dynwinrt/dynwinrt.pyd"], f"Unexpected abi3 extension: {extensions}"
+    imports = pe_imports(archive.read(extensions[0]), platform_tag)
+    python_dlls = {name for name in imports if re.fullmatch(r"python3\d*t?(?:_d)?\.dll", name)}
+    assert python_dlls == {"python3.dll"}, f"Unexpected abi3 Python imports: {sorted(python_dlls)}"
 
 
 def verify_wheel(args: argparse.Namespace) -> None:
@@ -135,6 +189,9 @@ def verify_wheel(args: argparse.Namespace) -> None:
     assert actual_tags == {expected_tag}, f"Expected {expected_tag}, got {actual_tags}"
 
     with zipfile.ZipFile(wheel) as archive:
+        wheel_info, = [n for n in archive.namelist() if n.endswith(".dist-info/WHEEL")]
+        wheel_tags = email.message_from_bytes(archive.read(wheel_info)).get_all("Tag")
+        assert wheel_tags == [expected_tag], f"Expected WHEEL tag {expected_tag}, got {wheel_tags}"
         metadata = read_metadata(archive)
         assert canonicalize_name(metadata["Name"]) == canonicalize_name(args.package)
         assert Version(metadata["Version"]) == Version(args.version)
@@ -159,6 +216,8 @@ def verify_wheel(args: argparse.Namespace) -> None:
         )
         names = archive.namelist()
         if args.package == "dynwinrt":
+            if args.abi_tag == "abi3":
+                verify_abi3_extension(archive, args.platform_tag)
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
             assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
             assert "dynwinrt/_pyinstaller/__init__.py" in names, (
@@ -203,21 +262,8 @@ def verify_wheel(args: argparse.Namespace) -> None:
 def release_wheels(version: str) -> list[tuple[str, str, str, str, str]]:
     normalized_version = str(Version(version))
     wheels = []
-    for platform_tag in PLATFORM_TAGS:
-        for minor in RUNTIME_MINORS:
-            python_tag = f"cp{minor.replace('.', '')}"
-            wheels.append(
-                (
-                    f"dynwinrt-{normalized_version}-{python_tag}-{python_tag}-{platform_tag}.whl",
-                    "dynwinrt",
-                    python_tag,
-                    python_tag,
-                    platform_tag,
-                )
-            )
-        for minor in FREE_THREADED_MINORS:
-            python_tag = f"cp{minor.replace('.', '')}"
-            abi_tag = f"{python_tag}t"
+    for platform_tag in PE_MACHINES:
+        for python_tag, abi_tag in RUNTIME_TAGS:
             wheels.append(
                 (
                     f"dynwinrt-{normalized_version}-{python_tag}-{abi_tag}-{platform_tag}.whl",
@@ -301,6 +347,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (AssertionError, KeyError, ValueError) as error:
+    except (AssertionError, KeyError, ValueError, struct.error) as error:
         print(f"release validation failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

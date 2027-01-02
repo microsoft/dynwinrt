@@ -3,13 +3,12 @@
 
 //! Direct CPython `PyUnicode` ↔ WinRT `HSTRING` UTF-16 conversion helpers.
 //!
-//! Avoids intermediate UTF-8 Rust `String` heap allocations on the hot path
-//! across CPython 3.11–3.15 (including free-threaded `3.14t`/`3.15t`, where
-//! `PyUnicodeObject` payload buffers are immutable once created).
+//! Full API builds read immutable PEP 393 buffers directly. Limited API builds
+//! borrow CPython's cached UTF-8 and use the UTF-16 decoder for the reverse path.
 
-use std::ffi::{c_char, c_int, c_void};
-use std::mem::{MaybeUninit, align_of, size_of};
-use std::ptr;
+use std::ffi::{CStr, c_char, c_int};
+#[cfg(not(Py_LIMITED_API))]
+use std::{ffi::c_void, mem::MaybeUninit, ptr};
 
 use pyo3::exceptions::{PyOverflowError, PyUnicodeEncodeError};
 use pyo3::ffi;
@@ -17,12 +16,13 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use windows::core::HSTRING;
 
+#[cfg(not(Py_LIMITED_API))]
 const STACK_WIDE_CAP: usize = 256;
 
 /// Convert a WinRT `HSTRING` (UTF-16LE) directly into a Python `str`.
 ///
 /// - Empty strings return CPython's empty `str` singleton without allocation.
-/// - Pure-BMP strings (no UTF-16 surrogates `0xD800..=0xDFFF`) call
+/// - On the full API, pure-BMP strings (no surrogates `0xD800..=0xDFFF`) call
 ///   `PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, ...)` directly; CPython
 ///   scans and compacts ASCII / Latin-1 in C without any Rust UTF-8 allocation.
 /// - Strings containing surrogates (astral characters or unpaired surrogates)
@@ -41,10 +41,18 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
         return Ok(PyString::new(py, ""));
     }
 
-    let has_surrogate = wide.iter().any(|&u| (0xD800..=0xDFFF).contains(&u));
-    if !has_surrogate {
+    #[cfg(not(Py_LIMITED_API))]
+    if !wide.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
         return bmp_to_py_str(py, wide);
     }
+    decode_utf16(py, wide, c"replace")
+}
+
+fn decode_utf16<'py>(
+    py: Python<'py>,
+    wide: &[u16],
+    errors: &CStr,
+) -> PyResult<Bound<'py, PyString>> {
     let raw = {
         let byte_len = wide
             .len()
@@ -54,7 +62,7 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
                 PyOverflowError::new_err("HSTRING byte length exceeds CPython Py_ssize_t")
             })?;
         // Explicit little-endian (-1) preserves a leading U+FEFF rather than
-        // consuming it as a BOM; `"replace"` matches `HSTRING::to_string()`.
+        // consuming it as a BOM.
         let mut byteorder: c_int = -1;
         // Safety: `wide` is a valid buffer of `byte_len` bytes on little-endian
         // Windows and Python is attached.
@@ -62,7 +70,7 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
             ffi::PyUnicode_DecodeUTF16(
                 wide.as_ptr().cast::<c_char>(),
                 byte_len,
-                c"replace".as_ptr(),
+                errors.as_ptr(),
                 &mut byteorder,
             )
         }
@@ -98,6 +106,7 @@ pub(crate) fn first_unpaired_surrogate(wide: &[u16]) -> Option<usize> {
     None
 }
 
+#[cfg(not(Py_LIMITED_API))]
 fn bmp_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bound<'py, PyString>> {
     let len = isize::try_from(wide.len())
         .map_err(|_| PyOverflowError::new_err("HSTRING length exceeds CPython Py_ssize_t"))?;
@@ -114,6 +123,15 @@ fn bmp_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bound<'py, PySt
         .map_err(Into::into)
 }
 
+#[cfg(Py_LIMITED_API)]
+pub(crate) fn wide_to_py_str_preserving_surrogates<'py>(
+    py: Python<'py>,
+    wide: &[u16],
+) -> PyResult<Bound<'py, PyString>> {
+    decode_utf16(py, wide, c"surrogatepass")
+}
+
+#[cfg(not(Py_LIMITED_API))]
 pub(crate) fn wide_to_py_str_preserving_surrogates<'py>(
     py: Python<'py>,
     wide: &[u16],
@@ -199,6 +217,45 @@ pub(crate) fn wide_to_py_str_strict<'py>(
     wide_to_py_str(py, wide)
 }
 
+#[cfg(Py_LIMITED_API)]
+pub(crate) fn py_str_to_hstring(s: &Bound<'_, PyString>) -> PyResult<HSTRING> {
+    // PyO3 borrows PyUnicode_AsUTF8AndSize. HSTRING::from(&str) reserves
+    // the UTF-8 byte length as a u32 upper bound on the UTF-16 unit count.
+    match s.to_str() {
+        Ok(text) if u32::try_from(text.len()).is_ok() => return Ok(HSTRING::from(text)),
+        Ok(_) => {}
+        Err(err) if err.is_instance_of::<PyUnicodeEncodeError>(s.py()) => {}
+        Err(err) => return Err(err),
+    }
+
+    // Read Python code points, not Rust chars: lone surrogates are valid
+    // HSTRING units and must not be replaced or merged on input.
+    let len = unsafe { ffi::PyUnicode_GetLength(s.as_ptr()) };
+    if len < 0 {
+        return Err(PyErr::fetch(s.py()));
+    }
+    let overflow = || PyOverflowError::new_err("UTF-16 string length exceeds WinRT HSTRING limit");
+    let count = u32::try_from(len).map_err(|_| overflow())?;
+    let mut wide = Vec::new();
+    let alloc_error = |_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer");
+    wide.try_reserve(count as usize).map_err(alloc_error)?;
+    for i in 0..len {
+        let cp = unsafe { ffi::PyUnicode_ReadChar(s.as_ptr(), i) };
+        if cp <= 0xffff {
+            wide.push(cp as u16);
+        } else if let Some(ch) = char::from_u32(cp) {
+            // Keep one unit reserved for each remaining code point, plus the extra surrogate.
+            wide.try_reserve((len - i) as usize + 1)
+                .map_err(alloc_error)?;
+            wide.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        } else {
+            return Err(PyErr::fetch(s.py()));
+        }
+    }
+    u32::try_from(wide.len()).map_err(|_| overflow())?;
+    Ok(HSTRING::from_wide(&wide))
+}
+
 /// Convert a Python `str` directly into a WinRT `HSTRING` (UTF-16LE).
 ///
 /// Inspects CPython's PEP 393 representation:
@@ -208,6 +265,7 @@ pub(crate) fn wide_to_py_str_strict<'py>(
 ///   directly to `HSTRING::from_wide` with zero transcoding and zero Rust copy.
 /// - `PyUnicode_4BYTE_KIND` (astral UCS-4): encodes directly into UTF-16
 ///   (stack buffer for `len <= 128`, heap spill otherwise) without UTF-8.
+#[cfg(not(Py_LIMITED_API))]
 pub(crate) fn py_str_to_hstring(s: &Bound<'_, PyString>) -> PyResult<HSTRING> {
     let ptr = s.as_ptr();
     // Safety: `s` is a valid attached `PyUnicodeObject`; `PyUnicode_KIND` is

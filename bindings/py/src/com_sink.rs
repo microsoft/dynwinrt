@@ -1380,7 +1380,7 @@ fn create_com_sink_with_interpreter(
     wrap_context: bool,
 ) -> PyResult<DynComSinkHandle> {
     ensure_python_callbacks_open()?;
-    if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+    if !crate::runtime::is_main_interpreter(py)? {
         return Err(PyRuntimeError::new_err(
             "Classic COM sinks do not support Python subinterpreters",
         ));

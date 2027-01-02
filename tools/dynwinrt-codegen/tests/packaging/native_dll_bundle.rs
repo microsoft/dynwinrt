@@ -274,7 +274,7 @@ fn native_dll_bundle_packages_dlls_hashes_autoregistration_and_pyinstaller_hooks
         "{pyproject}"
     );
     assert!(
-        pyproject.contains("requires-python = \">=3.11,<3.16\""),
+        pyproject.contains("requires-python = \">=3.11\""),
         "{pyproject}"
     );
     assert!(

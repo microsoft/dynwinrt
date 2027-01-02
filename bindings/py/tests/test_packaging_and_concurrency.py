@@ -47,6 +47,39 @@ from dynwinrt._pyinstaller import get_hook_dirs
 PACKAGE = Path(dynwinrt.__file__).resolve().parent
 
 
+def test_atexit_releases_ibuffer_after_callback_gate_closes():
+    script = textwrap.dedent("""
+        import atexit
+        import ctypes
+        import gc
+
+        # Handlers run in reverse registration order, after dynwinrt's own drain.
+        @atexit.register
+        def drop_owner():
+            global owner
+            del owner
+            gc.collect()
+            addref(ptr)
+            remaining = release(ptr)
+            print(initial, remaining, release(ptr), flush=True)
+
+        from dynwinrt import DynWinRTValue
+
+        owner = DynWinRTValue.from_bytes(b"abc")
+        ptr = owner.as_raw()
+        vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        ref_fn = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+        addref, release = ref_fn(vtable[1]), ref_fn(vtable[2])
+        initial = addref(ptr)  # Keep an independent reference across wrapper destruction.
+    """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    # CPython reports atexit exceptions to stderr without failing the process.
+    assert result.stdout.strip() == "2 1 0", (result.stdout, result.stderr)
+
+
 def test_frozen_in_memory_loader_imports_dynwinrt_without_disk_py(tmp_path):
     """Simulate a frozen PYZ archive where dynwinrt._implementation has no disk .py file."""
     runtime = tmp_path / "frozen_runtime"

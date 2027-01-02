@@ -271,7 +271,7 @@ with zipfile.ZipFile(wheel) as zf:
     assert uri_info.compress_type == zipfile.ZIP_DEFLATED, uri_info.compress_type
     assert uri_info.compress_size < uri_info.file_size, (uri_info.compress_size, uri_info.file_size)
     metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-    assert "Requires-Python: >=3.11,<3.16" in metadata, metadata
+    assert "Requires-Python: >=3.11\n" in metadata, metadata
     ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
     assert "[pyinstaller40]" in ep and "hook-dirs = uri_pkg._pyinstaller:get_hook_dirs" in ep, ep
     record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))

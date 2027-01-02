@@ -373,7 +373,7 @@ extends:
                   $ErrorActionPreference = 'Stop'
                   $downloadDir = '$(Pipeline.Workspace)/python-packages'
                   $wheels = @(Get-ChildItem -LiteralPath $downloadDir -Filter '*.whl' -File -Recurse -ErrorAction SilentlyContinue)
-                  if ($wheels.Count -eq 16) {
+                  if ($wheels.Count -eq 8) {
                     $previousErrorAction = $ErrorActionPreference
                     $ErrorActionPreference = 'Continue'
                     $verifyOutput = & python eng\release\python\verify_python_release.py release-set `
@@ -387,9 +387,9 @@ extends:
                       Write-Host "Complete verified Python wheel set ready on attempt ${{ attempt }}/15"
                       exit 0
                     }
-                    Write-Warning "Downloaded 16 wheels on attempt ${{ attempt }}/15, but release-set verification failed: $(($verifyOutput | Out-String).Trim())"
+                    Write-Warning "Downloaded 8 wheels on attempt ${{ attempt }}/15, but release-set verification failed: $(($verifyOutput | Out-String).Trim())"
                   } else {
-                    Write-Host "Python release wheels not ready on attempt ${{ attempt }}/15 ($($wheels.Count)/16 wheels found)."
+                    Write-Host "Python release wheels not ready on attempt ${{ attempt }}/15 ($($wheels.Count)/8 wheels found)."
                   }
                   if ('${{ attempt }}' -eq '15') {
                     throw "The complete tested Python wheel set for v$(version) was not available after 15 attempts"
@@ -565,8 +565,8 @@ extends:
                   New-Item $destination -ItemType Directory -Force | Out-Null
                   $wheels = @(Get-ChildItem '$(Pipeline.Workspace)/python-packages' `
                     -Filter 'dynwinrt-*.whl' -File -Recurse)
-                  if ($wheels.Count -ne 14) {
-                    throw "Expected 14 dynwinrt wheels, found $($wheels.Count)"
+                  if ($wheels.Count -ne 6) {
+                    throw "Expected 6 dynwinrt wheels, found $($wheels.Count)"
                   }
                   $wheels | Copy-Item -Destination $destination
 

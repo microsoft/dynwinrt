@@ -347,7 +347,7 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
   unsupported in 32-bit (`i686`) processes** and fails closed. Mixing an x64
   interpreter with an ARM64 Bootstrap DLL (or vice versa) also fails PE
   validation.
-- **Fix:** Run a 64-bit Node.js 18+ or 64-bit CPython 3.11–3.15 process
+- **Fix:** Run a 64-bit Node.js 18+ or 64-bit CPython 3.11+ process
   matching your Windows architecture (check `node -p process.arch` or
   `python -c "import sysconfig; print(sysconfig.get_platform())"`). For native
   ARM64 Python WinUI immediate teardown status, see
@@ -378,7 +378,7 @@ and `REGDB_E_CLASSNOTREG` (check Bootstrap or component registration).
 
 ### Free-threaded CPython (`3.14t` / `3.15t`) and `TypeError` on counted Win32 builders
 
-- **Root cause:** `dynwinrt` supports CPython 3.11–3.15 including free-threaded
+- **Root cause:** `dynwinrt` supports standard CPython 3.11+ and free-threaded
   `3.14t` and `3.15t` (`#[pymodule(gil_used = false)]`; PyPy is unsupported).
   On safe Flat Win32 counted-buffer struct builders (`set_counted_buffer_field`,
   such as `create_crypt_integer_blob(data=...)` and `WSABUF`), the runtime

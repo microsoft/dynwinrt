@@ -20,7 +20,7 @@ use dynwinrt::com::borrowed::{
     BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, ContextIdleStatus, Identity, contracts,
 };
 use dynwinrt::win32::subsystem::SubsystemRetention;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-hooks"))]
 use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;

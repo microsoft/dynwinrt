@@ -100,8 +100,9 @@ of a dynamic projection.
 
 - [x] Execute all tests under `bindings/py/tests` in CI.
 - [x] Build and install wheels before running Python E2E.
-- [x] Build and consume CPython 3.11–3.15 wheels, including free-threaded
-      3.14t and 3.15t, on x64 and native ARM64 in the
+- [x] Test one `cp311-abi3` wheel per architecture on standard CPython
+      3.11–3.15, plus separate free-threaded 3.14t and 3.15t wheels,
+      on x64 and native ARM64 in the
       [release matrix](../../.github/workflows/python-release.yml).
 - [x] Remove unverified PyPy metadata.
 - [x] Derive Python artifact versions from ordinary `v<version>` release tags,

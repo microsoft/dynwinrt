@@ -29,6 +29,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $venvPython -m pip install --disable-pip-version-check "pytest>=8.3.5" --quiet
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $venvPython -m pytest (Join-Path $repoRoot 'bindings\py\tests\test_async_event_scope.py') `
+    (Join-Path $repoRoot 'bindings\py\tests\test_implementation.py::test_subinterpreters_are_rejected_without_native_callback_publication') `
     (Join-Path $repoRoot 'bindings\py\tests\test_winappsdk.py') `
     (Join-Path $repoRoot 'bindings\py\tests\test_packaging_and_concurrency.py') -q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -57,6 +58,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $test = @'
 import asyncio
 import concurrent.futures
+import email
 import importlib.metadata
 import pathlib
 import platform
@@ -74,6 +76,11 @@ assert f"{sys.version_info.major}.{sys.version_info.minor}" == expected_minor
 assert bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == expected_free_threaded
 assert importlib.metadata.version("dynwinrt") == expected_version
 assert importlib.metadata.version("dynwinrt-codegen") == expected_version
+platform_tag = "win_amd64" if expected_arch == "x64" else "win_arm64"
+minor_tag = "cp" + expected_minor.replace(".", "")
+runtime_tag = f"{minor_tag}-{minor_tag}t" if expected_free_threaded else "cp311-abi3"
+wheel = email.message_from_string(importlib.metadata.distribution("dynwinrt").read_text("WHEEL"))
+assert wheel.get_all("Tag") == [f"{runtime_tag}-{platform_tag}"], wheel
 
 import dynwinrt
 from dynwinrt import (
@@ -98,6 +105,8 @@ assert any((pathlib.Path(d) / "hook-dynwinrt.py").is_file() for d in runtime_hoo
 assert any((pathlib.Path(d) / "hook-generated_uri.py").is_file() for d in generated_hook_dirs())
 
 assert ".python-release" in str(pathlib.Path(dynwinrt.__file__).resolve())
+text = "\ufeff\U0001f600\0\ud800tail"
+assert DynWinRTValue.from_hstring(text).to_string() == "\ufeff\U0001f600\0\ufffdtail"
 with RoApartment(1), projected_lifetime_scope():
     uri = Uri("https://example.com:443/release?q=1")
     assert uri.host == "example.com"

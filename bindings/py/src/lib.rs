@@ -5,6 +5,8 @@
 
 use pyo3::prelude::*;
 
+#[cfg(Py_LIMITED_API)]
+mod abi3;
 mod array_buffer;
 mod async_runtime;
 mod com;
@@ -43,6 +45,13 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        // CPython 3.11 can run this initializer in a subinterpreter. Reject it
+        // before publishing callbacks or initializing process-wide Python state.
+        if !super::runtime::is_main_interpreter(m.py())? {
+            return Err(pyo3::exceptions::PyImportError::new_err(
+                "dynwinrt does not support Python subinterpreters",
+            ));
+        }
         m.add_function(wrap_pyfunction!(
             super::diagnostics::_get_runtime_diagnostics,
             m

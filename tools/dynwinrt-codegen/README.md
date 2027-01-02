@@ -44,7 +44,7 @@ dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
 The Python distribution is a standalone native command. Its
 `py3-none-win_amd64` and `py3-none-win_arm64` wheels require Python 3.8+
 but do not require Cargo or Rust. Generated Python package manifests require
-CPython 3.11–3.15 (including free-threaded 3.14t/3.15t), declare a compatible
+Python 3.11 or newer, declare a compatible
 `dynwinrt` ABI version range, and use a bundled zero-dependency stdlib PEP 517
 backend (`_dynwinrt_build.py`).
 

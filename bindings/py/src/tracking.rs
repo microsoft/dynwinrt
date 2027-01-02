@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 
-#[cfg(not(Py_3_13))]
-use pyo3::exceptions::PyAttributeError;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
@@ -41,7 +39,12 @@ static OBJECT_NEW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 pub(crate) fn init_tracking_handles(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     ACTIVE_SCOPE_CVAR.get_or_try_init(py, || {
-        Ok::<Py<PyAny>, PyErr>(module.getattr("_active_projected_lifetime_scope")?.unbind())
+        let scope = module.getattr("_active_projected_lifetime_scope")?;
+        // PyContextVar_Get isn't in the Limited API. Cache the bound getter,
+        // not its result: scopes are local to the current execution context.
+        #[cfg(Py_LIMITED_API)]
+        let scope = scope.getattr("get")?;
+        Ok::<Py<PyAny>, PyErr>(scope.unbind())
     })?;
     OBJECT_NEW.get_or_try_init(py, || {
         let builtins = py.import("builtins")?;
@@ -103,33 +106,22 @@ fn upgrade_weakref<'py>(
     py: Python<'py>,
     weakref: &Py<PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    #[cfg(Py_3_13)]
-    {
-        let mut out: *mut ffi::PyObject = ptr::null_mut();
-        // Safety: `PyWeakref_GetRef` returns a new strong reference atomically
-        // (safe under free-threaded 3.14t/3.15t).
-        let rc = unsafe { ffi::PyWeakref_GetRef(weakref.as_ptr(), &mut out) };
-        if rc < 0 {
-            return Err(PyErr::fetch(py));
+    let mut out = ptr::null_mut();
+    // Both paths return a new strong reference, or NULL for a dead weakref.
+    let rc = unsafe {
+        #[cfg(all(Py_LIMITED_API, not(Py_3_13)))]
+        if let Some(get_ref) = crate::abi3::API.weakref_get_ref {
+            get_ref(weakref.as_ptr(), &mut out)
+        } else {
+            ffi::compat::PyWeakref_GetRef(weakref.as_ptr(), &mut out)
         }
-        if rc == 0 || out.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, out) }))
+        #[cfg(any(not(Py_LIMITED_API), Py_3_13))]
+        ffi::compat::PyWeakref_GetRef(weakref.as_ptr(), &mut out)
+    };
+    if rc < 0 {
+        return Err(PyErr::fetch(py));
     }
-    #[cfg(not(Py_3_13))]
-    {
-        // Safety: On CPython 3.11–3.12 the GIL is held while attached to `py`.
-        let borrowed = unsafe { ffi::PyWeakref_GetObject(weakref.as_ptr()) };
-        if borrowed.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        if borrowed == unsafe { ffi::Py_None() } {
-            return Ok(None);
-        }
-        unsafe { ffi::Py_INCREF(borrowed) };
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, borrowed) }))
-    }
+    Ok(unsafe { Bound::from_owned_ptr_or_opt(py, out) })
 }
 
 #[inline]
@@ -138,26 +130,22 @@ fn get_optional_attr<'py>(
     obj: &Bound<'py, PyAny>,
     name: &Bound<'py, PyString>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    #[cfg(Py_3_13)]
-    {
-        let mut out: *mut ffi::PyObject = ptr::null_mut();
-        let rc = unsafe { ffi::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out) };
-        if rc < 0 {
-            return Err(PyErr::fetch(py));
+    let mut out = ptr::null_mut();
+    // Avoid constructing AttributeError for each absent wrapper slot on 3.13+.
+    let rc = unsafe {
+        #[cfg(all(Py_LIMITED_API, not(Py_3_13)))]
+        if let Some(get_attr) = crate::abi3::API.get_optional_attr {
+            get_attr(obj.as_ptr(), name.as_ptr(), &mut out)
+        } else {
+            ffi::compat::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out)
         }
-        if rc == 0 || out.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(unsafe { Bound::from_owned_ptr(py, out) }))
+        #[cfg(any(not(Py_LIMITED_API), Py_3_13))]
+        ffi::compat::PyObject_GetOptionalAttr(obj.as_ptr(), name.as_ptr(), &mut out)
+    };
+    if rc < 0 {
+        return Err(PyErr::fetch(py));
     }
-    #[cfg(not(Py_3_13))]
-    {
-        match obj.getattr(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if err.is_instance_of::<PyAttributeError>(py) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
+    Ok(unsafe { Bound::from_owned_ptr_or_opt(py, out) })
 }
 
 #[inline]
@@ -165,19 +153,21 @@ fn get_active_scope<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>>
     let Some(cvar) = ACTIVE_SCOPE_CVAR.get(py) else {
         return Ok(None);
     };
-    let mut raw: *mut ffi::PyObject = ptr::null_mut();
-    // Safety: `cvar` is a `contextvars.ContextVar` initialized in `init_tracking_handles`.
-    let rc = unsafe { ffi::PyContextVar_Get(cvar.as_ptr(), ptr::null_mut(), &mut raw) };
-    if rc < 0 {
-        return Err(PyErr::fetch(py));
-    }
-    if raw.is_null() || raw == unsafe { ffi::Py_None() } {
-        if !raw.is_null() {
-            unsafe { ffi::Py_DECREF(raw) };
+    #[cfg(Py_LIMITED_API)]
+    let scope = cvar.bind(py).call0()?;
+    #[cfg(not(Py_LIMITED_API))]
+    let scope = {
+        let mut raw = ptr::null_mut();
+        // Safety: `cvar` is a `contextvars.ContextVar` initialized in `init_tracking_handles`.
+        if unsafe { ffi::PyContextVar_Get(cvar.as_ptr(), ptr::null_mut(), &mut raw) } < 0 {
+            return Err(PyErr::fetch(py));
         }
-        return Ok(None);
-    }
-    Ok(Some(unsafe { Bound::from_owned_ptr(py, raw) }))
+        let Some(scope) = (unsafe { Bound::from_owned_ptr_or_opt(py, raw) }) else {
+            return Ok(None);
+        };
+        scope
+    };
+    Ok((!scope.is_none()).then_some(scope))
 }
 
 // ======================================================================

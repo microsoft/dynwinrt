@@ -71,7 +71,7 @@ generated_uri/
 | uv | `uv pip install -e .\generated_uri` or `uv sync` with a local editable dependency |
 | Poetry | Set `develop = true` on the local path dependency. |
 
-- **Environment:** Use CPython 3.11–3.15 (including 3.14t/3.15t) and a compatible `dynwinrt` wheel. Select that environment in your editor and type checker.
+- **Environment:** Generated packages declare `Requires-Python: >=3.11`. Standard CPython uses one `cp311-abi3` runtime wheel per Windows architecture; free-threaded 3.14t and 3.15t need their own wheels. Select that environment in your editor and type checker.
 - **Offline builds:** `_dynwinrt_build.py` uses only the standard library (PEP 517/660, `requires = []`). No `setuptools` or `wheel` download is needed. Provide runtime dependencies separately.
 - **Editable WinRT-only installs:** A plain `.pth` adds `src/` without an import hook. Restart Python and rerun your checker to see newly generated types.
 - **Distribution:** The backend ships in sdists, not wheels. Neither `src` nor `_dynwinrt_build.py` becomes an installed package.

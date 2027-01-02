@@ -382,7 +382,7 @@ pub(crate) fn register_override_callback(
     callback: Py<PyAny>,
 ) -> PyResult<(Arc<CallbackCell>, Arc<InterpreterState>)> {
     ensure_python_callbacks_open()?;
-    if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+    if !crate::runtime::is_main_interpreter(py)? {
         return Err(PyRuntimeError::new_err(
             "WinRT composable overrides do not support Python subinterpreters",
         ));
@@ -469,9 +469,7 @@ impl DynWinRTImplementation {
         agile: bool,
     ) -> PyResult<Py<Self>> {
         ensure_python_callbacks_open()?;
-        // PyGILState attachment targets the main interpreter. Do not accept a
-        // subinterpreter-owned callable and later attach to the wrong one.
-        if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+        if !crate::runtime::is_main_interpreter(py)? {
             return Err(PyRuntimeError::new_err(
                 "WinRT interface implementations do not support Python subinterpreters",
             ));

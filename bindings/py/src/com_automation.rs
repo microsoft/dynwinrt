@@ -7341,7 +7341,7 @@ mod tests {
             let obj = unsafe { &*this.cast::<GilCheckingCom>() };
             let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
             if remaining == 0 {
-                let held = unsafe { pyo3::ffi::PyGILState_Check() };
+                let held = i32::from(crate::runtime::python_gil_held());
                 obj.gil_on_final_release.store(held, AtomicOrdering::SeqCst);
                 obj.destroyed.fetch_add(1, AtomicOrdering::SeqCst);
                 drop(unsafe { Box::from_raw(this.cast::<GilCheckingCom>()) });
@@ -7371,9 +7371,8 @@ mod tests {
         let handle = thread::spawn(move || {
             Python::initialize();
             Python::attach(|py| {
-                assert_ne!(
-                    unsafe { pyo3::ffi::PyGILState_Check() },
-                    0,
+                assert!(
+                    crate::runtime::python_gil_held(),
                     "test must start attached to Python"
                 );
                 let mut apt = dynwinrt::com::enter_com_apartment(
@@ -7713,7 +7712,7 @@ mod tests {
             let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
             if remaining == 0 {
                 obj.gil_on_release.store(
-                    unsafe { pyo3::ffi::PyGILState_Check() },
+                    i32::from(crate::runtime::python_gil_held()),
                     AtomicOrdering::SeqCst,
                 );
                 obj.destroyed.fetch_add(1, AtomicOrdering::SeqCst);

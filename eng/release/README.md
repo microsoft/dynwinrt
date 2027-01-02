@@ -53,17 +53,23 @@ Tag pushes (`v*`, assumed immutable once pushed) drive a single-direction,
 fully authenticated handoff from GitHub Actions to Azure Pipelines:
 
 1. **GitHub Actions (`.github/workflows/python-release.yml`)** builds and tests
-   all 16 x64 and ARM64 Python wheels (using native `windows-latest` and
-   `windows-11-vs2026-arm` runners), verifies the complete wheel set in
+   eight Python wheels on native x64 and ARM64 runners. Each architecture
+   builds one `cp311-abi3` runtime with `--features abi3`, two free-threaded
+   runtimes (`cp314t`, `cp315t`) without that feature, and one standalone
+   codegen wheel. Standard CPython 3.11 through 3.15 each consume the same
+   stable ABI wheel for their architecture. The verifier checks that each
+   `abi3` wheel contains `dynwinrt/dynwinrt.pyd` for the tagged architecture
+   and imports `python3.dll` rather than a version-specific Python DLL.
+   The workflow verifies the set in
    `assemble-release`, and publishes the GitHub Release with `GITHUB_TOKEN`
    without waiting for Azure Pipelines. Initial publication is atomic with
    respect to downstream REST tag lookups: it creates a `--draft` release with
-   `eng/release/RELEASE_NOTES.md`, uploads all 16 wheels with `--clobber`,
+   `eng/release/RELEASE_NOTES.md`, uploads all eight wheels with `--clobber`,
    verifies every `.whl` asset's state, size, and SHA-256 digest against the
    tagged commit, and then flips the release to published (`--draft=false`).
    Reruns on an existing draft repair it with `--clobber` before publishing.
    Reruns on an already-published release verify `targetCommitish`, sizes, and
-   SHA-256 digests without `--clobber`: if all 16 wheels match, the step is a
+   SHA-256 digests without `--clobber`: if all eight wheels match, the step is a
    strict no-op (preserving `.tgz` assets and release notes untouched); if only
    a subset is missing and all existing `.whl` assets match, it uploads only
    the missing wheels without `--clobber`; if any existing `.whl` asset is
@@ -80,13 +86,13 @@ fully authenticated handoff from GitHub Actions to Azure Pipelines:
    - `Collect_Python` verifies locally via git that tag `v$(version)` resolves
      to `$(Build.SourceVersion)`, then downloads the published wheels through
      authenticated `DownloadGitHubRelease@0` (`github-service-connection`) with
-     bounded retries and verifies the full 16-wheel set via
+     bounded retries and verifies the full eight-wheel set via
      `verify_python_release.py release-set` before publishing `python-packages`.
    - `Release_GitHub` (`dependsOn: [Build, Collect_Python]`) edits the GitHub
      Release via `GitHubRelease@1` (`action: 'edit'`,
      `assetUploadMode: 'replace'`, `changeLogCompareToRelease: 'lastNonDraftReleaseByTag'`)
      to attach the `.tgz` tarballs, apply the staged `RELEASE_NOTES.md`
-     artifact, and append the changelog while preserving all 16 Python wheels.
+     artifact, and append the changelog while preserving all eight Python wheels.
    - `Release_Npm` and `Release_PyPI` publish the npm and PyPI packages via
      `EsrpRelease@11` once `Build` and `Collect_Python` succeed.
 
