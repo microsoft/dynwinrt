@@ -1,6 +1,6 @@
 ## Prerelease v0.1.0-preview.29
 
-Compared with preview.28, this preview makes generated Python WinRT packages smaller, speeds up WinRT value boxing and Flat Win32 calls, and fixes TypeScript declarations for Node ESM imports. **Regenerate existing Python WinRT packages in a clean directory** when upgrading the generator.
+Standard CPython 3.11+ now shares one runtime wheel per Windows architecture. Free-threaded CPython 3.14t and 3.15t keep version-specific wheels. Compared with preview.28, this preview also shrinks generated Python WinRT packages, speeds up WinRT value boxing and Flat Win32 calls, and fixes TypeScript declarations for Node ESM imports. **Regenerate existing Python WinRT packages in a clean directory** when upgrading the generator.
 
 ## Packages and installation
 
@@ -8,7 +8,7 @@ Compared with preview.28, this preview makes generated Python WinRT packages sma
 - `dynwinrt` / `dynwinrt-codegen` — Native Python runtime and standalone code generator.
 
 - **Platforms:** Windows x64 and ARM64 (API availability varies by Windows version, SDK, package identity, and hardware).
-- **Runtimes:** Node.js 18+ (x64/ARM64); CPython 3.11–3.15 (including 3.14t and 3.15t).
+- **Runtimes:** Node.js 18+ (x64/ARM64); standard CPython 3.11+ (tested on 3.11–3.15) and free-threaded CPython 3.14t and 3.15t.
 - **Compatibility:** Match JS runtime and codegen versions; generated Python packages require `dynwinrt>=0.1.0rc29,<0.2.0`.
 
 ```powershell
@@ -18,6 +18,12 @@ python -m pip install --pre "dynwinrt==0.1.0rc29" "dynwinrt-codegen==0.1.0rc29"
 ```
 
 ## Highlights
+
+### Python runtime wheels ([#472](https://github.com/microsoft/dynwinrt/pull/472))
+
+For standard CPython 3.11+, pip selects the `cp311-abi3` wheel for your architecture (`win_amd64` or `win_arm64`). Free-threaded builds still use version-specific wheels. The release drops from 16 wheels to eight, including both `dynwinrt-codegen` wheels. Release tests still cover CPython 3.11–3.15, 3.14t, and 3.15t on both architectures. The runtime and newly generated Python packages declare `Requires-Python: >=3.11`.
+
+Release verification checks that each `abi3` wheel contains `dynwinrt/dynwinrt.pyd` for the tagged architecture and that the extension imports `python3.dll` without a version-specific Python DLL.
 
 ### Smaller Python WinRT packages
 
@@ -44,7 +50,7 @@ In Windows x64 release benchmarks, JS `getTickCount64()`, `getCurrentProcess()`,
 - **Python WinRT layout v2:** Regenerate the full selection in a clean directory. Codegen rejects incremental writes to v1 WinRT projects, even partial copies retaining a WinRT inventory or `src/<import_name>`. Native-only Classic COM or Flat Win32 v1 projects with a matching generator version can still add WinRT. Replace internal imports such as `generated_uri.windows__foundation__uri` with `generated_uri.windows.foundation.uri`. Public root and namespace imports are unchanged. See [generated Python packages](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/generated-packages.md).
 - **Shared interfaces:** Start clean before replacing a shared interface provider with a class or changing its `--raw-object-returns` setting. When switching to `--no-pyi`, regenerate every class using shared descriptors so source-based type checkers see the members inline. Codegen rejects conflicting updates before changing any files.
 - **First import:** Loading shared interfaces at class definition time can slow the first import of multi-interface XAML classes. For example, with cached bytecode, median `Button` import time in a fresh CPython process rose from 163 ms to 220 ms.
-- **Runtime compatibility:** The Python runtime wheel ABI is unchanged. Regenerate wrappers to use the new fast paths. [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md) wrappers check for `invokeScalar` or `invoke_wide_int` before dispatch and fall back on older runtimes without retrying failed calls.
+- **Runtime compatibility:** The Python WinRT layout and shared descriptors require no change to the generated bindings' runtime contract. Regenerate wrappers to use the new fast paths. [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md) wrappers check for `invokeScalar` or `invoke_wide_int` before dispatch and fall back on older runtimes without retrying failed calls.
 - **Class registration errors:** For Classic COM `REGDB_E_CLASSNOTREG` (`0x80040154`), check server registration under `HKCR\CLSID` and make sure an in-process server matches the process architecture. JS and Python error messages and `inspectError` / `inspect_error` now give this guidance even for detached COM calls. WinRT keeps its Windows App SDK guidance.
 
 ## Known boundaries
