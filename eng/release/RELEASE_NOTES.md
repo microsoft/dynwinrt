@@ -1,6 +1,6 @@
-## Prerelease v0.1.0-preview.28
+## Prerelease v0.1.0-preview.29
 
-This preview speeds up WinRT calls, adds read-only runtime diagnostics, brings safe Classic COM bindings to WMI queries and UI Automation, and expands Flat Win32 thread support. The npm and PyPI code generators now default to their own languages. These changes are relative to preview.27.
+Standard CPython 3.11+ now shares one runtime wheel per Windows architecture. Free-threaded CPython 3.14t and 3.15t keep version-specific wheels. Compared with preview.28, this preview also shrinks generated Python WinRT packages, speeds up WinRT value boxing and Flat Win32 calls, and fixes TypeScript declarations for Node ESM imports. **Regenerate existing Python WinRT packages in a clean directory** when upgrading the generator.
 
 ## Packages and installation
 
@@ -8,54 +8,50 @@ This preview speeds up WinRT calls, adds read-only runtime diagnostics, brings s
 - `dynwinrt` / `dynwinrt-codegen` — Native Python runtime and standalone code generator.
 
 - **Platforms:** Windows x64 and ARM64 (API availability varies by Windows version, SDK, package identity, and hardware).
-- **Runtimes:** Node.js 18+ (x64/ARM64); CPython 3.11–3.15 (including 3.14t and 3.15t).
-- **Compatibility:** Match JS runtime and codegen versions; generated Python packages require `dynwinrt>=0.1.0rc28,<0.2.0`.
+- **Runtimes:** Node.js 18+ (x64/ARM64); standard CPython 3.11+ (tested on 3.11–3.15) and free-threaded CPython 3.14t and 3.15t.
+- **Compatibility:** Match JS runtime and codegen versions; generated Python packages require `dynwinrt>=0.1.0rc29,<0.2.0`.
 
 ```powershell
-npm install @microsoft/dynwinrt@0.1.0-preview.28
-npm install -D @microsoft/dynwinrt-codegen@0.1.0-preview.28
-python -m pip install --pre "dynwinrt==0.1.0rc28" "dynwinrt-codegen==0.1.0rc28"
+npm install @microsoft/dynwinrt@0.1.0-preview.29
+npm install -D @microsoft/dynwinrt-codegen@0.1.0-preview.29
+python -m pip install --pre "dynwinrt==0.1.0rc29" "dynwinrt-codegen==0.1.0rc29"
 ```
 
 ## Highlights
 
-### WinRT performance and runtime diagnostics
+### Python runtime wheels ([#472](https://github.com/microsoft/dynwinrt/pull/472))
 
-- Pack or unpack a WinRT struct in one native call instead of crossing the JS or Python boundary once per field. See the updated [WinRT benchmarks](https://github.com/microsoft/dynwinrt/blob/main/docs/benchmarks/BENCHMARK_ANALYSIS.md). ([#432](https://github.com/microsoft/dynwinrt/pull/432), [#433](https://github.com/microsoft/dynwinrt/pull/433), [#434](https://github.com/microsoft/dynwinrt/pull/434))
-- Fuse JS factory lookup and dispatch for generated static methods and non-composable constructors. Speed up Python object getters by returning `None` directly for null results and caching projected return types on first use. ([#438](https://github.com/microsoft/dynwinrt/pull/438), [#439](https://github.com/microsoft/dynwinrt/pull/439))
-- Release remaining JS Classic COM owners before the last explicit COM or WinRT apartment lease closes. Share one Windows App SDK Bootstrap initialization across matching Python calls. ([#437](https://github.com/microsoft/dynwinrt/pull/437), [#436](https://github.com/microsoft/dynwinrt/pull/436))
-- Compare read-only snapshots from `getRuntimeDiagnostics()` / `get_runtime_diagnostics()` to track apartment state and live WinRT, Classic COM, and Win32 resources. End-to-end tests now check for leaks after teardown. ([#440](https://github.com/microsoft/dynwinrt/pull/440), [#442](https://github.com/microsoft/dynwinrt/pull/442))
+For standard CPython 3.11+, pip selects the `cp311-abi3` wheel for your architecture (`win_amd64` or `win_arm64`). Free-threaded builds still use version-specific wheels. The release drops from 16 wheels to eight, including both `dynwinrt-codegen` wheels. Release tests still cover CPython 3.11–3.15, 3.14t, and 3.15t on both architectures. The runtime and newly generated Python packages declare `Requires-Python: >=3.11`.
 
-### Classic COM (JS/TS and Python)
+Release verification checks that each `abi3` wheel contains `dynwinrt/dynwinrt.pyd` for the tagged architecture and that the extension imports `python3.dll` without a version-specific Python DLL.
 
-- Negotiate WIC pixel formats with writable GUIDs and pass nullable scalar in/out positions to DirectShow seeking methods. ([#443](https://github.com/microsoft/dynwinrt/pull/443))
-- Read only initialized elements from caller-sized output arrays. Timed WMI enumeration with `IEnumWbemClassObject.next(timeout, count)` returns both the HRESULT and fetched rows, including partial results on timeout. ([#445](https://github.com/microsoft/dynwinrt/pull/445))
-- Query WMI with safe `IWbemClassObject` bindings and read managed `VARIANT` outputs from audited WMI and property bag methods. ([#446](https://github.com/microsoft/dynwinrt/pull/446))
-- Use safe bindings for `IUIAutomation` through `IUIAutomation6`, retrieve And/Or condition children as arrays, and read Shell strings with `IShellItem2.getString` / `get_string`. ([#447](https://github.com/microsoft/dynwinrt/pull/447))
+### Smaller Python WinRT packages
 
-### Flat Win32 (JS/TS and Python)
+In the [Windows.UI.Xaml.Controls benchmark](https://github.com/microsoft/dynwinrt/pull/466), the generator produced 5,786 files instead of 11,396 (−49.2%). Python `.py` source shrank from 55.10 MB to 37.27 MB (−32.4%), and median generation time fell by about half, from 21.61 s to 10.76 s.
 
-- Use borrowed `GetCurrentProcess` and `GetCurrentThread` pseudo-handles without closing them. `GetThreadDescription` preserves the HRESULT, copies the string on success, and frees the native allocation. See the new [Flat Win32 guide](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md). ([#450](https://github.com/microsoft/dynwinrt/pull/450), [#451](https://github.com/microsoft/dynwinrt/pull/451))
-- Check JS/Python call plan parity and report typed omission reasons with `win32-census --winmd <PATH> --json --include-omissions`. The [Flat Win32 census](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/flat-win32-contracts.md) covers `9,524 / 18,321` exports (`51.98%` across 183 namespaces) with Win32 metadata `71.0.14-preview`. ([#449](https://github.com/microsoft/dynwinrt/pull/449))
+- **One module per type.** Layout v2 writes implementations and stubs directly to public namespace paths such as `src/<pkg>/windows/foundation/uri.py` and `uri.pyi`, replacing flat double-underscore modules and duplicate forwarding files. When a lowercase type and a submodule share a name, `importlib` no longer overwrites the exported type, regardless of import order. ([#464](https://github.com/microsoft/dynwinrt/pull/464))
+- **Shared interface members.** With stubs enabled, runtime classes reuse methods, properties, and events from `_dynwinrt_cast_mixin` descriptors in `required_interfaces` priority order. Each descriptor dispatches through the declaring interface's IID without changing Python inheritance. Default-interface calls stay direct. ([#465](https://github.com/microsoft/dynwinrt/pull/465))
 
-### Codegen, guides, and samples
+### Faster WinRT boxing and Flat Win32 calls
 
-- Check the installed version with `--version` / `-V` and use `-o` for `--output`. Group `generate --help` by task, hide internal census commands from top-level help, and simplify npm argument forwarding. ([#453](https://github.com/microsoft/dynwinrt/pull/453))
-- Repeat `--winmd` for generation inputs and `--ref` for resolution-only metadata. Set packaging defaults in a v1 `--spec`, including Python stubs and wheels, Bootstrap, and native DLLs. Use `search --lang` for language-specific support checks. `search` and `inspect` accept `--folder` and can use `DYNWINRT_WIN32_WINMD` for COM and Win32 discovery; `generate` still needs explicit Win32 metadata. ([#454](https://github.com/microsoft/dynwinrt/pull/454))
-- Start with `Uri` in the [getting started guide](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/getting-started.md), then choose [samples by task and prerequisites](https://github.com/microsoft/dynwinrt/blob/main/samples/README.md). The updated guides cover [Python packaging](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/generated-packages.md) and separate everyday Classic COM examples from the [advanced reference](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-advanced.md). ([#460](https://github.com/microsoft/dynwinrt/pull/460), [#458](https://github.com/microsoft/dynwinrt/pull/458))
-- Shorten npm and PyPI READMEs, update Rust, npm, and PyPI package metadata, and refresh the roadmap, Python checklist, and contributor guidance. ([#444](https://github.com/microsoft/dynwinrt/pull/444), [#459](https://github.com/microsoft/dynwinrt/pull/459), [#431](https://github.com/microsoft/dynwinrt/pull/431), [#457](https://github.com/microsoft/dynwinrt/pull/457))
-- Install the same [dynwinrt agent plugin](https://github.com/microsoft/dynwinrt/tree/main/plugins/dynwinrt) through the GitHub Copilot CLI, Claude Code, or Codex marketplace. [llms.txt](https://github.com/microsoft/dynwinrt/blob/main/llms.txt) links to API selection, generation, and lifetime guidance. ([#461](https://github.com/microsoft/dynwinrt/pull/461))
+- **WinRT `PropertyValue`.** A shared check lets JS and Python skip `GetRuntimeClassName` for 37 `IPropertyValueStatics` factories known to return value boxes, including primitives, structs, and arrays. `CreateInspectable` and `CreateInspectableArray` retain dynamic projection. Null handling and lifetime tracking are unchanged. Median call time fell about 25%–31% for Python `PropertyValue.create_int32`, `create_double`, and `create_string`, and 19%–21% for their JS CommonJS equivalents. ([#468](https://github.com/microsoft/dynwinrt/pull/468))
+- **Flat Win32 scalars and borrowed handles.** The generator and runtime share `CallContract::guarantees_scalar_return` to check that every outcome delivers a value or borrowed handle. JS `plan.invokeScalar` accepts up to two non-nullable scalar inputs and returns `number`, `bigint`, `boolean`, or `void` without boxing a result object. Python `plan.invoke_wide_int` returns an `int` for `i64`, `u64`, or borrowed `handle` results. Neither path takes ownership of handles. ([#467](https://github.com/microsoft/dynwinrt/pull/467))
+
+In Windows x64 release benchmarks, JS `getTickCount64()`, `getCurrentProcess()`, `getCurrentThread()`, `isProcessorFeaturePresent()`, `getSystemMetrics()`, and `mapVirtualKeyW()` ran 4.4×–14.3× faster. Python `get_tick_count64()`, `get_current_process()`, and `get_current_thread()` ran 2.3×–2.4× faster. Results vary by host and call.
+
+### TypeScript, generation receipts, and diagnostics ([#469](https://github.com/microsoft/dynwinrt/pull/469))
+
+- Generated Flat Win32 and Classic COM `index.mjs` entry points now have matching `index.d.mts` declarations, so explicit Node ESM imports type-check under strict TypeScript `NodeNext`. Empty safe COM indexes declare `export {};` to remain modules.
+- JS and Python `generate --json` receipts now list all four synchronous Flat Win32 enumeration snapshots in `exports[]`: `EnumWindows`, `EnumChildWindows`, `EnumThreadWindows`, and `EnumDisplayMonitors`.
+- The [dynwinrt plugin](https://github.com/microsoft/dynwinrt/tree/main/plugins/dynwinrt) clarifies v1 `--spec` examples, lifetime counters, missing-file errors, constant discovery, and the difference between `inspect` status `safe-complete` and receipt status `safe_complete`.
 
 ## Upgrade notes
 
-Upgrade runtime and codegen together, delete existing generated directories, and regenerate cleanly.
-
-- **Runtime-only upgrades:** Existing `preview.27` JS and Python bindings, including generated Classic COM `*Unsafe` companions, continue to run on the `preview.28` runtimes without regeneration. Regenerate to use the new projections and generated fast paths.
-- **Classic COM imports:** Regeneration replaces `IEnumWbemClassObjectUnsafe`, `IWbemClassObjectUnsafe`, and `IUIAutomationUnsafe` with safe `IEnumWbemClassObject`, `IWbemClassObject`, and `IUIAutomation` bindings. Import them from the generated `com` entrypoint instead of `com/unsafe`. Use `projectAs` / `project_as` for existing native values. Pass only the timeout and count to the WMI enumerator's `next`, not raw output buffers. See the [JS](https://github.com/microsoft/dynwinrt/tree/main/samples/js/com) and [Python](https://github.com/microsoft/dynwinrt/tree/main/samples/python/com) samples.
-- **Classic COM coverage:** Stricter checks for interface pointer depth, counted text bounds, and initialized output ranges also remove some previously safe projections. With Win32 metadata `71.0.14-preview`, the [complete safe census](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/classic-com-support.md) is `5,699 / 7,929` interfaces (`71.88%`), down from `5,718` in preview.27. Check affected targets with `inspect` before regenerating.
-- **Codegen language:** npm `@microsoft/dynwinrt-codegen` defaults to `js` and rejects `--lang py`. PyPI `dynwinrt-codegen` defaults to `py` and rejects `--lang js`. Use the package for your target language or a Cargo workspace build, which supports both and defaults to `js`. This also applies to the resolved language from `--spec`. ([#455](https://github.com/microsoft/dynwinrt/pull/455))
-- **JS apartments:** Finish callbacks and await pending deliveries before leaving the last explicit apartment lease. Remaining apartment-owned Classic COM handles become unusable, even after re-entry.
-- **Python Windows App SDK:** Each matching `init_winappsdk()` call returns an independent lease. Conflicting versions, tags, minimum versions, options, or Bootstrap DLL selections raise `ValueError` without changing the active initialization. Release all leases or call `shutdown_winappsdk()` before changing settings.
+- **Python WinRT layout v2:** Regenerate the full selection in a clean directory. Codegen rejects incremental writes to v1 WinRT projects, even partial copies retaining a WinRT inventory or `src/<import_name>`. Native-only Classic COM or Flat Win32 v1 projects with a matching generator version can still add WinRT. Replace internal imports such as `generated_uri.windows__foundation__uri` with `generated_uri.windows.foundation.uri`. Public root and namespace imports are unchanged. See [generated Python packages](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/generated-packages.md).
+- **Shared interfaces:** Start clean before replacing a shared interface provider with a class or changing its `--raw-object-returns` setting. When switching to `--no-pyi`, regenerate every class using shared descriptors so source-based type checkers see the members inline. Codegen rejects conflicting updates before changing any files.
+- **First import:** Loading shared interfaces at class definition time can slow the first import of multi-interface XAML classes. For example, with cached bytecode, median `Button` import time in a fresh CPython process rose from 163 ms to 220 ms.
+- **Runtime compatibility:** The Python WinRT layout and shared descriptors require no change to the generated bindings' runtime contract. Regenerate wrappers to use the new fast paths. [Flat Win32](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/flat-win32-usage.md) wrappers check for `invokeScalar` or `invoke_wide_int` before dispatch and fall back on older runtimes without retrying failed calls.
+- **Class registration errors:** For Classic COM `REGDB_E_CLASSNOTREG` (`0x80040154`), check server registration under `HKCR\CLSID` and make sure an in-process server matches the process architecture. JS and Python error messages and `inspectError` / `inspect_error` now give this guidance even for detached COM calls. WinRT keeps its Windows App SDK guidance.
 
 ## Known boundaries
 
@@ -63,6 +59,6 @@ Upgrade runtime and codegen together, delete existing generated directories, and
 - **Callbacks:** JS full-signature delegates and implementations are owner-thread-only. Background void notifications queue up to 1,024 pending calls per delegate; a full or closing queue returns `E_FAIL`. Python `agile=True` applies to standalone `DynWinRTImplementation.create()`, not generated `.implement()` or the objects passed to callbacks.
 - **Electron and SEA:** `withByteView()` fails closed under Electron's V8 sandbox (use `toBuffer()` for `IBuffer`). Unpack `.node` and `_native/**/*.dll` via `asarUnpack`. SEA requires the matching native addon on disk.
 - **Python:** On 3.14t/3.15t, import `dynwinrt` and generated modules on the main thread first. `RoApartment` and `projected_lifetime_scope()` are thread-local. Embedded hosts must stop callbacks, drain in-flight work, and call `shutdown_python_callbacks()` before finalizing Python.
-- **Experimental APIs:** Classic COM, Flat Win32, and WinUI hosting remain experimental. Flat Win32 is unsupported on 32-bit (`i686`); census figures measure generation, not live API availability.
+- **Experimental APIs:** Classic COM, Flat Win32, and WinUI hosting remain experimental. Flat Win32 is unsupported on 32-bit (`i686`).
 
 Details: [Python runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/python/runtime-reference.md), [JavaScript runtime](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/node/runtime-reference.md), [code generator](https://github.com/microsoft/dynwinrt/blob/main/tools/dynwinrt-codegen/README.md), [Classic COM guide](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md), [Flat Win32 architecture](https://github.com/microsoft/dynwinrt/blob/main/docs/architecture/flat-win32-contracts.md), [troubleshooting guide](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/troubleshooting.md), and [README](https://github.com/microsoft/dynwinrt#readme).
